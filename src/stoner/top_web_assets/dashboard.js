@@ -184,10 +184,12 @@ function savedToken(key) {
   return null;
 }
 
-const [opened, credential] = fragment.split(".");
+const [opened, credential, pairCode] = fragment.split(".");
+// 다른 브라우저 연결 링크(#token.pair.code): 코드를 이 브라우저 전용 운영자 키로 바꾼 뒤 다시 읽음
+const pairing = credential === "pair" && Boolean(pairCode);
 const token = opened || savedToken(tokenKey);
 const operatorKey = "stoner-top-operator";
-const operator = credential || (savedToken(tokenKey) === token && savedToken(operatorKey));
+const operator = (!pairing && credential) || (savedToken(tokenKey) === token && savedToken(operatorKey));
 const personal = Boolean(writable && operator);
 function apiHeaders(privateView = false) {
   return {"X-Stoner-Token": token, ...(privateView && personal ? {"X-Stoner-Operator": operator} : {})};
@@ -202,7 +204,7 @@ if (personal) {
 let tokenSaved = false;
 
 function rememberToken() {
-  if (tokenSaved) return;
+  if (tokenSaved || pairing) return;
   for (const storage of ["localStorage", "sessionStorage"]) {
     try {
       if (personal) window[storage].setItem(operatorKey, operator);
@@ -2526,3 +2528,138 @@ if (personal) {
     }
   });
 }
+
+// ---------- 다른 브라우저 연결 (운영자 모드) ----------
+// 운영자 브라우저가 60초·1회용 연결 링크를 받고, 그 링크를 연 브라우저는 자기 전용 운영자 키를 받음.
+// 키는 daemon 메모리에만 있어서 daemon 이 끝나면 모두 폐기됨. 연결된 브라우저는 이 창에서 하나씩 폐기.
+const pairUi = Object.fromEntries(["pair-browser", "pair-dialog", "pair-title", "pair-help", "pair-link", "pair-copy",
+  "pair-status", "pair-list-title", "pair-browsers", "pair-new", "pair-close"].map(id => [id, document.getElementById(id)]));
+const pairText = (ko, en) => language === "ko" ? ko : en;
+let pairTimer = null;
+
+function storeOperator(key) {
+  for (const storage of ["localStorage", "sessionStorage"]) {
+    try {
+      window[storage].setItem(tokenKey, token);
+      if (key) window[storage].setItem(operatorKey, key);
+      else window[storage].removeItem(operatorKey);
+      return true;
+    } catch {
+      // Try the next store.
+    }
+  }
+  return false;
+}
+
+async function operatorPost(path, payload = {}) {
+  const response = await fetch(path, {
+    method: "POST", cache: "no-store",
+    headers: {"X-Stoner-Token": token, ...(personal ? {"X-Stoner-Operator": operator} : {}), "Content-Type": "application/json"},
+    body: JSON.stringify(payload)
+  });
+  return {ok: response.ok, status: response.status, result: await response.json().catch(() => ({}))};
+}
+
+async function claimPairing() {
+  history.replaceState(null, "", "/");
+  try {
+    const {ok, result} = await operatorPost("/api/operator/claim", {code: pairCode});
+    if (ok && result.operator && storeOperator(result.operator)) {
+      location.reload();
+      return;
+    }
+  } catch {
+    // Report below.
+  }
+  // 상태 줄은 polling 이 덮어써서 따로 남김
+  const notice = node("p", pairText("연결 링크가 만료됐거나 이미 쓰였습니다. 운영자 브라우저에서 새 링크를 만드세요",
+    "This link expired or was already used. Create a new one in the operator browser"));
+  notice.setAttribute("role", "alert");
+  ui.updated.after(notice);
+}
+
+function pairCountdown(until) {
+  clearInterval(pairTimer);
+  const tick = () => {
+    const left = Math.max(0, Math.round((until - Date.now()) / 1000));
+    pairUi["pair-status"].textContent = left
+      ? pairText(`${left}초 안에 다른 브라우저에서 한 번만 열 수 있습니다`, `Open it once in the other browser within ${left}s`)
+      : pairText("만료됨 — 새 링크를 만드세요", "Expired — create a new link");
+    if (!left) {
+      clearInterval(pairTimer);
+      pairUi["pair-link"].value = "";
+      pairUi["pair-copy"].disabled = true;
+    }
+  };
+  tick();
+  pairTimer = setInterval(tick, 1000);
+}
+
+async function pairIssue() {
+  pairUi["pair-new"].disabled = true;
+  try {
+    const {ok, result} = await operatorPost("/api/operator/pair");
+    if (!ok) throw new Error(result.error);
+    pairUi["pair-link"].value = `${location.origin}/#${token}.pair.${result.code}`;
+    pairUi["pair-copy"].disabled = false;
+    pairCountdown(Date.now() + result.expiresIn * 1000);
+  } catch {
+    pairUi["pair-status"].textContent = pairText("링크를 만들지 못했습니다", "Could not create a link");
+  } finally {
+    pairUi["pair-new"].disabled = false;
+  }
+}
+
+async function pairList() {
+  const list = pairUi["pair-browsers"];
+  const {ok, result} = await operatorPost("/api/operator/browsers").catch(() => ({ok: false}));
+  list.replaceChildren();
+  if (!ok) return;
+  for (const browser of result.browsers) {
+    const item = node("li");
+    const name = browser.label === "launch" ? pairText("처음 연 브라우저", "First browser") : browser.label || "?";
+    const label = node("span", (browser.current ? pairText("이 브라우저 · ", "This browser · ") : "") + name);
+    label.title = name;
+    const revoke = node("button", pairText("폐기", "Revoke"));
+    revoke.type = "button";
+    revoke.addEventListener("click", async () => {
+      const {ok: done, result: revoked} = await operatorPost("/api/operator/revoke", {id: browser.id});
+      if (done && revoked.self) {
+        storeOperator(null);
+        location.reload();
+        return;
+      }
+      pairList();
+    });
+    item.append(label, revoke);
+    list.append(item);
+  }
+}
+
+function pairOpen() {
+  pairUi["pair-title"].textContent = pairText("다른 브라우저 연결", "Connect another browser");
+  pairUi["pair-help"].textContent = pairText(
+    "이 링크를 연 브라우저도 디스패처 탭을 씁니다. 링크는 이 컴퓨터(127.0.0.1)에서만 열리고, 대시보드를 끄면 연결이 모두 끊깁니다.",
+    "The browser that opens this link gets the Dispatcher tab too. It only works on this computer (127.0.0.1), and every connection ends when the dashboard stops.");
+  pairUi["pair-copy"].textContent = pairText("복사", "Copy");
+  pairUi["pair-list-title"].textContent = pairText("연결된 브라우저", "Connected browsers");
+  pairUi["pair-new"].textContent = pairText("새 링크", "New link");
+  pairUi["pair-close"].textContent = pairText("닫기", "Close");
+  pairUi["pair-dialog"].showModal();
+  pairIssue();
+  pairList();
+}
+
+if (personal) {
+  pairUi["pair-browser"].hidden = false;
+  pairUi["pair-browser"].textContent = pairText("다른 브라우저 연결", "Connect browser");
+  pairUi["pair-browser"].addEventListener("click", pairOpen);
+  pairUi["pair-new"].addEventListener("click", pairIssue);
+  pairUi["pair-copy"].addEventListener("click", () => navigator.clipboard?.writeText(pairUi["pair-link"].value));
+  pairUi["pair-close"].addEventListener("click", () => pairUi["pair-dialog"].close());
+  pairUi["pair-dialog"].addEventListener("close", () => {
+    clearInterval(pairTimer);
+    pairUi["pair-link"].value = "";
+  });
+}
+if (pairing && token) claimPairing();

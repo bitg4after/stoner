@@ -23,6 +23,7 @@
     <button id="clean-chip" type="button" hidden></button>
     <p id="status" role="status">연결 중…</p>
     <time id="updated"></time>
+    <button id="pair-browser" type="button" aria-haspopup="dialog" hidden></button>
   </header>
   <div id="weekly-progress" hidden>
     <span id="weekly-spinner" aria-hidden="true" hidden></span>
@@ -234,6 +235,18 @@
     <div class="dialog-actions">
       <button id="approval-cancel" type="button" autofocus></button>
       <button id="approval-confirm" type="button" disabled></button>
+    </div>
+  </dialog>
+  <dialog id="pair-dialog" aria-labelledby="pair-title">
+    <h2 id="pair-title"></h2>
+    <p id="pair-help"></p>
+    <div class="pair-link"><input id="pair-link" type="text" readonly aria-labelledby="pair-title"><button id="pair-copy" type="button"></button></div>
+    <p id="pair-status" role="status"></p>
+    <h3 id="pair-list-title"></h3>
+    <ul id="pair-browsers"></ul>
+    <div class="dialog-actions">
+      <button id="pair-new" type="button"></button>
+      <button id="pair-close" type="button"></button>
     </div>
   </dialog>
   <dialog id="editor" aria-labelledby="edit-title">

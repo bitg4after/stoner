@@ -2791,3 +2791,71 @@ def test_personal_pr_digest(browser_api, monkeypatch):
     row = result["groups"][4][0]
     assert row["title"] == "Title" and row["last"] == row["days"]
     assert "comments" not in row
+
+
+# 다른 브라우저 연결: 운영자만 1회용 코드를 받고, 코드는 60초 안에 한 번만 운영자 키로 바뀜
+def _post(api, path, data, operator=None, **headers):
+    if operator:
+        headers["X-Stoner-Operator"] = operator
+    status, _, raw = api(path, same_origin=True, method="POST", payload=data, **headers)
+    return status, json.loads(raw) if raw else {}
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_pair_browser_only_operator_can_issue_and_code_is_single_use(browser_api, seeded):
+    _dispatcher(seeded[0])
+    launch = browser_api.server.operator
+    assert _post(browser_api, "/api/operator/pair", {})[0] == 403
+    assert _post(browser_api, "/api/operator/pair", {}, operator="wrong")[0] == 403
+    status, issued = _post(browser_api, "/api/operator/pair", {}, operator=launch)
+    assert status == 200 and issued["expiresIn"] == top_web.PAIR_TTL and issued["code"] not in (launch, browser_api.server.token)
+
+    assert _post(browser_api, "/api/operator/claim", {"code": "nope"})[0] == 403
+    assert browser_api("/api/operator/claim", token=False, same_origin=True, method="POST",
+                       payload={"code": issued["code"]})[0] == 401  # 대시보드 token 도 필요
+    status, claimed = _post(browser_api, "/api/operator/claim", {"code": issued["code"]}, **{"User-Agent": "cmux"})
+    second = claimed["operator"]
+    assert status == 200 and second != launch
+    assert _post(browser_api, "/api/operator/claim", {"code": issued["code"]})[0] == 403  # 재사용 불가
+
+    # 두 브라우저 모두 운영자 API 를 씀
+    for key in (launch, second):
+        status, _, _ = browser_api("/api/dispatcher", **{"X-Stoner-Operator": key})
+        assert status == 200
+    status, listed = _post(browser_api, "/api/operator/browsers", {}, operator=second)
+    assert [(b["label"], b["current"]) for b in listed["browsers"]] == [("launch", False), ("cmux", True)]
+    assert second not in json.dumps(listed) and launch not in json.dumps(listed)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_pair_code_expires_and_revoked_browser_loses_access(browser_api, seeded, monkeypatch):
+    _dispatcher(seeded[0])
+    launch = browser_api.server.operator
+    clock = [1000.0]
+    monkeypatch.setattr(top_web.time, "time", lambda: clock[0])
+    _, issued = _post(browser_api, "/api/operator/pair", {}, operator=launch)
+    clock[0] += top_web.PAIR_TTL + 1
+    assert _post(browser_api, "/api/operator/claim", {"code": issued["code"]}) == (403, {"error": "pairingInvalid"})
+    assert browser_api.server.pairings == {}
+
+    _, issued = _post(browser_api, "/api/operator/pair", {}, operator=launch)
+    _, claimed = _post(browser_api, "/api/operator/claim", {"code": issued["code"]})
+    _, listed = _post(browser_api, "/api/operator/browsers", {}, operator=launch)
+    other = next(b["id"] for b in listed["browsers"] if not b["current"])
+    assert _post(browser_api, "/api/operator/revoke", {"id": other}, operator=launch) == (200, {"revoked": other, "self": False})
+    assert browser_api("/api/dispatcher", **{"X-Stoner-Operator": claimed["operator"]})[0] == 403
+    assert _post(browser_api, "/api/operator/pair", {}, operator=claimed["operator"])[0] == 403
+    assert browser_api("/api/dispatcher", **{"X-Stoner-Operator": launch})[0] == 200
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_pair_codes_are_capped(browser_api):
+    launch = browser_api.server.operator
+    for _ in range(top_web.PAIR_MAX):
+        assert _post(browser_api, "/api/operator/pair", {}, operator=launch)[0] == 200
+    assert _post(browser_api, "/api/operator/pair", {}, operator=launch)[0] == 429
+
+
+def test_pair_needs_writable_dashboard(browser_api):
+    assert _post(browser_api, "/api/operator/claim", {"code": "x"})[0] == 405
+    assert _post(browser_api, "/api/operator/pair", {})[0] == 405

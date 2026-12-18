@@ -36,6 +36,11 @@ CLEAN_POSTS = ("/api/clean/start", "/api/clean/apply")
 REPORT_PUBLISH = {"/api/report/weekly/publish": "weekly_report", "/api/report/receipt/publish": "receipt_report"}
 REPORT_LISTS = {"/api/report/weekly": "weekly_report", "/api/report/receipt": "receipt_report"}
 INSTANCE = "/api/dashboard-instance"
+# 다른 브라우저 연결: 운영자 브라우저가 1회용 코드를 받고(pair), 다른 브라우저가 그 코드로 자기 운영자 키를 받음(claim).
+# 키·코드는 daemon 메모리에만 있어서 daemon 이 끝나면 전부 폐기됨.
+OPERATOR_POSTS = ("/api/operator/pair", "/api/operator/claim", "/api/operator/browsers", "/api/operator/revoke")
+PAIR_TTL = 60.0
+PAIR_MAX = 8  # 동시에 살아 있는 연결 코드 상한
 
 
 def startup_language() -> str:
@@ -203,17 +208,53 @@ class Handler(BaseHTTPRequestHandler):
         tokens = self.headers.get_all("X-Stoner-Token") or []
         return len(tokens) == 1 and tokens[0].isascii() and secrets.compare_digest(tokens[0], self.server.token)
 
+    def _operator_key(self) -> str | None:
+        keys = self.headers.get_all("X-Stoner-Operator") or []
+        if len(keys) != 1 or not keys[0].isascii():
+            return None
+        return next((k for k in self.server.operators if secrets.compare_digest(keys[0], k)), None)
+
     def _operator(self):
         # The token in the daemon's address file is not proof of an operator launch.
         if not self.server.dashboard.writable:
             self._json(405, {"error": "readonly"})
             return False
-        keys = self.headers.get_all("X-Stoner-Operator") or []
-        if (not self.server.operator or len(keys) != 1 or not keys[0].isascii()
-                or not secrets.compare_digest(keys[0], self.server.operator)):
+        if not self._operator_key():
             self._json(403, {"error": "operatorRequired"})
             return False
         return True
+
+    def _operator_post(self, payload) -> tuple[int, dict]:
+        """다른 브라우저 연결. claim 만 운영자 키 없이 받음 (대신 살아 있는 1회용 코드가 있어야 함)."""
+        server, now = self.server, time.time()
+        server.pairings = {c: exp for c, exp in server.pairings.items() if exp > now}
+        if self.path == "/api/operator/pair":
+            if len(server.pairings) >= PAIR_MAX:
+                return 429, {"error": "pairingBusy"}
+            code = secrets.token_urlsafe(24)
+            server.pairings[code] = now + PAIR_TTL
+            return 200, {"code": code, "expiresIn": PAIR_TTL}
+        if self.path == "/api/operator/claim":
+            code = payload.get("code") if isinstance(payload, dict) else None
+            found = isinstance(code, str) and code.isascii() and next(
+                (c for c in server.pairings if secrets.compare_digest(code, c)), None)
+            if not found:
+                return 403, {"error": "pairingInvalid"}
+            del server.pairings[found]
+            key = secrets.token_urlsafe(32)
+            agent = self.headers.get("User-Agent") or ""
+            server.operators[key] = {"id": secrets.token_hex(4), "created": now,
+                                     "label": "".join(c for c in agent if c.isprintable())[:120]}
+            return 200, {"operator": key}
+        current = self._operator_key()
+        if self.path == "/api/operator/revoke":
+            target = payload.get("id") if isinstance(payload, dict) else None
+            for key, info in list(server.operators.items()):
+                if info["id"] == target:
+                    del server.operators[key]
+                    return 200, {"revoked": target, "self": key == current}
+            return 404, {"error": "missing"}
+        return 200, {"browsers": [{**info, "current": key == current} for key, info in server.operators.items()]}
 
     def _instance(self, *, stop=False):
         server = self.server
@@ -243,6 +284,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(401, {"error": "auth"})
             return
         if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest") and not self._operator():
+            return
+        if self.path in OPERATOR_POSTS and self.path != "/api/operator/claim" and not self._operator():
             return
         if self.path == INSTANCE:
             self._instance(stop=True)
@@ -297,6 +340,9 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     conn.rollback()
                 self._json(200, result)
+                return
+            if self.path in OPERATOR_POSTS:  # 키·코드는 saved_writes 에 남기지 않음
+                self._json(*self._operator_post(json.loads(body)))
                 return
             fingerprint = (self.path, hashlib.sha256(body).digest()) if request_id else None
             previous = server.saved_writes.get(request_id)
@@ -535,6 +581,10 @@ class Server(HTTPServer):
         self.operator = secrets.token_urlsafe(32) if writable else None
         self.pr_request = None
         self.pr_result = {}
+        # 운영자 키 → 브라우저 정보. 처음 띄운 브라우저 키(operator)도 여기 있어서 같이 폐기할 수 있음
+        self.operators = {self.operator: {"id": secrets.token_hex(4), "created": time.time(), "label": "launch"}} \
+            if writable else {}
+        self.pairings: dict[str, float] = {}
         self.saved_writes = {}
         self.codex = None
         self.managed = self.stopping = False
