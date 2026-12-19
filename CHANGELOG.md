@@ -10,6 +10,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - `stoner send --kind handoff --scope push,pr` (MCP `scope`): a verified dispatcher citing the user's original message (`--ref`) can approve work-branch push and PR creation for the whole task. The worker sees a Stoner-rendered `approval scope` line and does not ask for the original again. Merge, release, default-branch and force push are never in scope.
 - `trusted_roots`: approved folders outside `root` where `stoner send --to new` launches workers without a one-time approval card. On a launch card, `/run always <code>` launches and adds that folder to the list.
+- `stoner send --body-file <path>` (`-` for stdin) reads the body from a file, so a long multi-line brief no longer makes the command too long for remote approval buttons. Secret files and protected folders are refused.
+
+### Changed
+
+- A worker waiting on a remote answer (PreToolUse hook) with a long command now gets the full text posted first and then the Allow/Deny buttons, as other remote prompts already did; before, it got no buttons and waited until the tab prompt took over. Only the command counts toward the length limit, not the agent's description. Away mode still denies long commands.
 
 ### Fixed
 

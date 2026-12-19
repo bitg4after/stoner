@@ -804,9 +804,34 @@ def _tag_new_notice(conn, spec: str | None) -> None:
         print(tags.new_notice(conn, tags.parse_new(spec)[0]))
 
 
+def _body_from_file(path: str) -> str:
+    """--body-file 본문. 비밀 파일·보호 폴더는 거부 (guard 가 cat 으로 막는 파일을 이 길로 채널에 내보내지 않게)."""
+    if path == "-":
+        return sys.stdin.read().rstrip("\n")
+    from stoner import oprequest
+    p = Path(path).expanduser()
+    try:
+        real = p.resolve(strict=True)
+    except (OSError, RuntimeError) as e:
+        raise ValueError(t("파일을 읽을 수 없음: {err}", err=e)) from e
+    if oprequest.sensitive(real) or oprequest.sensitive(p.absolute()):
+        raise ValueError(t("비밀 파일·보호 폴더는 --body-file 로 보낼 수 없음: {path}", path=path))
+    return real.read_text(encoding="utf-8").rstrip("\n")
+
+
 def cmd_send(args: argparse.Namespace) -> None:
     def failed(reason: str) -> SystemExit:
         return SystemExit(t("전송 실패: {reason}", reason=reason))
+
+    if getattr(args, "body_file", None) is not None:
+        if args.body is not None:
+            raise failed(t("본문과 --body-file 중 하나만"))
+        try:
+            args.body = _body_from_file(args.body_file)
+        except (OSError, ValueError) as e:
+            raise failed(str(e))
+    if args.body is None:
+        raise failed(t("본문이나 --body-file 이 필요함"))
 
     if args.require and args.to.partition(":")[0] == "new" and not args.reply:  # new · new:<폴더> 둘 다
         raise failed(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
@@ -1848,7 +1873,9 @@ def _main() -> None:
     skill = sub.add_parser("install-skill", help=t("stoner 스킬을 ~/.claude/skills, ~/.codex/skills 에 링크"))
     skill.add_argument("--dry-run", action="store_true")
     send = sub.add_parser("send", help=t("메시지 보내기 (stoner message v1)"))
-    send.add_argument("body")
+    send.add_argument("body", nargs="?")
+    send.add_argument("--body-file", metavar="PATH",
+                      help=t("본문을 파일에서 읽음 (- 는 표준 입력). 긴 지시문은 파일로 넘겨 명령을 짧게 — 원격 승인 버튼이 붙음"))
     send.add_argument("--to", default="broadcast",
                       help="session:<id> | ticket:<KEY> | worktree:<path> | agent:<claude|codex> | role:dispatcher | "
                            "channel:telegram|slack | user:<name|SlackID> (Slack relay) | net:<agentRef> (agentnet) | broadcast | "
