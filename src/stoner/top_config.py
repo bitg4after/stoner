@@ -3,7 +3,7 @@ import hashlib
 import os
 import re
 
-from stoner import guard, guard_exception, i18n, incident, nudge, palettes, store
+from stoner import guard, guard_exception, i18n, incident, model_policy, nudge, palettes, store
 
 WORKER_BYPASS = "worker_permission_bypass_dirs"  # ingress.WORKER_BYPASS (ingress 는 늦게 읽음)
 
@@ -56,7 +56,7 @@ _NUMBER = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,3})?")
 GROUPS = (
     ("report", "리포트", ("report_palette", nudge.ENABLED, nudge.DAY, nudge.AT, "summarizer", "jira_url", "slack_webhook")),
     ("worker", "작업 세션", ("worker_engine", "worker_model", "worker_light_engine", "worker_light_model",
-                          "task_stale_min", "work_close_sec", "message_warn_chars", "wake_terminal", WORKER_BYPASS)),
+                          *model_policy.SETTINGS, "task_stale_min", "work_close_sec", "message_warn_chars", "wake_terminal", WORKER_BYPASS)),
     ("tabs", "탭 정리", ("wait_tab", "wait_workspace", "wait_tab_after", "lane_tabs", "lane_running_workspace",
                        "lane_idle_workspace", "lane_idle_after_sec", "lane_running_after_sec", "lane_stuck_sec",
                        "lane_ask_text", "lane_move_max")),
@@ -113,7 +113,8 @@ t = i18n.translator({
 
 # 일반 설정(승인·비밀값이 아닌 config 키)도 화면에서 고침: 쓰기 모드 웹은 터미널을 잡은 사용자와 같음 (#027bc299).
 # 따로 값 검사가 있는 키(엔진·모델 고르기·업데이트 채널)는 터미널에서만. 승인이 필요한 키·비밀값·셸 명령은 그대로 읽기만
-_TERMINAL_ONLY = ("worker_engine", "worker_light_engine", "worker_model", "worker_light_model", "worker_permission_mode", "update_channel")
+_TERMINAL_ONLY = ("worker_engine", "worker_light_engine", "worker_model", "worker_light_model", "worker_permission_mode", "update_channel",
+                  *model_policy.SETTINGS)
 
 
 def _plain(key: str) -> bool:

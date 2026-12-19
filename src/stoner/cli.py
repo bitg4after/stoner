@@ -11,7 +11,7 @@ from pathlib import Path
 
 from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, shared, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
-from stoner import engine_capabilities, engine_contract
+from stoner import engine_capabilities, engine_contract, model_policy
 from stoner import guard_exception as exception_mod
 from stoner import lease_failover
 from stoner import scope as scope_mod
@@ -1234,6 +1234,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in lease_failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in waittab.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in lanes.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in model_policy.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in nudge.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in journal.SETTINGS.items()},
@@ -1418,6 +1419,12 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if args.value not in DEFAULT_MODELS:
                     raise SystemExit(f"{args.key}: {' | '.join(DEFAULT_MODELS)}")
                 store.set_setting(conn, args.key, args.value)
+            elif args.key in model_policy.SETTINGS:
+                try:
+                    model_policy.validate(args.key, args.value)
+                except ValueError as e:
+                    raise SystemExit(str(e)) from None
+                store.set_setting(conn, args.key, args.value)
             elif args.key in ("worker_model", "worker_light_model"):
                 from stoner.ingress import WORKER_MODELS
                 if not any(args.value in models for models in WORKER_MODELS.values()):
@@ -1531,6 +1538,7 @@ def config_help(key: str) -> str:
         else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
         else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
         else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
+        else model_policy.t if key in model_policy.SETTINGS \
         else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
         else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
         else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
@@ -2217,7 +2225,10 @@ def _main() -> None:
             usage.statusline(sys.stdin, sys.stdout, usage.cache_path(), now, then=then or None)
         else:
             snap = usage.read_all(now)
-            print(json.dumps(snap, ensure_ascii=False, indent=1) if args.json else usage.report(snap, now))
+            if args.json:
+                print(json.dumps(snap, ensure_ascii=False, indent=1))
+            else:
+                print("\n".join([usage.report(snap, now), *model_policy.report_lines(snap, now)]))
     elif args.command == "health":
         from datetime import date
         from stoner import health
