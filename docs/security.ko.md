@@ -71,6 +71,18 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 
 **위험과 범위**: 목록 안 세션은 파일 수정·삭제·`git push`·`gh pr create` 등을 묻지 않고 실행함. 그래서 목록에는 "PR 까지 자율" 로 맡겨도 되는 저장소만 넣고, 운영 서버·돈이 걸린 코드·비밀값이 있는 폴더는 넣지 말 것. Claude 세션은 merge·릴리스·기본 브랜치 push 를 guard 가 거부하고, Codex 세션은 지시서와 저장소 보호 규칙(branch protection)으로 지킴. 남의 요청을 받은(표시가 붙은) 세션의 제한은 그대로 적용됨.
 
+## 추가 작업 루트
+
+`stoner send --to new:<폴더>` 는 작업 폴더(`root`) 안에서만 작업 세션을 띄우고, 밖이면 일회 승인 카드를 만듦. `trusted_roots` 에 승인한 폴더(하위 포함)는 카드 없이 띄움. 기본은 빈 목록.
+
+```
+stoner config set trusted_roots '["~/stoner", "~/stoner-wt"]'   # 또는 쉼표
+```
+
+- 규칙은 `worker_permission_bypass_dirs` 와 같음: 절대 경로나 `~` 경로만, 홈 폴더와 그 위 폴더, 비밀값·보호 폴더(`~/.ssh`·에이전트 설정·stoner 데이터)는 거부, 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 쓰이고, 값이 바뀌면 승인이 지워짐
+- 일회 승인 카드에서 승인 대화에 `/run always <코드>` 를 넣으면 이번에 띄우고 그 폴더를 목록에 더함. `/run <코드>` 와 같은 검증(허용 사용자·승인 대화·직접 입력·띄우기 직전 폴더 재확인)을 거치고, 기동 카드에만 씀
+- 띄우기만 허용함. 권한 확인 생략은 여전히 `worker_permission_bypass_dirs` 가 정함
+
 ## 원격 답변 (권한 확인 버튼)
 
 세션이 권한 확인 창·질문에서 기다리면 stoner 가 채널로 보낼 수 있음 ([remote-answer v1](spec/remote-answer-v1.md)). 버튼을 눌러도 아래를 모두 통과해야 세션에 입력함:

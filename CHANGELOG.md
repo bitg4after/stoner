@@ -9,10 +9,12 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - `stoner send --kind handoff --scope push,pr` (MCP `scope`): a verified dispatcher citing the user's original message (`--ref`) can approve work-branch push and PR creation for the whole task. The worker sees a Stoner-rendered `approval scope` line and does not ask for the original again. Merge, release, default-branch and force push are never in scope.
+- `trusted_roots`: approved folders outside `root` where `stoner send --to new` launches workers without a one-time approval card. On a launch card, `/run always <code>` launches and adds that folder to the list.
 
 ### Fixed
 
 - In Top’s **Needs you** view, one editor sends the answer to the selected question and keeps drafts separate. The list and the editor now show the same short session ID.
+- When multiple tabs answer the same worker question in **Needs you**, only the first saved answer is queued. Top also recognizes more Korean and English headings for numbered decisions.
 
 ## [0.2.14] - 2026-12-18
 

@@ -55,6 +55,12 @@ _EN = {
     "승인하면 이 대상에만 한 번 실행. 아래 명령을 복사해 이 대화에 입력 (만료 {at}):":
         "Approving runs this exact target once. Copy the command below into this conversation (expires {at}):",
     "거절: `/run no {code}`": "Decline: `/run no {code}`",
+    "이 폴더를 항상 허용하고 띄우기 (추가 작업 루트에 더함): `/run always {code}`":
+        "Launch and always allow this folder (adds it to trusted_roots): `/run always {code}`",
+    "/run always 는 작업 폴더 밖 새 작업 세션 카드의 코드에만 씀":
+        "/run always only works with the code of a card for launching a worker outside the work folder",
+    "📌 #{id} 이 폴더를 항상 허용: {path}": "📌 #{id} this folder is now always allowed: {path}",
+    "⚠️ #{id} 항상 허용 안 함: {why}": "⚠️ #{id} not always allowed: {why}",
     "#{id} 코드 무효: {why}": "#{id} code void: {why}",
     "✅ #{id} 승인 — 실행 직전 대상을 다시 확인한 뒤 결과를 여기로 알림":
         "✅ #{id} approved — the target is rechecked right before running and the result is posted here",
@@ -186,6 +192,7 @@ class Pin:
     nonce: str | None = field(default=None, repr=False)  # guard-exception: 카드 버튼의 1회용 값
     shown: str = field(default="", repr=False)            # guard-exception: 카드에 단 버튼 (바꿔치기 확인)
     via: str = ""                                         # 승인이 지나온 길: button (guard-exception 은 이것만 받음)
+    always: bool = False                                  # launch: `/run always` — 띄운 뒤 그 폴더를 추가 작업 루트로
 
 
 _pins: dict[str, Pin] = {}         # 요청 ID → Pin (이 listen 프로세스 메모리에만)
@@ -617,6 +624,8 @@ def compose(conn, pin: Pin) -> str:
             head.insert(3, t("작업 모델: {model}", model=pin.payload["model"]))
     head += ["", t("승인하면 이 대상에만 한 번 실행. 아래 명령을 복사해 이 대화에 입력 (만료 {at}):", at=userrun._clock(pin.expires_at)),
              userrun.copyable(f"/run {pin.code}"), t("거절: `/run no {code}`", code=pin.code)]
+    if pin.kind == "launch":
+        head.append(t("이 폴더를 항상 허용하고 띄우기 (추가 작업 루트에 더함): `/run always {code}`", code=pin.code))
     return "\n".join(head)
 
 
@@ -756,10 +765,13 @@ def _retire_posts(ch, log) -> None:
 
 # ---------- 코드 입력 (userrun._claim 이 부름) ----------
 
-def take(conn, m, cfg, code: str, now: float, deny: bool):
-    """코드가 이 모듈 것이면 userrun.Hit, 아니면 None. 맞으면 1회용으로 가져가 실행 줄에 넣음 (실행은 다음 관리 회차)."""
+def take(conn, m, cfg, code: str, now: float, deny: bool, always: bool = False):
+    """코드가 이 모듈 것이면 userrun.Hit, 아니면 None. 맞으면 1회용으로 가져가 실행 줄에 넣음 (실행은 다음 관리 회차).
+    always: launch 카드만 — 띄운 뒤 그 폴더를 추가 작업 루트(trusted_roots)로 더함. 다른 카드면 코드를 쓰지 않고 거부."""
     from stoner import userrun
     with _lock():
+        if always and any(p.code and hmac.compare_digest(p.code, code) and p.kind != "launch" for p in _pins.values()):
+            return userrun.Hit(t("/run always 는 작업 폴더 밖 새 작업 세션 카드의 코드에만 씀"))
         for used, (rid, until) in list(_used.items()):
             if until <= now:
                 del _used[used]
@@ -769,6 +781,7 @@ def take(conn, m, cfg, code: str, now: float, deny: bool):
             del _pins[pin.id]
             _used[pin.code] = (pin.id, pin.expires_at)
             _retired.append(pin)
+            pin.always = always
     if seen:
         row = conn.execute("SELECT state, result_ref FROM operation_request WHERE id = ?", (seen,)).fetchone()
         return userrun.Hit(t("#{id} 는 이미 처리됨 ({state})", id=seen, state=row[0] if row else "-"))
@@ -952,6 +965,14 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
     except ValueError as e:
         return refuse(str(e))
     sid = conn.execute("SELECT to_value FROM message WHERE id = ?", (msg_id,)).fetchone()
+    if pin.always:  # 사용자가 이 대화에서 `/run always` 로 승인: 실행 직전 다시 확인한 그 폴더만 더함
+        try:
+            with conn:
+                ingress.trust_root(conn, Path(pin.subject))
+            log(f"operation #{pin.id} 추가 작업 루트: {pin.subject}")
+            say(t("📌 #{id} 이 폴더를 항상 허용: {path}", id=pin.id, path=pin.subject))
+        except ValueError as e:
+            say(t("⚠️ #{id} 항상 허용 안 함: {why}", id=pin.id, why=e))
     _set(conn, pin.id, "approved", now, only=("approved",), result_ref=msg_id,
          tell=t("🚀 #{id} 새 작업 세션 띄움: {sid}", id=pin.id, sid=sid[0] if sid else "-"))
     log(f"operation #{pin.id} 띄움: {pin.subject}")

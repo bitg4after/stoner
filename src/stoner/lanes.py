@@ -436,7 +436,7 @@ def ask_text(conn, sid: str, now: float) -> bool:
 
 def ask_replies(conn, now: float) -> list[str]:
     """작업 세션이 받은 handoff 에 질문으로 끝나는 회신을 보내고 턴을 마친 채 lane_idle_after_sec 동안 새 턴이 없으면
-    선택 대기(ask-reply)로 기록. 할 일표 '선택 대기'·탭 옮기기(wait_tab)는 다른 대기와 같고, 답이 들어가 새 턴이 시작되면 풀림.
+    선택 대기(ask-reply)로 기록. Top 내 응답에서 원 질문에 답을 저장하거나 새 턴이 시작되면 풀림.
     레인 설정(lane_tabs·lane_ask_text)과 상관없이 늘 함. 같은 턴에 한 번만, dispatcher 는 뺌. 기록한 세션 ID 목록."""
     role = ingress.get_role(conn)
     latest: dict[str, tuple[str, float, str]] = {}

@@ -96,6 +96,11 @@ LATE_SEC = 10        # 푼 뒤 이 안에 온 Notification 은 이미 답한 창
 RESTORE_TRIES = 3    # 탭 되돌리기 시도 횟수 (실패하면 다음 hook 에서 다시)
 # hook.py·native/src/bin/hook.rs 가 Python waittab.clear 로 넘길지 볼 때 쓰는 조건과 같음
 PENDING_SQL = "cleared_at IS NULL OR restore_failures BETWEEN 1 AND 2"
+# A caller that cannot move tabs inside its transaction leaves the restore for the mover or next hook.
+DEFER_RESTORE_SQL = (
+    "UPDATE session_wait SET cleared_at = ?, restore_failures = CASE WHEN target != '' THEN 1 ELSE 0 END "
+    "WHERE session_id = ? AND cleared_at IS NULL"
+)
 
 
 def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, move: bool = True,
@@ -164,9 +169,8 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
     keys = [k for k in (tool_use_id, input_key) if k] if post else []
     with conn:
         row = conn.execute(
-            "UPDATE session_wait SET cleared_at = ?, restore_failures = CASE WHEN target != '' THEN 1 ELSE 0 END "
-            "WHERE session_id = ? AND cleared_at IS NULL AND (? = 0 OR tool_use_id IS NULL "
-            "OR tool_use_id = '' OR tool_use_id IN (?, ?)) RETURNING restore_failures",
+            DEFER_RESTORE_SQL + " AND (? = 0 OR tool_use_id IS NULL OR tool_use_id = '' OR tool_use_id IN (?, ?)) "
+            "RETURNING restore_failures",
             (now, session_id, int(bool(keys)), *(keys + [None, None])[:2]),
         ).fetchone()
     if row and row[0]:

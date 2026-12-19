@@ -1827,6 +1827,18 @@ def test_response_leads_with_numbered_decisions_and_keeps_context(browser_api, s
 
 @pytest.mark.parametrize(("summary", "expected"), [
     ("Report\n## Questions\n1) Pick a date?\n2) Which file?", ["Pick a date?", "Which file?"]),
+    ("요약\n**결정해 주실 사항**:\n1. 지금 시작할까요?", ["지금 시작할까요?"]),
+    ("### 결정이 필요한 사항\n1. 진행?\n2. 보류?", ["진행?", "보류?"]),
+    ("결정할 것\n1. A와 B 중 어느 쪽인가요?", ["A와 B 중 어느 쪽인가요?"]),
+    ("결정 필요:\n1. 다음 단계로 갈까요?", ["다음 단계로 갈까요?"]),
+    ("확인해주실 것：\n1) 어느 브랜치인가요?", ["어느 브랜치인가요?"]),
+    ("**Decision   required**\n1. Start now?", ["Start now?"]),
+    ("Decisions required:\n1. Which worker?", ["Which worker?"]),
+    ("이미 결정한 사항\n1. 기존 일정 유지", []),
+    ("결정이 필요한 사항 없음\n1. 작업 결과", []),
+    ("결정 필요 여부 검토\n1. 다음 단계", []),
+    ("No decisions required\n1. Finished", []),
+    ("결정이 필요한 사항\n2. 둘째?", []),
     ("질문\n1. 첫째?\n3. 셋째?", []),
     ("참고\n1. 첫째\n2. 둘째", []),
     ("결정할 사항\n1. 진행하나요?\n중요한 전제 조건입니다.", []),
@@ -1836,6 +1848,20 @@ def test_response_leads_with_numbered_decisions_and_keeps_context(browser_api, s
 ])
 def test_response_decisions_only_for_explicit_lists(summary, expected):
     assert top_web_data._decisions(summary) == expected
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+def test_responses_missing_reply_details_do_not_break_other_questions(browser_api, seeded, monkeypatch):
+    conn, _ = seeded
+    now = time.time()
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now - 10, move=False)
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
+                     "VALUES('other','web-sid','question','Still open?','sent',?)", (now,))
+    monkeypatch.setattr(top_web_data, "_attach_reply", lambda *_: None)
+    missing, question = _rows(browser_api, "responses")
+    assert missing["cells"][1] == "Web task" and "waitSince" not in missing.get("message", {})
+    assert question["ask"]["summary"] == "Still open?"
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -1910,13 +1936,9 @@ def test_response_title_keeps_private_reply_body_out_of_web(browser_api, seeded)
         assert row["ask"]["note"] == "replyMissing"
 
 
-@pytest.mark.parametrize("browser_api", [True], indirect=True)
-def test_needs_you_replies_to_the_waiting_message_and_rejects_stale_targets(browser_api, seeded, monkeypatch):
-    from stoner import adapters, assignment
+def _waiting_reply(conn, tid, now):
+    from stoner import assignment
 
-    conn, tid = seeded
-    now = time.time()
-    monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
     with conn:
         hid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid",
                            body="original", now=now - 20)
@@ -1926,6 +1948,17 @@ def test_needs_you_replies_to_the_waiting_message_and_rejects_stale_targets(brow
                            reply_to=hid, body="PRIVATE_TEXT?", now=now - 10)
         tasks.add(conn, "Unrelated", now - 2, owner="web-sid")
     waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now, move=False, reply_id=qid)
+    return hid, qid
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_needs_you_replies_to_the_waiting_message_and_rejects_stale_targets(browser_api, seeded, monkeypatch):
+    from stoner import adapters
+
+    conn, tid = seeded
+    now = time.time()
+    monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
+    hid, qid = _waiting_reply(conn, tid, now)
     row, = _rows(browser_api, "responses")
     assert "PRIVATE_TEXT" not in json.dumps(row)
     assert row["message"]["waitSince"] == now and row["binding"]["question"] == qid
@@ -1933,15 +1966,24 @@ def test_needs_you_replies_to_the_waiting_message_and_rejects_stale_targets(brow
     for wrong in [{"waitSince": now - 1}, {"binding": None}, {"quote": qid}, {"mode": "note"},
                   {"binding": {**row["binding"], "epoch": 0}}, {"replyTo": qid}]:
         assert _send_top(browser_api, {**draft, **wrong})[0] in (400, 409)
+    with conn:
+        conn.execute("UPDATE session_wait SET reply_id=NULL WHERE session_id='web-sid'")
+    assert _send_top(browser_api, draft)[0] == 409
+    with conn:
+        conn.execute("UPDATE session_wait SET reply_id=? WHERE session_id='web-sid'", (qid,))
     assert not conn.execute("SELECT 1 FROM message WHERE sender='user'").fetchone()
-    status, result = _send_top(browser_api, draft)
+    first = {"X-Stoner-Request": "11111111-1234-4321-8273-123456789abc"}
+    second = {"X-Stoner-Request": "22222222-1234-4321-8273-123456789abc"}
+    status, result = _send_top(browser_api, draft, **first)
     assert status == 200
     assert conn.execute("SELECT kind,to_type,to_value,reply_to FROM message WHERE id=?",
                         (result["id"],)).fetchone() == ("event", "session", "web-sid", qid)
     assert not conn.execute("SELECT 1 FROM outbound").fetchone()
-    with conn:
-        conn.execute("UPDATE session_wait SET reply_id=NULL WHERE session_id='web-sid'")
+    # Retry with the same request ID still returns its receipt. Another tab cannot answer again.
+    assert _send_top(browser_api, draft, **first) == (status, result)
+    assert _send_top(browser_api, {**draft, "body": "다른 탭의 답"}, **second) == (409, {"error": "targetChanged"})
     assert _send_top(browser_api, draft)[0] == 409
+    assert _rows(browser_api, "responses") == []
     assert conn.execute("SELECT count(*) FROM message WHERE sender='user'").fetchone() == (1,)
 
     # The direct parent is the question. Its assignment still owns both sides of the conversation.
@@ -1958,6 +2000,46 @@ def test_needs_you_replies_to_the_waiting_message_and_rejects_stale_targets(brow
     context = {"to": "web-sid", "replyTo": hid, "binding": {"task": tid, "epoch": 1}}
     assert _send_top(browser_api, {**context, "quote": follow})[0] == 200
     assert not conn.execute("SELECT 1 FROM outbound").fetchone()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_needs_you_commits_reply_and_wait_together(browser_api, seeded, monkeypatch):
+    from stoner import adapters, top_web_write
+
+    conn, tid = seeded
+    now = time.time()
+    hid, _ = _waiting_reply(conn, tid, now)
+    with conn:
+        conn.execute("UPDATE session_wait SET mode='cmux-move', target='surface:1' WHERE session_id='web-sid'")
+    row, = _rows(browser_api, "responses")
+    draft = {**row["message"], "binding": row["binding"], "subject": "", "body": "첫 답"}
+    wakes = []
+    monkeypatch.setattr(adapters, "deliver_later", wakes.append)
+
+    def fail_save(*args, **kwargs):
+        raise sqlite3.OperationalError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "send", fail_save)
+        assert _send_top(browser_api, draft)[0] == 503
+    assert waittab.waiting(conn, "web-sid") and not wakes
+    saved = top_web_write.save("/api/messages", draft, request_id="first")
+    assert not waittab.waiting(conn, "web-sid")
+    # The next hook must still restore a moved tab. A retry after restart only reads the receipt.
+    restored = []
+    monkeypatch.setattr(waittab, "_restore", lambda _, sid, mode, target, *a, **kw: restored.append((sid, mode, target)))
+    assert waittab.clear(conn, "web-sid", event="UserPromptSubmit")
+    assert restored == [("web-sid", "cmux-move", "surface:1")]
+    assert top_web_write.save("/api/messages", draft, request_id="first") == saved
+    assert wakes == ["web-sid"]
+    with conn:
+        next_id = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp",
+                               reply_to=hid, body="Another question?", now=now + 1)
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now + 2, move=False, reply_id=next_id)
+    assert _send_top(browser_api, draft)[0] == 409
+    row, = _rows(browser_api, "responses")
+    assert _send_top(browser_api, {**row["message"], "binding": row["binding"]})[0] == 200
+    assert wakes == ["web-sid", "web-sid"]
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

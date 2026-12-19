@@ -71,6 +71,18 @@ Known bypasses (fourth review, not blocked — this assumes the user controls th
 
 **Risk and scope**: workers inside the list edit and delete files, `git push` and `gh pr create` without asking. List only repositories you are comfortable leaving "autonomous up to a PR"; do not list folders with production servers, code that moves money, or secrets. For Claude workers the guard denies merge, release and pushes to the default branch; for Codex workers keep them with the brief and the repository's branch protection. Sessions holding someone else's request (marked) keep their limits.
 
+## Extra work roots
+
+`stoner send --to new:<folder>` launches a worker only inside the work folder (`root`); anything else becomes a one-time approval card. `trusted_roots` adds approved folders (and their subfolders) where workers can be launched without a card. The default is an empty list.
+
+```
+stoner config set trusted_roots '["~/stoner", "~/stoner-wt"]'   # or commas
+```
+
+- Same rules as `worker_permission_bypass_dirs`: absolute or `~` paths, the home folder, folders above it, and secret or protected folders (`~/.ssh`, agent settings, stoner data) are refused, the value is used only after the on-screen number is typed in a terminal with no agent marker, and changing it drops the approval
+- On a one-time launch card, `/run always <code>` in the approval conversation launches the worker and adds that folder to the list. It passes the same checks as `/run <code>` (allowed user, approval conversation, typed directly, folder rechecked right before launch) and works only for launch cards
+- This only allows launching. Skipping permission prompts still needs `worker_permission_bypass_dirs`
+
 ## Remote answers (permission buttons)
 
 When a session waits at a permission prompt or a question, stoner can post it to your channel ([remote-answer v1](spec/remote-answer-v1.md)). A button press types into the session only after all of these pass:
