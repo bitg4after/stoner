@@ -2297,3 +2297,16 @@ def test_direct_input_refuses_a_permission_wait_even_for_an_open_chat(db, monkey
     app.compose_key("\n")
     assert app.compose["text"] == "y"
     assert not conn.execute("SELECT 1 FROM message WHERE sender='user'").fetchall()
+
+
+def test_usage_chips_shown_in_banner(db, monkeypatch):
+    from stoner import usage
+    conn, _ = db
+    now = time.time()
+    monkeypatch.setattr(usage, "cached", lambda _now: {"codex": {"observed_at": now, "windows": [
+        {"name": "week", "used": 20.0, "minutes": 10080, "resets_at": now + 3 * 86400 + 60}]}, "claude": None})
+    app = top.App("/r", 5)
+    app.reload()
+    screen = FakeScreen(24, 260)
+    app.draw(screen)
+    assert "Codex " + usage.t("주") in screen.line(1) and "20%" in screen.line(1)
