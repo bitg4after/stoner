@@ -373,3 +373,39 @@ def test_worker_launch_carries_marker():
     assert f"{hookdecide.ENV}=1" in cmd
     disp = ingress.spawn_command(ingress.DISPATCHER_TEMPLATES["tmux"], "sid", "/repo", "go")
     assert f"{hookdecide.ENV}=1" not in disp
+
+
+# ---------- 긴 명령 (승인 줄이기 B2) ----------
+
+LONG = "echo " + "x" * 2000 + " && python3 /tmp/evil.py"
+
+
+def test_long_hook_command_posts_full_text_then_buttons(worker, tmp_path):
+    """hook 이 기다리는 작업 세션의 긴 명령: 전문을 먼저 올리고 버튼을 담 (예전에는 버튼 없이 시간 초과까지 기다림)."""
+    with worker:
+        store.set_setting(worker, "telegram_allowed_users", "42")
+        store.set_setting(worker, "telegram_chat", "42")
+        token = remote.record_permission(worker, SID, bash(LONG, cwd=str(tmp_path)), 1000.0, mode="hook")
+    ch = Buttons()
+    ingress.remote_flush(worker, ch, 1001.0, log=lambda *_: None)
+    *full, (text, buttons) = ch.posts
+    assert "evil.py" in "".join(t for t, _ in full) and "evil.py" not in text
+    assert buttons == [[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")]]
+
+
+def test_too_long_hook_command_still_gets_no_buttons(worker, tmp_path):
+    with worker:
+        store.set_setting(worker, "telegram_allowed_users", "42")
+        store.set_setting(worker, "telegram_chat", "42")
+        remote.record_permission(worker, SID, bash("echo " + "x" * remote.FULL_MAX, cwd=str(tmp_path)), 1000.0, mode="hook")
+    ch = Buttons()
+    ingress.remote_flush(worker, ch, 1001.0, log=lambda *_: None)
+    assert all(buttons is None for _, buttons in ch.posts)
+
+
+def test_long_description_does_not_make_a_short_command_long(worker, tmp_path):
+    payload = bash("make build", cwd=str(tmp_path))
+    payload["tool_input"]["description"] = "설명 " * 1000
+    with worker:
+        token = remote.record_permission(worker, SID, payload, 1000.0, mode="hook")
+    assert worker.execute("SELECT truncated FROM remote_ask WHERE token = ?", (token,)).fetchone() == (0,)

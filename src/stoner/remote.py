@@ -493,17 +493,19 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
     command = data.get("command") if tool == "Bash" and isinstance(data.get("command"), str) else None
     real_tool, cwd = str(payload.get("tool_name") or ""), payload.get("cwd")
     cwd = cwd if isinstance(cwd, str) and cwd else None
+    # 길이는 승인 대상(Bash 는 명령)만 셈: 에이전트 설명은 승인 대상이 아니라 잘려도 됨 (명령이 앞이라 잘라도 명령은 남음)
+    core = (command if command is not None else summary).strip()
+    truncated = len(core) > SUMMARY_MAX
     kind_danger, grant_kind, grant_root = None, None, None
     if kind == "permission":
         from stoner import confine, grant
         work = confine.roots(conn, sid, cwd)
         kind_danger = classify(real_tool, data, cwd, work, display=tool)
-        if not kind_danger and len(summary.strip()) <= SUMMARY_MAX and len(work) == 1:
+        if not kind_danger and not truncated and len(work) == 1:
             grant_kind = grant.category(real_tool, data, cwd, work)
             grant_root = str(work[0]) if grant_kind else None
     # 잘린 뒷부분은 휴대폰에서 안 보이므로, 전체(full_summary)를 버튼 글보다 먼저 보낼 수 있을 때만 버튼을 담 (post)
-    truncated = len(summary.strip()) > SUMMARY_MAX
-    full = summary.strip() if truncated and len(summary.strip()) <= FULL_MAX else None
+    full = _clip(summary, FULL_MAX) if truncated and len(core) < FULL_MAX else None
     if mode in ("away", "away-key") and kind == "permission" and not kind_danger:  # 자리 비움: 원격 허용은 다 보이고 허용 목록에 맞는 것만
         if truncated:
             kind_danger = DANGER_LONG
@@ -1152,7 +1154,8 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
                 ).rowcount
             if not claimed:
                 return
-    full = bool(row.get("truncated") and row.get("full_summary") and not row["danger"] and not row.get("mode")
+    # hook(작업 세션이 listen 서명 답을 기다림)도 평소처럼 전문을 먼저 올리고 버튼을 담. 자리 비움은 그대로 (잘리면 거부)
+    full = bool(row.get("truncated") and row.get("full_summary") and not row["danger"] and row.get("mode") in (None, HOOK)
                 and getattr(ch, "send_buttons", None) and _post_full(conn, ch, row, thread_ref, log))
     # Slack 은 질문 전문(표·확인 항목)·명령이 채널·DM 목록에 길게 보이지 않게 머리 글 + 스레드 답글로 나눔
     body = detail(row) if ch.name == "slack" and not full else ""
@@ -1280,7 +1283,7 @@ def forward_text(conn, row: dict, channel: str) -> str:
         if row["options"]:
             lines.append(t("보기: {options}", options=" · ".join(
                 f"{i}. {label}" for i, label in enumerate(json.loads(row["options"]), 1))))
-        if row.get("truncated") and not (row.get("full_summary") and not row.get("mode")):
+        if row.get("truncated") and not (row.get("full_summary") and row.get("mode") in (None, HOOK)):
             lines.append(t("명령이 길어 버튼 없음 (컴퓨터에서 확인)"))
     lines.append("")
     if row["kind"] == "permission":
