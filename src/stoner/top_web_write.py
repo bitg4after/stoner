@@ -154,6 +154,10 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         result = remote._answer(conn, row, answer, now, source="web")[0]
     else:
         result = remote._type_answer(conn, row, answer, now)
+        # The terminal can decline input while returning a normal, localized status message.
+        answered = conn.execute("SELECT 1 FROM remote_ask WHERE token=? AND state='done' AND answered_at IS NOT NULL",
+                                (row["token"],)).fetchone()
+        return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered)}
     return {"id": str(ref), "result": incident.scrub_credentials(result)}
 
 
@@ -194,7 +198,7 @@ def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> i
 
 
 def _message(conn, payload: dict, now: float, request_id=None):
-    if payload.keys() - {"replyTo", "binding", "quote", "mode"} != {"to", "subject", "body"}:
+    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince"} != {"to", "subject", "body"}:
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
     reply_to, bound, quote = payload.get("replyTo"), payload.get("binding"), payload.get("quote")
@@ -204,13 +208,18 @@ def _message(conn, payload: dict, now: float, request_id=None):
         raise ValueError
     if payload.get("mode", "send") not in ("send", "note") or quote is not None and (not isinstance(quote, str) or not quote):
         raise ValueError
+    since = payload.get("waitSince")
+    if "waitSince" in payload and (type(since) not in (int, float) or not 0 < since < 2**63
+                                   or payload.get("mode", "send") != "send" or quote is not None):
+        raise ValueError
     if bound is not None and (not isinstance(bound, dict) or bound.keys() - {"question"} != {"task", "epoch"}
                               or type(bound["task"]) is not int or not 0 < bound["task"] < 2**63
                               or bound["epoch"] is not None and type(bound["epoch"]) is not int):
         raise ValueError
     return _enqueue(conn, payload, now, request_id, lambda receipt: top_message.send(
         conn, recipient, body, now, subject=subject.strip() or None, reply_to=reply_to, bound=bound,
-        quote=quote, note=payload.get("mode") == "note", receipt=receipt), bound is not None)
+        quote=quote, note=payload.get("mode") == "note", receipt=receipt, wait_since=since),
+        bound is not None or since is not None)
 
 
 def _enqueue(conn, payload, now, request_id, send, pinned):

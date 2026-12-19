@@ -277,7 +277,7 @@ const dispatcher = (() => {
     const former = data()?.target && m.to !== data().target.to;
     const author = m.mine ? tr("나", "You") : former ? tr("이전 디스패처", "Previous dispatcher") : label();
     head.append(node("strong", author));
-    if (former) head.append(node("span", m.to.slice(-8)));
+    if (former) head.append(node("span", shortSessionId(m.to)));
     const time = node("time", clock(m.time));
     time.title = new Date(m.time * 1000).toLocaleString(language);
     head.append(time);
@@ -454,7 +454,7 @@ const dispatcher = (() => {
       !target ? tr("현재 디스패처를 찾을 수 없습니다. 연결되면 다시 입력할 수 있어요.", "No active dispatcher. Check the assigned session.") :
       pending ? tr("연결할 할 일을 선택하세요.", "Choose a task to continue.") :
       stale && current.address.target && current.address.target.to !== target.to ?
-        tr("디스패처 변경", "Dispatcher changed") + "  " + current.address.target.to.slice(-8) + " → " + target.to.slice(-8) :
+        tr("디스패처 변경", "Dispatcher changed") + "  " + shortSessionId(current.address.target.to) + " → " + shortSessionId(target.to) :
       stale && !current.body ? tr("이전 배정에는 보낼 수 없습니다. 새 요청을 열어 주세요.", "This assignment is no longer available. Start a new request.") :
       stale ? tr("담당자나 요청이 바뀌었습니다. 초안은 보관했습니다.", "The recipient or task changed. Your draft is safe.") :
       current.feedback || tr("Enter 전송   ·   Shift+Enter 줄바꿈   ·   권한은 내 응답에서 결정", "Enter to send   ·   Shift+Enter for a new line   ·   Permissions in Needs you");

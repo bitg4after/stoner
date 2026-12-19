@@ -96,6 +96,18 @@ def quote_target(conn, mid):
     return sid if live(conn, sid) else None
 
 
+def question_handoff(conn, sid, question):
+    """Resolve the extra question hop when following a Top answer back to its task."""
+    if not question:
+        return None
+    row = conn.execute(
+        "SELECT q.reply_to FROM message q JOIN message h ON h.id=q.reply_to "
+        "WHERE q.id=? AND q.kind='reply' AND q.sender=? AND q.to_type='session' "
+        "AND h.kind='handoff' AND h.to_type='session' AND h.to_value=?", (question, sid, sid),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def check(conn, sid, reply_to=None, bound=None, quote=None):
     agent = live(conn, sid)
     if not agent:
@@ -108,6 +120,7 @@ def check(conn, sid, reply_to=None, bound=None, quote=None):
             "SELECT CASE WHEN m.to_type='top' THEN COALESCE(p.reply_to,p.id) ELSE COALESCE(m.reply_to,m.id) END "
             "FROM message m LEFT JOIN message p ON p.id=m.reply_to WHERE m.id=?", (quote,),
         ).fetchone()[0]
+        previous = question_handoff(conn, sid, previous) or previous
         if bound and (not reply_to or reply_to not in (quote, previous)):
             raise StaleTarget
         # Don't revive a task's old assignment from message history.
@@ -132,7 +145,8 @@ def check(conn, sid, reply_to=None, bound=None, quote=None):
     return agent[0]
 
 
-def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None, dispatch=None):
+def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None,
+         dispatch=None, wait_since=None):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
     assignment.begin(conn)
     agent = check(conn, sid, reply_to, bound, quote)
@@ -141,6 +155,19 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     if note and mailbox.is_dispatcher(conn, sid):  # the dispatcher always wakes on events
         raise StaleTarget
     question = (quote or bound.get("question")) if bound else None
+    parent = reply_to or quote
+    reference = question
+    if wait_since is not None:
+        wait = conn.execute("SELECT reason,reply_id FROM session_wait WHERE session_id=? AND since=? AND cleared_at IS NULL",
+                            (sid, wait_since)).fetchone()
+        if not wait or wait[0] not in lanes.ASK_REASONS or quote or note:
+            raise StaleTarget
+        if wait[0] == lanes.REPLY_REASON:
+            # The assignment was checked above. Thread this response under the question itself,
+            # retaining the handoff as context. Never route to an external sender.
+            if not question or question != wait[1] or quote_target(conn, question) != sid:
+                raise StaleTarget
+            parent, reference = question, reply_to
     mid = mailbox.send(
         conn,
         kind="event",
@@ -150,8 +177,8 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         subject=subject,
         body=body.strip(),
         now=now,
-        reply_to=reply_to or quote,
-        refs=["#" + question] if question and question != reply_to else [],
+        reply_to=parent,
+        refs=["#" + reference] if reference and reference != parent else [],
         priority="normal" if note else "wake",
     )
     request, digest = receipt or (mid, None)
