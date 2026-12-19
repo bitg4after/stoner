@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.15] - 2026-12-20
+
 ### Added
 
 - `stoner send --kind handoff --scope push,pr` (MCP `scope`): a verified dispatcher citing the user's original message (`--ref`) can approve work-branch push and PR creation for the whole task. The worker sees a Stoner-rendered `approval scope` line and does not ask for the original again. Merge, release, default-branch and force push are never in scope.
