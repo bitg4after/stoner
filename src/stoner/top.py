@@ -12,7 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, updates, usage
+from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, model_policy, updates, usage
 
 _EN = {
     "작업 세션 권한 생략 폴더": "Worker folders without permission prompts",
@@ -897,7 +897,10 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
                              "warn" if board.meta["waiting"] else ""))
     grants, grants_expired = live_grants(conn, now)
     summary.cells.insert(-1, (t("허락 {n} · 만료 {m}", n=grants, m=grants_expired), "warn" if grants_expired else ""))
-    usage_chips = usage.chips(usage.cached(now), now)
+    snap = usage.cached(now)
+    usage_chips = usage.chips(snap, now)
+    if policy_chip := model_policy.chip(conn, snap, now):
+        usage_chips.append(policy_chip)
     summary.cells[-1:-1] = usage_chips
     summary.text = "  ".join(c for c, _ in summary.cells if c)
     return [
