@@ -31,6 +31,9 @@ _EN = {"to_value 필요": "to_value required",
        "scope 는 확인된 dispatcher 만 붙일 수 있음": "scope can be set only by a verified dispatcher",
        "scope 는 사용자 원문 ref(--ref '#<채널·터미널 원문 id>')가 있을 때만":
            "scope needs a reference to the user's original message (--ref '#<channel or terminal message id>')",
+       "scope 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 카드를 만들지 않음. 작업 폴더 안에서 띄우거나 scope 없이 보낼 것":
+           "scope cannot be used with a launch outside the work folder (one-time approval card); no card was made. "
+           "Launch inside the work folder or send without scope",
        "경고: dispatcher 세션({session})의 프로세스 시작 시각 기록이 없어 기존 PID 확인을 사용함":
            "Warning: dispatcher session {session} has no recorded process start time. Using the legacy PID check.",
        "발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음": "sender {sender}: external: is reserved for stoner listen",
@@ -239,7 +242,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     (채널·터미널)를 붙였을 때만 기록 (check_scope). 받는 쪽에 '승인 범위' 줄이 붙음 (scope_line).
     follow_up: handoff 만, 지금 dispatcher 가 받는 세션이 맡은 열린 할 일 번호를 줄 때 (send --follow-up). 새 할 일·배정·lease
     없이 그 할 일의 후속 지시로 붙음 (tasks.check_follow_up·attach_follow_up). 주지 않으면 dispatcher handoff 는 새 할 일."""
-    scope = check_scope(conn, kind, sender, refs, scope, sender_verified)
+    scope = check_scope(conn, kind, sender, refs, scope, sender_verified, now)
     if choices is not None:
         from stoner import reply_choices
         if kind != "reply" or not reply_to:
@@ -853,6 +856,8 @@ def metadata_lines(ticket_key: str | None, subject: str | None, tags=()) -> list
             for label, value in (("ticket", ticket_key), ("subject", subject), ("tags", tag_mod.label(tags))) if value]
 
 
+SCOPE_OUTSIDE_ROOT = ("scope 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 카드를 만들지 않음. "
+                      "작업 폴더 안에서 띄우거나 scope 없이 보낼 것")
 SCOPES = ("push", "pr")  # 작업 브랜치 push · PR 생성. merge·release·기본 브랜치 push 는 일부러 없음
 
 
@@ -865,8 +870,21 @@ def parse_scope(value) -> tuple[str, ...]:
     return tuple(x for x in SCOPES if x in names)
 
 
-def check_scope(conn, kind, sender, refs, scope, sender_verified) -> tuple[str, ...]:
-    """send --scope 검증: handoff·확인된 dispatcher·사용자 원문 ref(채널 요청 또는 dispatcher 터미널 입력)가 있어야 함."""
+def _open_original(conn, kind, sender, refs, now: float) -> bool:
+    """ref 가 아직 살아 있는 사용자 원문인지: 채널 요청은 끝나지 않고 만료 전 (ingress.handoff_new 의 모델 선택 확인과
+    같은 기준), dispatcher 터미널 입력은 메시지 유효 기간(DEFAULT_TTL) 안."""
+    if request := verified_channel_request(conn, kind, sender, refs):
+        if conn.execute("SELECT 1 FROM message WHERE id = ? AND state NOT IN ('completed', 'failed', 'declined') "
+                        "AND expires_at > ?", (request[1], now)).fetchone():
+            return True
+    if prompt := verified_terminal_request(conn, kind, sender, refs):
+        row = conn.execute("SELECT at FROM terminal_prompt WHERE id = ?", (prompt[0],)).fetchone()
+        return bool(row and row[0] > now - DEFAULT_TTL)
+    return False
+
+
+def check_scope(conn, kind, sender, refs, scope, sender_verified, now: float) -> tuple[str, ...]:
+    """send --scope 검증: handoff·확인된 dispatcher·살아 있는 사용자 원문 ref(채널 요청 또는 dispatcher 터미널 입력)."""
     scope = parse_scope(scope)
     if not scope:
         return ()
@@ -874,7 +892,7 @@ def check_scope(conn, kind, sender, refs, scope, sender_verified) -> tuple[str, 
         raise ValueError(t("scope 는 handoff 에만"))
     if sender_verified is not True or not is_dispatcher(conn, sender):
         raise ValueError(t("scope 는 확인된 dispatcher 만 붙일 수 있음"))
-    if not (verified_channel_request(conn, kind, sender, refs) or verified_terminal_request(conn, kind, sender, refs)):
+    if not _open_original(conn, kind, sender, refs, now):
         raise ValueError(t("scope 는 사용자 원문 ref(--ref '#<채널·터미널 원문 id>')가 있을 때만"))
     return scope
 

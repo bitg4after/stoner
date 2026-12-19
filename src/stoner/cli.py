@@ -871,6 +871,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
                     note = " · " + mailbox.t(mailbox.REASSIGN_OUTSIDE_ROOT)
+                elif isinstance(e, ingress.OutsideRoot) and args.scope:  # 카드가 승인 범위를 못 실음
+                    note = " · " + mailbox.t(mailbox.SCOPE_OUTSIDE_ROOT)
                 elif isinstance(e, ingress.OutsideRoot) and args.supersedes:  # 카드가 대체 대상을 못 실음 (#181 리뷰 7)
                     note = " · " + t("--supersedes 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 "
                                      "만들지 않음. 작업 폴더 안에서 띄우거나 --supersedes 없이 보낸 뒤 옛 할 일을 따로 닫을 것")

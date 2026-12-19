@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from stoner import cli, mailbox, shared
+from stoner import cli, mailbox, shared, store
 from tests.test_assignment_lease_cli import DISP, NOW, OTHER, WORK, channel_request, conn  # noqa: F401
 
 
@@ -77,3 +77,48 @@ def test_prompts_explain_the_scope_line():
         for lang in ("ko", "en"):
             word = shared.STRINGS["mailbox.scope_line"][lang].strip().split(":")[0]
             assert word in shared.STRINGS[key][lang], (key, lang)
+
+
+@pytest.mark.parametrize("state", ["completed", "expired"])
+def test_scope_needs_an_open_unexpired_original(conn, state):  # noqa: F811
+    """handoff_new 의 모델 선택 확인과 같은 기준: 끝났거나 만료된 원문으로는 범위를 못 붙임."""
+    src = channel_request(conn)
+    with conn:
+        if state == "completed":
+            conn.execute("UPDATE message SET state = 'completed' WHERE id = ?", (src,))
+        else:
+            conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (NOW - 1, src))
+    with pytest.raises(ValueError, match="scope"):
+        _send(conn, refs=[f"#{src}"])
+
+
+def test_old_terminal_original_is_refused(conn):  # noqa: F811
+    with conn:
+        conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES ('p1', ?, 'push it', ?)",
+                     (DISP, NOW - mailbox.DEFAULT_TTL - 1))
+        conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES ('p2', ?, 'push it', ?)",
+                     (DISP, NOW - 60))
+    with pytest.raises(ValueError, match="scope"):
+        _send(conn, refs=["#p1"])
+    assert _send(conn, refs=["#p2"])
+
+
+def test_scope_with_launch_outside_root_is_refused_before_a_card(conn, monkeypatch, tmp_path):  # noqa: F811
+    """일회 승인 카드는 scope 를 싣지 못함 → 카드를 만들지 않고 바로 거절 (범위가 몰래 빠지지 않게)."""
+    from stoner import ingress
+    root, outside = tmp_path / "work", tmp_path / "outside"
+    root.mkdir(), outside.mkdir()
+    monkeypatch.setenv("STONER_ROOT", str(root))
+    monkeypatch.setattr(mailbox, "sender_verified", lambda *a, **kw: True)
+    with conn:
+        ingress.assign(conn, DISP, NOW - 90)
+        store.set_setting(conn, "dispatcher_command", "preset:tmux")
+    from stoner import oprequest
+    cards = []
+    monkeypatch.setattr(oprequest, "request_launch", lambda *a, **kw: cards.append(a) or "r1")
+    src = channel_request(conn)
+    monkeypatch.setattr(sys, "argv", ["stoner", "send", "--from", DISP, "--kind", "handoff", "--to", f"new:{outside}",
+                                      "--ref", f"#{src}", "--scope", "push,pr", "go"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert "scope" in str(e.value) and cards == []
