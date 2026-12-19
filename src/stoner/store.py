@@ -482,6 +482,12 @@ CREATE TABLE IF NOT EXISTS message_guard (
 CREATE TABLE IF NOT EXISTS message_unverified_sender (
     message_id      TEXT PRIMARY KEY
 );
+-- handoff 승인 범위 (send --scope): 확인된 dispatcher 가 사용자 원문 ref 를 붙여 넘긴 handoff 만. scope = 'push'·'pr' 를
+-- 쉼표로 (정한 순서). 받는 쪽 머리줄 아래 '승인 범위' 줄의 근거 (mailbox.scope_line, Rust mailbox.rs scope_line)
+CREATE TABLE IF NOT EXISTS handoff_scope (
+    message_id      TEXT PRIMARY KEY,
+    scope           TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS session_guard (
     session_id      TEXT NOT NULL,
     peer            TEXT NOT NULL,

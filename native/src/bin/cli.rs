@@ -318,6 +318,7 @@ fn render_message(
         lines.extend(mailbox::choice_lines(conn, id, en)?);
     }
     lines.extend(mailbox::assignment_line(conn, kind, id, en)?);
+    lines.extend(mailbox::scope_line(conn, kind, sender, id, en)?);
     if !folded.is_empty() {
         let ids = folded
             .iter()

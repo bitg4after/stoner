@@ -469,6 +469,46 @@ pub fn metadata_lines(ticket: Option<&str>, subject: Option<&str>, tags: &[Strin
         .collect()
 }
 
+/// mailbox.scope_line: 확인된 dispatcher 배정에 기록된 승인 범위 줄 (send --scope).
+/// handoff_scope 를 읽지 못하면(표가 없는 옛 DB) 줄 없음
+pub fn scope_line(
+    conn: &Connection,
+    kind: &str,
+    sender: &str,
+    id: &str,
+    en: bool,
+) -> rusqlite::Result<Option<String>> {
+    if kind != "handoff" || assignment_mark(conn, kind, sender, id, en)?.is_none() {
+        return Ok(None);
+    }
+    let scope: Option<String> = conn
+        .query_row(
+            "SELECT scope FROM handoff_scope WHERE message_id = ?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let names: Vec<String> = scope
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|x| match x {
+            "push" => Some(text::text("mailbox.scope_push", en, &[])),
+            "pr" => Some(text::text("mailbox.scope_pr", en, &[])),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text::text(
+        "mailbox.scope_line",
+        en,
+        &[("scope", &names.join(" · "))],
+    )))
+}
+
 /// mailbox.assignment_line (assignment.delivery_line): 할 일 handoff 의 `    task #<id> · epoch <n>` (M1b)
 /// send --follow-up 으로 맡은 할 일에 붙은 handoff 는 `    할 일 #<id> 의 후속 지시` (task_followup)
 pub fn assignment_line(
@@ -586,6 +626,7 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
             lines.push(format!("    refs: {}", display_line(&m.refs.join(", "))));
         }
         lines.extend(assignment_line(conn, &m.kind, &m.id, en)?);
+        lines.extend(scope_line(conn, &m.kind, &m.sender, &m.id, en)?);
     }
     let refs: Vec<HandoffRef> = messages
         .iter()
