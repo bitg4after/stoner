@@ -360,6 +360,11 @@ _EN = {
     "승인 표시 소스 하나를 원장(ledger)이나 기존(legacy)으로 바꿈 (원장 전환은 개수·상태·누락률이 원본과 같을 때만, 권한은 바뀌지 않음)":
         "show one approval source from the ledger or the legacy tables (switching to the ledger needs equal counts "
         "and states and no missed events; authority does not change)",
+    "Claude·Codex 사용 한도 사용률 (5시간·주간, 읽기만)": "Claude and Codex usage-limit levels (5-hour and weekly, read only)",
+    "statusline 뒤 -- <명령>: 이미 쓰던 statusLine 명령을 같은 입력으로 돌려 그 출력을 보여 줌":
+        "after statusline, -- <command>: run your existing statusLine command on the same input and show its output",
+    "statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장)":
+        "statusline: register as the Claude Code statusLine command (caches only the usage levels)",
     "handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)":
         "handoff, approval, run and wake health for one local calendar week (reads the DB only)",
     "지난주": "previous week",
@@ -1833,6 +1838,12 @@ def _main() -> None:
     rqc = rq_sub.add_parser("cancel", help=t("일회 승인 요청을 거둠 (카드가 열려 있거나 승인 뒤 실행 전일 때, 요청한 세션만)"))
     rqc.add_argument("request_id", help=t("요청 ID (거부 문구 끝의 '일회 승인 요청 #<ID>')"))
     rqc.add_argument("--session", help=t("요청한 세션 ID (기본: 지금 세션)"))
+    us = sub.add_parser("usage", help=t("Claude·Codex 사용 한도 사용률 (5시간·주간, 읽기만)"))
+    us.add_argument("action", nargs="?", choices=["show", "statusline"], default="show",
+                    help=t("statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장)"))
+    us.add_argument("--json", action="store_true")
+    us.add_argument("then", nargs=argparse.REMAINDER,
+                    help=t("statusline 뒤 -- <명령>: 이미 쓰던 statusLine 명령을 같은 입력으로 돌려 그 출력을 보여 줌"))
     hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
     hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     hl.add_argument("--prev", action="store_true", help=t("지난주"))
@@ -2198,6 +2209,15 @@ def _main() -> None:
         cmd_exception(args)
     elif args.command == "request":
         cmd_request(args)
+    elif args.command == "usage":
+        from stoner import usage
+        now = time.time()
+        if args.action == "statusline":
+            then = args.then[1:] if args.then[:1] == ["--"] else args.then
+            usage.statusline(sys.stdin, sys.stdout, usage.cache_path(), now, then=then or None)
+        else:
+            snap = usage.read_all(now)
+            print(json.dumps(snap, ensure_ascii=False, indent=1) if args.json else usage.report(snap, now))
     elif args.command == "health":
         from datetime import date
         from stoner import health

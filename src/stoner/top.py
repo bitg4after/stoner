@@ -12,7 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, updates
+from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, updates, usage
 
 _EN = {
     "작업 세션 권한 생략 폴더": "Worker folders without permission prompts",
@@ -897,13 +897,15 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
                              "warn" if board.meta["waiting"] else ""))
     grants, grants_expired = live_grants(conn, now)
     summary.cells.insert(-1, (t("허락 {n} · 만료 {m}", n=grants, m=grants_expired), "warn" if grants_expired else ""))
+    usage_chips = usage.chips(usage.cached(now), now)
+    summary.cells[-1:-1] = usage_chips
     summary.text = "  ".join(c for c, _ in summary.cells if c)
     return [
         Section("stoner", [summary], selectable=False, meta={
             "sessions": len(live), "agents": dict(agents), "work": len(active), "auto": tiers_all[classify.AUTO],
             "ask": tiers_all[classify.ASK], "pending": pending, "last_sync": last_sync, "now": now,
             "tasks": board.meta["open"], "waiting": board.meta["waiting"], "grants": grants,
-            "grants_expired": grants_expired}),
+            "grants_expired": grants_expired, "usage": usage_chips}),
         board,
         session_section,
         work_section,
@@ -1968,6 +1970,7 @@ def draw_banner(stdscr, y, x, w, meta: dict, face: str) -> None:
         (f"✓ {t('허락')} {meta.get('grants', 0)}", "ok" if meta.get("grants") else "muted"),
         *([(f"⌛ {t('만료')} {meta['grants_expired']}", "warn")] if meta.get("grants_expired") else []),
         (f"⟳ sync {report.ago(meta['last_sync'], now)}", "warn" if stale else "muted"),
+        *meta.get("usage", []),
     ]
     cx = x
     for text, role in chips:

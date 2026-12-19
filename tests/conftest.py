@@ -96,6 +96,10 @@ def _isolated_db(tmp_path, monkeypatch):
     # Claude·Codex 세션 안에서 테스트를 돌려도 '에이전트 표시'가 섞이지 않게 (journal.caller). 필요한 테스트는 직접 넣음
     for var in [v for v in os.environ if v.startswith("CODEX_") and v != "CODEX_HOME"] + ["CLAUDECODE", "STONER_LAUNCH_ID"]:
         monkeypatch.delenv(var, raising=False)
+    # top 배너의 사용량 칩이 실제 ~/.codex/sessions 를 읽지 않게
+    from stoner import usage
+    monkeypatch.setattr(usage, "codex_home", lambda: tmp_path / "codex-home")
+    monkeypatch.setattr(usage, "_CACHE", {})
 
 
 def native_bin_dir():
