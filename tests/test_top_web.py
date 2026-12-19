@@ -1808,6 +1808,89 @@ def test_response_title_uses_readable_context(browser_api, seeded, monkeypatch, 
     assert row["ask"]["summary"] == summary
 
 
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+def test_response_leads_with_numbered_decisions_and_keeps_context(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    question = ("긴 현황 보고입니다.\n1. 작업 요약\n2. 참고 사항\n\n**결정해 주실 것**\n"
+                "1. 검토를 맡길까요?\n2. PR을 만들까요?\n3. token=abc_credential_that_must_be_masked 확인?")
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
+                     "VALUES('q-detail','web-sid','question',?,'sent',?)", (question, now))
+    row, = _rows(browser_api, "responses")
+    assert row["openedAt"] == now and row["cells"][1] == "Web task"
+    assert row["decisions"][:2] == ["검토를 맡길까요?", "PR을 만들까요?"]
+    assert len(row["decisions"]) == 3 and row["reason"] == "검토를 맡길까요?"
+    assert row["ask"]["summary"].startswith("긴 현황") and "abc_credential" not in json.dumps(row)
+    assert ("token" in row["ask"]) == ("message" in row)
+
+
+@pytest.mark.parametrize(("summary", "expected"), [
+    ("Report\n## Questions\n1) Pick a date?\n2) Which file?", ["Pick a date?", "Which file?"]),
+    ("질문\n1. 첫째?\n3. 셋째?", []),
+    ("참고\n1. 첫째\n2. 둘째", []),
+    ("결정할 사항\n1. 진행하나요?\n중요한 전제 조건입니다.", []),
+    ("결정할 사항\n1. 첫째?\n2. 둘째?\n이후 설명", []),
+    ("결정해 주실 것\n1. 검토할까요?\n2. 잘린 항목…", []),
+    ("전체 내용을 그대로 보여 주세요.", []),
+])
+def test_response_decisions_only_for_explicit_lists(summary, expected):
+    assert top_web_data._decisions(summary) == expected
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_response_short_id_and_answer_path_use_the_same_full_session(browser_api, seeded, monkeypatch):
+    from stoner import remote
+
+    conn, _ = seeded
+    now = time.time()
+    sid = "a1111111-2222-4333-8444-5555bbbbbbbb"
+    with conn:
+        _claude_session(conn, sid, now)
+        conn.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES('dispatcher',?,?)", (sid, now))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
+                     "VALUES('which',?,'question','Proceed?','sent',?)", (sid, now))
+    row, = _rows(browser_api, "responses")
+    assert row["dispatcher"] and row["sessionIdShort"] == "a1111111" == row["message"]["to"][:8]
+    assert row["message"]["to"] == sid and row["ask"]["path"] == f"/api/sessions/{sid}/answer"
+    monkeypatch.setattr(remote, "_type_answer", lambda *_: pytest.fail("answer sent to a different session"))
+    for recipient in ("web-sid", sid[:8], sid[-8:]):
+        status, _, _ = browser_api(f"/api/sessions/{recipient}/answer", method="POST", same_origin=True,
+                                   payload={"token": row["ask"]["token"], "answer": "ok"})
+        assert status == 404
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_response_text_records_success_only_on_delivery(browser_api, seeded, monkeypatch):
+    from stoner import remote
+
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        for token in ("first", "other"):
+            conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
+                         "VALUES(?,'web-sid','question',?,'sent',?)", (token, token, now))
+    ask = next(row["ask"] for row in _rows(browser_api, "responses") if row["ask"]["summary"] == "first")
+    pasted = []
+    monkeypatch.setattr(remote, "_surface", lambda *_: type("Term", (), {"kind": "cmux"})())
+    monkeypatch.setattr(remote, "type_in", lambda _, body: pasted.append(body) or len(pasted) > 1)
+    body = "1. 먼저 검토\n2. 다음 주 결정"
+
+    def reply():
+        status, _, data = browser_api(ask["path"], method="POST", same_origin=True,
+                                      payload={"token": ask["token"], "answer": body})
+        return status, json.loads(data)
+
+    assert reply()[1]["answered"] is False
+    assert len(_rows(browser_api, "responses")) == 2
+    assert reply()[1]["answered"] is True
+    assert reply()[0] == 409 and pasted == [body, body]
+    remaining, = _rows(browser_api, "responses")
+    assert remaining["ask"]["token"] == "other"
+    assert not conn.execute("SELECT 1 FROM message WHERE sender='user'").fetchone()
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
 def test_response_title_keeps_private_reply_body_out_of_web(browser_api, seeded):
     conn, tid = seeded
     now = time.time()
@@ -1822,6 +1905,72 @@ def test_response_title_keeps_private_reply_body_out_of_web(browser_api, seeded)
     assert row["cells"][1] == "Waiting for your reply"
     assert row["sessionIdShort"] == "web-sid"
     assert "PRIVATE_REPLY_BODY" not in json.dumps(row)
+    assert "waitSince" not in row.get("message", {})
+    if "message" in row:
+        assert row["ask"]["note"] == "replyMissing"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_needs_you_replies_to_the_waiting_message_and_rejects_stale_targets(browser_api, seeded, monkeypatch):
+    from stoner import adapters, assignment
+
+    conn, tid = seeded
+    now = time.time()
+    monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid",
+                           body="original", now=now - 20)
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (hid, tid))
+        assignment.sync(conn, tid, now - 18, handoff_id=hid)
+        qid = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp",
+                           reply_to=hid, body="PRIVATE_TEXT?", now=now - 10)
+        tasks.add(conn, "Unrelated", now - 2, owner="web-sid")
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now, move=False, reply_id=qid)
+    row, = _rows(browser_api, "responses")
+    assert "PRIVATE_TEXT" not in json.dumps(row)
+    assert row["message"]["waitSince"] == now and row["binding"]["question"] == qid
+    draft = {**row["message"], "binding": row["binding"]}
+    for wrong in [{"waitSince": now - 1}, {"binding": None}, {"quote": qid}, {"mode": "note"},
+                  {"binding": {**row["binding"], "epoch": 0}}, {"replyTo": qid}]:
+        assert _send_top(browser_api, {**draft, **wrong})[0] in (400, 409)
+    assert not conn.execute("SELECT 1 FROM message WHERE sender='user'").fetchone()
+    status, result = _send_top(browser_api, draft)
+    assert status == 200
+    assert conn.execute("SELECT kind,to_type,to_value,reply_to FROM message WHERE id=?",
+                        (result["id"],)).fetchone() == ("event", "session", "web-sid", qid)
+    assert not conn.execute("SELECT 1 FROM outbound").fetchone()
+    with conn:
+        conn.execute("UPDATE session_wait SET reply_id=NULL WHERE session_id='web-sid'")
+    assert _send_top(browser_api, draft)[0] == 409
+    assert conn.execute("SELECT count(*) FROM message WHERE sender='user'").fetchone() == (1,)
+
+    # The direct parent is the question. Its assignment still owns both sides of the conversation.
+    mid = result["id"]
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "web-sid", "hook-inject", now + 1)
+        follow = mailbox.send(conn, kind="reply", sender="web-sid", to_type="top", to_value=mid,
+                              reply_to=mid, body="I have the answer", now=now + 2)
+    status, _, raw = browser_api("/api/sessions/web-sid/conversation")
+    assert status == 200 and b"PRIVATE_TEXT" not in raw
+    history = {m["id"]: m for m in json.loads(raw)["rows"]}
+    assert history[mid]["parent"] == qid and history[follow]["parent"] == mid
+    assert history[mid]["root"] == history[follow]["root"] == hid
+    context = {"to": "web-sid", "replyTo": hid, "binding": {"task": tid, "epoch": 1}}
+    assert _send_top(browser_api, {**context, "quote": follow})[0] == 200
+    assert not conn.execute("SELECT 1 FROM outbound").fetchone()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_terminal_text_response_never_carries_over_to_a_later_wait(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, now, move=False)
+    row, = _rows(browser_api, "responses")
+    assert row["message"]["waitSince"] == now
+    with conn:
+        conn.execute("UPDATE session_wait SET since=? WHERE session_id='web-sid'", (now + 1,))
+    assert _send_top(browser_api, {**row["message"], "binding": row["binding"]})[0] == 409
+    assert not conn.execute("SELECT 1 FROM message WHERE sender='user'").fetchone()
 
 
 @pytest.mark.parametrize("browser_api", [True, False], indirect=True)

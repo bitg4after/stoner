@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- In Top’s **Needs you** view, one editor sends the answer to the selected question and keeps drafts separate. The list and the editor now show the same short session ID.
+
 ## [0.2.14] - 2026-12-18
 
 ### Added

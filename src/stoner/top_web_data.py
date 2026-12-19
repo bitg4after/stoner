@@ -614,6 +614,27 @@ def _attach_reply(conn, row, sid, owned, now, writable):
     return task_title
 
 
+def _decisions(summary: str) -> list[str]:
+    """Lift only an explicit, complete numbered section at the end of already screened text."""
+    if len(summary) >= 4000 or summary.rstrip().endswith("…"):
+        return []
+    lines = [line.strip() for line in summary.splitlines() if line.strip()]
+    items = []
+    for line in reversed(lines):
+        item = re.fullmatch(r"([1-9][0-9]?)[.)]\s+(.+)", line)
+        if item:
+            items.append((int(item[1]), item[2]))
+            continue
+        heading = line.strip("#* _:：").casefold()
+        if heading in ("결정해 주실 것", "결정해주실 것", "결정할 사항", "결정 요청", "확인할 사항", "질문",
+                       "decisions needed", "decisions", "questions", "questions for you"):
+            items.reverse()
+            if all(number == i for i, (number, _) in enumerate(items, 1)):
+                return [text for _, text in items]
+        break
+    return []
+
+
 def _question_heading(ask):
     if ask["kind"] not in ("question", "choice", "reply"):
         return ""
@@ -650,7 +671,9 @@ def _responses(conn, now, _root, *, writable=False):
             links = [("sessions", sid, name or agent), *(("tasks", tid, f"#{tid} {label}") for tid, label in owned)]
             row = _row(ref, [kind, "", name, report.ago(opened or now, now)], tone="warn",
                        filters=[kind, agent], links=links, facts=[(t("시각"), _when(opened or now))])
-            row.update(reason="", recipient=_text(name or agent), sessionIdShort=_text(sid[:8]))
+            row.update(reason="", recipient=_text(name or agent), sessionIdShort=_text(sid[:8]), openedAt=opened)
+            if role == "dispatcher":
+                row["dispatcher"] = True
             if writable:
                 _session_target(conn, row, sid, owned)
             if ask:
@@ -658,14 +681,23 @@ def _responses(conn, now, _root, *, writable=False):
                 _attach_ask(row, ask, writable, sid)
             else:
                 task_title = _attach_reply(conn, row, sid, owned, now, writable) or task_title
+            payload = row["ask"]
+            if payload["kind"] == "question" and (items := _decisions(payload["summary"])):
+                row["decisions"] = items
+                row["reason"] = items[0][:100]
             heading = name or " ".join(task_title.split())
             if not heading:
-                payload = row.get("ask", {})
                 if payload and (heading := _question_heading(payload)):
                     row["titleFromQuestion"] = True
                 else:
                     heading = t(ASK_NOTES[payload["note"]]) if payload.get("note") in ASK_NOTES else kind
             row["cells"][1] = _text(heading)
+            if not ask and writable:
+                # A reply wait can outlive its original assignment. Never fall back to an unrelated task.
+                if reason == lanes.REPLY_REASON and not row.get("binding", {}).get("question"):
+                    row["ask"]["note"] = "replyMissing"
+                else:
+                    row["message"]["waitSince"] = since
             rows.append((opened or now, row))
     return [t("종류"), t("제목"), t("맡은 세션"), t("시각")], [row for _, row in sorted(rows, key=lambda pair: pair[0])]
 
@@ -698,8 +730,10 @@ def conversation(conn, sid, now):
             stage = receipt_stage(now, expires, delivered, acked, replied)
         rows.append({"id": mid, "parent": parent, "stage": stage, "subject": _text(subject),
                      "mine": sender == "user", "time": ts, "kind": kind, "canQuote": top_message.quote_target(conn, mid) == sid})
+        if sender == "user" and (handoff := top_message.question_handoff(conn, sid, parent)):
+            rows[-1]["root"] = handoff
         if text is not None:
-            rows[-1].update(text=text, root=root, unverified=bool(unverified))
+            rows[-1].update(text=text, root=top_message.question_handoff(conn, sid, root) or root, unverified=bool(unverified))
     return {"rows": rows[::-1]}
 
 

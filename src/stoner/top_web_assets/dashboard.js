@@ -22,12 +22,13 @@ const labels = {
     reviewScope: "반복 허용 범위 보기", grantScope: "같은 조회만 허용",
     scopeHint: "이 작업에서 위 폴더와 명령이 같을 때만 이번을 포함해 최대 3회, 15분 동안 허용합니다. 언제든 철회할 수 있습니다.",
     recommend: "추천", expiresAt: "응답 기한", allowOnce: "한 번 허용", cancelTurn: "거부하고 작업 중단",
-    askNotes: {tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "사용자 답 대기 — 메시지로 답해 주세요",
+    askNotes: {tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "답변을 기다리고 있습니다.",
+      replyMissing: "원래 질문을 찾을 수 없습니다. 대화 열기에서 확인하세요.",
       action: "답할 질문은 없음 — 위 일을 하고 나면 메시지로 알려 주세요", actionMissing: "답할 질문도, 적어 둔 할 일도 없음 — 맡은 세션에 메시지로 무엇이 필요한지 물어보세요"},
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
     askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
-    askReply: "답", showScreen: "🖥 탭 화면 보기", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
+    openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
     screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "연결된 탭을 찾지 못했습니다. 원래 세션에서 확인하거나 메모를 남기세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
@@ -95,12 +96,13 @@ const labels = {
     reviewScope: "Review repeat approval", grantScope: "Allow identical checks",
     scopeHint: "This turn, directory and command only. Up to 3 uses including this one, for 15 minutes. Revoke at any time.",
     recommend: "Recommended", expiresAt: "Respond by", allowOnce: "Allow once", cancelTurn: "Deny and stop turn",
-    askNotes: {tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply — answer with a message",
+    askNotes: {tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply.",
+      replyMissing: "The original question is unavailable. Open the chat to check.",
       action: "No question to answer — do the above, then tell the session with a message", actionMissing: "No question and no recorded action — message the session to ask what it needs"},
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
     askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
-    askReply: "Answer", showScreen: "🖥 Show tab screen", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
+    openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
     screenChanged: "The screen changed — check the new screen and press again", noTerminal: "No terminal found. Check the original session or leave a note.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
     saving: "Saving…", stored: "Saved", sent: "Message queued",
@@ -272,6 +274,14 @@ function chosen(state) {
   return state.data?.rows?.find(row => row.id === state.selected) || (state.linked?.id === state.selected ? state.linked : undefined);
 }
 
+function rowTitle(row) {
+  return row.dispatcher && language === "ko" ? "디스패처" : row.cells[keyColumn[active]] || row.id;
+}
+
+function shortSessionId(sid) {
+  return sid?.slice(0, 8);
+}
+
 function taskState(row) {
   return taskStateGroups[row.state] || row.state;
 }
@@ -289,7 +299,7 @@ function visibleRows(state) {
     (!query || [...row.cells, ...row.filters, ...row.facts.map(([, value]) => value),
       ...(row.session ? [row.session.role, ...row.session.tags.map(([name]) => "#" + name),
         ...row.session.worktrees.worked.flat(), ...row.session.worktrees.looked.flat()] : []),
-      row.reason || "", row.id, row.ask?.summary || "", row.message?.to || "",
+      row.reason || "", row.id, row.ask?.summary || "", row.message?.to || "", rowTitle(row),
       active === "tasks" ? words().stateLabels[taskState(row)] || "" : ""].some(
       text => text.toLocaleLowerCase(language).includes(query)
     ))
@@ -474,7 +484,7 @@ function renderRows(state, preserveSelect = true) {
       } else if (active === "settings" && index === 1 && writable && row.edit) {
         td.append(settingControl(row));
       } else if (active !== "settings" && index === keyColumn[active]) {
-        const button = node("button", text || row.id);
+        const button = node("button", rowTitle(row));
         button.type = "button";
         button.className = "row-title";
         button.setAttribute("aria-expanded", String(row.id === state.selected));
@@ -490,9 +500,10 @@ function renderRows(state, preserveSelect = true) {
           if (!conversation.focus()) ui.close.focus();
         });
         td.append(button);
-        if (active === "responses" && row.sessionIdShort) {
-          const sessionId = node("small", row.sessionIdShort);
+        if (active === "responses" && (row.message?.to || row.sessionIdShort)) {
+          const sessionId = node("small", shortSessionId(row.message?.to) || row.sessionIdShort);
           sessionId.className = "response-session-id";
+          sessionId.title = row.message?.to || "";
           td.append(sessionId);
         }
         if (personal && active === "sessions" && row.cells[3]) {
@@ -505,7 +516,7 @@ function renderRows(state, preserveSelect = true) {
           note.className = "task-waiting-note";
           td.append(note);
         } else if (row.reason && (active === "tasks" || (active === "responses" && row.reason !== text))) {
-          const note = node("div", row.reason);
+          const note = node("div", row.decisions ? words().decisions(row.decisions.length) + " · " + row.reason : row.reason);
           note.className = "task-reason";
           note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user");
           td.append(note);
@@ -857,6 +868,13 @@ function threadDetails(row) {
 
 function renderDetail() {
   const row = chosen(states[active]);
+  const chat = element("response-chat");
+  chat.hidden = active !== "responses" || !row?.message?.to;
+  chat.textContent = words().openChat;
+  chat.onclick = () => {
+    if (personal && row.dispatcher) openView("dispatcher");
+    else openView("sessions", (row.managed ? "codex:" : "") + row.message.to);
+  };
   if (personal && active === "sessions" && row?.session?.role === "dispatcher") {
     states.sessions.selected = null;
     return openView("dispatcher");
@@ -874,7 +892,7 @@ function renderDetail() {
   more.textContent = language === "ko" ? "정보" : "Info";
   placeDetail();
   conversation.render(personal && row?.dispatchQuestion ? null : row);
-  dispatcher.bind(row);
+  dispatcher.bind(row?.dispatcher ? null : row);
   if (!row) return;
   if (focusConversation === row.id && ["sessions","tasks","responses"].includes(active)) {
     focusConversation = null;
@@ -882,7 +900,7 @@ function renderDetail() {
   }
   const focusedLink = [...ui.links.children].indexOf(document.activeElement);
   const focusedReference = [...ui.references.children].indexOf(document.activeElement);
-  ui["detail-title"].textContent = row.cells[keyColumn[active]] || row.id;
+  ui["detail-title"].textContent = rowTitle(row);
   const externalLinks = (row.references || []).map(([label, href]) => {
     const link = node("a", label + " ↗");
     link.href = href;
@@ -1131,6 +1149,10 @@ async function poll() {
       state.data = data;
       responseCount = data.responseCount ?? responseCount;
       language = data.lang;
+      if (view === "responses") {
+        conversation.reconcileResponses(data.rows);
+        if (state.selected && !chosen(state)) state.selected = null;
+      }
       if (document.documentElement.dataset.palette !== data.palette) {
         document.documentElement.dataset.palette = data.palette;
         paintFavicon();
@@ -1471,13 +1493,38 @@ function recipientPicker(context) {
   };
 }
 
-// 내 답 필요: 맡은 세션이 기다리는 확인을 보여 주고, 보기·글 질문은 여기서 답함 (권한은 채널 버튼·컴퓨터에서)
+// The response list owns its receipt so it remains visible after the answered row disappears.
+function responseNotice(message, body = "") {
+  const notice = element("response-notice");
+  const item = node("div");
+  const close = node("button", "×");
+  close.type = "button";
+  close.setAttribute("aria-label", words().close);
+  close.onclick = () => item.remove();
+  item.append(close, node("span", message));
+  if (body) {
+    const details = node("details");
+    details.append(node("summary", language === "ko" ? "작성한 답변 보기" : "View drafted answer"), node("p", body));
+    item.append(details);
+  } else {
+    notice.querySelector(".response-receipt")?.remove();
+    item.className = "response-receipt";
+  }
+  notice.prepend(item);
+  notice.hidden = false;
+}
+
 const askPanels = new Map();
 
 function askPanel(row) {
   const {ask} = row;
   const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, ask]);
-  if (askPanels.has(key)) return askPanels.get(key);
+  if (askPanels.has(key)) {
+    const panel = askPanels.get(key);
+    const age = panel.querySelector(".request-heading small");
+    if (age) age.textContent = row.cells[3];
+    return panel;
+  }
   const box = node("section");
   box.className = "task-ask";
   if (writable && ask.kind === "permission" && ask.note === "codex" && ask.screen) {
@@ -1487,9 +1534,23 @@ function askPanel(row) {
     askPanels.set(key, box);
     return box;
   }
-  box.append(node("strong", words().askKinds[ask.kind] || ask.kind));
+  const focused = active === "responses";
+  const target = focused ? rowTitle(row) : "";
+  const title = node("div");
+  title.className = "request-heading";
+  title.append(node("strong", row.decisions ? words().decisions(row.decisions.length) : words().askKinds[ask.kind] || ask.kind));
+  if (focused && row.cells[3]) title.append(node("small", row.cells[3]));
+  box.append(title);
   const said = [ask.tool, ask.summary].filter(Boolean).join(" · ");
-  if (said) {
+  if (row.decisions) {
+    const list = node("ol");
+    list.className = "response-questions";
+    for (const question of row.decisions) list.append(node("li", question));
+    const original = node("details");
+    original.className = "response-original";
+    original.append(node("summary", words().original), node("p", said));
+    box.append(list, original);
+  } else if (said) {
     const summary = node(row.managed && ask.kind === "permission" ? "code" : "p", said);
     box.append(summary);
   }
@@ -1502,6 +1563,8 @@ function askPanel(row) {
   status.setAttribute("role", "status");
   const controls = () => box.querySelectorAll("button, input");
   async function send(answer, confirm) {
+    if (!box.isConnected || box.getAttribute("aria-busy") === "true") return;
+    box.setAttribute("aria-busy", "true");
     const enabled = [...controls()].filter(el => !el.disabled);
     enabled.forEach(el => { el.disabled = true; });
     status.textContent = words().saving;
@@ -1510,20 +1573,22 @@ function askPanel(row) {
         {token: ask.token, answer, ...(confirm ? {confirm} : {})},
         crypto.randomUUID());
       status.textContent = ok ? result.result : words()[result.error] || words().saveFailed;
+      if (ok && focused && result.result) responseNotice(target + " · " + result.result);
       if (ok && box.isConnected) {
         stopPolling();
-        poll();
+        await poll();
       }
     } catch {
       status.textContent = words().offline;
     }
+    box.removeAttribute("aria-busy");
     enabled.forEach(el => { el.disabled = false; });
   }
   if (ask.note) {
     // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)
     if (ask.kind === "reply" && row.question && !ask.summary) box.append(node("p", row.question));
     else if (ask.note !== "reply" || !ask.summary) box.append(node("p", words().askNotes[ask.note] || ask.note));
-    const reply = ask.kind === "reply" && writable && row.message?.to ? row.message : null;
+    const reply = ask.note === "reply" && writable && row.message?.to ? row.message : null;
     ask.options.forEach((label, index) => {
       if (!reply) {
         box.append(node("p", `${index + 1}. ${label}`));
@@ -1573,6 +1638,8 @@ function askPanel(row) {
       review.append(node("summary", words().reviewScope), node("p", words().scopeHint), grant);
       box.append(review);
     }
+  } else if (ask.danger) {
+    box.append(node("p", words().permissionAtTerminal));
   } else if (ask.kind === "choice") {
     ask.options.forEach((label, index) => {
       const button = node("button", `${index + 1}. ${label}`);
@@ -1581,19 +1648,12 @@ function askPanel(row) {
       box.append(button);
       if (ask.details?.[index]) box.append(node("small", ask.details[index]));
     });
-  } else {
-    const form = node("form");
-    const input = node("input");
-    input.maxLength = 2000;
-    input.setAttribute("aria-label", words().askReply);
-    const button = node("button", words().send);
-    button.type = "submit";
-    form.append(input, button);
-    form.addEventListener("submit", event => {
-      event.preventDefault();
-      if (input.value.trim()) send(input.value);
-    });
-    box.append(form);
+  }
+  if (focused && row.openedAt && writable) {
+    const updates = node("details");
+    updates.className = "response-updates";
+    updates.hidden = true;
+    box.append(updates);
   }
   if (writable && ask.screen) box.append(screenPanel(ask));
   box.append(status);
@@ -1818,6 +1878,7 @@ function screenPanel(ask) {
     pre.textContent = view.screen;
     keys.replaceChildren();
     if (!ask.keys || !view.screen?.trim() || (ask.note === "codex" && !waitSince)) return;
+    if (ask.kind === "question" && ask.token && !ask.note) return;
     const options = new Map();
     view.screen.split("\n").forEach(line => {
       const found = SCREEN_OPTION.exec(line);

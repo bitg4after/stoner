@@ -4,6 +4,9 @@
 const conversation = (() => {
   const labels = {
     ko: {
+      replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요",
+      closedQuestion: "요청이 닫히거나 교체됐습니다.", changes: n => "요청 이후 최근 활동 " + n + "건",
+      checkDelivery: "전달 여부를 알 수 없습니다. 다시 보내기 전에 세션을 확인하세요.",
       answer: "질문에 글로 답장", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
       denied: "거부 전송", started: "시작됨", steered: "보완 전달", held: "보류", decided: "결정 전달", resolved: "요청 해소", declined: "거부", scoped: "범위 내 허용",
       completed: "명령 완료", failed: "명령 실패", turnDone: "작업 완료", turnStopped: "작업 중단",
@@ -26,6 +29,9 @@ const conversation = (() => {
       preview: "세션 화면", question: "질문", protected: "이 대화의 내용은 원래 세션에서 확인하세요."
     },
     en: {
+      replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session",
+      closedQuestion: "The request was closed or replaced.", changes: n => "Recent activity since this request (" + n + ")",
+      checkDelivery: "Delivery is uncertain. Check the session before sending again.",
       answer: "Type an answer", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
       denied: "Denial sent", started: "Started", steered: "Steer received", held: "Held", decided: "Decision sent", resolved: "Request resolved", declined: "Declined", scoped: "In scope",
       completed: "Command completed", failed: "Command failed", turnDone: "Turn completed", turnStopped: "Turn stopped",
@@ -53,21 +59,43 @@ const conversation = (() => {
   const form = get("reply-compose"), field = get("reply-body"), mode = get("reply-mode"), submit = get("reply-send");
   const destination = get("reply-target"), quote = get("reply-quote"), history = get("reply-history");
   const info = get("reply-status"), move = get("reply-move"), hint = get("reply-help");
-  const drafts = new Map(), originals = new Map();
+  const drafts = new Map(), originals = new Map(), answerModes = new Map();
   const text = () => labels[language];
   let current, loading, composing = false;
-  const canAnswer = row => row.managed && row.ask?.other && (row.pending === 1 || active === "responses");
-  const identity = row => JSON.stringify([row.message?.to, row.message?.replyTo, row.message?.quote, row.binding,
-    row.message?.turn, row.message?.generation, canAnswer(row) ? row.ask.token : null]);
-  const keyFor = row => row.managed ? `codex:${row.message.to}` : row.binding ? `task:${row.binding.task}` : row.message?.quote ? `quote:${row.message.quote}` :
+  const webQuestion = row => !row.managed && row.ask?.kind === "question" && row.ask.token && !row.ask.note && !row.ask.danger;
+  const canAnswer = row => webQuestion(row) || (row.managed && row.ask?.other && (row.pending === 1 || active === "responses"));
+  const answerKey = row => `answer:${active}:${row.id}:${row.ask.token}`;
+  function answeringQuestion(row) {
+    if (!canAnswer(row)) return false;
+    if (active === "responses" || row.managed || !row.message?.to) return true;
+    return answerModes.get(answerKey(row)) ?? (active !== "sessions");
+  }
+  const identity = row => JSON.stringify([row.message?.to, row.message?.replyTo, row.message?.quote, row.message?.waitSince, row.binding,
+    row.message?.turn, row.message?.generation, answeringQuestion(row) ? [row.ask.token, row.ask.summary] : null]);
+  const keyFor = row => answeringQuestion(row) ? answerKey(row) :
+    active === "responses" ? `response:${row.id}` :
+    row.managed ? `codex:${row.message.to}` : row.binding ? `task:${row.binding.task}` : row.message?.quote ? `quote:${row.message.quote}` :
     active === "tasks" && row.stateEdit ? `task:${row.id}` : `session:${row.message?.to || row.id}`;
   function fresh(row) {
-    const mode = canAnswer(row) ? "answer" : row.managed ? (row.message.turn ? "steer" : "start") : "send";
-    return {address: identity(row), body: "", mode, quote: null, feedback: ""};
+    const mode = answeringQuestion(row) ? "answer" : row.managed ? (row.message.turn ? "steer" : "start") : "send";
+    const response = active === "responses" ? {id: row.id, title: rowTitle(row)} : null;
+    return {address: identity(row), body: "", mode, quote: null, feedback: "", response};
+  }
+  function reconcileResponses(rows) {
+    // Another question may be selected when this one disappears.
+    const open = new Map(rows.map(row => [row.id, keyFor(row)]));
+    for (const [key, draft] of drafts) {
+      if (!draft.response || draft.sending || open.get(draft.response.id) === key) continue;
+      if (draft.body) {
+        const note = draft.uncertain ? text().checkDelivery : text().closedQuestion;
+        responseNotice(draft.response.title + " · " + note, draft.body);
+      }
+      drafts.delete(key);
+    }
   }
   function showQuote() {
     const {row, draft} = current;
-    const label = (draft.mode === "answer" && draft.address === identity(row) && row.ask?.summary) || draft.quote?.label || (row.message?.quote && row.cells[1]) ||
+    const label = draft.mode === "answer" || draft.response ? "" : draft.quote?.label || (row.message?.quote && row.cells[1]) ||
       (row.binding?.question && (row.question || row.ask?.summary || `${text().question} #${row.binding.question}`));
     quote.hidden = !label;
     quote.replaceChildren();
@@ -86,21 +114,26 @@ const conversation = (() => {
     }
   }
   function update() {
-    const {draft, row} = current;
+    const {draft, row, name} = current;
+    const answering = draft.mode === "answer" || row.message?.waitSince != null;
     const stale = draft.address !== identity(row) || draft.rejected;
     const live = row.managed;
-    const enabled = Boolean(row.message?.to) && !stale && !draft.sending && !live?.closed;
+    const enabled = (draft.mode === "answer" ? canAnswer(row) : Boolean(row.message?.to)) && !stale && !draft.sending && !draft.answered && !live?.closed;
     const blocked = live && (live.busy || (draft.mode === "steer" && row.pending) || (draft.mode === "queue" && live.queued));
     const note = draft.mode === "note";
     field.readOnly = !enabled;
     mode.disabled = !enabled;
-    submit.disabled = !enabled || Boolean(blocked) || !field.value.trim();
-    submit.textContent = draft.sending ? words().saving : draft.mode === "queue" ? text().queue : note ? text().leave : text().send;
-    move.hidden = !stale || live?.closed || draft.sending || !row.message?.to || draft.address === identity(row);
+    field.maxLength = answering && webQuestion(row) ? 2000 : 4000;
+    field.placeholder = answering ? text().replyHint : webQuestion(row) && !note ? text().chatHint : text().write;
+    field.setAttribute("aria-label", answering ? text().replyLabel(name) : field.placeholder);
+    submit.disabled = !enabled || Boolean(blocked) || !field.value.trim() || field.value.length > field.maxLength;
+    submit.textContent = draft.sending ? words().saving : answering ? words().answer :
+      draft.mode === "queue" ? text().queue : note ? text().leave : text().send;
+    move.hidden = answering || !stale || live?.closed || draft.sending || !row.message?.to || draft.address === identity(row);
     hint.textContent = draft.mode === "queue" ? text().queueHint :
       row.ask?.kind === "permission" ? text().blocked : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
         note ? text().noteHint : text().shortcuts;
-    info.textContent = row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
+    info.textContent = !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
       live?.closed ? text().disconnected : stale ? (live ? text().turnChanged : text().changed) :
         live?.busy ? text().waiting : draft.feedback;
     info.dataset.warn = String(Boolean(stale || draft.error));
@@ -115,6 +148,17 @@ const conversation = (() => {
     draft.savedId = null;
     draft.error = false;
     update();
+  }
+  function selectMode(value) {
+    const {row, draft} = current;
+    // A chat draft must survive both answering and closing an unrelated terminal question.
+    if (webQuestion(row) && (value === "answer") !== (draft.mode === "answer")) {
+      answerModes.set(answerKey(row), value === "answer");
+      render(row);
+      if (field.readOnly) return;
+    }
+    mode.value = value;
+    change();
   }
   function suggest(label) {
     if (!current || field.readOnly || form.hidden) return;
@@ -131,7 +175,30 @@ const conversation = (() => {
   history.onscroll = () => {
     if (history.scrollHeight - history.clientHeight - history.scrollTop < 24) latest.hidden = true;
   };
+  function showUpdates(rows) {
+    const updates = requests.querySelector(".response-updates");
+    if (!updates) return;
+    // Outgoing dispatcher receipts only contain routing metadata here. Their text belongs to the private chat.
+    const recent = rows.filter(m => m.time > current.row.openedAt &&
+      (m.text || (m.subject && !(current.row.dispatcher && m.mine)))).reverse();
+    const signature = JSON.stringify(recent);
+    if (signature === current.historyKey) return;
+    current.historyKey = signature;
+    updates.hidden = !recent.length;
+    const heading = updates.querySelector("summary") || node("summary");
+    heading.textContent = text().changes(recent.length);
+    const list = node("ul");
+    for (const m of recent) {
+      const at = new Date(m.time * 1000).toLocaleTimeString(language, {hour:"2-digit", minute:"2-digit"});
+      const item = node("li");
+      item.append(node("time", at), node("span", [m.unverified && text().unverified, m.text || m.subject].filter(Boolean).join(" · ")));
+      list.append(item);
+    }
+    if (!updates.firstChild) updates.append(heading, list);
+    else updates.lastElementChild.replaceWith(list);
+  }
   function viewHistory(rows, timeline = false) {
+    if (active === "responses") return showUpdates(rows);
     const {row, draft} = current;
     current.rows = rows;
     const root = row.message?.replyTo;
@@ -188,7 +255,9 @@ const conversation = (() => {
         pick.title = text().quote;
         pick.onclick = () => {
           if (field.readOnly) return;
-          draft.quote = {id: m.id, label: label.slice(0, 150)};
+          if (webQuestion(row)) selectMode("send");
+          if (field.readOnly) return;
+          current.draft.quote = {id: m.id, label: label.slice(0, 150)};
           update();
           field.focus({preventScroll:true});
           form.scrollIntoView({block:"nearest"});
@@ -207,6 +276,7 @@ const conversation = (() => {
   }
   async function refresh() {
     if (!current || !writable || document.hidden) return;
+    if (active === "responses" && !requests.querySelector(".response-updates")) return;
     const timeline = worker(current.row);
     if (!timeline && !current.row.message?.to) return;
     if (current.row.managed) return viewHistory(current.row.managed.history);
@@ -284,7 +354,8 @@ const conversation = (() => {
     const key = keyFor(row);
     const sid = row.message?.to;
     const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== active;
-    const name = row.recipient || (active === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
+    const name = row.dispatcher && language === "ko" ? "디스패처" :
+      row.recipient || (active === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
     let draft = drafts.get(key);
     if (!draft || (draft.address !== identity(row) && !draft.body && !draft.sending)) {
       draft = fresh(row);
@@ -294,6 +365,7 @@ const conversation = (() => {
       rows: changed ? [] : current.rows, historyKey: changed ? null : current.historyKey};
     const ask = row.ask && askPanel(row);
     if ((ask || null) !== requests.firstElementChild) {
+      current.historyKey = null;
       clearRequests();
       if (ask) {
         requests.append(ask);
@@ -316,9 +388,10 @@ const conversation = (() => {
       preview.replaceChildren();
       preview.dataset.screen = previewKey;
       if (row.managed) liveControls(row.managed);
-      else if (writable && sid && !row.ask?.screen) preview.append(screenPanel({screen: `/api/sessions/${encodeURIComponent(sid)}/screen`}));
+      else if (active !== "responses" && writable && sid && !row.ask?.screen) preview.append(screenPanel({screen: `/api/sessions/${encodeURIComponent(sid)}/screen`}));
     }
-    form.hidden = !writable || !sid && !draft.body;
+    const focused = active === "responses";
+    form.hidden = !writable || (!canAnswer(row) && (focused ? row.message?.waitSince == null : !sid && !draft.body));
     if (changed) {
       loading?.abort();
       history.replaceChildren();
@@ -327,20 +400,24 @@ const conversation = (() => {
       field.value = draft.body;
       composing = false;
     }
-    destination.textContent = [name, sid?.slice(-8), row.binding && `#${row.binding.task}`].filter(Boolean).join(" · ");
+    const recipient = focused ? text().replyLabel(name) : name;
+    destination.textContent = [recipient, shortSessionId(sid), draft.mode !== "answer" && row.binding && `#${row.binding.task}`].filter(Boolean).join(" · ");
     destination.title = sid || "";
-    field.placeholder = text().write;
-    field.setAttribute("aria-label", text().write);
     history.setAttribute("aria-label", row.managed ? text().historyLive : worker(row) ? text().recent : text().history);
     mode.setAttribute("aria-label", text().choose);
     const options = row.managed ? (row.message.turn ? ["steer", "queue"] : ["start"]).map(k => new Option(text()[k], k)) :
       [new Option(row.message?.quote || row.message?.replyTo ? text().reply : text().message, "send")];
     if (row.managed?.plan && !row.message.turn) options.push(new Option(text().plan, "plan"));
-    if (canAnswer(row)) options.splice(0, 1, new Option(text().answer, "answer"));
+    if (canAnswer(row)) {
+      if (focused || !sid) options.length = 0;
+      else if (row.managed) options.shift();
+      options.unshift(new Option(text().answer, "answer"));
+    }
     for (const option of options) {
       option.disabled = Boolean(option.value === "queue" && row.managed?.queued);
     }
-    if (row.canNote) options.push(new Option(text().note, "note"));
+    if (row.canNote && !focused) options.push(new Option(text().note, "note"));
+    mode.hidden = focused || options.length < 2;
     mode.replaceChildren(...options);
     mode.value = draft.address === identity(row) ? draft.mode : options[0].value;
     move.textContent = row.managed ? text().turnMove : text().move;
@@ -354,7 +431,7 @@ const conversation = (() => {
   }
   function focus() {
     if (!current || !writable) return false;
-    const target = requests.querySelector("form input") || (!move.hidden && move) || (!form.hidden && field);
+    const target = (!move.hidden && move) || (!form.hidden && field);
     if (!target) return false;
     target.focus({preventScroll:true});
     if (current.row.ask?.note === "codex" && current.row.ask.kind !== "permission") {
@@ -372,7 +449,7 @@ const conversation = (() => {
     focus();
   });
   field.addEventListener("input", change);
-  mode.addEventListener("change", change);
+  mode.addEventListener("change", () => selectMode(mode.value));
   field.addEventListener("compositionstart", () => {composing = true;});
   field.addEventListener("compositionend", () => {composing = false;});
   field.addEventListener("keydown", event => {
@@ -390,10 +467,13 @@ const conversation = (() => {
     if (!current || composing || submit.disabled || field.readOnly || form.hidden) return;
     const {draft, row, key} = current;
     if (draft.address !== identity(row) || draft.sending) return;
-    const payload = draft.mode === "answer" ? {token: row.ask.token, text: field.value.trim()} :
+    const responding = current.view === "responses";
+    const direct = draft.mode === "answer" && webQuestion(row);
+    const payload = direct ? {token: row.ask.token, answer: field.value.trim()} :
+      draft.mode === "answer" ? {token: row.ask.token, text: field.value.trim()} :
       {...row.message, mode: draft.mode, body:field.value.trim()};
-    if (!row.managed) Object.assign(payload, {binding: row.binding, subject:""});
-    if (draft.quote) payload.quote = draft.quote.id;
+    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""});
+    if (!direct && draft.quote) payload.quote = draft.quote.id;
     const signature = JSON.stringify(payload);
     const retry = signature === draft.signature;
     if (!retry) {
@@ -403,9 +483,23 @@ const conversation = (() => {
     draft.sending = true;
     update();
     try {
-      const {ok, result} = await postWrite(row.managed ? "/api/codex" : "/api/messages", payload, draft.request);
-      draft.error = !ok;
-      if (ok) {
+      const path = direct ? row.ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer` :
+        row.managed ? "/api/codex" : "/api/messages";
+      const {ok, result} = await postWrite(path, payload, draft.request);
+      draft.error = !ok || (direct && !result.answered);
+      if (direct) {
+        draft.feedback = ok ? result.result : words()[result.error] || words().saveFailed;
+        draft.rejected = ["conflict", "missingRow"].includes(result.error);
+        // A confirmed non-delivery is cached under its request ID. Only uncertain retries reuse it.
+        if (ok && result.answered === false) draft.signature = null;
+        if (!draft.error) {
+          draft.answered = true;
+          draft.body = "";
+        }
+        if (responding && (!draft.error || current?.draft !== draft)) {
+          responseNotice(draft.response.title + " · " + draft.feedback);
+        }
+      } else if (ok) {
         if (!row.managed) originals.set(result.id, {body:payload.body, key});
         if (originals.size > 100) originals.delete(originals.keys().next().value);
         draft.body = "";
@@ -413,6 +507,10 @@ const conversation = (() => {
         draft.savedId = result.id;
         if (personal && !row.managed && draft.mode !== "note") draft.until = Date.now() + 45000;
         draft.feedback = row.managed ? text()[draft.mode === "answer" ? "decided" : draft.mode === "queue" ? "queued" : "waiting"] : `#${result.id} · ${text().saved}`;
+        if (responding) {
+          draft.answered = true;
+          responseNotice(draft.response.title + " · " + draft.feedback);
+        }
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {
         draft.rejected = result.error === "targetChanged" || result.error === "missingRow";
@@ -420,16 +518,18 @@ const conversation = (() => {
       }
     } catch {
       draft.error = true;
+      draft.uncertain = true;
       draft.feedback = text().retry;
     } finally {
       draft.sending = false;
+      if (responding && active === "responses" && current?.draft !== draft) reconcileResponses(states.responses.data.rows);
       if (current?.draft === draft) {
         field.value = draft.body;
         update();
         if (form.contains(document.activeElement)) field.focus({preventScroll:true});
         // A lost response may have left a receipt placeholder in the history. A cached retry
         // has no new dashboard revision, so replace it with the original text from this tab.
-        if (retry && !draft.error && !row.managed) {
+        if (retry && !draft.error && !row.managed && !direct) {
           current.historyKey = null;
           refresh();
         }
@@ -439,5 +539,5 @@ const conversation = (() => {
     }
   });
   const catchingUp = () => current?.draft.until > Date.now();
-  return {render, focus, suggest, refresh, catchingUp};
+  return {render, focus, suggest, refresh, catchingUp, reconcileResponses};
 })();

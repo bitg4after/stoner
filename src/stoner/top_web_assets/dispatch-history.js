@@ -90,7 +90,7 @@ const dispatchHistory = (() => {
     item.dataset.question = q.id;
     const head = node("div");
     const w = dispatcher.worker(q.focus);
-    const who = q.workerName || w?.name || q.focus?.owner?.slice(-8);
+    const who = q.workerName || w?.name || shortSessionId(q.focus?.owner);
     const name = q.focus?.task ? ["#" + q.focus.task, who, q.taskTitle].filter(Boolean).join(" · ") :
       who || tr("요청 전체", "Whole request");
     const status = node("small", dispatcher.statusText(q.stage));
