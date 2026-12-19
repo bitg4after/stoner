@@ -54,6 +54,8 @@ Explicit `--engine` and `--model` (MCP `engine` and `model`) take precedence. An
 
 Stoner starts Codex workers with `medium` reasoning effort, including when Codex selects the model. To use Persistent mode, enable it in the worker's Codex session.
 
+With `stoner config set worker_model_policy auto`, a new worker without an explicit `--model` gets its model and effort from the remaining usage (`stoner usage`): step down when little is left and the reset is far, step up when plenty is left and the reset is near, and use the light tier for `--light` work. The launch report shows the reason. `suggest` only shows the suggestion. Rules are the terminal-only keys `usage_down_rules`, `usage_up_rules`, `usage_down_on_pace` and `usage_light_left_pct`.
+
 You can select `gpt-6.3-astra` for a Codex worker. For a newer model missing from Stoner's list, set the corresponding engine to `codex` first. Stoner warns about unlisted Codex IDs. Availability depends on your provider and account. Malformed IDs and known models for the wrong engine still block launch. A one-off override outside the configured profiles and previously allowed models requires `model: <ID>` or `모델: <ID>` on the first line of the original channel request.
 
 ### Skipping permission prompts per folder (`worker_permission_bypass_dirs`)

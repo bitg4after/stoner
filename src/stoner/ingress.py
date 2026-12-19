@@ -192,6 +192,7 @@ _EN = {
         "{model} is not a supported worker model for {engine} (supported: {models})",
     "모델 ID 형식이 잘못됨": "invalid model ID",
     "기본 설정 사용": "Use configured default",
+    "추론 강도: {efforts}": "reasoning effort: {efforts}",
     "미등록 모델": "Unlisted model",
     "다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함":
         "an alternate model requires 'model: <ID>' or '모델: <ID>' on the first line of the original channel request",
@@ -1228,6 +1229,7 @@ WORKER_MODELS = {
     "codex": ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-astra"),
 }
 LAUNCH_EFFORT = "medium"
+LAUNCH_EFFORTS = ("low", "medium", "high")  # 정책이 고를 수 있는 강도. persistent·max 는 명시 기동에서도 안 씀
 
 
 # 이 폴더(하위 포함) 안에서 띄우는 작업 세션은 권한 확인을 생략함. 기본 빈 목록 = 모든 세션이 평소처럼 확인.
@@ -1325,10 +1327,14 @@ class LaunchProfile:
     engine: str = "claude"
     model: str | None = None
     bypass: bool = False  # 권한 확인 생략 (worker_bypass). 작업 세션만 — dispatcher 는 늘 False
+    effort: str | None = None  # None 이면 LAUNCH_EFFORT. 사용량 정책(model_policy auto)이 단계별로 정함
+    note: str = ""             # 기동 보고에 덧붙일 선택 이유 (정책 판정)
 
     def __post_init__(self):
         if not isinstance(self.engine, str) or self.engine not in DEFAULT_MODELS:
             raise ValueError(t("지원하는 엔진: claude, codex"))
+        if self.effort is not None and self.effort not in LAUNCH_EFFORTS:
+            raise ValueError(t("추론 강도: {efforts}", efforts=", ".join(LAUNCH_EFFORTS)))
         if self.model is None:
             if self.engine == "claude":
                 object.__setattr__(self, "model", DEFAULT_MODELS[self.engine])
@@ -1354,13 +1360,14 @@ class LaunchProfile:
             if worker:  # PreToolUse 원격 답 기다리기(hookdecide)는 stoner 가 띄운 Claude 작업 세션에서만 켜짐
                 from stoner import hookdecide
                 args = ["env", f"{hookdecide.ENV}=1", *args]
-            args += ["--effort", LAUNCH_EFFORT, "--session-id", session_id]
+            args += ["--effort", self.effort or LAUNCH_EFFORT, "--session-id", session_id]
             if name:
                 args += ["--name", name]
             if self.bypass:
                 args += CLAUDE_BYPASS_ARGS
         else:
-            args = ["env", f"{LAUNCH_ID_ENV}={session_id}", *args, "-c", f"model_reasoning_effort={json.dumps(LAUNCH_EFFORT)}"]
+            args = ["env", f"{LAUNCH_ID_ENV}={session_id}", *args, "-c",
+                    f"model_reasoning_effort={json.dumps(self.effort or LAUNCH_EFFORT)}"]
             if self.bypass:
                 args += CODEX_BYPASS_ARGS
         return [*args, prompt]
@@ -1369,7 +1376,8 @@ class LaunchProfile:
         label = t("새 작업 세션 기동 요청 ({sid})" if worker else "디스패처 기동 요청 ({sid})", sid=sid)
         engine = {"claude": "Claude", "codex": "Codex"}[self.engine]
         model = self.worker_model_label() if worker else self.model or DEFAULT_MODELS[self.engine]
-        return f"{label} · {engine} / {model} / {LAUNCH_EFFORT}" + (t(" / 권한 확인 생략") if self.bypass else "")
+        return f"{label} · {engine} / {model} / {self.effort or LAUNCH_EFFORT}" + (t(" / 권한 확인 생략") if self.bypass else "") \
+            + (f" · {self.note}" if self.note else "")
 
 
 DEFAULT_LAUNCH = LaunchProfile()
@@ -1383,6 +1391,11 @@ def worker_launch_profile(conn: sqlite3.Connection, engine: str | None, model: s
     light_engine = settings.get("worker_light_engine", base_engine)
     if engine is None:
         engine = light_engine if light else base_engine
+    if model is None:
+        # 사용량 정책 auto: 명시 모델이 없으면 설정 모델 대신 잔여량 단계의 모델·강도 (model_policy, 기본 off)
+        from stoner import model_policy
+        if choice := model_policy.for_launch(conn, engine, light):
+            return LaunchProfile(engine, choice.model, effort=choice.effort, note=model_policy.note(choice)), True
     base_model = settings.get("worker_model") if engine == base_engine else None
     light_model = settings.get("worker_light_model") if engine == light_engine else None
     if model is None:

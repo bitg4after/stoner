@@ -10,6 +10,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - `stoner send --kind handoff --scope push,pr` (MCP `scope`): a verified dispatcher citing the user's original message (`--ref`) can approve work-branch push and PR creation for the whole task. The worker sees a Stoner-rendered `approval scope` line and does not ask for the original again. Merge, release, default-branch and force push are never in scope.
 - `trusted_roots`: approved folders outside `root` where `stoner send --to new` launches workers without a one-time approval card. On a launch card, `/run always <code>` launches and adds that folder to the list.
+- `stoner usage` shows Claude and Codex usage-limit levels (5-hour and weekly), reset times and the projected level at reset; Top shows them in the banner. Claude levels come from the statusline input: register `stoner usage statusline` as the Claude Code `statusLine` command.
+- Usage-based worker model policy (`worker_model_policy`, off by default): `suggest` shows a suggested tier, `auto` launches new workers with it. Codex tiers are gpt-6.3-astra high / medium / low and gpt-6.2-sol medium for light work. Rules are terminal-only config keys (`usage_down_rules`, `usage_up_rules`, `usage_down_on_pace`, `usage_light_left_pct`). An explicit `--model` always wins.
 - `stoner send --body-file <path>` (`-` for stdin) reads the body from a file, so a long multi-line brief no longer makes the command too long for remote approval buttons. Secret files and protected folders are refused.
 
 ### Changed

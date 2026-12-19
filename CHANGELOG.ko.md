@@ -10,6 +10,8 @@
 
 - `stoner send --kind handoff --scope push,pr`(MCP `scope`): 확인된 dispatcher 가 사용자 원문(`--ref`)을 붙여 그 할 일 전체의 작업 브랜치 push·PR 생성을 승인할 수 있음. 작업 세션에는 stoner 가 붙인 `승인 범위` 줄이 보이고 원문을 다시 요구하지 않음. merge·release·기본 브랜치 push·강제 push 는 범위에 들어가지 않음.
 - `trusted_roots`: `root` 밖이지만 `stoner send --to new` 가 일회 승인 카드 없이 작업 세션을 띄우는 승인된 폴더. 기동 카드에서 `/run always <코드>` 로 띄우면서 그 폴더를 목록에 더함.
+- `stoner usage`: Claude·Codex 사용 한도(5시간·주간) 사용률, 초기화 시각, 이 속도면 초기화 때 예상치. top 배너에도 표시. Claude 는 statusline 입력으로 받으므로 Claude Code `statusLine` 명령에 `stoner usage statusline` 을 등록해야 함.
+- 사용량 기반 워커 모델 정책(`worker_model_policy`, 기본 off): `suggest` 는 추천만 표시, `auto` 는 새 작업 세션을 그 단계로 띄움. Codex 단계는 gpt-6.3-astra high / medium / low, 가벼운 작업은 gpt-6.2-sol medium. 규칙은 터미널 전용 config 키(`usage_down_rules`·`usage_up_rules`·`usage_down_on_pace`·`usage_light_left_pct`). 명시한 `--model` 이 늘 우선.
 - `stoner send --body-file <경로>`(`-` 는 표준 입력)로 본문을 파일에서 읽음. 긴 여러 줄 지시문 때문에 명령이 길어져 원격 승인 버튼이 빠지던 일이 없어짐. 비밀 파일·보호 폴더는 거부.
 
 ### 변경
