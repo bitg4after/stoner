@@ -4,6 +4,7 @@
 - 일회 승인 카드의 `/run always <코드>`: 이번 기동을 승인하면서 그 폴더를 목록에 더함 (승인 대화 검증을 지난 입력만)
 """
 import argparse
+from pathlib import Path
 import json
 
 import pytest
@@ -120,3 +121,29 @@ def test_run_always_is_refused_for_non_launch_cards(env, monkeypatch):  # noqa: 
     type_in(env, group(1, f"/run always {code}"), T0 + 30)
     assert only(env)["state"] == "presented", "첨부 카드는 always 로 승인되지 않음 (코드는 그대로 살아 있음)"
     assert code in oprequest.codes() and ingress.trusted_roots(env.conn) == []
+
+
+def test_wrong_run_always_codes_count_as_failures(env, monkeypatch):  # noqa: F811
+    """틀린 코드를 /run always 로 넣어도 실패로 셈 → MAX_FAILS 번이면 열린 요청을 모두 취소 (코드 맞히기 방지)."""
+    from stoner import userrun
+    from tests.test_operation_request import refuse_attach
+    refuse_attach(env, monkeypatch)
+    cycle(env, T0 + 1)
+    real = digits(env)
+    wrong = next(f"{n:06d}" for n in range(10 ** 6) if f"{n:06d}" != real)
+    for i in range(userrun.MAX_FAILS):
+        type_in(env, group(10 + i, f"/run always {wrong}"), T0 + 30 + i)
+    assert only(env)["state"] == "revoked" and real not in oprequest.codes()
+
+
+@pytest.mark.parametrize("which", ["ssh", "stoner-data"])
+def test_sensitive_folders_are_refused(conn, which, tmp_path):  # noqa: F811
+    """비밀값·stoner 데이터 폴더는 추가 루트·권한 생략 목록 어디에도 못 넣음 (설정·/run always 둘 다)."""
+    path = Path.home() / ".ssh" if which == "ssh" else store.data_dir()
+    path.mkdir(parents=True, exist_ok=True)
+    for key in (KEY, ingress.WORKER_BYPASS):
+        with pytest.raises(ValueError):
+            ingress.parse_bypass_dirs(str(path), key)
+    with pytest.raises(ValueError), conn:
+        ingress.trust_root(conn, path.resolve())
+    assert ingress.trusted_roots(conn) == []

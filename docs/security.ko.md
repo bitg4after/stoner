@@ -78,7 +78,7 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 stoner config set trusted_roots '["~/stoner", "~/stoner-wt"]'   # 또는 쉼표
 ```
 
-- 규칙은 `worker_permission_bypass_dirs` 와 같음: 절대 경로나 `~` 경로만, 홈 폴더와 그 위 폴더는 거부, 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 쓰이고, 값이 바뀌면 승인이 지워짐
+- 규칙은 `worker_permission_bypass_dirs` 와 같음: 절대 경로나 `~` 경로만, 홈 폴더와 그 위 폴더, 비밀값·보호 폴더(`~/.ssh`·에이전트 설정·stoner 데이터)는 거부, 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 쓰이고, 값이 바뀌면 승인이 지워짐
 - 일회 승인 카드에서 승인 대화에 `/run always <코드>` 를 넣으면 이번에 띄우고 그 폴더를 목록에 더함. `/run <코드>` 와 같은 검증(허용 사용자·승인 대화·직접 입력·띄우기 직전 폴더 재확인)을 거치고, 기동 카드에만 씀
 - 띄우기만 허용함. 권한 확인 생략은 여전히 `worker_permission_bypass_dirs` 가 정함
 

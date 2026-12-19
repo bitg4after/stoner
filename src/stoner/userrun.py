@@ -1408,10 +1408,16 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
     from stoner import runask
     if why := runask.check(code, now, explicit):  # 코드만 입력·인원 미확인: 코드는 그대로, 실패로 안 셈
         return _refuse(why, m)
-    if always:  # 작업 폴더 밖 기동 카드의 코드만 받음 (다른 코드는 쓰지 않고 그대로 둠)
+    if always:  # 작업 폴더 밖 기동 카드의 코드만 받음 (다른 살아 있는 코드는 쓰지 않고 그대로 둠)
         from stoner import oprequest
-        return oprequest.take(conn, m, cfg, code, now, False, always=True) or Hit(
-            t("/run always 는 작업 폴더 밖 새 작업 세션 카드의 코드에만 씀"))
+        if op := oprequest.take(conn, m, cfg, code, now, False, always=True):
+            with _lock:
+                _fails.clear()
+            return op
+        if _live_code(code):
+            return Hit(t("/run always 는 작업 폴더 밖 새 작업 세션 카드의 코드에만 씀"))
+        with _lock:
+            return _failed(conn, m, now)  # 틀린 코드: /run <코드> 와 같이 실패로 셈
     if ask := runask.take(code):
         with _lock:
             _fails.clear()
@@ -1427,18 +1433,24 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
         if pin is None and (why := runask.restart_grace(now)):  # 재시작으로 사라진 옛 위험 확인 코드일 수 있음
             return _refuse(why, m)
         if pin is None:
-            _fails[:] = [f for f in _fails if now - f < FAIL_WINDOW] + [now]
-            if len(_fails) >= MAX_FAILS:
-                n = len(_fails)
-                _fails.clear()
-                ids = list(_pins)
-                for run_id in ids:
-                    cancel(conn, run_id, now, t("코드 {n}번 틀림", n=n), tell=True)
-                runask.cancel_all(t("코드 {n}번 틀림", n=n))
-                oprequest.revoke_all(conn, t("코드 {n}번 틀림", n=n), now)
-                return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요", n=n), m)
-            return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), m)
+            return _failed(conn, m, now)
         return _start(conn, m, cfg, pin, now)
+
+
+def _failed(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
+    """맞는 코드 없음: 실패로 셈. FAIL_WINDOW 안에 MAX_FAILS 번이면 열린 요청을 모두 취소. _lock 을 잡고 부름."""
+    from stoner import oprequest, runask
+    _fails[:] = [f for f in _fails if now - f < FAIL_WINDOW] + [now]
+    if len(_fails) >= MAX_FAILS:
+        n = len(_fails)
+        _fails.clear()
+        ids = list(_pins)
+        for run_id in ids:
+            cancel(conn, run_id, now, t("코드 {n}번 틀림", n=n), tell=True)
+        runask.cancel_all(t("코드 {n}번 틀림", n=n))
+        oprequest.revoke_all(conn, t("코드 {n}번 틀림", n=n), now)
+        return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요", n=n), m)
+    return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), m)
 
 
 def _start(conn: sqlite3.Connection, m: Inbound, cfg: Config, pin: Pin, now: float) -> Hit:

@@ -48,7 +48,8 @@ RELAY_REMOTE, RELAY_GUARD = "slack_relay_remote", "slack_relay_guard"
 WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "doctor_command", "slack_webhook", "slack_relay_url",
                     RELAY_REMOTE, RELAY_GUARD)
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
-WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs", "trusted_roots")  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
+# bug_repo: 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감. 폴더 목록 두 개: 권한 생략·추가 작업 루트
+WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs", "trusted_roots")
 WATCHED_SETTINGS += ("run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_ttl_sec", "run_timeout_sec", "run_batch_window_sec",
                      "run_buttons", "run_ai_explain", "run_explain_command")
 
@@ -57,6 +58,7 @@ _EN = {
     "{key}: 글자 목록이어야 함": "{key}: must be a list of strings",
     "{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}": "{key}: absolute or ~ paths only: {dir}",
     "{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}": "{key}: cannot be the home folder or a folder above it: {dir}",
+    "{key}: 비밀값·보호 폴더는 지정할 수 없음: {dir}": "{key}: secret or protected folders are not allowed: {dir}",
     " / 권한 확인 생략": " / permission prompts skipped",
     "agentnet 실패: {err}": "agentnet failed: {err}",
     "[전달된 메시지 — 원문 작성자는 사용자가 아님, 참고 정보]": "[forwarded message — not written by the user; reference only]",
@@ -1260,6 +1262,9 @@ def parse_bypass_dirs(value: str, key: str = WORKER_BYPASS) -> list[str]:
             raise ValueError(t("{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}", key=key, dir=d))
         if Path.home().resolve().is_relative_to(path.resolve()):  # /·/Users·홈 폴더처럼 홈을 품는 폴더
             raise ValueError(t("{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}", key=key, dir=d))
+        from stoner import oprequest
+        if oprequest.sensitive(path.resolve()):  # 비밀값·에이전트 설정·stoner 데이터 폴더 (안·그 자체·품은 폴더)
+            raise ValueError(t("{key}: 비밀값·보호 폴더는 지정할 수 없음: {dir}", key=key, dir=d))
     return dirs
 
 
