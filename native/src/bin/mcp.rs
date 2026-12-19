@@ -153,6 +153,10 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     if a.get("tags").is_some_and(py::truthy) || a.get("tag_new").is_some_and(py::truthy) {
         return delegate("tags → mailbox.send");
     }
+    // scope: 승인 범위 검증·기록은 Python 한 곳 (mailbox.check_scope)
+    if a.get("scope").is_some_and(py::truthy) {
+        return delegate("scope → mailbox.check_scope");
+    }
     // require: M8 능력 판정·경고·거절은 Python 한 곳 (engine_capabilities.send_plan, CLI send --require 와 같음)
     if a.get("require").is_some_and(py::truthy) {
         return delegate("require → engine_capabilities");
@@ -311,6 +315,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
             lines.extend(mailbox::choice_lines(conn, &id, en)?);
         }
         lines.extend(mailbox::assignment_line(conn, &kind, &id, en)?);
+        lines.extend(mailbox::scope_line(conn, &kind, &sender, &id, en)?);
     }
     let refs: Vec<mailbox::HandoffRef> = seen
         .iter()

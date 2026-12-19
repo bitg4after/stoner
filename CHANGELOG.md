@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `stoner send --kind handoff --scope push,pr` (MCP `scope`): a verified dispatcher citing the user's original message (`--ref`) can approve work-branch push and PR creation for the whole task. The worker sees a Stoner-rendered `approval scope` line and does not ask for the original again. Merge, release, default-branch and force push are never in scope.
+
 ### Fixed
 
 - In Top’s **Needs you** view, one editor sends the answer to the selected question and keeps drafts separate. The list and the editor now show the same short session ID.

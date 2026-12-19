@@ -23,6 +23,7 @@ stoner 는 내 에이전트, 내 채널, 그리고 (선택으로) 다른 사람 
 - Stoner는 보낸 쪽을 표시하고 검증된 채널 요청에 `사용자 직접 요청`을 붙임. 허용된 사용자가 직접 보낸 기록이어야 하며 전달된 글, 피어 메시지, AgentNet은 제외됨. Telegram과 Slack은 허용 목록이 비어 있으면 요청을 거부함.
 - 검증된 dispatcher handoff에는 `dispatcher 작업 배정`이 붙음. Stoner는 발송 시 호출한 세션의 신원을 확인함. Claude는 PID·프로세스 시작 시각과 가장 가까운 등록 세션을 확인하고, Codex CLI 발송은 관리 기동 정보와 프로세스가 일치해야 함. 자동 재배정에도 이 표시를 이어갈 수 있음.
 - 채널·터미널 원문 참조는 일치하는 원 요청을 인용함. 보호된 작업은 신뢰할 수 있는 채널에서 승인 범위를 확인함. [배정 안내](design/dispatcher-assignment-notice.md)와 [ingress v1](spec/ingress-v1.md#사용자-요청-표시)을 참고.
+- `stoner send --kind handoff --scope push,pr --ref '#<id>'` 는 승인 범위(그 할 일 전체의 작업 브랜치 push·PR 생성)를 기록함. 확인된 dispatcher 가 채널·터미널 원문과 맞는 `--ref` 를 붙였을 때만 기록하고, 그 handoff 에 `dispatcher 작업 배정` 표시가 있을 때만 아래에 `승인 범위` 줄을 붙임. merge·release·기본 브랜치 push·강제 push 값은 없음. 권한 생략 guard 와 Codex 권한 확인은 그대로.
 
 ## 남의 요청을 받은 세션의 guard
 

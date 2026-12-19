@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 추가
+
+- `stoner send --kind handoff --scope push,pr`(MCP `scope`): 확인된 dispatcher 가 사용자 원문(`--ref`)을 붙여 그 할 일 전체의 작업 브랜치 push·PR 생성을 승인할 수 있음. 작업 세션에는 stoner 가 붙인 `승인 범위` 줄이 보이고 원문을 다시 요구하지 않음. merge·release·기본 브랜치 push·강제 push 는 범위에 들어가지 않음.
+
 ### 수정
 
 - Top **내 응답**에서 입력창을 하나로 합치고 답변을 선택한 질문에 연결합니다. 질문별 초안을 따로 보관하고 목록과 답변창에 같은 세션 ID 앞 8자리를 표시합니다.

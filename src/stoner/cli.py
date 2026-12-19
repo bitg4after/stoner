@@ -865,7 +865,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                                   priority=args.priority, engine=args.engine, model=args.model, light=args.light,
                                                   bypass=args.bypass, tags=args.tag, tag_new=args.tag_new,
-                                                  sender_verified=verified, reassign=args.reassign, supersedes=args.supersedes, lineage=lineage)
+                                                  sender_verified=verified, reassign=args.reassign, supersedes=args.supersedes, lineage=lineage,
+                                                  scope=args.scope)
             except ValueError as e:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
@@ -912,7 +913,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
                                   tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign,
                                   supersedes=args.supersedes, lineage=lineage, choices=choices,
-                                  follow_up=args.follow_up)
+                                  follow_up=args.follow_up, scope=args.scope)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
             if plan:
@@ -1064,6 +1065,8 @@ def cmd_inbox(args: argparse.Namespace) -> None:
                     print(f"    {line}")
         if task_line := mailbox.assignment_line(conn, m):
             print(task_line)
+        if line := mailbox.scope_line(conn, m):
+            print(line)
         if folded:
             print("    " + shared.text("cli.inbox_folded", n=len(folded),
                               ids=" ".join(f"#{i}" for i in folded[:10]) + (" …" if len(folded) > 10 else "")))
@@ -1852,6 +1855,9 @@ def _main() -> None:
     send.add_argument("--tag-new", metavar="NAME=DESC",
                       help=t("맞는 태그가 없을 때 새 태그를 만들어 같이 붙임 (handoff 만, dispatcher·터미널만): '이름=설명'"))
     send.add_argument("--ref", action="append", default=[])
+    send.add_argument("--scope", default="", metavar="push,pr",
+                      help=t("handoff 승인 범위: 작업 브랜치 push·PR 생성. 확인된 dispatcher 가 사용자 원문 --ref 와 함께 줄 때만 기록, "
+                             "받는 쪽에 '승인 범위' 줄이 붙어 그 안에서는 다시 묻지 않음"))
     send.add_argument("--reassign", action="store_true",
                       help=t("--ref 로 단 사용자 원문의 할 일을 다른 세션이 아직 살아서 맡고 있어도 이 handoff 의 받는 세션이 넘겨받음 "
                              "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, "

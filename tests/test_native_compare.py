@@ -1338,3 +1338,52 @@ def test_top_dispatch_origin_matches_across_cli_and_mcp(native_dir, tmp_path, la
         outputs.append(raw)
     for text in outputs:
         assert f"--reply {ids[0]}" in text and f"--ref '#{ids[0]}'" in text and f"--reply {ids[1]}" not in text
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_approval_scope_line_same_in_native_hook_mcp_and_cli(native_dir, tmp_path, lang):
+    """send --scope (승인 줄이기 B4): 확인된 dispatcher 배정의 '승인 범위' 줄이 Python·Rust 의 hook·MCP inbox·CLI inbox 에
+    같은 모양으로. 배정 표시가 없는 메시지(보낸 쪽 미확인)는 표에 행이 있어도 줄 없음."""
+    (tmp_path / "home").mkdir()
+    now = time.time()
+    ids = {}
+
+    def fill(conn):
+        store.set_setting(conn, "lang", lang)
+        store.set_setting(conn, "report_nudge_next_at", str(int(now) + 3600))
+        store.set_setting(conn, "telegram_allowed_users", "U1")
+        store.insert_session(conn, "worker", "codex", None, [], str(tmp_path), None, now - 5)
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp', ?)", (now,))
+        src = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value="disp",
+                           body="push and open the PR", now=now - 10, external_ok=True)
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, "
+                     "received_at) VALUES ('telegram', 'T1:1', 'T1', 'U1', 'push and open the PR', 'routed', ?, ?)",
+                     (src, now - 10))
+        ids["scoped"] = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="worker",
+                                     subject="scoped", body="fix it", now=now - 3, sender_verified=True,
+                                     refs=[f"#{src}"], scope=("pr", "push"))
+        ids["forged"] = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="worker",
+                                     subject="forged", body="fix it", now=now - 2, sender_verified=False)
+        conn.execute("INSERT INTO handoff_scope (message_id, scope) VALUES (?, 'push,pr')", (ids["forged"],))
+    seed_db(tmp_path / "db.sqlite", fill)
+    env = base_env(tmp_path, STONER_NO_REPORT_NUDGE="1")
+
+    def run(cmd, stdin="", **settings):
+        return subprocess.run(cmd, input=stdin, capture_output=True, text=True, cwd=tmp_path,
+                              env={**env, **settings}, check=True, timeout=30).stdout
+
+    event = json.dumps({"session_id": "worker", "hook_event_name": "PostToolUse", "cwd": str(tmp_path)})
+    hook = run([str(native_dir / "stoner-hook"), "codex"], event, STONER_PYTHON="/missing-python")
+    context = json.loads(hook)["hookSpecificOutput"]["additionalContext"]
+    inbox = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "inbox", "arguments": {"session": "worker"}}}) + "\n"
+    outputs = [json.loads(run(cmd, inbox, STONER_PYTHON="/missing-python"))["result"]["content"][0]["text"]
+               for cmd in ([PY, "-m", "stoner.entry", "mcp"], [str(native_dir / "stoner-mcp")])]
+    assert outputs[0] == outputs[1]
+    cli = run([PY, "-m", "stoner.entry", "inbox", "--session", "worker"])
+    word = shared.STRINGS["mailbox.scope_line"][lang].strip().split(":")[0]
+    for result in (context, *outputs, cli):
+        scope_lines = [line for line in result.splitlines() if line.startswith(f"    {word}: ")]
+        assert len(scope_lines) == 1, result  # scoped 만
+        assert shared.STRINGS["mailbox.scope_push"][lang] in scope_lines[0]
+        assert scope_lines[0].index(shared.STRINGS["mailbox.scope_push"][lang]) < scope_lines[0].index("PR")

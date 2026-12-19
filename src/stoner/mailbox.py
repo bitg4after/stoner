@@ -26,6 +26,11 @@ ATTACH_MAX = 50 * 1024 * 1024  # Telegram Bot API sendDocument 상한
 SELF_REPLY = "#{id} 는 자기가 보낸 메시지이고 받는 곳도 자기 자신 — 답장이 아무에게도 가지 않음. --to 로 받을 곳(예: role:dispatcher)을 정해 보낼 것"
 
 _EN = {"to_value 필요": "to_value required",
+       "scope 는 {ok} 만: {bad}": "scope allows only {ok}: {bad}",
+       "scope 는 handoff 에만": "scope is for handoffs only",
+       "scope 는 확인된 dispatcher 만 붙일 수 있음": "scope can be set only by a verified dispatcher",
+       "scope 는 사용자 원문 ref(--ref '#<채널·터미널 원문 id>')가 있을 때만":
+           "scope needs a reference to the user's original message (--ref '#<channel or terminal message id>')",
        "경고: dispatcher 세션({session})의 프로세스 시작 시각 기록이 없어 기존 PID 확인을 사용함":
            "Warning: dispatcher session {session} has no recorded process start time. Using the legacy PID check.",
        "발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음": "sender {sender}: external: is reserved for stoner listen",
@@ -215,7 +220,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
          reassign: bool = False, new_session: bool = False, lineage: dict[int, str | None] | None = None,
-         supersedes=(), choices=None, follow_up: int | None = None) -> str:
+         supersedes=(), choices=None, follow_up: int | None = None, scope=()) -> str:
     """supersedes: handoff 만, 지금 dispatcher 세션 프로세스에서 부를 때만. 이 handoff 가 대체하는 열린 할 일 번호들 — 같은 트랜잭션에서 declined 로
     닫고 배정을 'superseded' 로 끝냄 (lease failover 가 옛 일에 세션을 또 띄우지 않게, #265). tasks.check_supersedes.
     reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
@@ -230,8 +235,11 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     tags: handoff 만, 정의된 태그만 (tags.require_defined). ticket_key 가 있으면 그 작업에 바로, 이 handoff 의 할 일 줄에도,
     받은 세션이 작업한 작업에는 tags.settle 이 붙임. tag_new: '이름=설명' 새 태그를 만들어 같이 붙임 (dispatcher·터미널만,
     tags.new_notice 로 알림).
+    scope: handoff 만 (send --scope). 승인 범위 'push'·'pr' — 확인된 dispatcher(sender_verified True)가 사용자 원문 ref
+    (채널·터미널)를 붙였을 때만 기록 (check_scope). 받는 쪽에 '승인 범위' 줄이 붙음 (scope_line).
     follow_up: handoff 만, 지금 dispatcher 가 받는 세션이 맡은 열린 할 일 번호를 줄 때 (send --follow-up). 새 할 일·배정·lease
     없이 그 할 일의 후속 지시로 붙음 (tasks.check_follow_up·attach_follow_up). 주지 않으면 dispatcher handoff 는 새 할 일."""
+    scope = check_scope(conn, kind, sender, refs, scope, sender_verified)
     if choices is not None:
         from stoner import reply_choices
         if kind != "reply" or not reply_to:
@@ -305,6 +313,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     conn.executemany("INSERT INTO message_attachment (message_id, path) VALUES (?, ?)", [(msg_id, f) for f in files])
     if sender_verified is False:  # 메시지와 같은 트랜잭션: 다른 프로세스가 표시 붙은 채로 먼저 전달하지 않게
         conn.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", (msg_id,))
+    if scope and kind == "handoff":  # 같은 트랜잭션: 범위 줄 없이 먼저 전달되지 않게
+        conn.execute("INSERT INTO handoff_scope (message_id, scope) VALUES (?, ?)", (msg_id, ",".join(scope)))
     if kind == "handoff":  # --tag 를 안 줘도 레포·PR·티켓 태그는 붙음 (손으로 준 태그가 앞, 버리지 않음)
         names = tag_mod.merge(names, tag_mod.for_message(conn, to_type, to_value, ticket_key, subject, body, refs))
     if names:
@@ -843,6 +853,44 @@ def metadata_lines(ticket_key: str | None, subject: str | None, tags=()) -> list
             for label, value in (("ticket", ticket_key), ("subject", subject), ("tags", tag_mod.label(tags))) if value]
 
 
+SCOPES = ("push", "pr")  # 작업 브랜치 push · PR 생성. merge·release·기본 브랜치 push 는 일부러 없음
+
+
+def parse_scope(value) -> tuple[str, ...]:
+    """'pr,push' 나 목록 → 정한 순서의 튜플. 모르는 값이면 ValueError."""
+    items = value.split(",") if isinstance(value, str) else list(value or ())
+    names = {str(x).strip().lower() for x in items if str(x).strip()}
+    if bad := names - set(SCOPES):
+        raise ValueError(t("scope 는 {ok} 만: {bad}", ok=",".join(SCOPES), bad=",".join(sorted(bad))))
+    return tuple(x for x in SCOPES if x in names)
+
+
+def check_scope(conn, kind, sender, refs, scope, sender_verified) -> tuple[str, ...]:
+    """send --scope 검증: handoff·확인된 dispatcher·사용자 원문 ref(채널 요청 또는 dispatcher 터미널 입력)가 있어야 함."""
+    scope = parse_scope(scope)
+    if not scope:
+        return ()
+    if kind != "handoff":
+        raise ValueError(t("scope 는 handoff 에만"))
+    if sender_verified is not True or not is_dispatcher(conn, sender):
+        raise ValueError(t("scope 는 확인된 dispatcher 만 붙일 수 있음"))
+    if not (verified_channel_request(conn, kind, sender, refs) or verified_terminal_request(conn, kind, sender, refs)):
+        raise ValueError(t("scope 는 사용자 원문 ref(--ref '#<채널·터미널 원문 id>')가 있을 때만"))
+    return scope
+
+
+def scope_line(conn: sqlite3.Connection, m: Message) -> str | None:
+    """확인된 dispatcher 배정에 기록된 승인 범위 줄. Rust(native/src/mailbox.rs scope_line)도 같은 줄."""
+    if m.kind != "handoff" or assignment_mark(conn, m.kind, m.sender, m.id) is None:
+        return None
+    row = conn.execute("SELECT scope FROM handoff_scope WHERE message_id = ?", (m.id,)).fetchone()
+    if not row:
+        return None
+    labels = {"push": shared.text("mailbox.scope_push"), "pr": shared.text("mailbox.scope_pr")}
+    names = [labels[x] for x in row[0].split(",") if x in labels]
+    return shared.text("mailbox.scope_line", scope=" · ".join(names)) if names else None
+
+
 def assignment_line(conn: sqlite3.Connection, m: Message) -> str | None:
     """M1b delivery metadata: a task handoff names its task and epoch ('    task #<id> · epoch <n>')."""
     if m.kind != "handoff":
@@ -910,6 +958,8 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
             lines.append(f"    refs: {display_line(', '.join(m.refs))}")
         if conn is not None and (task_line := assignment_line(conn, m)):  # 메시지 묶음 끝 (원문 줄·본문 순서 유지)
             lines.append(task_line)
+        if conn is not None and (line := scope_line(conn, m)):
+            lines.append(line)
     lines.extend(handoff_lines(conn, messages))
     lines.append(shared.text("mailbox.footer"))
     return "\n".join(lines)

@@ -167,6 +167,9 @@ def call(name: str, args: dict) -> str:
             if follow_up is not None and (kind != "handoff" or args.get("reply_to") or to_type == "new"):
                 from stoner import tasks as task_mod
                 raise ValueError(task_mod.t("--follow-up 은 handoff 에만"))
+            scope = args.get("scope") or []
+            if scope and (routine or not isinstance(scope, list) or not all(isinstance(x, str) for x in scope)):
+                raise ValueError("scope must be a list of 'push'/'pr' (not in a routine)")
             lineage = mailbox._ancestors(os.getpid()) if reassign or follow_up is not None else None
             verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not reassign)
             if args.get("reply_to"):
@@ -196,7 +199,7 @@ def call(name: str, args: dict) -> str:
                                                       refs=args.get("refs", []), engine=args.get("engine"), light=light,
                                                       model=args.get("model"), tags=args.get("tags") or [],
                                                       tag_new=args.get("tag_new"), sender_verified=verified,
-                                                      reassign=reassign, lineage=lineage)
+                                                      reassign=reassign, lineage=lineage, scope=scope)
                 except ingress.OutsideRoot as e:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게 (CLI 와 같음)
                     if reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절 (CLI 와 같음)
                         raise ValueError(str(e) + " · " + mailbox.t(mailbox.REASSIGN_OUTSIDE_ROOT)) from None
@@ -235,7 +238,7 @@ def call(name: str, args: dict) -> str:
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
                                       refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [],
                                       tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign, lineage=lineage,
-                                      choices=args.get("choices"), follow_up=follow_up)
+                                      choices=args.get("choices"), follow_up=follow_up, scope=scope)
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
                 if plan:
                     plan = judge()  # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
@@ -326,6 +329,8 @@ def call(name: str, args: dict) -> str:
                 lines.extend(f"    {line}" for line in mailbox.body_with_choices(conn, m.id, m.body).splitlines())
                 if task_line := mailbox.assignment_line(conn, m):  # M1b: Rust stoner-mcp inbox 도 같은 줄
                     lines.append(task_line)
+                if line := mailbox.scope_line(conn, m):  # Rust stoner-mcp inbox 도 같은 줄
+                    lines.append(line)
             lines.extend(mailbox.handoff_lines(conn, [m for m, *_ in items]))  # #244 (Rust stoner-mcp inbox 도 같은 줄)
             return "\n".join(lines) or t("mcp.inbox_empty")
         if name == "bug_draft":
