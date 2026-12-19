@@ -409,7 +409,7 @@ def test_mcp_worker_launch_returns_report_without_channel_reply(native_dir, tmp_
                             check=True)
     response = json.loads(result.stdout)["result"]
     assert not response["isError"], response
-    model = "gpt-6-luna" if light else "gpt-6.2-sol"
+    model = "gpt-6-luna" if light else "기본 설정 사용"
     assert f"Codex / {model} / medium" in response["content"][0]["text"]
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT count(*) FROM spawned_work").fetchone() == (1,)

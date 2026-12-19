@@ -191,6 +191,8 @@ _EN = {
     "{engine}에서 지원하는 작업 모델이 아님: {model} (가능: {models})":
         "{model} is not a supported worker model for {engine} (supported: {models})",
     "모델 ID 형식이 잘못됨": "invalid model ID",
+    "기본 설정 사용": "Use configured default",
+    "미등록 모델": "Unlisted model",
     "다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함":
         "an alternate model requires 'model: <ID>' or '모델: <ID>' on the first line of the original channel request",
     "보호 중인 요청은 Claude 세션에만 넘길 수 있음": "guarded requests can only be handed off to Claude",
@@ -1217,11 +1219,13 @@ def launcher_path(session_id: str) -> Path:
 
 
 LAUNCH_ID_ENV = "STONER_LAUNCH_ID"
+# Dispatcher defaults and previously permitted explicit model IDs. A Codex worker
+# with no model selection defers to its own CLI instead of inheriting this pin.
 DEFAULT_MODELS = {"claude": "opus", "codex": "gpt-6.2-sol"}
 WORKER_MODELS = {
     "claude": ("opus", "sonnet", "haiku", "fable", "best", "default", "opusplan",
                "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"),
-    "codex": ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-astra"),
+    "codex": ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-astra"),
 }
 LAUNCH_EFFORT = "medium"
 
@@ -1325,15 +1329,27 @@ class LaunchProfile:
     def __post_init__(self):
         if not isinstance(self.engine, str) or self.engine not in DEFAULT_MODELS:
             raise ValueError(t("지원하는 엔진: claude, codex"))
-        model = DEFAULT_MODELS[self.engine] if self.model is None else self.model
-        if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}", model):
+        if self.model is None:
+            if self.engine == "claude":
+                object.__setattr__(self, "model", DEFAULT_MODELS[self.engine])
+            return
+        if not isinstance(self.model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}", self.model):
             raise ValueError(t("모델 ID 형식이 잘못됨"))
-        object.__setattr__(self, "model", model)
+
+    def worker_model_label(self) -> str:
+        if self.model is None:
+            return t("기본 설정 사용")
+        if self.model not in WORKER_MODELS[self.engine]:
+            return self.model + " (⚠ " + t("미등록 모델") + ")"
+        return self.model
 
     def argv(self, session_id: str, prompt: str, name: str | None, absolute: bool = False,
              worker: bool = False) -> list[str]:
         binary = (shutil.which(self.engine) if absolute else None) or self.engine
-        args = [binary, "--model", self.model]
+        model = self.model if worker else self.model or DEFAULT_MODELS[self.engine]
+        args = [binary]
+        if model is not None:
+            args += ["--model", model]
         if self.engine == "claude":
             if worker:  # PreToolUse 원격 답 기다리기(hookdecide)는 stoner 가 띄운 Claude 작업 세션에서만 켜짐
                 from stoner import hookdecide
@@ -1352,7 +1368,8 @@ class LaunchProfile:
     def report(self, sid: str, *, worker: bool = False) -> str:
         label = t("새 작업 세션 기동 요청 ({sid})" if worker else "디스패처 기동 요청 ({sid})", sid=sid)
         engine = {"claude": "Claude", "codex": "Codex"}[self.engine]
-        return f"{label} · {engine} / {self.model} / {LAUNCH_EFFORT}" + (t(" / 권한 확인 생략") if self.bypass else "")
+        model = self.worker_model_label() if worker else self.model or DEFAULT_MODELS[self.engine]
+        return f"{label} · {engine} / {model} / {LAUNCH_EFFORT}" + (t(" / 권한 확인 생략") if self.bypass else "")
 
 
 DEFAULT_LAUNCH = LaunchProfile()
@@ -1372,10 +1389,13 @@ def worker_launch_profile(conn: sqlite3.Connection, engine: str | None, model: s
         model = (light_model if light else None) or base_model
     profile = LaunchProfile(engine, model)
     models = WORKER_MODELS[profile.engine]
-    if profile.model not in models:
+    # New Codex IDs may ship before Stoner. Keep rejecting known cross-engine
+    # mismatches. The original-request check in handoff_new still applies.
+    allow_unknown = engine == "codex" and profile.model not in WORKER_MODELS["claude"]
+    if profile.model and profile.model not in models and not allow_unknown:
         raise ValueError(t("{engine}에서 지원하는 작업 모델이 아님: {model} (가능: {models})",
                            engine=profile.engine, model=profile.model, models=", ".join(models)))
-    return profile, profile.model in (base_model, light_model)
+    return profile, profile.model is not None and profile.model in (base_model, light_model)
 
 
 def dispatcher_launch_profile(conn, sid: str | None) -> LaunchProfile:
@@ -1650,7 +1670,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     else:
         profile, preset = worker_launch_profile(conn, engine, model, light)
     engine = profile.engine
-    if not preset and profile.model != DEFAULT_MODELS[engine]:
+    if profile.model is not None and not preset and profile.model != DEFAULT_MODELS[engine]:
         request = mailbox.verified_channel_request(conn, "handoff", sender, refs)
         active = request and conn.execute(
             "SELECT 1 FROM message WHERE id = ? AND state NOT IN ('completed', 'failed', 'declined') "

@@ -54,7 +54,11 @@ token 같은 낱말 때문에만 가려지던 확인은 그 세션 자신의 wor
 
 일반 작업의 엔진과 모델은 `stoner config set worker_engine claude` 또는 `codex`, `stoner config set worker_model opus`처럼 지정합니다. 가벼운 작업용 `worker_light_engine`과 `worker_light_model`에는 각각 `claude`와 `sonnet`, 또는 `codex`와 `gpt-6-luna`를 지정할 수 있습니다. `stoner send --kind handoff --to new --light "…"` 또는 MCP `send`의 `"light": true`로 가벼운 작업 설정을 선택합니다. 작업 폴더별로 권한 확인을 생략하려면 `worker_permission_bypass_dirs` 를 씁니다 ([보안 방식](security.ko.md#권한-확인-생략-작업-폴더)).
 
-개별 handoff에서 CLI `--engine`과 `--model` 또는 MCP `engine`과 `model`을 명시하면 우선 적용합니다. 경량 엔진이 비어 있으면 일반 엔진을, 경량 모델이 비어 있고 엔진이 같으면 일반 모델을 사용합니다. 모델 설정이 없는 엔진의 기본값은 Claude의 `opus`, Codex의 `gpt-6.2-sol`입니다. 설정은 `stoner config unset <키>`로 지웁니다. Stoner는 기동 전에 지원 목록으로 모델을 확인하며 실제 이용 가능 여부는 제공자와 계정에 따릅니다. 엔진 기본값과 설정에 없는 모델을 명시하려면 원본 채널 요청에 모델 이름이 있어야 합니다.
+개별 handoff에서 CLI `--engine`과 `--model` 또는 MCP `engine`과 `model`을 명시하면 우선 적용합니다. 경량 엔진이 비어 있으면 일반 엔진을, 경량 모델이 비어 있고 엔진이 같으면 일반 모델을 사용합니다. 모델을 따로 정하지 않으면 Claude 작업 세션은 `opus`를 사용하고 Codex 작업 세션은 Codex 자체 설정을 따릅니다. 기동 보고에 **기본 설정 사용**이 표시되면 Codex가 실행 시 모델을 고릅니다. 설정은 `stoner config unset <키>`로 지웁니다.
+
+Codex가 모델을 고를 때도 Stoner는 추론 강도를 `medium`으로 지정해 작업 세션을 시작합니다. 지속 모드(Persistent)가 필요하면 해당 Codex 세션에서 직접 켜세요.
+
+Codex 작업 세션에 `gpt-6.3-astra`를 지정할 수 있습니다. 새 모델이 Stoner 목록에 없으면 해당 엔진을 먼저 `codex`로 설정하세요. 올바른 형식의 미등록 모델 ID에는 경고가 표시되며 실제 사용 가능 여부는 제공자와 계정에 따릅니다. 모델 형식 오류와 알려진 다른 엔진의 모델은 기동 전에 거부합니다. 기존 허용 모델이나 설정에 없는 모델을 개별 요청에서 지정하려면 원본 채널 요청 첫 줄에 `모델: <ID>` 또는 `model: <ID>`가 있어야 합니다.
 
 ### 폴더별 권한 확인 생략 (`worker_permission_bypass_dirs`)
 

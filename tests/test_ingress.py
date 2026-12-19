@@ -1784,9 +1784,69 @@ def test_worker_model_precedence(conn, disp, monkeypatch, capsys, surface):
     assert "Codex / gpt-6-luna / medium" in launch(light=True)
     assert "Claude / sonnet / medium" in launch(light=True, engine="claude")
     assert "Codex / gpt-6.2-sol / medium" in launch(light=True, model="gpt-6.2-sol")
-    launch(light=True, model="gpt-unknown", error="gpt-unknown")
+    launch(light=True, model="gpt-unknown", error="모델: <ID>")
     launch(light=True, model="sonnet", error="sonnet")
     launch(model="fable", error="모델: <ID>")
+    configure(worker_engine="codex", worker_model="gpt-6.3-astra")
+    assert "Codex / gpt-6.3-astra / medium" in launch()
+    assert "Codex / gpt-6-luna / medium" in launch(light=True)
+    assert "Codex / gpt-6.3-astra / medium" in launch(light=True, model="gpt-6.3-astra")
+
+
+@pytest.mark.parametrize("light", [False, True])
+def test_unconfigured_codex_worker_inherits_codex_model(conn, tmp_path, light):
+    with conn:
+        store.set_setting(conn, "worker_model", "sonnet")
+        store.set_setting(conn, "worker_light_engine", "codex")
+    profile, _ = ingress.worker_launch_profile(conn, None if light else "codex", None, light)
+    inline = ingress.spawn_command(ingress.WORK_TEMPLATES["tmux"], "trial", str(tmp_path), "do work", profile=profile)
+    script = ingress.write_launcher("trial", str(tmp_path), "do work", profile=profile, worker=True)
+    for command in (inline, script.read_text()):
+        assert "--model" not in command and "gpt-6.2-sol" not in command
+        assert "STONER_LAUNCH_ID=trial" in command and 'model_reasoning_effort="medium"' in command
+    assert "기본 설정 사용" in profile.report("trial", worker=True)
+    assert "gpt-6.2-sol" in profile.argv("trial", "dispatcher", None)
+
+
+@pytest.mark.parametrize("model", [None, "gpt-6.3-astra"])
+def test_codex_worker_starts_at_medium_without_activating_persistent_mode(conn, model):
+    profile, _ = ingress.worker_launch_profile(conn, "codex", model, False)
+    prompt = ingress.work_prompt("review", "codex")
+    args = profile.argv("trial", prompt, "review", worker=True)
+    selection = ["--model", model] if model else []
+    assert args == ["env", "STONER_LAUNCH_ID=trial", "codex", *selection, "-c", 'model_reasoning_effort="medium"', prompt]
+    assert not prompt.lstrip().startswith(("/goal", "/persistent"))
+
+
+@pytest.mark.parametrize("key", ["worker_model", "worker_light_model"])
+def test_codex_worker_warns_on_unknown_model_but_rejects_invalid_id(conn, disp, monkeypatch, capsys, key):
+    with conn:
+        store.set_setting(conn, "worker_engine", "codex")
+    model = "gpt-future-custom"
+    monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", key, model])
+    cli.main()
+    assert "미등록" in capsys.readouterr().err
+    options = ["--light"] if key == "worker_light_model" else []
+    out = send_cli(monkeypatch, capsys, "조사", "--kind", "handoff", "--to", "new", *options)
+    assert model in out[1] and "미등록" in out[1]
+    profile, _ = ingress.worker_launch_profile(conn, "codex", None, bool(options))
+    assert profile.argv("trial", "test", None, worker=True)[3:5] == ["--model", model]
+    for bad in ("--bad", "x;echo", "a b", "x" * 101):
+        monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", key, bad])
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert store.get_setting(conn, key, "") == model
+
+
+def test_unlisted_codex_override_still_requires_original_channel_request(conn, disp, monkeypatch, capsys):
+    ch = FakeChannel()
+    (_, request), = ingest(conn, ch, msg(78, "model: gpt-future-custom\n조사해 줘"), now=time.time())
+    args = ("조사", "--kind", "handoff", "--to", "new", "--engine", "codex", "--model")
+    assert "모델: <ID>" in send_cli_fails(monkeypatch, capsys, *args, "gpt-future-custom")
+    assert "모델: <ID>" in send_cli_fails(monkeypatch, capsys, *args, "gpt-other", "--ref", f"#{request.message_id}")
+    assert not disp[1]
+    result = send_cli(monkeypatch, capsys, *args, "gpt-future-custom", "--ref", f"#{request.message_id}")
+    assert "gpt-future-custom" in result[1] and "미등록" in result[1]
 
 
 def test_worker_config_rejects_unknown_model_before_saving(conn, monkeypatch):
@@ -2140,7 +2200,7 @@ def test_worker_launch_reports_profile_only_to_dispatcher(conn, disp, monkeypatc
         send_cli(monkeypatch, capsys, "확인 시작했어.", "--reply", request.message_id)
     out = send_cli(monkeypatch, capsys, "조사", "--kind", "handoff", "--to", "new", "--engine", "codex",
                    "--ref", f"#{request.message_id}")
-    assert "Codex / gpt-6.2-sol / medium" in out[1]
+    assert "Codex / 기본 설정 사용 / medium" in out[1]
     (launch,) = disp[1]
     assert conn.execute("SELECT handoff_id FROM spawned_work WHERE session_id = ?", (launch[1],)).fetchone() == (out[0],)
     if not reply_first:
