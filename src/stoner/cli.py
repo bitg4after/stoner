@@ -1405,10 +1405,13 @@ def cmd_config(args: argparse.Namespace) -> None:
                     raise SystemExit(f"{args.key}: {' | '.join(DEFAULT_MODELS)}")
                 store.set_setting(conn, args.key, args.value)
             elif args.key in ("worker_model", "worker_light_model"):
-                from stoner.ingress import WORKER_MODELS
+                from stoner.ingress import WORKER_MODELS, worker_launch_profile
                 if not any(args.value in models for models in WORKER_MODELS.values()):
-                    allowed = ", ".join(model for models in WORKER_MODELS.values() for model in models)
-                    raise SystemExit(f"{args.key}: {args.value!r} (supported: {allowed})")
+                    try:
+                        profile, _ = worker_launch_profile(conn, None, args.value, args.key == "worker_light_model")
+                    except ValueError as exc:
+                        raise SystemExit(f"{args.key}: {exc}") from exc
+                    print(profile.worker_model_label(), file=sys.stderr)
                 store.set_setting(conn, args.key, args.value)
             elif args.key == guard.FAST_READ:
                 value = (args.value or "").strip().lower()

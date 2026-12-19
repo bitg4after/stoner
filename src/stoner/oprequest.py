@@ -614,7 +614,9 @@ def compose(conn, pin: Pin) -> str:
                 t("넘길 일 (앞 {shown}줄 / 전체 {n}줄):", shown=len(shown), n=len(lines)),
                 userrun._fence("\n".join(shown))]
         if pin.payload.get("profile_in_card") is True:
-            head.insert(3, t("작업 모델: {model}", model=pin.payload["model"]))
+            from stoner.ingress import LaunchProfile
+            profile = LaunchProfile(pin.payload["engine"], pin.payload["model"])
+            head.insert(3, t("작업 모델: {model}", model=profile.worker_model_label()))
     head += ["", t("승인하면 이 대상에만 한 번 실행. 아래 명령을 복사해 이 대화에 입력 (만료 {at}):", at=userrun._clock(pin.expires_at)),
              userrun.copyable(f"/run {pin.code}"), t("거절: `/run no {code}`", code=pin.code)]
     return "\n".join(head)

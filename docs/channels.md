@@ -50,7 +50,11 @@ Security of buttons and of requests from other people: [security](security.md). 
 
 Set the regular profile with `stoner config set worker_engine claude` (or `codex`) and `stoner config set worker_model opus`. Set a lighter profile with `worker_light_engine` and `worker_light_model`, for example `claude` and `sonnet`, or `codex` and `gpt-6-luna`. Select it with `stoner send --kind handoff --to new --light "…"` or MCP `send` with `"light": true`. To skip permission prompts for workers in chosen folders, use `worker_permission_bypass_dirs` ([security model](security.md#worker-folders-that-skip-permission-prompts)).
 
-Explicit `--engine` and `--model` (MCP `engine` and `model`) take precedence. An unset light engine inherits the regular engine, and an unset light model inherits the regular model when the engines match. Otherwise, the built-in defaults are Claude with `opus` and Codex with `gpt-6.2-sol`. Clear a setting with `stoner config unset <key>`. Stoner checks models against its supported list before launch. Actual model access depends on the provider and account. A model outside the configured profiles and the engine default still requires the original channel request to name it.
+Explicit `--engine` and `--model` (MCP `engine` and `model`) take precedence. An unset light engine inherits the regular engine, and an unset light model inherits the regular model when the engines match. With no model selection, Claude workers use `opus` and Codex workers follow their own Codex settings. **Use configured default** in a launch report means that Codex selects the model at startup. Clear a setting with `stoner config unset <key>`.
+
+Stoner starts Codex workers with `medium` reasoning effort, including when Codex selects the model. To use Persistent mode, enable it in the worker's Codex session.
+
+You can select `gpt-6.3-astra` for a Codex worker. For a newer model missing from Stoner's list, set the corresponding engine to `codex` first. Stoner warns about unlisted Codex IDs. Availability depends on your provider and account. Malformed IDs and known models for the wrong engine still block launch. A one-off override outside the configured profiles and previously allowed models requires `model: <ID>` or `모델: <ID>` on the first line of the original channel request.
 
 ### Skipping permission prompts per folder (`worker_permission_bypass_dirs`)
 

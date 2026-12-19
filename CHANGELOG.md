@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- New Codex workers follow the Codex configuration when no model is selected. Stoner recognizes `gpt-6.3-astra` and warns about well-formed, unlisted Codex model IDs.
 - In Top’s **Needs you** view, one editor sends the answer to the selected question and keeps drafts separate. The list and the editor now show the same short session ID.
 - When multiple tabs answer the same worker question in **Needs you**, only the first saved answer is queued. Top also recognizes more Korean and English headings for numbered decisions.
 

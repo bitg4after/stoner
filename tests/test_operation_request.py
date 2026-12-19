@@ -345,10 +345,20 @@ def test_approved_out_of_root_launch_spawns_once_in_that_directory(env, launcher
 
 
 @pytest.mark.parametrize("surface", ["cli", "mcp"])
-def test_out_of_root_approval_keeps_profile_selected_at_request_time(env, launcher, monkeypatch, surface):
+@pytest.mark.parametrize("model", [None, "gpt-6-luna"])
+def test_out_of_root_approval_keeps_profile_selected_at_request_time(env, launcher, monkeypatch, surface, model):
     with env.conn:
         store.set_setting(env.conn, "worker_light_engine", "codex")
-        store.set_setting(env.conn, "worker_light_model", "gpt-6-luna")
+        if model:
+            store.set_setting(env.conn, "worker_light_model", model)
+    profiles = []
+    spawn = ingress.spawn
+
+    def capture(*args, **kwargs):
+        profiles.append(kwargs["profile"])
+        spawn(*args, **kwargs)
+
+    monkeypatch.setattr(ingress, "spawn", capture)
     if surface == "cli":
         assert "작업 폴더" in send_fails(
             monkeypatch, "밖에서 할 일", "--kind", "handoff", "--to", f"new:{env.outside}", "--light")
@@ -365,10 +375,11 @@ def test_out_of_root_approval_keeps_profile_selected_at_request_time(env, launch
         store.set_setting(env.conn, "worker_light_engine", "claude")
         store.set_setting(env.conn, "worker_light_model", "sonnet")
     cycle(env, T0 + 1)
-    assert "엔진 codex" in card(env) and "gpt-6-luna" in card(env)
+    assert "엔진 codex" in card(env) and (model or "기본 설정 사용") in card(env)
     type_in(env, group(1, code_of(env)), T0 + 30)
     (sid, cwd), = launcher
     assert cwd == str(env.outside.resolve())
+    assert profiles[0].model == model
     assert env.conn.execute("SELECT engine FROM spawned_work WHERE session_id = ?", (sid,)).fetchone() == ("codex",)
 
 
