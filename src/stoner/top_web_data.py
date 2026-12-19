@@ -614,6 +614,12 @@ def _attach_reply(conn, row, sid, owned, now, writable):
     return task_title
 
 
+_DECISION_HEADING = re.compile(
+    r"(?:결정|확인)(?:해 ?주실|할|이 필요한) (?:것|사항)|결정 (?:요청|필요)|질문"
+    r"|decisions? (?:needed|required)|decisions|questions(?: for you)?"
+)
+
+
 def _decisions(summary: str) -> list[str]:
     """Lift only an explicit, complete numbered section at the end of already screened text."""
     if len(summary) >= 4000 or summary.rstrip().endswith("…"):
@@ -625,9 +631,8 @@ def _decisions(summary: str) -> list[str]:
         if item:
             items.append((int(item[1]), item[2]))
             continue
-        heading = line.strip("#* _:：").casefold()
-        if heading in ("결정해 주실 것", "결정해주실 것", "결정할 사항", "결정 요청", "확인할 사항", "질문",
-                       "decisions needed", "decisions", "questions", "questions for you"):
+        heading = " ".join(line.strip("#* _:：").casefold().split())
+        if _DECISION_HEADING.fullmatch(heading):
             items.reverse()
             if all(number == i for i, (number, _) in enumerate(items, 1)):
                 return [text for _, text in items]
@@ -681,8 +686,8 @@ def _responses(conn, now, _root, *, writable=False):
                 _attach_ask(row, ask, writable, sid)
             else:
                 task_title = _attach_reply(conn, row, sid, owned, now, writable) or task_title
-            payload = row["ask"]
-            if payload["kind"] == "question" and (items := _decisions(payload["summary"])):
+            payload = row.get("ask", {})
+            if payload.get("kind") == "question" and (items := _decisions(payload["summary"])):
                 row["decisions"] = items
                 row["reason"] = items[0][:100]
             heading = name or " ".join(task_title.split())
@@ -692,10 +697,10 @@ def _responses(conn, now, _root, *, writable=False):
                 else:
                     heading = t(ASK_NOTES[payload["note"]]) if payload.get("note") in ASK_NOTES else kind
             row["cells"][1] = _text(heading)
-            if not ask and writable:
+            if not ask and writable and payload:
                 # A reply wait can outlive its original assignment. Never fall back to an unrelated task.
                 if reason == lanes.REPLY_REASON and not row.get("binding", {}).get("question"):
-                    row["ask"]["note"] = "replyMissing"
+                    payload["note"] = "replyMissing"
                 else:
                     row["message"]["waitSince"] = since
             rows.append((opened or now, row))
