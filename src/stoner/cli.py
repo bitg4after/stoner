@@ -361,6 +361,8 @@ _EN = {
         "show one approval source from the ledger or the legacy tables (switching to the ledger needs equal counts "
         "and states and no missed events; authority does not change)",
     "Claude·Codex 사용 한도 사용률 (5시간·주간, 읽기만)": "Claude and Codex usage-limit levels (5-hour and weekly, read only)",
+    "statusline 뒤 -- <명령>: 이미 쓰던 statusLine 명령을 같은 입력으로 돌려 그 출력을 보여 줌":
+        "after statusline, -- <command>: run your existing statusLine command on the same input and show its output",
     "statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장)":
         "statusline: register as the Claude Code statusLine command (caches only the usage levels)",
     "handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)":
@@ -1831,6 +1833,8 @@ def _main() -> None:
     us.add_argument("action", nargs="?", choices=["show", "statusline"], default="show",
                     help=t("statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장)"))
     us.add_argument("--json", action="store_true")
+    us.add_argument("then", nargs=argparse.REMAINDER,
+                    help=t("statusline 뒤 -- <명령>: 이미 쓰던 statusLine 명령을 같은 입력으로 돌려 그 출력을 보여 줌"))
     hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
     hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     hl.add_argument("--prev", action="store_true", help=t("지난주"))
@@ -2197,7 +2201,8 @@ def _main() -> None:
         from stoner import usage
         now = time.time()
         if args.action == "statusline":
-            usage.statusline(sys.stdin, sys.stdout, usage.cache_path(), now)
+            then = args.then[1:] if args.then[:1] == ["--"] else args.then
+            usage.statusline(sys.stdin, sys.stdout, usage.cache_path(), now, then=then or None)
         else:
             snap = usage.read_all(now)
             print(json.dumps(snap, ensure_ascii=False, indent=1) if args.json else usage.report(snap, now))

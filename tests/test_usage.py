@@ -93,3 +93,55 @@ def test_chips_warn_when_pace_runs_out_before_reset():
     (chip,) = usage.chips(snap, NOW)
 
     assert chip[0].startswith("Codex 주 60%") and chip[1] == "warn"
+
+
+def test_codex_skips_unreadable_or_moved_files(tmp_path):
+    day = tmp_path / "sessions" / "2026" / "12" / "19"
+    _rollout(day / "rollout-ok.jsonl", [_snap(NOW - 600, 30.0, NOW + 86400)], NOW - 600)
+    _rollout(day / "rollout-locked.jsonl", [_snap(NOW - 60, 99.0, NOW + 86400)], NOW - 60)
+    (day / "rollout-locked.jsonl").chmod(0)
+    (day / "rollout-moved.jsonl").symlink_to(day / "gone.jsonl")
+    try:
+        assert usage.codex(tmp_path, NOW)["windows"][0]["used"] == 30.0
+    finally:
+        (day / "rollout-locked.jsonl").chmod(0o600)
+
+
+def test_codex_ignores_non_object_lines_mentioning_rate_limits(tmp_path):
+    good = json.dumps(_snap(NOW - 600, 30.0, NOW + 86400))
+    path = tmp_path / "sessions" / "2026" / "12" / "19" / "rollout-a.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("\n".join([good, '["rate_limits"]', '"rate_limits"', '{"payload": "rate_limits"}',
+                               '{"timestamp": 1, "payload": {"rate_limits": 3}}']) + "\n")
+    os.utime(path, (NOW - 600, NOW - 600))
+
+    assert usage.codex(tmp_path, NOW)["windows"][0]["used"] == 30.0
+
+
+def test_claude_cache_that_is_not_an_object_reads_as_missing(tmp_path):
+    cache = tmp_path / "claude.json"
+    for text in ("[1]", '{"rate_limits": [1]}', '{"rate_limits": {"seven_day": 5}}'):
+        cache.write_text(text)
+        assert not (usage.claude(cache, NOW) or {}).get("windows")
+
+
+def test_cached_keeps_top_alive_when_reading_fails(monkeypatch):
+    def boom(now):
+        raise RuntimeError("bad")
+    monkeypatch.setattr(usage, "read_all", boom)
+
+    assert usage.cached(NOW) == {"codex": None, "claude": None}
+
+
+def test_five_hour_pace_waits_longer_than_weekly():
+    early = {"name": "5h", "used": 5.0, "minutes": 300, "resets_at": NOW + 300 * 60 * 0.9}  # 10% 경과
+
+    assert usage.projected(early, NOW) is None
+
+
+def test_statusline_runs_previous_command_with_same_input(tmp_path):
+    out = io.StringIO()
+    usage.statusline(io.StringIO('{"model": {"display_name": "Opus"}}'), out, tmp_path / "c.json", NOW,
+                     then=["sh", "-c", "cat >/dev/null; echo mine"])
+
+    assert out.getvalue() == "mine\n"

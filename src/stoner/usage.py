@@ -5,6 +5,7 @@
 """
 import json
 import os
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,8 @@ t = i18n.translator({
     "{engine} {name}: 창이 초기화됨 (새 사용률은 다음 요청 뒤에 보임)":
         "{engine} {name}: window has reset (new usage shows after the next request)",
     "{engine}: 기록 없음": "{engine}: no data",
+    "  이미 statusLine 을 쓰면: \"stoner usage statusline -- <기존 명령>\"":
+        "  If you already have a statusLine: \"stoner usage statusline -- <existing command>\"",
     "  마지막 관측 {ago} 전": "  last seen {ago} ago",
     "Claude 사용률은 statusline 입력으로만 받을 수 있음. ~/.claude/settings.json 에 다음을 넣으면 기록됨:":
         "Claude usage is only available through statusline input. Add this to ~/.claude/settings.json to record it:",
@@ -64,26 +67,36 @@ def _tail_lines(path: Path) -> list[str]:
 
 
 def _latest_in(path: Path) -> tuple[float, dict] | None:
-    for line in reversed(_tail_lines(path)):
+    try:
+        lines = _tail_lines(path)
+    except OSError:  # 권한 없음·그새 옮겨짐
+        return None
+    for line in reversed(lines):
         if '"rate_limits"' not in line:
             continue
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        limits = (row.get("payload") or {}).get("rate_limits") if isinstance(row, dict) else None
-        ts = _ts(row.get("timestamp"))
-        if isinstance(limits, dict) and ts is not None:
+        payload = row.get("payload") if isinstance(row, dict) else None
+        limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+        if isinstance(limits, dict) and (ts := _ts(row.get("timestamp"))) is not None:
             return ts, limits
     return None
 
 
 def codex(home: Path, now: float) -> dict | None:
     root = home / "sessions"
+    files = []
     try:
-        files = [(p.stat().st_mtime, p) for p in root.glob("*/*/*/rollout-*.jsonl")]
+        paths = list(root.glob("*/*/*/rollout-*.jsonl"))
     except OSError:
         return None
+    for p in paths:
+        try:
+            files.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
     files = sorted((f for f in files if now - f[0] <= MAX_AGE), reverse=True)[:FILES]
     found = [hit for _, p in files if (hit := _latest_in(p))]
     if not found:
@@ -104,18 +117,21 @@ def claude(cache: Path, now: float) -> dict | None:
         saved = json.loads(cache.read_text())
     except (OSError, ValueError):
         return None
-    limits = saved.get("rate_limits") or {}
+    if not isinstance(saved, dict):
+        return None
+    limits = saved.get("rate_limits") if isinstance(saved.get("rate_limits"), dict) else {}
     windows = [win for key, minutes in CLAUDE_WINDOWS if isinstance(w := limits.get(key), dict)
                and (win := _window(NAMES[minutes], w.get("used_percentage"), minutes, w.get("resets_at"), now))]
     return {"observed_at": saved.get("saved_at"), "model": saved.get("model"), "windows": windows}
 
 
 def projected(window: dict, now: float) -> float | None:
-    """지금 속도를 유지하면 초기화 시점에 몇 % 가 되는지. 창 시작 직후(5% 미만 경과)는 판단 안 함."""
+    """지금 속도를 유지하면 초기화 시점에 몇 % 가 되는지. 창 시작 직후는 판단 안 함
+    (주간 5% 미만, 5시간 창은 첫 몇 요청에 크게 흔들려 15% 미만 경과)."""
     if window["used"] is None:
         return None
     elapsed = 1 - (window["resets_at"] - now) / (window["minutes"] * 60)
-    return round(window["used"] / elapsed, 1) if elapsed >= 0.05 else None
+    return round(window["used"] / elapsed, 1) if elapsed >= (0.15 if window["minutes"] <= 300 else 0.05) else None
 
 
 def read_all(now: float) -> dict:
@@ -128,7 +144,11 @@ _CACHE: dict = {}
 def cached(now: float, ttl: float = 60) -> dict:
     """top 은 몇 초마다 다시 그리므로 파일 읽기는 ttl 마다 한 번."""
     if not _CACHE or now - _CACHE["at"] >= ttl:
-        _CACHE.update(at=now, snap=read_all(now))
+        try:
+            snap = read_all(now)
+        except Exception:  # 사용량 표시 때문에 top 이 죽지 않게
+            snap = {"codex": None, "claude": None}
+        _CACHE.update(at=now, snap=snap)
     return _CACHE["snap"]
 
 
@@ -188,14 +208,17 @@ def report(snap: dict, now: float) -> str:
             lines.append(t("  마지막 관측 {ago} 전", ago=_left(max(60, now - data["observed_at"]))))
     if not snap.get("claude"):
         lines += ["", t("Claude 사용률은 statusline 입력으로만 받을 수 있음. ~/.claude/settings.json 에 다음을 넣으면 기록됨:"),
-                  '  "statusLine": {"type": "command", "command": "stoner usage statusline"}']
+                  '  "statusLine": {"type": "command", "command": "stoner usage statusline"}',
+                  t("  이미 statusLine 을 쓰면: \"stoner usage statusline -- <기존 명령>\"")]
     return "\n".join(lines)
 
 
-def statusline(stdin, stdout, cache: Path, now: float) -> None:
-    """Claude Code statusLine 명령. rate_limits·모델 이름만 캐시에 남기고 한 줄 출력. 어떤 입력에도 예외를 내지 않음."""
+def statusline(stdin, stdout, cache: Path, now: float, then: list[str] | None = None) -> None:
+    """Claude Code statusLine 명령. rate_limits·모델 이름만 캐시에 남기고 한 줄 출력. 어떤 입력에도 예외를 내지 않음.
+    then: 이미 쓰던 statusLine 명령 — 같은 입력으로 돌려 그 출력을 대신 보여 줌 (`stoner usage statusline -- <명령>`)."""
+    raw = stdin.read()
     try:
-        payload = json.loads(stdin.read() or "{}")
+        payload = json.loads(raw or "{}")
     except ValueError:
         payload = {}
     if not isinstance(payload, dict):
@@ -207,10 +230,18 @@ def statusline(stdin, stdout, cache: Path, now: float) -> None:
                 for k, _ in CLAUDE_WINDOWS if isinstance(limits.get(k), dict)}
         try:
             cache.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cache.with_suffix(".tmp")
+            tmp = cache.with_suffix(f".{os.getpid()}.tmp")
             tmp.write_text(json.dumps({"saved_at": now, "model": model.get("id"), "rate_limits": keep}))
             tmp.replace(cache)
         except OSError:
+            pass
+    if then:
+        try:
+            done = subprocess.run(then, input=raw, capture_output=True, text=True, timeout=5)
+            if done.returncode == 0:
+                stdout.write(done.stdout)
+                return
+        except (OSError, subprocess.SubprocessError):
             pass
     data = claude(cache, now)
     parts = [model.get("display_name") or ""]
