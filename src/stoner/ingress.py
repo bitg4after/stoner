@@ -48,7 +48,7 @@ RELAY_REMOTE, RELAY_GUARD = "slack_relay_remote", "slack_relay_guard"
 WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "doctor_command", "slack_webhook", "slack_relay_url",
                     RELAY_REMOTE, RELAY_GUARD)
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
-WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs")  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
+WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs", "trusted_roots")  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
 WATCHED_SETTINGS += ("run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_ttl_sec", "run_timeout_sec", "run_batch_window_sec",
                      "run_buttons", "run_ai_explain", "run_explain_command")
 
@@ -1234,7 +1234,12 @@ CLAUDE_BYPASS_ARGS = ("--permission-mode", "bypassPermissions")
 CODEX_BYPASS_ARGS = ("--ask-for-approval", "never", "--sandbox", "workspace-write")
 
 
-def parse_bypass_dirs(value: str) -> list[str]:
+# root 밖이지만 새 작업 세션을 띄워도 되는 폴더 (하위 포함). 기본 빈 목록. 권한 생략 목록과 같은 터미널 숫자 승인 —
+# 일회 승인 카드의 `/run always <코드>` 로도 그 폴더 하나를 더할 수 있음 (oprequest)
+TRUSTED_ROOTS = "trusted_roots"
+
+
+def parse_bypass_dirs(value: str, key: str = WORKER_BYPASS) -> list[str]:
     """설정값 → 폴더 목록. JSON 목록(["~/a", "~/b"]) 또는 쉼표로 나눈 글. 형식이 틀리면 ValueError."""
     value = (value or "").strip()
     if not value:
@@ -1243,30 +1248,53 @@ def parse_bypass_dirs(value: str) -> list[str]:
         try:
             items = json.loads(value)
         except json.JSONDecodeError as e:
-            raise ValueError(t("{key}: JSON 목록 형식이 아님", key=WORKER_BYPASS)) from e
+            raise ValueError(t("{key}: JSON 목록 형식이 아님", key=key)) from e
         if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
-            raise ValueError(t("{key}: 글자 목록이어야 함", key=WORKER_BYPASS))
+            raise ValueError(t("{key}: 글자 목록이어야 함", key=key))
     else:
         items = value.split(",")
     dirs = [x.strip() for x in items if x.strip()]
     for d in dirs:
         path = Path(d).expanduser()
         if not path.is_absolute():
-            raise ValueError(t("{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}", key=WORKER_BYPASS, dir=d))
+            raise ValueError(t("{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}", key=key, dir=d))
         if Path.home().resolve().is_relative_to(path.resolve()):  # /·/Users·홈 폴더처럼 홈을 품는 폴더
-            raise ValueError(t("{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}", key=WORKER_BYPASS, dir=d))
+            raise ValueError(t("{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}", key=key, dir=d))
     return dirs
+
+
+def _approved_dirs(conn: sqlite3.Connection, key: str) -> list[Path]:
+    raw = store.get_setting(conn, key, "")
+    if not raw.strip() or not store.command_approved_view(conn, key, raw):
+        return []
+    try:
+        return [Path(d).expanduser().resolve() for d in parse_bypass_dirs(raw, key)]
+    except (ValueError, OSError):
+        return []
 
 
 def bypass_dirs(conn: sqlite3.Connection) -> list[Path]:
     """승인된 권한 생략 폴더 (실제 경로). 승인 안 됐거나 형식이 틀리면 빈 목록 (= 평소처럼 확인)."""
-    raw = store.get_setting(conn, WORKER_BYPASS, "")
-    if not raw.strip() or not store.command_approved_view(conn, WORKER_BYPASS, raw):
-        return []
-    try:
-        return [Path(d).expanduser().resolve() for d in parse_bypass_dirs(raw)]
-    except (ValueError, OSError):
-        return []
+    return _approved_dirs(conn, WORKER_BYPASS)
+
+
+def trusted_roots(conn: sqlite3.Connection) -> list[Path]:
+    """승인된 추가 작업 루트 (실제 경로). 승인 안 됐거나 형식이 틀리면 빈 목록 (= root 만)."""
+    return _approved_dirs(conn, TRUSTED_ROOTS)
+
+
+def trust_root(conn: sqlite3.Connection, path: Path) -> None:
+    """폴더 하나를 추가 루트로 더하고 그 값을 승인. 사용자 승인 경로(oprequest `/run always`)에서만 부름. 커밋은 부른 쪽.
+    지금 값이 승인된 값이 아니면(세션이 몰래 바꾼 값) 버리고 이 폴더만 남김 — 승인 안 된 항목을 함께 승인하지 않게."""
+    raw = store.get_setting(conn, TRUSTED_ROOTS, "")
+    kept = []
+    if raw.strip() and store.command_approved_view(conn, TRUSTED_ROOTS, raw):
+        kept = parse_bypass_dirs(raw, TRUSTED_ROOTS)
+    if str(path) not in kept:
+        kept.append(str(path))
+    parse_bypass_dirs(json.dumps(kept), TRUSTED_ROOTS)  # 홈·/ 같은 폴더는 여기서도 거부 (ValueError)
+    store.set_setting(conn, TRUSTED_ROOTS, json.dumps(kept, ensure_ascii=False))
+    store.approve_setting(conn, TRUSTED_ROOTS)
 
 
 def worker_bypass(conn: sqlite3.Connection, cwd, *, requested: bool = False) -> bool:
@@ -1626,10 +1654,13 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
         selection = request[2].strip().splitlines()[0].strip() if active and request[2].strip() else ""
         if selection not in (f"모델: {profile.model}", f"model: {profile.model}"):
             raise ValueError(t("다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함"))
-    if bypass and (not sender_verified or not path.is_dir() or not path.is_relative_to(root)):
+    roots = [root, *trusted_roots(conn)]
+    inside = any(path.is_relative_to(r) for r in roots)
+    if bypass and (not sender_verified or not path.is_dir() or not inside):
         raise ValueError(t("--bypass 는 확인된 dispatcher 가 작업 폴더 안에서 띄울 때만 쓸 수 있음"))
-    if not path.is_dir() or not (path.is_relative_to(root) or str(path) == approved_dir):
-        raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=root, cwd=path), path, profile)
+    if not path.is_dir() or not (inside or str(path) == approved_dir):
+        raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=" · ".join(map(str, roots)), cwd=path),
+                          path, profile)
     sid = str(uuid.uuid4())
     # 두 소유권 옵션의 프로세스 계보는 첫 쓰기(Codex 예약) 전에 읽음 (mailbox.check_reassign)
     if lineage is None and (reassign or supersedes):

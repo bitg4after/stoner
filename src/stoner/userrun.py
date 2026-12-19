@@ -173,6 +173,8 @@ _EN = {
         "usage: /run <code> (run, or allow a risky prompt) · /run no <code> (deny a risky prompt) · /run (open requests) · "
         "/run cancel <ID> · /run stop (stop the run) · /run revoke <scope ID> · /run allow (work approval) · /run off (turn it off)",
     "사용법: /run revoke <범위 ID>": "usage: /run revoke <scope ID>",
+    "/run always 는 작업 폴더 밖 새 작업 세션 카드의 코드에만 씀":
+        "/run always only works with the code of a card for launching a worker outside the work folder",
     "🔒 범위 #{id} 거둠": "🔒 revoked scope #{id}",
     "#{id} 살아 있는 범위 아님": "#{id} is not a live scope",
     "열린 실행 요청 없음": "no open run requests",
@@ -1312,6 +1314,11 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
     if word == "allow":  # 작업 단위 승인 (workapprove.py): 이 검증(승인 대화·직접 입력·승인 사용자)을 지난 입력만
         from stoner import workapprove
         return Hit(workapprove.channel_command(conn, arg.split()[1:], f"{m.channel}:{m.author_id}", now))
+    if word == "always":  # 작업 폴더 밖 기동 카드: 이번에 띄우고 그 폴더를 추가 작업 루트로 (oprequest, trusted_roots)
+        rest = " ".join(arg.split()[1:])
+        if not _CODE_RE.fullmatch(rest):
+            return Hit(_usage())
+        return _claim(conn, m, cfg, re.sub(r"\D", "", rest), now, explicit=True, always=True)
     if word in ("no", "deny"):  # 위험 권한 확인 거부 (runask.py)
         rest = " ".join(arg.split()[1:])
         if not _CODE_RE.fullmatch(rest):
@@ -1395,12 +1402,16 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
 
 
 def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: float, deny: bool = False,
-           explicit: bool = True) -> Hit:
+           explicit: bool = True, always: bool = False) -> Hit:
     """코드가 맞으면 그 요청을 1회용으로 가져감 (메모리에서 지우고 DB 를 running 으로). 실행은 start_claimed 가 함.
     위험 권한 확인 코드면 (runask.py) 그 확인 창에 허용·거부 키를 넣음. deny 는 위험 확인 코드에만."""
     from stoner import runask
     if why := runask.check(code, now, explicit):  # 코드만 입력·인원 미확인: 코드는 그대로, 실패로 안 셈
         return _refuse(why, m)
+    if always:  # 작업 폴더 밖 기동 카드의 코드만 받음 (다른 코드는 쓰지 않고 그대로 둠)
+        from stoner import oprequest
+        return oprequest.take(conn, m, cfg, code, now, False, always=True) or Hit(
+            t("/run always 는 작업 폴더 밖 새 작업 세션 카드의 코드에만 씀"))
     if ask := runask.take(code):
         with _lock:
             _fails.clear()

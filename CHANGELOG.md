@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `trusted_roots`: approved folders outside `root` where `stoner send --to new` launches workers without a one-time approval card. On a launch card, `/run always <code>` launches and adds that folder to the list.
+
 ### Fixed
 
 - In Top’s **Needs you** view, one editor sends the answer to the selected question and keeps drafts separate. The list and the editor now show the same short session ID.
