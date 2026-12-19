@@ -55,7 +55,7 @@
 
 - 감시기 회차(`failover.run`, `lanes.reconcile` 앞)가 `lanes.ask_replies` 로: 받은 handoff(아직 안 끝남)에 그 세션이 보낸 마지막 회신이 `?`·`？`·`까요` 로 끝나고, 그 회신이 마지막 턴 안에 있고, 턴이 끝난 뒤 `lane_idle_after_sec` 동안 새 턴이 없으면 `waittab.mark(reason="ask-reply")`
 - 레인 설정(`lane_tabs`·`lane_ask_text`)과 상관없이 늘 함 (할 일표 상태 전환은 코어 기능). Claude·Codex 모두 (대화 기록이 아니라 stoner 메시지를 봄). dispatcher 는 뺌, 같은 턴에 한 번만
-- 풀림은 다른 대기와 같음: 답이 들어가 새 턴이 시작되면(`UserPromptSubmit`) 풀리고 할 일표는 다시 진행 중. 탭 옮기기는 `wait_tab` 을 따름
+- 보통 새 턴이 시작되면(`UserPromptSubmit`) 풀림. Top **내 응답**에서 워커의 원 질문에 답하면 중복 전송을 막기 위해 우편함 저장과 함께 대기를 닫음. 이미 옮긴 탭은 다음 hook에서 `wait_tab` 복원 절차를 따름
 - 할 일표 표시: `회신 질문 대기`
 
 ### 닫은 턴이 질문으로 끝남 (#236 ⑤)

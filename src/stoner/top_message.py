@@ -2,7 +2,7 @@
 
 import json
 
-from stoner import assignment, lanes, mailbox, shared, tasks
+from stoner import assignment, lanes, mailbox, shared, tasks, waittab
 
 DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
 
@@ -168,6 +168,12 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
             if not question or question != wait[1] or quote_target(conn, question) != sid:
                 raise StaleTarget
             parent, reference = question, reply_to
+            # Consume this wait atomically with the message. waittab.clear would commit early.
+            if not conn.execute(
+                waittab.DEFER_RESTORE_SQL + " AND since=? AND reason=? AND reply_id=?",
+                (now, sid, wait_since, lanes.REPLY_REASON, question),
+            ).rowcount:
+                raise StaleTarget
     mid = mailbox.send(
         conn,
         kind="event",
