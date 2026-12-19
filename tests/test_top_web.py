@@ -2719,6 +2719,27 @@ def test_dispatcher_long_thread_keeps_latest_twenty_replies(browser_api, seeded)
     assert [row["text"] for row in view["messages"]] == ["상태 확인", *(f"답장 {n}" for n in range(2, 22))]
 
 
+def test_dispatcher_navigation_and_list_controls_have_distinct_targets(browser_api):
+    from html.parser import HTMLParser
+
+    class Controls(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            fields = dict(attrs)
+            if key := fields.get("id"):
+                controls[key] = tag, fields
+
+    controls = {}
+    Controls().feed(browser_api("/", token=False)[2].decode())
+    for key in ("desk-all", "desk-overview"):
+        assert controls[key][0] == "button"
+        assert controls[key][1]["aria-controls"] == "desk-feed"
+    assert controls["desk-pending"][1]["aria-haspopup"] == "dialog"
+    assert controls["desk-group"][0] == "select"
+    assert [controls[key][1]["value"] for key in ("desk-by-worker", "desk-by-request")] == ["worker", "request"]
+    for key in ("desk-find", "desk-group"):
+        assert controls[key][1]["aria-controls"] == "desk-topics"
+
+
 def test_browser_can_queue_dashboard_assets_for_two_tabs():
     """Two tabs can each open a pool of connections before the serial HTTP handler finishes the previous request."""
     from contextlib import ExitStack

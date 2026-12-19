@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Top’s Dispatcher sidebar now separates **All conversations** and **Overview** from the list grouping control next to search. Conversation titles come first.
+
 ## [0.2.15] - 2026-12-20
 
 ### Added
