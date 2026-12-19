@@ -62,3 +62,74 @@ def conn_db():
     conn = store.connect()
     yield conn
     conn.close()
+
+
+@pytest.mark.parametrize("window, tier, why", [
+    (_week(60, 72), "down", "down:1"),       # 정확히 잔여 40%·72h
+    (_week(80, 24), "down", "down:2"),       # 정확히 잔여 20%·24h
+    (_week(60, 36), "up", "up:1"),           # 정확히 잔여 40%·36h
+    (_week(40, 48), "up", "up:2"),           # 정확히 잔여 60%·48h
+    (_week(60.04, 30), "base", None),        # 잔여 39.96% — 반올림하면 40 이지만 상향 아님
+    (_week(79.96, 24), "base", None),        # 잔여 20.04% — 반올림하면 20 이지만 하향 아님
+])
+def test_boundaries_compare_unrounded_values(window, tier, why):
+    got = model_policy.choose(window, NOW, model_policy.DEFAULTS)
+
+    assert (got.tier, got.why) == (tier, why)
+
+
+def _five(used):
+    return {"name": "5h", "used": used, "minutes": 300, "resets_at": NOW + 2 * H}
+
+
+@pytest.mark.parametrize("weekly, tier", [(_week(55, 30), "base"), (_week(50, 45), "down"), (_week(65, 80), "down")])
+def test_nearly_spent_five_hour_window_blocks_step_up_and_steps_down(weekly, tier):
+    got = model_policy.choose(weekly, NOW, model_policy.DEFAULTS, short=_five(95))
+
+    assert got.tier == tier and (got.why == "5h" or tier == "down" and got.why == "down:1")
+
+
+def _auto(conn, monkeypatch, codex_used, reset_h=80):
+    from stoner import usage
+    store.set_setting(conn, model_policy.MODE, "auto")
+    snap = {"codex": {"observed_at": NOW, "windows": [_week(codex_used, reset_h)]}, "claude": None}
+    monkeypatch.setattr(usage, "read_all", lambda now: snap)
+    monkeypatch.setattr(model_policy.time, "time", lambda: NOW)
+
+
+def test_auto_policy_picks_model_and_effort_for_new_codex_worker(conn_db, monkeypatch):
+    from stoner import ingress
+    _auto(conn_db, monkeypatch, 65)                        # 잔여 35%·80h → 하향
+
+    profile, preset = ingress.worker_launch_profile(conn_db, "codex", None, False)
+
+    assert (profile.model, profile.effort, preset) == ("gpt-6.3-astra", "low", True)
+    assert 'model_reasoning_effort="low"' in profile.argv("s", "p", None, worker=True)
+    assert "low" in profile.report("s", worker=True) and "35%" in profile.report("s", worker=True)
+
+
+def test_auto_policy_light_and_explicit_model(conn_db, monkeypatch):
+    from stoner import ingress
+    _auto(conn_db, monkeypatch, 20)
+
+    light, _ = ingress.worker_launch_profile(conn_db, "codex", None, True)
+    explicit, _ = ingress.worker_launch_profile(conn_db, "codex", "gpt-6.2-sol", False)
+
+    assert (light.model, light.effort) == ("gpt-6.2-sol", "medium")
+    assert (explicit.model, explicit.effort) == ("gpt-6.2-sol", None)
+
+
+def test_policy_off_leaves_launch_unchanged(conn_db, monkeypatch):
+    from stoner import ingress, usage
+    monkeypatch.setattr(usage, "read_all", lambda now: pytest.fail("off 인데 사용량을 읽음"))
+
+    profile, _ = ingress.worker_launch_profile(conn_db, "codex", None, False)
+
+    assert (profile.model, profile.effort) == (None, None)
+
+
+def test_usage_report_does_not_create_db_when_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "none" / "stoner.db"))
+
+    assert model_policy.report_lines({"codex": None, "claude": None}, NOW) == []
+    assert not (tmp_path / "none").exists()
