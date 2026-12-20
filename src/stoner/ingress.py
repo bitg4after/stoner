@@ -1631,6 +1631,19 @@ WORK_TEMPLATES["cmux"] = (
     "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
     "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")
 
+# herdr 도 cmux 처럼 {workspace}(레인) 안에 탭을 더함 (없을 때만 그 이름으로 새로). --workspace 를 안 주면
+# 지금 보고 있는 workspace 에 생겨서 레인 밖(개인 workspace)이라 레인 이동·자동 종료·AI 정리에서 빠짐.
+# 새 workspace 의 첫 탭은 이름이 없어서 tab rename 으로 {name} 을 붙임. pane run 은 셸에 입력하므로 짧은 {script}.
+WORK_TEMPLATES["herdr"] = (
+    "ws=$(herdr workspace list | python3 -c 'import json,sys\ntry: d=json.load(sys.stdin)[\"result\"][\"workspaces\"]\n"
+    "except Exception: d=[]\nprint(next((w[\"workspace_id\"] for w in d if w.get(\"label\") == sys.argv[1]), \"\"))' "
+    "{workspace}); "
+    "if [ -n \"$ws\" ]; then out=$(herdr tab create --workspace \"$ws\" --cwd {cwd} --label {name} --no-focus); "
+    "else out=$(herdr workspace create --cwd {cwd} --label {workspace} --no-focus); fi && "
+    "set -- $(printf '%s' \"$out\" | python3 -c 'import json,sys; r=json.load(sys.stdin)[\"result\"]; "
+    "print(r[\"tab\"][\"tab_id\"], r[\"root_pane\"][\"pane_id\"])') && [ -n \"$2\" ] && "
+    "{ [ -n \"$ws\" ] || herdr tab rename \"$1\" {name}; } && herdr pane run \"$2\" {script}")
+
 
 # dispatcher_command 가 cmux 기본 틀이면 실제로는 이것으로 띄움: 이름이 stoner-dispatcher 인 workspace 가 있으면
 # (여럿이면 고정(pinned)된 것 먼저) 그 안에 탭을 더하고, 없을 때만 그 이름으로 새로 만듦.
@@ -1860,7 +1873,7 @@ def nudge(conn, sid: str, count: int) -> str:
             screen = watchdog.screen(viewer) if viewer else None
             # 확인 창이 떠 있는 화면에 입력하면 턴이 아니라 창의 보기로 들어감 → 닿음(cmux-input)이 아님
             if screen and not any(mark in screen.lower() for mark in watchdog.BUSY_MARKS) \
-                    and not any(mark in screen for mark in remote.DIALOG_MARKS) \
+                    and not any(mark in screen for mark in remote.DIALOG_MARKS) and not remote.dialog_shown(screen) \
                     and watchdog.cmux_paste(viewer, notice):
                 return "cmux-input"
     info = adapters.herdr_agents().get(sid)
@@ -2086,6 +2099,17 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
     if alerts:
         notice(conn, ch, next((a.message_id for a in alerts if a.message_id), None),
                "\n\n".join(a.text for a in alerts), now, log, live)
+    try:  # 확인 창에 오래 멈춘 세션 (promptwatch.py): dispatcher 가 바로 그 창에 멈췄을 수 있어 채널로 바로
+        from stoner import promptwatch
+        prompts = promptwatch.check(conn, now, live, log)
+    except Exception:  # 실패해도 감시 회차는 계속
+        from stoner import incident
+        incident.record_exc("promptwatch")
+        prompts = []
+    for text in prompts:
+        log(text.splitlines()[0])
+    if prompts:
+        notify(conn, ch, None, "\n\n".join(prompts), log)
 
 
 def account_watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log, status=None) -> None:

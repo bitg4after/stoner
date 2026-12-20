@@ -220,7 +220,10 @@ fn inbox(conn: &Connection, session: Option<&str>, en: bool) -> Result<String, D
     for (message, folded) in &visible {
         render_message(conn, message, folded, session.is_none(), en, &mut lines)?;
     }
-    if session.is_some() {
+    if let Some(sid) = session {
+        if visible.iter().any(|(m, _)| m.kind == "handoff") && mailbox::needs_policy(conn, sid)? {
+            return delegate("autonomy");
+        }
         let heads = visible
             .iter()
             .map(|(message, _)| mailbox::HandoffRef {

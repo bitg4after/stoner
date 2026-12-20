@@ -194,3 +194,23 @@ def test_dead_worker_shows_as_failed():
     top_clean.save({"state": "running", "pid": 999999, "started_at": 0})
     assert top_clean.status()["state"] == "failed" and not top_clean.busy()
     assert store.db_path().parent == top_clean.state_path().parent
+
+
+def test_retry_selection_preserves_confirmation(monkeypatch):
+    from types import SimpleNamespace
+    state = {"state": "done", "items": [{"id": k, "selectable": k != "blocked"} for k in ("ok", "bad", "blocked")],
+             "results": [{"id": k, "ok": k == "ok"} for k in ("ok", "bad", "blocked", "missing")]}
+    monkeypatch.setattr(top_clean, "status", lambda: state)
+    monkeypatch.setattr(top_clean, "save", lambda s: None)
+    app = SimpleNamespace(reload=lambda: None)
+    assert top_clean.tui_key(app, ord("F"), None)
+    assert state["selected"] == ["bad"] and not app.clean_confirm
+    assert top_clean.tui_key(app, ord("a"), None) and app.clean_confirm
+
+
+def test_herdr_pane_outside_cleanup_is_not_reported_closed(monkeypatch):
+    monkeypatch.setattr(worktree_tabs, "find_all", lambda: [])
+    item = {"id": "tab:herdr:w1:p1", "kind": "tab", "selectable": True}
+    result, = top_clean.apply_selected("/r", [item["id"]], [item])
+    assert not result["ok"] and not result["retryable"]
+    assert result["message"] == "herdr 관리 대상 탭을 확인할 수 없음"

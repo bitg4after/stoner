@@ -15,6 +15,8 @@ def home(tmp_path, monkeypatch):
     (h / ".ssh/id_ed25519").write_text("k")
     (h / ".config/gh").mkdir(parents=True)
     (h / "proj/src").mkdir(parents=True)
+    # readonly.git_location walks ancestors itself, independently of Git's discovery settings.
+    (h / "proj/.git").mkdir()
     monkeypatch.setenv("HOME", str(h))
     monkeypatch.setenv("STONER_HOME", str(h / ".stoner"))
     monkeypatch.setenv("STONER_DB", str(h / ".stoner/data/stoner.db"))

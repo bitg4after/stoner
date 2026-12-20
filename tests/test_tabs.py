@@ -16,7 +16,7 @@ def env(monkeypatch):
     state = {"screens": {}, "closed": [], "ok": True}
     monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid: adapters.Term("cmux", f"surf-{pid}"))
     monkeypatch.setattr(remote, "_screen", lambda term: state["screens"].get(term.id, IDLE_SCREEN))
-    monkeypatch.setattr(remote, "close", lambda term: state["closed"].append(term.id) or state["ok"])
+    monkeypatch.setattr(remote, "close", lambda term, **kwargs: state["closed"].append(term.id) or state["ok"])
     state["conn"] = store.connect()
     return state
 
@@ -46,6 +46,7 @@ def test_stale_preview_checks_idle_work_without_closing(env, said, monkeypatch, 
     _, live = work(conn)
     monkeypatch.setattr(agents, "live_sessions", lambda: live)
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+    monkeypatch.setattr(remote, "_cmux_close_args", lambda sid, allowed: ["close-surface"])
     surface = {"id": "surf-7", "selected_in_pane": False}
     monkeypatch.setattr(waittab, "_tree", lambda _: [{"selected": True, "panes": [{"surfaces": [surface]}]}])
     monkeypatch.setattr(sys, "argv", ["stoner", "close", "--stale"])
@@ -482,3 +483,28 @@ def test_watchdog_closes_worker_after_idle_threshold_and_logs_its_id(env, said, 
     clock.time = lambda: T0 + WAIT + MIN
     assert failover.run("telegram", log=logs.append) == 0
     assert env["closed"] == ["surf-7"] and logs.count(f"worker-close {WORK}") == 1
+
+
+def test_watchdog_restricts_cmux_but_explicit_close_still_works(env, said, monkeypatch):
+    conn = env["conn"]
+    _, live = work(conn)
+    calls = []
+
+    def close(term, *, workspaces=None):
+        calls.append(workspaces)
+        return workspaces is None
+
+    monkeypatch.setattr(remote, "close", close)
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == []
+    assert calls == [{"stoner-running", "stoner-idle", "stoner-wait"}]
+    assert tabs.close(conn, WORK, T0 + WAIT, live)[0]
+    assert calls[-1] is None
+
+
+def test_herdr_private_watchdog(env, said, monkeypatch):
+    conn = env["conn"]
+    _, live = work(conn)
+    monkeypatch.setattr(adapters, "terminal_of", lambda *a: adapters.Term("herdr", "p"))
+    monkeypatch.setattr(remote, "close", lambda term, *, workspaces=None: workspaces is None)
+    assert not tabs.close_done(conn, T0 + WAIT, WAIT, live)
+    assert tabs.close(conn, WORK, T0 + WAIT, live)[0]

@@ -550,6 +550,7 @@ def _herdr_viewing(ws: dict | None, pane: dict) -> bool:
 
 
 def _herdr_move(conn, session_id: str, pane_id: str, title: str | None) -> None:
+    from stoner import lanes
     state = _herdr_state()
     pane = next((x for x in state[2] if x.get("pane_id") == pane_id), None) if state else None
     if not pane:
@@ -559,7 +560,8 @@ def _herdr_move(conn, session_id: str, pane_id: str, title: str | None) -> None:
     ws = next((w for w in workspaces if w.get("workspace_id") == pane.get("workspace_id")), None)
     tab = next((x for x in tabs if x.get("tab_id") == pane.get("tab_id")), None)
     name = wait_workspace(conn)
-    if not ws or not tab or ws.get("label") == name or _herdr_viewing(ws, pane):
+    if (not ws or not tab or ws.get("label") not in lanes.names(conn).values()
+            or ws.get("label") == name or _herdr_viewing(ws, pane)):
         _record(conn, session_id, "none", None)  # 이미 모아 둔 곳이거나 사용자가 보고 있는 탭
         return
     if tab.get("pane_count", 1) > 1 or ws.get("tab_count", 1) <= 1 or not pane.get("terminal_id"):

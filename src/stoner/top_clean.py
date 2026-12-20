@@ -23,7 +23,7 @@ _EN = {
     "적용 중… {n}초": "applying… {n}s",
     "판정 {at} · 고를 수 있는 항목 {n}건": "judged {at} · {n} selectable",
     "실패: {msg}": "failed: {msg}",
-    "R 다시 판정 · x 선택 · X 추천 전부 · a 고른 것 적용 · Esc 닫기": "R re-judge · x select · X all suggested · a apply selected · Esc close",
+    "R 다시 판정 · x 선택 · X 추천 전부 · F 실패만 선택 · a 적용 · Esc 닫기": "R re-judge · x select · X all suggested · F failed only · a apply · Esc close",
     "worktree": "worktrees", "열린 탭": "open tabs", "적용 결과": "apply results",
     "확정": "confirmed", "AI: 지워도 됨": "AI: safe to remove", "AI: 닫아도 됨": "AI: safe to close",
     "AI: 남김": "AI: keep", "AI: 직접 확인": "AI: check yourself", "보호": "protected", "AI 의견 없음": "no AI opinion",
@@ -111,6 +111,14 @@ def start(root: str | None = None, idle_days: int = 14) -> dict:
     if current.get("state") == "running" and "pid" not in current:  # 자식이 먼저 끝냈으면 덮어쓰지 않음
         save({**current, "pid": state["pid"]})
     return status()
+
+
+def retry_ids(state: dict) -> list[str]:
+    allowed = {i["id"] for i in state.get("items", []) if i.get("selectable")}
+    succeeded = {r["id"] for r in state.get("results", []) if r["ok"]}
+    return list(dict.fromkeys(r["id"] for r in state.get("results", [])
+                              if not r["ok"] and r.get("retryable", True)
+                              and r["id"] in allowed and r["id"] not in succeeded))
 
 
 def select(ids: list[str]) -> dict:
@@ -217,13 +225,13 @@ def apply_selected(root: str, ids: list[str], items: list[dict], idle_days: int 
         for item in wts:
             r = rows.get(item["id"])
             if not r:
-                results.append({"id": item["id"], "ok": False, "message": t("이미 없음")})
+                results.append({"id": item["id"], "ok": False, "retryable": False, "message": t("이미 없음")})
                 continue
             auto = r.verdict.tier == classify.AUTO
             allowed = auto or (r.verdict.tier == classify.ASK and r.wt.repo not in snap.pr_failed
                                and item["group"] == "delete" and gc.likely(r, {"decision": "delete"}))
             if not allowed:
-                results.append({"id": item["id"], "ok": False, "message": t("판정이 바뀌어 건너뜀")})
+                results.append({"id": item["id"], "ok": False, "retryable": False, "message": t("판정이 바뀌어 건너뜀")})
                 continue
             ok, msg = gc.remove(r)
             if ok:
@@ -244,7 +252,9 @@ def apply_selected(root: str, ids: list[str], items: list[dict], idle_days: int 
             for item in tabs:
                 tab = live.get(item["id"])
                 if not tab:
-                    results.append({"id": item["id"], "ok": False, "message": t("이미 닫힘")})
+                    msg = (worktree_tabs.t("herdr 관리 대상 탭을 확인할 수 없음")
+                           if item["id"].startswith("tab:herdr:") else t("이미 닫힘"))
+                    results.append({"id": item["id"], "ok": False, "retryable": False, "message": msg})
                     continue
                 ok, msg = tabjudge.close_checked(conn, tab, item.get("info") or {})
                 results.append({"id": item["id"], "ok": ok, "message": msg})
@@ -290,7 +300,7 @@ def tui_lines(now: float) -> list:
     from stoner.top import Item
     state = status()
     picked = set(state.get("selected") or [])
-    out: list = [t("R 다시 판정 · x 선택 · X 추천 전부 · a 고른 것 적용 · Esc 닫기"), ""]
+    out: list = [t("R 다시 판정 · x 선택 · X 추천 전부 · F 실패만 선택 · a 적용 · Esc 닫기"), ""]
     st = state.get("state")
     if not st:
         return out + [t("아직 판정 안 함 — R 로 시작")]
@@ -343,6 +353,8 @@ def tui_key(app, key: int, line) -> bool:
     elif key == ord("x") and line is not None and line.kind == "clean_item":
         picked = set(status().get("selected") or [])
         select(sorted(picked ^ {line.ref}))
+    elif key == ord("F"):
+        select(retry_ids(status()))
     elif key == ord("X"):
         state = status()
         every = [i["id"] for i in state.get("items", []) if i.get("selectable")]
@@ -379,7 +391,7 @@ def web(path: str, payload: dict, root: str | None) -> dict:
 def web_state() -> dict:
     """GET /api/clean: 상태 + 항목 (세션 정보는 빼고 보냄)."""
     state = status()
-    return {"state": state.get("state"), "error": state.get("error"), "started_at": state.get("started_at"),
+    return {"retry_ids": retry_ids(state), "state": state.get("state"), "error": state.get("error"), "started_at": state.get("started_at"),
             "finished_at": state.get("finished_at"), "applied_at": state.get("applied_at"),
             "selected": state.get("selected") or [],
             "results": state.get("results") or [],

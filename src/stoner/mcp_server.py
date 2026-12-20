@@ -336,6 +336,9 @@ def call(name: str, args: dict) -> str:
                     lines.append(task_line)
                 if line := mailbox.scope_line(conn, m):  # Rust stoner-mcp inbox 도 같은 줄
                     lines.append(line)
+            from stoner import autonomy
+            if any(m.kind == "handoff" for m, *_ in items) and (policy := autonomy.context(conn, sid)):
+                lines.append(policy)
             lines.extend(mailbox.handoff_lines(conn, [m for m, *_ in items]))  # #244 (Rust stoner-mcp inbox 도 같은 줄)
             return "\n".join(lines) or t("mcp.inbox_empty")
         if name == "bug_draft":

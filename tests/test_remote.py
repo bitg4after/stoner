@@ -2412,3 +2412,12 @@ def test_goal_role_keeps_codex_worker_notice(codex_worker):
     _codex_request(100.0)
     remote.flush(conn, ch, 101.0, CHAT)
     assert len(ch.sent) == 1
+
+
+def test_auto_close_rechecks_workspace_membership():
+    ws = {"id": "ws", "title": "personal", "panes": [{"surfaces": [{"id": "a"}, {"id": "b"}]}]}
+    tree = {"windows": [{"id": "win", "workspaces": [ws]}]}
+    assert remote.cmux_close_args(tree, "a", {"stoner-idle"}) is None
+    assert remote.cmux_close_args(tree, "a", None)  # explicit close
+    ws["title"] = "stoner-idle"
+    assert remote.cmux_close_args(tree, "a", {"stoner-idle"})

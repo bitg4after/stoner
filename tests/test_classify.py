@@ -113,3 +113,9 @@ def test_ticket_shipped_elsewhere_promotes_dev_branch():
     assert ticket_shipped(wt(branch="feature/DP-1-dev", dirty=True), [], {"DP-1": ["#9"]}, old, NOW) is None
     assert ticket_shipped(dev, [pr("OPEN", base="dev")], {"DP-1": ["#9"]}, old, NOW) is None  # 열린 PR
     assert ticket_shipped(dev, [], {"DP-1": ["#9"]}, NOW - DAY, NOW) is None  # 최근 손댐
+
+
+def test_existing_prunable_requires_review(tmp_path):
+    broken = wt(path=tmp_path, prunable=True)
+    assert run(broken, [pr("MERGED")]).tier == ASK
+    assert run(broken, agents=[tmp_path]).tier == PROTECT
