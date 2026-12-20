@@ -62,7 +62,8 @@ def test_dispatcher_input_notification_does_not_move_cmux_tab(conn, monkeypatch)
 def test_former_dispatcher_can_move_and_restore_during_same_wait(conn, monkeypatch):
     with conn:
         ingress.assign(conn, SID, NOW - 1)
-    fake = FakeCmux({"W": ("stoner-dispatcher", [{"id": "S0"}, {"id": "S1"}]),
+        store.set_setting(conn, "lane_tabs", "off")
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]),
                      "WAIT": ("stoner-wait", [{"id": "X"}])})
     use_cmux(monkeypatch, fake)
     assert waittab.mark(conn, SID, "permission", NOW)

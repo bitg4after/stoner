@@ -1,4 +1,5 @@
 """사용자 응답 대기 탭 옮기기 (waittab.py): 권한 확인·질문 창이 뜨면 기록·탭 옮김, 답하면 지우고 되돌림."""
+import errno
 import fcntl
 import json
 import os
@@ -95,6 +96,13 @@ def conn(monkeypatch):
     c.close()
 
 
+@pytest.fixture
+def origin_restore(conn):
+    """Exercise original-position restore independently of state-based routing."""
+    with conn:
+        store.set_setting(conn, "lane_tabs", "off")
+
+
 def use_cmux(monkeypatch, fake: FakeCmux, surface="S1"):
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
     monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("cmux", surface))
@@ -115,11 +123,11 @@ def test_cmux_tab_moves_to_new_wait_workspace_and_back(conn, monkeypatch):
     """레인을 끈 예전 흐름: 대기 workspace 를 탭으로 만들고, 비면 닫음."""
     with conn:
         store.set_setting(conn, "lane_tabs", "off")
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0", "title": "a"}, {"id": "S1", "title": "b"},
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0", "title": "a"}, {"id": "S1", "title": "b"},
                                            {"id": "S2", "title": "c"}])})
     use_cmux(monkeypatch, fake)
     assert waittab.mark(conn, SID, "permission", NOW)
-    assert row(conn) == ("permission", "cmux-move", "S1", "W", 1, "내 작업")
+    assert row(conn) == ("permission", "cmux-move", "S1", "W", 1, "stoner-running")
     assert fake.calls[-1][0] == "move-tab-to-new-workspace" and fake.ws["new1"]["title"] == "stoner-wait"
     assert titles(fake, "W") == ["S0", "S2"]
     moves = len(fake.calls)
@@ -131,8 +139,8 @@ def test_cmux_tab_moves_to_new_wait_workspace_and_back(conn, monkeypatch):
     assert not waittab.clear(conn, SID)
 
 
-def test_cmux_existing_wait_workspace_is_reused(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "X"}])})
+def test_cmux_existing_wait_workspace_is_reused(conn, origin_restore, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "X"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "question", NOW)
     assert fake.calls[-1] == ["move-surface", "--surface", "S1", "--workspace", "WAIT", "--focus", "false"]
@@ -144,7 +152,7 @@ def test_cmux_existing_wait_workspace_is_reused(conn, monkeypatch):
 @pytest.mark.parametrize("select_during_check", [False, True])
 def test_cmux_moves_unselected_tab_without_interrupting_current_tab(conn, monkeypatch, select_during_check):
     fake = FakeCmux({
-        "W": ("current work", [{"id": "A"}, {"id": "S1"}, {"id": "C"}]),
+        "W": ("stoner-running", [{"id": "A"}, {"id": "S1"}, {"id": "C"}]),
         "WAIT": ("stoner-wait", [{"id": "X"}]),
     })
     use_cmux(monkeypatch, fake)
@@ -172,7 +180,7 @@ def test_cmux_moves_unselected_tab_without_interrupting_current_tab(conn, monkey
 @pytest.mark.parametrize("selected_at_rpc", [False, True])
 def test_cmux_guarded_move_uses_rpc_without_fallback(conn, monkeypatch, selected_at_rpc):
     fake = FakeCmux({
-        "W": ("current work", [{"id": "A"}, {"id": "S1"}, {"id": "C"}]),
+        "W": ("stoner-running", [{"id": "A"}, {"id": "S1"}, {"id": "C"}]),
         "WAIT": ("stoner-wait", [{"id": "X", "selected_in_pane": True}]),
     })
     use_cmux(monkeypatch, fake)
@@ -208,24 +216,24 @@ def test_cmux_guarded_move_uses_rpc_without_fallback(conn, monkeypatch, selected
 
 
 def test_cmux_custom_wait_workspace_is_created_and_pinned_by_the_fake(conn, monkeypatch):
-    fake = FakeCmux({"W": ("work", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     with conn:
         store.set_setting(conn, waittab.WORKSPACE, "답 기다림")
     waittab.mark(conn, SID, "permission", NOW)
     workspaces = {ws["title"]: ws for ws in fake.ws.values()}
-    assert set(workspaces) == {"work", "stoner-running", "답 기다림", "stoner-idle"}
+    assert set(workspaces) == {"stoner-running", "답 기다림", "stoner-idle"}
     wait = workspaces["답 기다림"]
     assert wait["pinned"]
     assert len(wait["surfaces"]) == 2 and wait["surfaces"][-1]["id"] == "S1"
-    assert titles(fake, "W") == ["S0"]
+    assert "S1" not in titles(fake, "W")
     calls = list(fake.calls)
     assert waittab.mark(conn, SID, "permission", NOW + 1)
     assert fake.calls == calls
 
 
 def test_cmux_only_tab_gets_title_prefix_instead(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-dispatcher", [{"id": "S1", "title": "디스패처"}])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S1", "title": "디스패처"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert row(conn)[1:] == ("cmux-title", "S1", None, None, "디스패처")
@@ -235,7 +243,7 @@ def test_cmux_only_tab_gets_title_prefix_instead(conn, monkeypatch):
 
 
 def test_cmux_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1", "selected_in_pane": True}])}, selected="W")
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1", "selected_in_pane": True}])}, selected="W")
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert row(conn)[1] == "none" and fake.calls == []
@@ -244,7 +252,7 @@ def test_cmux_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
 
 
 def test_tab_user_already_moved_is_not_pulled_back(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "MINE": ("내 자리", [])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]), "MINE": ("내 자리", [])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     fake.run(["cmux", "move-surface", "--surface", "S1", "--workspace", "MINE"])
@@ -253,13 +261,13 @@ def test_tab_user_already_moved_is_not_pulled_back(conn, monkeypatch):
     assert fake.calls == [] and titles(fake, "MINE") == ["S1"]
 
 
-def test_origin_workspace_gone_recreates_it(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
+def test_origin_workspace_gone_recreates_it(conn, origin_restore, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     del fake.ws["W"]
     waittab.clear(conn, SID)
-    assert any(w["title"] == "내 작업" and [s["id"] for s in w["surfaces"]] == ["S1"] for w in fake.ws.values())
+    assert any(w["title"] == "stoner-running" and [s["id"] for s in w["surfaces"]] == ["S1"] for w in fake.ws.values())
 
 
 class FakeHerdr:
@@ -425,7 +433,7 @@ def test_write_title_only_to_tty_devices(tmp_path):
 
 
 def test_disabled_still_records_but_does_not_touch_tabs(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     with conn:
         store.set_setting(conn, waittab.ENABLED, "off")
@@ -487,7 +495,7 @@ def test_clear_events_match():
 
 def test_permission_request_only_records_and_notification_moves(conn, monkeypatch):
     """동기 PermissionRequest 는 기록만 (터미널 조회·이동이 권한 창을 늦추지 않게), 탭 옮기기는 async Notification 에서."""
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     looked = []
     real = adapters.terminal_of
@@ -497,7 +505,7 @@ def test_permission_request_only_records_and_notification_moves(conn, monkeypatc
     assert waittab.waiting(conn, SID) and looked == [] and fake.calls == []
     remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
                                   "notification_type": "permission_prompt", "message": "Bash"}, NOW + 0.2)
-    assert len(looked) == 1 and titles(fake, "W") == ["S0"]
+    assert len(looked) == 1 and "S1" not in titles(fake, "W")
     remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
                                   "notification_type": "permission_prompt", "message": "Bash"}, NOW + 0.3)
     assert len(looked) == 1  # 이미 옮김
@@ -505,7 +513,7 @@ def test_permission_request_only_records_and_notification_moves(conn, monkeypatc
 
 def test_late_notification_after_answer_is_ignored(conn, monkeypatch):
     """권한을 빨리 답해서 PostToolUse(풂)가 async Notification 보다 먼저 와도 다시 대기로 찍지 않음."""
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW, move=False, tool_use_id="toolu_A")
     waittab.clear(conn, SID, NOW + 1, event="PostToolUse", tool_use_id="toolu_A")
@@ -514,7 +522,7 @@ def test_late_notification_after_answer_is_ignored(conn, monkeypatch):
     # 새 권한 창(PermissionRequest 가 먼저 옴)은 바로 다시 대기
     waittab.mark(conn, SID, "permission", NOW + 3, move=False, tool_use_id="toolu_B")
     assert waittab.mark(conn, SID, "permission", NOW + 3.1) and waittab.waiting(conn, SID)
-    assert titles(fake, "W") == ["S0"]
+    assert "S1" not in titles(fake, "W")
 
 
 def test_only_the_waited_tool_clears(conn):
@@ -529,8 +537,8 @@ def test_only_the_waited_tool_clears(conn):
     assert not waittab.waiting(conn, SID)
 
 
-def test_failed_restore_is_retried_on_next_hook(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
+def test_failed_restore_is_retried_on_next_hook(conn, origin_restore, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     real_run = fake.run
@@ -553,7 +561,7 @@ def test_failed_restore_is_retried_on_next_hook(conn, monkeypatch):
 
 
 def test_restore_gives_up_after_tries(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     monkeypatch.setattr(waittab, "run", lambda args, timeout=None, env=None:
@@ -564,8 +572,8 @@ def test_restore_gives_up_after_tries(conn, monkeypatch):
     assert not conn.execute(f"SELECT 1 FROM session_wait WHERE {waittab.PENDING_SQL}").fetchone()
 
 
-def test_restore_without_index_when_index_is_gone(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S2"}, {"id": "S1"}])})
+def test_restore_without_index_when_index_is_gone(conn, origin_restore, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S2"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)  # index 2
     fake.ws["W"]["surfaces"].pop(0)  # 그 사이 탭이 닫혀 index 2 가 범위를 벗어남
@@ -593,8 +601,9 @@ def _focus(call):
 
 @pytest.mark.parametrize("after", ["next", "follow"])
 def test_cmux_restore_preserves_a_user_switch_after_the_tree_read(conn, monkeypatch, after):
+    monkeypatch.setattr(lanes, "restore_workspace", lambda *args: None)
     fake = FakeCmux({
-        "W": ("original", [{"id": "S0"}, {"id": "S1"}]),
+        "W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]),
         "WAIT": ("stoner-wait", [{"id": "A"}]),
         "OTHER": ("my current work", [{"id": "B"}, {"id": "C"}]),
     })
@@ -623,9 +632,9 @@ def test_cmux_restore_preserves_a_user_switch_after_the_tree_read(conn, monkeypa
 
 
 @pytest.mark.parametrize("reply", ["OK", '{"surface_id":"S1","workspace_id":"WAIT"}'])
-def test_restore_checks_tree_when_move_reply_does_not_confirm_destination(conn, monkeypatch, reply):
+def test_restore_checks_tree_when_move_reply_does_not_confirm_destination(conn, origin_restore, monkeypatch, reply):
     fake = FakeCmux({
-        "W": ("original", [{"id": "S0"}, {"id": "S1"}]),
+        "W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]),
         "WAIT": ("stoner-wait", [{"id": "A"}]),
     })
     use_cmux(monkeypatch, fake)
@@ -647,7 +656,7 @@ def test_restore_checks_tree_when_move_reply_does_not_confirm_destination(conn, 
 def test_restore_last_waiting_tab_without_requesting_focus(conn, monkeypatch, event):
     with conn:
         store.set_setting(conn, lanes.ENABLED, "off")
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     _viewing(fake, "new1", "S1")
@@ -657,8 +666,8 @@ def test_restore_last_waiting_tab_without_requesting_focus(conn, monkeypatch, ev
     assert "new1" not in fake.ws
 
 
-def test_answered_question_leaves_waiting_tabs_in_order_without_refocusing(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]),
+def test_answered_question_leaves_waiting_tabs_in_order_without_refocusing(conn, origin_restore, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]),
                      "WAIT": ("stoner-wait", [{"id": "A"}, {"id": "B"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "question", NOW)
@@ -671,8 +680,8 @@ def test_answered_question_leaves_waiting_tabs_in_order_without_refocusing(conn,
     assert not any(c[0] == "focus-panel" for c in fake.calls)
 
 
-def test_restore_to_new_workspace_without_requesting_focus(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+def test_restore_to_new_workspace_without_requesting_focus(conn, origin_restore, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
     use_cmux(monkeypatch, fake)
     with conn:
         store.set_setting(conn, waittab.AFTER, "follow")
@@ -681,13 +690,13 @@ def test_restore_to_new_workspace_without_requesting_focus(conn, monkeypatch):
     _viewing(fake, "WAIT", "S1")
     fake.calls.clear()
     waittab.clear(conn, SID, NOW + 1, event="UserPromptSubmit")
-    assert fake.calls == [["move-tab-to-new-workspace", "--surface", "S1", "--title", "내 작업", "--focus", "false"]]
+    assert fake.calls == [["move-tab-to-new-workspace", "--surface", "S1", "--title", "stoner-running", "--focus", "false"]]
     assert titles(fake, "new1") == ["S1"] and fake.selected == "WAIT"
 
 
-def test_permission_clear_moves_tab_user_is_looking_at_right_away(conn, monkeypatch):
+def test_permission_clear_moves_tab_user_is_looking_at_right_away(conn, origin_restore, monkeypatch):
     """권한 승인은 도구가 끝날 때 풀림. 보고 있는 탭도 포커스 전환 없이 바로 되돌림."""
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     _viewing(fake, "WAIT", "S1")
@@ -724,8 +733,8 @@ def test_last_tab_enters_pinned_wait_workspace_only_for_managed_worker(conn, mon
         assert all(call[0] == "rename-tab" for call in fake.calls)
 
 
-def test_restore_retries_when_cmux_tree_temporarily_omits_wait_workspace(conn, monkeypatch):
-    fake = FakeCmux({"W": ("my work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "shell"}])})
+def test_restore_retries_when_cmux_tree_temporarily_omits_wait_workspace(conn, origin_restore, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "shell"}])})
     use_cmux(monkeypatch, fake)
     assert waittab.mark(conn, SID, "permission", NOW, tool_use_id="tool_A")
     assert titles(fake, "WAIT") == ["shell", "S1"]
@@ -821,7 +830,7 @@ def test_approval_clear_restores_last_tab_in_pinned_wait_workspace(conn, monkeyp
 
 
 def test_queued_notification_move_does_not_run_after_approval_clears(conn, monkeypatch):
-    fake = FakeCmux({"W": ("work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
     use_cmux(monkeypatch, fake)
     queued = []
     locked = waittab._locked
@@ -836,7 +845,7 @@ def test_queued_notification_move_does_not_run_after_approval_clears(conn, monke
 
 
 def test_clear_during_flock_timeout_does_not_strand_late_move(conn, monkeypatch):
-    fake = FakeCmux({"ORIGIN": ("my work", [{"id": "S0"}, {"id": "S1"}]),
+    fake = FakeCmux({"ORIGIN": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]),
                      "WAIT": ("stoner-wait", [{"id": "shell"}])})
     use_cmux(monkeypatch, fake)
     lock = waittab._locked
@@ -848,7 +857,11 @@ def test_clear_during_flock_timeout_does_not_strand_late_move(conn, monkeypatch)
                 raise BlockingIOError("other hook still holds the flock")
 
             while_move_paused.setattr(fcntl, "flock", busy_flock)
-            while_move_paused.setattr(waittab, "_locked", lambda fn: lock(fn, wait=0))
+            def short_lock(fn, wait=5):
+                assert wait == 0.3
+                return lock(fn, wait=0)
+
+            while_move_paused.setattr(waittab, "_locked", short_lock)
             hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse",
                                    "tool_use_id": "tool_A"}, NOW + 6)
         return adapters.Term("cmux", "S1")
@@ -860,8 +873,8 @@ def test_clear_during_flock_timeout_does_not_strand_late_move(conn, monkeypatch)
 
 
 @pytest.mark.parametrize("matching_tool", [True, False])
-def test_clear_during_move_rpc_restores_after_it_finishes(conn, monkeypatch, matching_tool):
-    fake = FakeCmux({"ORIGIN": ("my work", [{"id": "S0"}, {"id": "S1"}]),
+def test_clear_during_move_rpc_restores_after_it_finishes(conn, origin_restore, monkeypatch, matching_tool):
+    fake = FakeCmux({"ORIGIN": ("stoner-running", [{"id": "S0"}, {"id": "S1"}]),
                      "WAIT": ("stoner-wait", [{"id": "shell"}])})
     use_cmux(monkeypatch, fake)
     lock = waittab._locked
@@ -896,3 +909,35 @@ def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):
     with conn:
         store.reconcile_sessions(conn, agents.LiveSessions({}, {"claude"}), NOW)
     assert conn.execute("SELECT COUNT(*) FROM session_wait").fetchone() == (0,)
+
+
+def test_busy_tty_defers_restore_and_closes_fd(conn, monkeypatch):
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid: None)
+    monkeypatch.setattr(waittab, "_tty", lambda pid: "/dev/ttys001")
+    closed = []
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", lambda *args: 42)
+        patch.setattr(os, "close", closed.append)
+
+        def busy(fd, data):
+            raise BlockingIOError(errno.EAGAIN, "busy")
+
+        patch.setattr(os, "write", lambda fd, data: len(data))
+        waittab.mark(conn, SID, "permission", NOW)
+        patch.setattr(os, "write", busy)
+        waittab.clear(conn, SID, NOW + 1, event="Stop")
+        assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (1,)
+        patch.setattr(os, "write", lambda fd, data: len(data))
+        waittab.clear(conn, SID, NOW + 2)
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+    assert closed == [42, 42, 42]
+
+
+def test_personal_workspace_keeps_waiting_tab(conn, monkeypatch):
+    fake = FakeCmux({"W": ("personal", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    assert waittab.mark(conn, SID, "permission", NOW)
+    assert waittab.waiting(conn, SID)
+    assert titles(fake, "W") == ["S0", "S1"]
+    assert waittab.clear(conn, SID)
+    assert not fake.calls

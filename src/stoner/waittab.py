@@ -5,7 +5,7 @@
 할 일표(tasks.py)는 session_wait 를 보고 그 세션의 할 일을 '사용자 응답 대기' 로 보임.
 
 탭 옮기기 (wait_tab=on, 기본):
-  - cmux: 그 탭(surface)을 'stoner-wait' workspace(wait_workspace)로 옮기고 원래 workspace·순서를 기억해 두었다가 되돌림.
+  - cmux: 진행 중·유휴 workspace 안의 탭만 'stoner-wait' workspace(wait_workspace)로 옮기고 원래 workspace·순서를 기억해 두었다가 되돌림.
     관리 워커의 마지막 탭은 고정된 레인 workspace 에 빈 셸을 남기고 옮김. 나머지는 탭 제목 앞에 ⏳.
     보고 있는 탭은 대기 workspace 로 보내지 않음. 답한 탭은 되돌리되 cmux 에 포커스 전환을 요청하지 않음.
   - herdr: cmux 와 같이 그 pane(탭)을 'stoner-wait' workspace 로 옮기고 원래 workspace·탭 이름을 기억해 되돌림
@@ -20,6 +20,7 @@
 어디서든 실패는 무시함 (hook 을 막거나 세션을 실패시키지 않음). cmux 가 없으면 다른 방법으로 넘어감.
 """
 import json
+import errno
 import os
 import re
 import hashlib
@@ -161,7 +162,8 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
     그 도구는 tool_use_id 또는 (Claude 처럼 확인 창 입력에 ID 가 없으면) 도구 이름·입력 키(input_key)로 맞춤."""
     now = time.time() if now is None else now
     # Read the restore record under the same lock as the asynchronous move.
-    result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key))
+    result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key),
+                     wait=0.3 if event else 5.0)
     if result is not None:
         return result
     # A move may still be in flight. Clear the approval without racing its terminal command.
@@ -177,6 +179,17 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
         # The mover may have finished while the database update was being written.
         _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, retry_only=True, input_key=input_key), wait=0)
     return row is not None
+
+
+def retry_restores(conn, now: float, live: dict[str, int]) -> None:
+    """A final Stop may leave a restore pending with no subsequent hook."""
+    pending = conn.execute(
+        "SELECT session_id FROM session_wait WHERE cleared_at IS NOT NULL AND restore_failures BETWEEN 1 AND ?",
+        (RESTORE_TRIES - 1,),
+    ).fetchall()
+    for (sid,) in pending:
+        if sid in live:
+            _locked(lambda sid=sid: _clear(conn, sid, now, None, None, retry_only=True), wait=0)
 
 
 def _clear(conn, session_id: str, now: float, event: str | None, tool_use_id: str | None, *,
@@ -318,7 +331,7 @@ def _restore(conn, session_id: str, mode: str, target: str, origin: str | None, 
     elif mode == "orca-title":  # 제목을 빼면 Orca 가 자동 제목으로 되돌림
         run(["orca", "terminal", "rename", "--terminal", target], timeout=TIMEOUT)
     elif mode == "tty-title":
-        _write_title(target, old_title or "")
+        return _write_title(target, old_title or "")
     return True
 
 
@@ -394,9 +407,11 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
         _record(conn, session_id, "none", None)  # 이미 모아 둔 곳이거나 사용자가 보고 있는 탭
         return
     from stoner import lanes
+    if ws.get("title") not in lanes.names(conn).values():
+        _record(conn, session_id, "none", None)
+        return
     if (
         len(_surfaces(ws)) == 1 and ws.get("pinned") and lanes.enabled(conn)
-        and ws.get("title") in (*lanes.names(conn).values(), lanes.LEGACY)
         and not ingress.is_active_dispatcher(conn, session_id)
         and conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL", (session_id,)).fetchone()
     ):
@@ -627,12 +642,17 @@ def _tty(pid: int | None) -> str | None:
     return path if TTY_RE.fullmatch(path) else None
 
 
-def _write_title(tty: str, title: str) -> None:
+def _write_title(tty: str, title: str) -> bool:
     if not TTY_RE.fullmatch(tty):  # DB 값이라 터미널 장치 경로만 (다른 파일에 쓰지 않게)
-        return
+        return False
     clean = "".join(ch for ch in title if ch >= " " and ch != "\x7f")[:120]
     fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
     try:
-        os.write(fd, f"\x1b]2;{clean}\x07".encode())
+        data = f"\x1b]2;{clean}\x07".encode()
+        return os.write(fd, data) == len(data)
+    except BlockingIOError as exc:
+        if exc.errno != errno.EAGAIN:
+            raise
+        return False
     finally:
         os.close(fd)
