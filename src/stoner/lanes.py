@@ -111,6 +111,10 @@ def names(conn) -> dict[str, str]:
     return {RUNNING: run_ws, IDLE: idle_ws, DONE: idle_ws}
 
 
+def managed_workspaces(conn) -> set[str]:
+    return {*names(conn).values(), waittab.wait_workspace(conn)}
+
+
 def spawn_workspace(conn) -> str:
     """--to new 작업 세션을 열 cmux workspace (ingress.WORK_TEMPLATES)."""
     return names(conn)[RUNNING] if enabled(conn) else LEGACY

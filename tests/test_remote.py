@@ -2402,3 +2402,12 @@ def test_recent_top_review_defers_codex_notice_once_but_never_decides(codex_work
     _codex_request(190.0, command="pwd")
     ingress.watch(conn, ch, 206.0)
     assert len(_wait_notices(conn)) == 2
+
+
+def test_auto_close_rechecks_workspace_membership():
+    ws = {"id": "ws", "title": "personal", "panes": [{"surfaces": [{"id": "a"}, {"id": "b"}]}]}
+    tree = {"windows": [{"id": "win", "workspaces": [ws]}]}
+    assert remote.cmux_close_args(tree, "a", {"stoner-idle"}) is None
+    assert remote.cmux_close_args(tree, "a", None)  # explicit close
+    ws["title"] = "stoner-idle"
+    assert remote.cmux_close_args(tree, "a", {"stoner-idle"})

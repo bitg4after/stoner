@@ -31,7 +31,7 @@ class Fake:
         self.tty_procs, self.cwds, self.current = tty_procs or {}, cwds or {}, current
         self.closed = []
 
-    def __call__(self, args, timeout=60, env=None, check=True):
+    def __call__(self, args, timeout=60, env=None, check=True, errors=None):
         if args[:3] == ["herdr", "pane", "list"]:
             return json.dumps({"result": {"panes": self.panes}})
         if args[:3] == ["herdr", "pane", "current"]:
@@ -52,7 +52,7 @@ class Fake:
             self.closed.append(args[args.index("--workspace") + 1])
             return ""
         if args[-1] == "--all":  # cmux tree. workspaces 를 주면 그대로, 아니면 surfaces 를 workspace 하나에
-            workspaces = self.workspaces or [{"id": "WS1", "panes": [{"surfaces": self.surfaces}]}]
+            workspaces = self.workspaces or [{"id": "WS1", "title": "stoner-idle", "panes": [{"surfaces": self.surfaces}]}]
             return json.dumps({"windows": [{"id": "W1", "workspaces": workspaces}]})
         if args[:2] == ["ps", "-t"]:
             return "\n".join(f"{pid} {pgid} {stat} {name}" for pid, pgid, stat, name in self.tty_procs.get(args[2], []))
@@ -251,12 +251,13 @@ def test_cmux_other_foreground_group_still_kept(fake, cmux):
 
 def test_cmux_close_last_surface_closes_its_workspace(fake, cmux):
     """workspace 의 마지막 탭은 close-surface 가 거절함 → workspace 를 닫음. 탭이 더 있으면 그 탭만."""
-    fake.workspaces = [{"id": "WS-one", "panes": [{"surfaces": [{"id": "S1"}]}]},
-                       {"id": "WS-two", "panes": [{"surfaces": [{"id": "S2"}]}, {"surfaces": [{"id": "S3"}]}]}]
+    fake.workspaces = [{"id": "WS-one", "title": "stoner-idle", "panes": [{"surfaces": [{"id": "S1"}]}]},
+                       {"id": "WS-two", "title": "stoner-idle", "panes": [{"surfaces": [{"id": "S2"}]}, {"surfaces": [{"id": "S3"}]}]}]
     assert worktree_tabs.close(worktree_tabs.Tab("cmux", "S1", "", WT, None))[0]
     assert worktree_tabs.close(worktree_tabs.Tab("cmux", "S2", "", WT, None))[0]
     assert fake.closed == ["WS-one", "S2"]
-    assert worktree_tabs._cmux_close_args("cmux", "S2") == ["close-surface", "--surface", "S2", "--force"]
+    assert worktree_tabs._cmux_close_args("cmux", "S2") == [
+        "close-surface", "--force", "--surface", "S2", "--workspace", "WS-two", "--window", "W1"]
 
 
 def test_nothing_without_herdr_or_cmux(fake):
@@ -315,7 +316,7 @@ def test_orca_terminal_found_by_handle_tty_and_closed_with_remote_close(fake, mo
           "50 21 ttys009 node ORCA_TERMINAL_HANDLE=term_b"]                    # 물려받은 다른 tty 의 자식
     base = Fake.__call__
 
-    def call(self, args, timeout=60, env=None, check=True):
+    def call(self, args, timeout=60, env=None, check=True, errors=None):
         if args[:3] == ["orca", "terminal", "list"]:
             return json.dumps({"result": {"terminals": terms}})
         if args[:2] == ["ps", "-A"]:
@@ -354,3 +355,23 @@ def test_find_all_lists_every_agent_tab_without_live_skip(fake, cmux):
     assert found["p-live"].skip is None and found["p-live"].session == "s-live"
     assert found["p-work"].skip == "에이전트 작업 중"
     assert found["S1"].skip is None and found["S1"].session == "s-nowt"
+
+
+@pytest.mark.parametrize("title,pinned", [("personal", False), (None, False), ("stoner-idle", True)])
+def test_cleanup_rechecks_workspace_before_closing(fake, cmux, title, pinned):
+    fake.workspaces = [{"id": "WS", "title": title, "pinned": pinned,
+                        "panes": [{"surfaces": [{"id": "S", "tty": "ttys001"}]}]}]
+    fake.tty_procs["ttys001"] = [(10, 10, "Ss+", "-zsh")]
+    fake.cwds[10] = str(WT)
+    if not pinned:
+        assert not worktree_tabs.find([WT])
+    assert not worktree_tabs.close(worktree_tabs.Tab("cmux", "S", "", WT, None))[0]
+    assert not fake.closed
+
+
+def test_cmux_close_reports_cli_error(cmux, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(worktree_tabs, "_cmux_close_args", lambda *args: ["close-surface"])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1, "", "confirmation_required"))
+    ok, msg = worktree_tabs.close(worktree_tabs.Tab("cmux", "S", "", WT, None))
+    assert not ok and "confirmation_required" in msg

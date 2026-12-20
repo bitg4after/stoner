@@ -188,6 +188,15 @@ def _cwds(pids: list[int]) -> dict[int, str]:
     return found
 
 
+def _managed_workspaces() -> set[str]:
+    from stoner import lanes
+    conn = store.connect()
+    try:
+        return lanes.managed_workspaces(conn)
+    finally:
+        conn.close()
+
+
 def _cmux_tabs(paths: list[Path], by_pid: dict[int, str], by_surface: dict[str, int], sessions: dict[str, Path],
                asking: set[str], live: set[str]) -> list[Tab]:
     exe = adapters.cmux_cli()
@@ -201,8 +210,11 @@ def _cmux_tabs(paths: list[Path], by_pid: dict[int, str], by_surface: dict[str, 
     me_tty = (run(["ps", "-o", "tty=", "-p", str(os.getpid())], timeout=5) or "").strip()
     me_surface = os.environ.get("CMUX_SURFACE_ID")
     tabs = []
+    managed = _managed_workspaces()
     for win in data.get("windows") or []:
         for ws in win.get("workspaces") or []:
+            if ws.get("title") not in managed:
+                continue
             for pane in ws.get("panes") or []:
                 for s in pane.get("surfaces") or []:
                     tty = s.get("tty")
@@ -322,21 +334,14 @@ def find_all() -> list[Tab]:
             + _orca_tabs([], by_pid, sessions, asking, set()))
 
 
-def _cmux_close_args(exe: str, surface: str) -> list[str]:
-    """workspace 의 마지막 탭은 close-surface 가 거절함("Cannot close the last surface") → 그 workspace 를 닫음.
-    --command 로 띄운 탭은 보통 workspace 에 탭이 하나뿐. close-workspace 는 프로세스가 돌면 --force 를 요구하는데,
-    닫아도 되는지는 find 의 skip 판정에서 이미 거름."""
+def _cmux_close_args(exe: str, surface: str) -> list[str] | None:
+    from stoner import remote
     out = run([exe, "--json", "--id-format", "both", "tree", "--all"], timeout=5, env=adapters._cmux_env())
     try:
         data = json.loads(out) if out else {}
     except ValueError:
-        data = {}
-    for win in data.get("windows") or []:
-        for ws in win.get("workspaces") or []:
-            ids = [x.get("id") for pane in ws.get("panes") or [] for x in pane.get("surfaces") or []]
-            if ids == [surface] and ws.get("id") and win.get("id"):
-                return ["close-workspace", "--workspace", ws["id"], "--window", win["id"], "--force"]
-    return ["close-surface", "--surface", surface, "--force"]
+        return None
+    return remote.cmux_close_args(data, surface, _managed_workspaces())
 
 
 def close(tab: Tab) -> tuple[bool, str]:
@@ -347,6 +352,13 @@ def close(tab: Tab) -> tuple[bool, str]:
         ok = remote.close(adapters.Term("orca", tab.id))
     else:
         exe = adapters.cmux_cli()
-        ok = bool(exe) and run([exe, *_cmux_close_args(exe, tab.id)], timeout=10,
-                               env=adapters._cmux_env()) is not None
+        args = _cmux_close_args(exe, tab.id) if exe else None
+        if not args:
+            return False, "cmux: no managed target or last tab in pinned workspace"
+        errors = []
+        ok = run([exe, *args], timeout=10, env=adapters._cmux_env(), errors=errors) is not None
+        if not ok:
+            from stoner.channels import redact
+            detail = redact(" ".join(errors))[:240]
+            return False, f"cmux {args[0]} failed ({tab.id}) {detail}".strip()
     return ok, "" if ok else f"{tab.kind} close failed"
