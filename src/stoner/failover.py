@@ -272,10 +272,13 @@ def open_dialog(conn: sqlite3.Connection, s: watchdog.Session, now: float) -> tu
         f"SELECT COALESCE(origin_at, created_at), tool_name, kind FROM remote_ask WHERE session_id = ? AND kind != 'question' "
         f"AND {OPEN_ASK_SQL} AND created_at > ? ORDER BY created_at DESC LIMIT 1",
         (s.session_id, now - watchdog.WINDOW)).fetchone()
-    # 창이 열린 동안에도 병렬 도구·백그라운드 작업의 PostToolUse 가 last_seen_at 을 올림 (12-10 디스패처가 gh api 창에 1.5시간
-    # 멈췄는데 '응답 없음' 으로만 잡혀 자동 거부·교체가 안 됨) → 이 창과 함께 연 대기(session_wait)가 안 풀렸으면 아직 열림
-    if row and (s.last_seen_at <= row[0] or _wait_open(conn, s.session_id, row[0])):
+    if row and s.last_seen_at <= row[0]:
         return row[0], row[1] or t("확인 창"), True
+    # 창이 열린 동안에도 병렬 도구·백그라운드 작업의 PostToolUse 가 last_seen_at 을 올림 (12-10 디스패처가 gh api 창에 1.5시간
+    # 멈췄는데 '응답 없음' 으로만 잡힘) → 이 창과 함께 연 대기(session_wait)가 안 풀렸으면 '확인 창' 으로 알림.
+    # 단 그 대기는 PostToolUse 에만 풀려 터미널에서 허용한 뒤 도구가 오래 돌아도 열려 있음 → 버튼 없는 교체의 근거로 쓰지 않음
+    if row and _wait_open(conn, s.session_id, row[0]):
+        return row[0], row[1] or t("확인 창"), False
     surface = watchdog.locate_surface(s)
     scr = watchdog.screen(surface) if surface else None
     if remote.dialog_shown(scr):

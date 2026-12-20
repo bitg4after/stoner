@@ -210,19 +210,23 @@ DIALOG_MARKS = ("Do you want", "Would you like", "proceed?")  # Claude 확인 �
 DIALOG_TYPES = ("permission_prompt", "elicitation_dialog")  # 창이 떠 있다는 Notification (idle_prompt 는 쉬는 중이라 아님)
 # 새 Claude 권한 창은 '하고 싶나요' 문구 없이 맨 아래 단축키 줄만 보임 (12-20 실측: ctrl+x y this session · ctrl+x o once ·
 # ctrl+x d deny). Codex 확인 창 문구는 watchdog.CODEX_DIALOG_MARKS 와 같음
-_DIALOG_FOOTER = re.compile(r"ctrl\+x\s+o\s+once.*ctrl\+x\s+d\s+deny", re.I)
+_DIALOG_FOOTER = re.compile(r"ctrl\s*\+\s*x\s+o\s+once.*?ctrl\s*\+\s*x\s+d\s+deny", re.I | re.S)
 DIALOG_BOTTOM_LINES = 15
 _SCREEN_DIALOG_MARKS = (*DIALOG_MARKS, "Press enter to confirm")
 
 
 def dialog_shown(screen: str | None) -> bool:
     """화면 맨 아래(빈 줄 빼고 DIALOG_BOTTOM_LINES 줄)에 확인 창이 떠 있는지 — 예전·새 Claude 형식, Codex 형식.
-    위쪽 대화 기록에 인용된 문구로 오탐하지 않게 맨 아래만 봄. hook 기록 없이 화면만으로 보는 감시(promptwatch·failover)용."""
+    위쪽 대화 기록에 인용된 문구로 오탐하지 않게 맨 아래만 봄. hook 기록 없이 화면만으로 보는 감시(promptwatch·failover)용.
+    작업 중 표시(watchdog.BUSY_MARKS)가 맨 아래에 있으면 창이 아님. 단축키 줄이 좁은 화면에서 줄바꿈돼도 잡음."""
     if not screen:
         return False
-    lines = [line for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_LINES:]
+    from stoner import watchdog
+    lines = [line.strip(" │┃|") for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_LINES:]
     bottom = "\n".join(lines)
-    return bool(_DIALOG_FOOTER.search(bottom)) or any(m in bottom for m in _SCREEN_DIALOG_MARKS)
+    if any(m in bottom.lower() for m in watchdog.BUSY_MARKS):
+        return False
+    return bool(_DIALOG_FOOTER.search(" ".join(bottom.split()))) or any(m in bottom for m in _SCREEN_DIALOG_MARKS)
 
 
 # 자리 비움 중 원격 허용이 가능한 것 (safe). 위험 패턴(DANGER)이 차단 목록이라 못 잡는 것(python -c, 스크립트 실행, 2단계)을 허용 목록으로 막음
@@ -1621,7 +1625,8 @@ def type_in(term: adapters.Term, text: str) -> bool:
 def _deny_on_screen(conn, row: dict) -> bool:
     """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 Esc(거부). 했으면 True."""
     surface = _surface(conn, row["session_id"], row)
-    if not surface or _moved_on(conn, row) or not _shows(row, _screen(surface)):
+    # 거부(Esc)는 새 Claude 형식 창에서도 같음 → 창 문구는 dialog_shown 으로 (허용 키 '1' 은 새 형식에서 확인 전이라 그대로)
+    if not surface or _moved_on(conn, row) or not _shows(row, _screen(surface), any_format=True):
         return False
     return press(surface, "permission", "n")
 
@@ -1630,11 +1635,11 @@ def _norm_screen(text: str) -> str:
     return _SCREEN_NOISE.sub("", text)
 
 
-def _shows(row: dict, screen: str) -> bool:
+def _shows(row: dict, screen: str, any_format: bool = False) -> bool:
     """화면에 기록한 그 확인 창이 떠 있는지. 확인 창 문구는 일반 문구라 다른 확인 창과 헷갈리지 않게 명령·파일 이름도 봄.
     Bash 는 명령 첫 줄 앞 60자(공백·테두리·줄바꿈 무시), 파일 도구는 파일 이름. 그 밖의 도구는 확인 창 문구만.
     (화면 글자라 그 창이 채널에 보낸 바로 그 요청이라는 보장은 없음 → '같은 종류 허용' 은 이 길로 주지 않음, _grantable)"""
-    if not any(m in screen for m in DIALOG_MARKS):
+    if not any(m in screen for m in DIALOG_MARKS) and not (any_format and dialog_shown(screen)):
         return False
     tool, summary = row.get("tool_name"), (row.get("summary") or "").strip()
     if tool == "Bash" and summary:

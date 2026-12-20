@@ -38,7 +38,10 @@ SCREEN_EVERY = 60.0      # 같은 세션 화면은 이 간격으로만 다시 �
 WAIT_LEAD = 15.0         # 대기 시작보다 이만큼 먼저 만든 채널 글까지 그 대기의 글로 봄 (PermissionRequest 기록 → 대기 순서 차이)
 WAIT_REASONS = ("permission", "question")
 
-_screens: dict[str, tuple[float, float, bool]] = {}  # 세션 → (읽은 시각, 그때 last_seen_at, 확인 창이 보였는지)
+SCREEN_MISSES = 3         # 화면으로만 본 대기는 새로 읽은 화면에서 이만큼 연달아 안 보여야 풀린 것으로 봄 (한 번 읽기 실패로 다시 알리지 않게)
+FAILOVER_MARGIN = 180.0  # stoner watchdog(failover)이 디스패처 창을 먼저 알릴 여유 (감시기는 1분마다)
+
+_screens: dict[str, tuple[float, float, str]] = {}  # 세션 → (읽은 시각, 그때 last_seen_at, 화면 상태)
 
 
 def _watched(conn: sqlite3.Connection, sid: str) -> bool:
@@ -50,8 +53,20 @@ def _watched(conn: sqlite3.Connection, sid: str) -> bool:
     return remote.from_channel(conn, sid)
 
 
-def _screen_dialog(conn: sqlite3.Connection, sid: str, seen: float, now: float, screen=None) -> bool:
-    """그 세션 화면 맨 아래에 확인 창이 보이는지 (SCREEN_EVERY 동안은 지난 결과). 터미널을 모르면 False."""
+def screen_state(screen: str | None) -> str:
+    """dialog(확인 창) · busy(작업 중 표시) · other(그 밖) · unknown(못 읽음)."""
+    from stoner import remote, watchdog
+    if not screen or not screen.strip():
+        return "unknown"
+    if remote.dialog_shown(screen):
+        return "dialog"
+    if any(m in screen.lower() for m in watchdog.BUSY_MARKS):
+        return "busy"
+    return "other"
+
+
+def _screen(conn: sqlite3.Connection, sid: str, seen: float, now: float, screen=None) -> str:
+    """그 세션 화면 상태 (SCREEN_EVERY 동안은 지난 결과). screen: 터미널을 읽는 대신 쓸 글 (테스트용)."""
     from stoner import remote
     cached = _screens.get(sid)
     if cached and cached[1] == seen and now - cached[0] < SCREEN_EVERY:
@@ -59,14 +74,15 @@ def _screen_dialog(conn: sqlite3.Connection, sid: str, seen: float, now: float, 
     if screen is None:
         term = remote._surface(conn, sid)
         screen = remote._screen(term) if term else ""
-    shown = remote.dialog_shown(screen)
-    _screens[sid] = (now, seen, shown)
-    return shown
+    state = screen_state(screen)
+    _screens[sid] = (now, seen, state)
+    return state
 
 
-def waiting(conn: sqlite3.Connection, sid: str, now: float, screen=None) -> tuple[float, bool] | None:
+def waiting(conn: sqlite3.Connection, sid: str, now: float, wait_sec: float, screen=None) -> tuple[float, bool] | None:
     """(대기 시작, 화면으로만 봤는지) 또는 None. hook 기록이 먼저, 없으면 조용한 세션 화면.
-    screen: 화면을 읽는 대신 쓸 글 (테스트용)."""
+    hook 기록은 PostToolUse 에만 풀려서 터미널에서 허용한 뒤 도구가 오래 돌면 계속 열려 있음 → 알릴 때가 됐는데 화면이
+    작업 중(확인 창 없음)이면 대기로 보지 않음."""
     row = conn.execute("SELECT last_seen_at, turn_ended_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     if not row:
         return None
@@ -75,12 +91,14 @@ def waiting(conn: sqlite3.Connection, sid: str, now: float, screen=None) -> tupl
         f"SELECT since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL "
         f"AND reason IN ({','.join('?' * len(WAIT_REASONS))})", (sid, *WAIT_REASONS)).fetchone()
     if wait and not (ended and ended > wait[0]):  # 대기 뒤 턴이 끝났으면 정리 hook 이 빠져 남은 기록
+        if now - wait[0] >= wait_sec and _screen(conn, sid, seen, now, screen) == "busy":
+            return None
         return wait[0], False
     if ended and ended >= seen:  # 마지막 hook 이 Stop: 쉬는 중이라 확인 창이 아님
         return None
     if now - seen < SCREEN_QUIET:
         return None
-    return (seen, True) if _screen_dialog(conn, sid, seen, now, screen) else None
+    return (seen, True) if _screen(conn, sid, seen, now, screen) == "dialog" else None
 
 
 def _posted(conn: sqlite3.Connection, sid: str, since: float) -> bool:
@@ -93,6 +111,14 @@ def _failover_told(conn: sqlite3.Connection, sid: str, since: float) -> bool:
     from stoner import failover
     return conn.execute("SELECT 1 FROM watchdog WHERE kind = ? AND ref = ? AND alerted_at >= ?",
                         (failover.KIND, sid, since)).fetchone() is not None
+
+
+def _failover_wait(conn: sqlite3.Connection, now: float) -> float | None:
+    """stoner watchdog(failover)이 돌고 있고 디스패처 확인 창을 보면 그 기준 초 (그 뒤 FAILOVER_MARGIN 까지는 맡김), 아니면 None."""
+    from stoner import failover
+    dialog = failover.setting(conn, "failover_dialog_sec")
+    checked = float(store.get_setting(conn, failover.CHECKED_KEY, "0") or 0)
+    return dialog if dialog > 0 and 0 <= now - checked <= failover.LEASE_SEC else None
 
 
 def _what(conn: sqlite3.Connection, sid: str, since: float, screen_only: bool, reason: str | None) -> str:
@@ -111,6 +137,29 @@ def _what(conn: sqlite3.Connection, sid: str, since: float, screen_only: bool, r
     return " · ".join(parts)
 
 
+def _forget(conn: sqlite3.Connection, prior: dict, gone: list[str], ids: dict) -> None:
+    """풀린 대기의 기록을 지움. 화면으로만 본 대기는 세션이 그대로 조용하면 새로 읽은 화면에서 SCREEN_MISSES 번 연달아
+    안 보일 때만 (읽기 실패·화면 갱신 중 한 번으로 지우면 같은 창을 다시 알림)."""
+    drop = []
+    for ref in gone:
+        since, _, screen_only, misses, counted = prior[ref]
+        cached = _screens.get(ref)
+        seen = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (ref,)).fetchone()
+        quiet = ref in ids and seen and abs((seen[0] or 0) - since) < 1
+        if screen_only and quiet and cached and cached[2] != "dialog":
+            if cached[0] > (counted or 0):
+                misses += 1
+                with conn:
+                    conn.execute("UPDATE watchdog SET attempts = ?, attempt_at = ? WHERE kind = ? AND ref = ?",
+                                 (misses, cached[0], KIND, ref))
+            if misses < SCREEN_MISSES:
+                continue
+        drop.append(ref)
+    if drop:
+        with conn:
+            conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(KIND, ref) for ref in drop])
+
+
 def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, screens: dict | None = None) -> list[str]:
     """한 회차. 채널로 보낼 알림 글 목록. screens: 세션 → 화면 글 (테스트용, 주면 터미널을 읽지 않음)."""
     from stoner import account, ingress, watchdog
@@ -124,8 +173,8 @@ def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, 
     role = ingress.get_role(conn)
     disp = set(store.session_chain(conn, role.session_id)) if role else set()
     blocked = account.blocked(conn)
-    prior = {ref: (since, alerted) for ref, since, alerted in
-             conn.execute("SELECT ref, since, alerted_at FROM watchdog WHERE kind = ?", (KIND,))}
+    prior = {ref: (since, alerted, tried == "screen", attempts or 0, attempt_at) for ref, since, alerted, tried, attempts, attempt_at
+             in conn.execute("SELECT ref, since, alerted_at, tried, attempts, attempt_at FROM watchdog WHERE kind = ?", (KIND,))}
     waits: set[str] = set()
     out: list[str] = []
     for sid in ids:
@@ -135,15 +184,21 @@ def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, 
         is_disp = sid in disp
         if not is_disp and not _watched(conn, sid):
             continue
-        found = waiting(conn, sid, now, None if screens is None else screens.get(sid, ""))
+        found = waiting(conn, sid, now, wait_sec, None if screens is None else screens.get(sid, ""))
         if not found or now - found[0] > watchdog.WINDOW:
             continue
         since, screen_only = found
         waits.add(sid)
         old = prior.get(sid)
         if old and abs(old[0] - since) < 1 and old[1]:
+            if old[3]:  # 화면에서 다시 보임 → 놓친 횟수 초기화
+                with conn:
+                    conn.execute("UPDATE watchdog SET attempts = 0 WHERE kind = ? AND ref = ?", (KIND, sid))
             continue  # 이 대기는 이미 알림 (또는 채널 글로 올라가 있어 넘김)
-        if now - since < wait_sec:
+        due = wait_sec
+        if is_disp and (fo := _failover_wait(conn, now)) is not None:
+            due = max(wait_sec, fo + FAILOVER_MARGIN)  # 디스패처 창은 failover 알림(교체 버튼)에 먼저 맡김
+        if now - since < due:
             continue
         told = _failover_told(conn, sid, since) if is_disp else _posted(conn, sid, since)
         reason = conn.execute("SELECT reason FROM session_wait WHERE session_id = ? AND cleared_at IS NULL",
@@ -151,9 +206,10 @@ def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, 
         what = _what(conn, sid, since, screen_only, reason[0] if reason else None)
         ago = watchdog._ago(now - since)
         with conn:
-            conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES (?, ?, ?, 0, ?) "
-                         "ON CONFLICT(kind, ref) DO UPDATE SET since = excluded.since, alerted_at = excluded.alerted_at",
-                         (KIND, sid, since, now))
+            conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at, tried) VALUES (?, ?, ?, 0, ?, ?) "
+                         "ON CONFLICT(kind, ref) DO UPDATE SET since = excluded.since, alerted_at = excluded.alerted_at, "
+                         "attempts = 0, attempt_at = NULL, tried = excluded.tried",
+                         (KIND, sid, since, now, "screen" if screen_only else "hook"))
         if told:
             continue
         if is_disp:
@@ -162,10 +218,8 @@ def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, 
         else:
             out.append(t("⏳ {name} 확인 창 {ago}째 대기 ({what}) — 컴퓨터에서 확인해 주세요 (/pending)",
                          name=s.name, ago=ago, what=what))
-    gone = [ref for ref in prior if ref not in waits]
-    if gone:
-        with conn:
-            conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(KIND, ref) for ref in gone])
+    if gone := [ref for ref in prior if ref not in waits]:
+        _forget(conn, prior, gone, ids)
     for sid in [k for k in _screens if k not in ids]:
         _screens.pop(sid, None)
     return out

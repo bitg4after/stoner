@@ -310,10 +310,29 @@ def test_prompt_open_while_parallel_tool_bumps_activity(env):
         conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES ('disp', ?, 'permission')", (T0 + MIN,))
         store.touch_session(conn, "disp", T0 + 2 * MIN)
     s = watchdog.load_session(conn, "disp")
-    assert failover.open_dialog(conn, s, T0 + 10 * MIN) == (T0 + MIN, "Bash", True)
+    assert failover.open_dialog(conn, s, T0 + 10 * MIN) == (T0 + MIN, "Bash", False)  # 알림만, 버튼 없는 교체 근거 아님
     with conn:  # 대기가 풀림 (그 도구 실행) → 활동 시각 기준으로 돌아감
         conn.execute("UPDATE session_wait SET cleared_at = ? WHERE session_id = 'disp'", (T0 + 3 * MIN,))
     assert failover.open_dialog(conn, s, T0 + 10 * MIN) is None
+
+
+def test_wait_open_prompt_alerts_but_never_replaces_without_button(env):
+    """허용 뒤 도구가 오래 돌아도 대기는 PostToolUse 전까지 열림 → '확인 창' 알림은 하되 버튼 없는 교체는 안 함."""
+    conn, ch = env["conn"], env["ch"]
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0 + MIN)
+    with conn:
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES ('disp', ?, 'permission')", (T0 + MIN,))
+        store.touch_session(conn, "disp", T0 + 2 * MIN)
+    assert run(env, T0 + 7 * MIN) == "alert" and "확인 창" in ch.sent[0]
+    assert run(env, T0 + 30 * MIN) != "replaced" and env["spawned"] == []
+
+
+def test_auto_deny_sees_new_format_prompt(env):
+    from stoner import remote
+    row = {"tool_name": "Bash", "summary": "gh api repos/x"}
+    screen = "Bash(gh api repos/x)\nctrl+x y this session · ctrl+x o once · ctrl+x d deny"
+    assert not remote._shows(row, screen) and remote._shows(row, screen, any_format=True)
 
 
 def test_stale_older_wait_is_not_evidence_for_a_new_prompt_record(env):

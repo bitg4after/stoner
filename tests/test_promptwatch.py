@@ -47,6 +47,8 @@ def test_dialog_shown_formats():
     assert remote.dialog_shown("Run command?\nPress enter to confirm or esc to cancel")  # Codex
     assert not remote.dialog_shown("✻ Working… (esc to interrupt)")
     assert not remote.dialog_shown(None)
+    assert remote.dialog_shown("Bash(x)\nctrl+x y this session · ctrl+x o once ·\nctrl+x d deny")  # 좁은 화면 줄바꿈
+    assert not remote.dialog_shown("Do you want to proceed?\n✻ Working… (esc to interrupt)")  # 작업 중 표시
     # 위쪽 대화 기록에 인용된 문구는 무시 (맨 아래만 봄)
     assert not remote.dialog_shown("Do you want to proceed?\n" + "\n".join(f"line {i}" for i in range(30)))
 
@@ -120,8 +122,9 @@ def test_screen_not_read_for_idle_or_busy_sessions(conn):
 def test_screen_prompt_gone_clears_record(conn):
     session(conn, "w1")
     assert len(check(conn, T0 + 6 * MIN, "w1", screens={"w1": FOOTER})) == 1
-    promptwatch._screens.clear()
-    assert check(conn, T0 + 8 * MIN, "w1", screens={"w1": "❯ "}) == []
+    for i in range(promptwatch.SCREEN_MISSES):
+        promptwatch._screens.clear()
+        assert check(conn, T0 + (8 + i) * MIN, "w1", screens={"w1": "❯ "}) == []
     assert not conn.execute("SELECT 1 FROM watchdog WHERE kind = ?", (promptwatch.KIND,)).fetchone()
 
 
@@ -158,3 +161,40 @@ def test_notification_after_timed_out_hook_wait_still_queues(conn):
                      "VALUES ('r', 'disp', 'permission', 'Bash', 'ls', 'recorded', ?)", (T0 + 2.5 * MIN,))
         token = remote.on_notification(conn, "disp", {"notification_type": "permission_prompt"}, T0 + 2.6 * MIN)
     assert token == "r"
+
+
+def test_dispatcher_prompt_left_to_running_failover_first(conn):
+    from stoner import failover
+    session(conn, "disp", worker=False)
+    with conn:
+        ingress.assign(conn, "disp", T0)
+        store.set_setting(conn, failover.CHECKED_KEY, repr(T0 + 6.5 * MIN))
+    wait(conn, "disp", T0 + MIN)
+    assert check(conn, T0 + 7 * MIN, "disp") == []  # failover 기준(300초)+여유(180초) 전
+    with conn:
+        store.set_setting(conn, failover.CHECKED_KEY, repr(T0 + 10 * MIN))
+    assert len(check(conn, T0 + 10 * MIN, "disp")) == 1  # failover 가 못 알린 창은 그 뒤에
+
+
+def test_hook_wait_while_tool_runs_after_terminal_approval(conn):
+    """터미널에서 허용한 뒤 도구가 오래 돌면 대기 기록이 PostToolUse 전까지 열려 있음 → 화면이 작업 중이면 알리지 않음."""
+    session(conn, "w1")
+    wait(conn, "w1", T0 + MIN)
+    assert check(conn, T0 + 10 * MIN, "w1", screens={"w1": "Bash(make test)\n✻ Running… (esc to interrupt)"}) == []
+    promptwatch._screens.clear()
+    assert len(check(conn, T0 + 11 * MIN, "w1", screens={"w1": f"Bash(make test)\n{FOOTER}"})) == 1
+
+
+def test_screen_only_record_survives_one_failed_read(conn):
+    session(conn, "w1")
+    assert len(check(conn, T0 + 6 * MIN, "w1", screens={"w1": FOOTER})) == 1
+    for i in range(promptwatch.SCREEN_MISSES - 1):  # 새로 읽은 화면에서 안 보임 (읽기 실패·갱신 중)
+        promptwatch._screens.clear()
+        assert check(conn, T0 + (7 + i) * MIN, "w1", screens={"w1": ""}) == []
+        assert conn.execute("SELECT 1 FROM watchdog WHERE kind = ?", (promptwatch.KIND,)).fetchone()
+    promptwatch._screens.clear()
+    assert check(conn, T0 + 9 * MIN, "w1", screens={"w1": FOOTER}) == []  # 같은 창 → 다시 알리지 않음
+    for i in range(promptwatch.SCREEN_MISSES):
+        promptwatch._screens.clear()
+        check(conn, T0 + (10 + i) * MIN, "w1", screens={"w1": "❯ "})
+    assert not conn.execute("SELECT 1 FROM watchdog WHERE kind = ?", (promptwatch.KIND,)).fetchone()
