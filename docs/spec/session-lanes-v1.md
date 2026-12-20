@@ -13,7 +13,7 @@
 
 | 상태 | 코드 | 판단 근거 | cmux workspace |
 |---|---|---|---|
-| 선택 대기 | `wait` | 소유한 할 일이 `waiting-user`, 권한·질문 창(`session_wait` 열림 또는 Claude 턴 중 화면 하단의 `ctrl+x y this session · ctrl+x o once · ctrl+x d deny`) 또는 턴이 질문으로 끝난 글(`reason=ask-text`)·handoff 회신(`reason=ask-reply`) | `stoner-wait` |
+| 선택 대기 | `wait` | 소유한 할 일이 `waiting-user`, 권한·질문 창(`session_wait` 열림 또는 Claude 턴 중 화면 하단에 확인 창 — `remote.dialog_shown`: 맨 끝의 `ctrl+x y this session · ctrl+x o once · ctrl+x d deny` 또는 보기 줄이 달린 예전 Claude·Codex 창) 또는 턴이 질문으로 끝난 글(`reason=ask-text`)·handoff 회신(`reason=ask-reply`) | `stoner-wait` |
 | 진행 중 | `running` | 턴 진행 중: `last_prompt_at > turn_ended_at` | `stoner-running` |
 | 완료 | `done` | 턴 끝 + 넘겨받은 handoff 가 모두 completed·failed·declined, 또는 맡은 일이 다른 세션으로 넘어감 (넘겨짐) | `stoner-idle`, 탭 이름 앞 `✓ ` (completed 가 없으면 `✗ `, 넘겨짐은 `↪ `) |
 | 유휴 | `idle` | 그 밖. handoff 없이 직접 연 세션은 완료를 몰라서 늘 유휴 | `stoner-idle` |

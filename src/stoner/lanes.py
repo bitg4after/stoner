@@ -246,8 +246,8 @@ def signals(conn, sid: str, now: float, current: str | None = None, busy=None, t
     screen = None
     if start and start > (end or 0):
         if term and not reason and (text := _claude_screen(conn, sid, term)) is not None:
-            from stoner import watchdog
-            if _permission_footer(text):
+            from stoner import remote, watchdog
+            if remote.dialog_shown(text):
                 reason = "permission"
             if now - seen >= stuck:
                 screen = any(mark in text for mark in watchdog.BUSY_MARKS)
@@ -614,11 +614,6 @@ def surface_sessions(conn, tree: list[dict], ids: dict[str, int]) -> dict[str, s
     return {surface: next(iter(sids)) for surface, sids in owners.items() if len(sids) == 1 and not sids & in_herdr}
 
 
-def _permission_footer(screen: str) -> bool:
-    # Only the live footer, never a prompt quoted earlier in the scrollback.
-    return bool(re.search(r"(?m)^\s*ctrl\+x y this session\s*·\s*ctrl\+x o once\s*·\s*ctrl\+x d deny\s*\Z", screen))
-
-
 def _busy(surface: str):
     def check() -> bool:
         from stoner import remote, watchdog
@@ -655,20 +650,21 @@ def _wait_tab_screen_ok(surface: str, state: str) -> bool:
     from stoner import remote, watchdog
     screen = remote._screen(adapters.Term("cmux", surface)).lower()
     marks = (*remote.DIALOG_MARKS, *(() if state == RUNNING else watchdog.BUSY_MARKS))
-    return (bool(screen.strip()) and not _permission_footer(screen) and not re.search(r"^\s*[❯›>]\s*\d+[.)]\s", screen, re.MULTILINE)
+    return (bool(screen.strip()) and not remote.dialog_shown(screen) and not re.search(r"^\s*[❯›>]\s*\d+[.)]\s", screen, re.MULTILINE)
             and not any(mark.lower() in screen for mark in marks))
 
 
 def _change_tab(conn, sid: str, state: str, change, surface=None) -> bool:
-    # Never hold the hook lock while reading cmux. Discard the footer if a hook
+    # Never hold the hook lock while reading cmux. Discard the dialog if a hook
     # changes the turn between the screen read and the actual move or rename.
     dialog_turn = None
     if state == WAIT and surface and not waittab.waiting(conn, sid) and not _waiting_task(conn, sid):
         turn = _turn(conn, sid)
         start, end, _ = turn
         if start and start > (end or 0):
+            from stoner import remote
             text = _claude_screen(conn, sid, adapters.Term("cmux", surface))
-            if text and _permission_footer(text):
+            if text and remote.dialog_shown(text):
                 dialog_turn = turn
 
     # Tree and screen reads can take seconds. Recheck after acquiring the lock,

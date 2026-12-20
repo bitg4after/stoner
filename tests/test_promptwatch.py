@@ -48,6 +48,7 @@ def test_dialog_shown_formats():
     assert not remote.dialog_shown("✻ Working… (esc to interrupt)")
     assert not remote.dialog_shown(None)
     assert remote.dialog_shown("Bash(x)\nctrl+x y this session · ctrl+x o once ·\nctrl+x d deny")  # 좁은 화면 줄바꿈
+    assert not remote.dialog_shown("Do you want to proceed?")  # 보기 줄 없는 글은 창 아님
     assert not remote.dialog_shown("Do you want to proceed?\n✻ Working… (esc to interrupt)")  # 작업 중 표시
     # 위쪽 대화 기록에 인용된 문구는 무시 (맨 아래만 봄)
     assert not remote.dialog_shown("Do you want to proceed?\n" + "\n".join(f"line {i}" for i in range(30)))
@@ -198,3 +199,65 @@ def test_screen_only_record_survives_one_failed_read(conn):
         promptwatch._screens.clear()
         check(conn, T0 + (10 + i) * MIN, "w1", screens={"w1": "❯ "})
     assert not conn.execute("SELECT 1 FROM watchdog WHERE kind = ?", (promptwatch.KIND,)).fetchone()
+
+
+# Claude Code 확인 창 배치 (상자 안 명령 → 질문 → 보기 → Esc 안내). 병렬 도구가 돌면 스피너 줄은 상자 위에 남음
+CLAUDE_BOX = """╭──────────────────────────────────────────────╮
+│ Bash command                                 │
+│                                              │
+│   gh api repos/x/y/pulls                     │
+│   List pull requests                         │
+│                                              │
+│ Do you want to proceed?                      │
+│ ❯ 1. Yes                                     │
+│   2. Yes, and don't ask again for gh api     │
+│   3. No, and tell Claude what to do (esc)    │
+╰──────────────────────────────────────────────╯"""
+
+
+def test_prompt_below_parallel_tool_spinner_is_a_prompt():
+    """12-10: 병렬 도구 스피너('esc to interrupt')가 창 위에 보여도 창이 맨 아래면 창."""
+    screen = "⏺ Bash(sleep 30)\n  ⎿  Running…\n✻ Herding… (12s · esc to interrupt)\n" + CLAUDE_BOX
+    assert remote.dialog_shown(screen)
+    assert promptwatch.screen_state(screen) == "dialog"
+
+
+def test_spinner_below_old_prompt_is_busy():
+    """창에 답한 뒤 그 글이 위에 남고 아래에서 작업 중이면 창이 아님."""
+    screen = CLAUDE_BOX + "\n⏺ Bash(gh api repos/x/y/pulls)\n✻ Working… (3s · esc to interrupt)"
+    assert not remote.dialog_shown(screen)
+    assert promptwatch.screen_state(screen) == "busy"
+
+
+def test_finished_answer_asking_would_you_like_is_not_a_prompt():
+    screen = ("⏺ 테스트를 고쳤습니다. Would you like me to open a PR?\n\n"
+              "╭────────────────────────╮\n│ >                      │\n╰────────────────────────╯\n  ? for shortcuts")
+    assert not remote.dialog_shown(screen)
+
+
+def test_codex_prompt_with_options():
+    assert remote.dialog_shown("Would you like to run the following command?\n  $ make test\n› 1. Yes, proceed\n  2. No")
+
+
+@pytest.mark.parametrize("screen", [
+    "Auto mode denied\n ctrl+x y this session · ctrl+x o once ·\n ctrl+x d deny",  # lanes 실측 형식 (줄바꿈)
+    "Allow Bash?\nctrl+x y this session · ctrl+x o once · ctrl+x d deny",
+])
+def test_new_footer_live(screen):
+    assert remote.dialog_shown(screen)
+
+
+@pytest.mark.parametrize("screen", [
+    "Example: ctrl+x y this session · ctrl+x o once · ctrl+x d deny",  # 글 속 인용
+    "Output\nctrl+x d deny",
+    "ctrl+x y this session · ctrl+x o once · ctrl+x d deny\n❯",  # 뒤에 입력창 → 지난 창
+])
+def test_new_footer_not_live(screen):
+    assert not remote.dialog_shown(screen)
+
+
+def test_dialog_shown_ignores_case():
+    """lanes 는 소문자로 바꾼 화면을 넘김 — 예전 Claude·Codex 창도 같은 판정."""
+    assert remote.dialog_shown("bash(ls)\ndo you want to proceed?\n❯ 1. yes\n  2. no")
+    assert remote.dialog_shown("run command?\npress enter to confirm or esc to cancel")
+    assert remote.dialog_shown(FOOTER.upper())

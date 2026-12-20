@@ -209,24 +209,50 @@ DANGER = [
 DIALOG_MARKS = ("Do you want", "Would you like", "proceed?")  # Claude 확인 창 문구
 DIALOG_TYPES = ("permission_prompt", "elicitation_dialog")  # 창이 떠 있다는 Notification (idle_prompt 는 쉬는 중이라 아님)
 # 새 Claude 권한 창은 '하고 싶나요' 문구 없이 맨 아래 단축키 줄만 보임 (12-20 실측: ctrl+x y this session · ctrl+x o once ·
-# ctrl+x d deny). Codex 확인 창 문구는 watchdog.CODEX_DIALOG_MARKS 와 같음
-_DIALOG_FOOTER = re.compile(r"ctrl\s*\+\s*x\s+o\s+once.*?ctrl\s*\+\s*x\s+d\s+deny", re.I | re.S)
+# ctrl+x d deny, 좁으면 줄바꿈). 살아 있는 창이면 그 줄이 화면 맨 끝
+_DIALOG_FOOTER = re.compile(r"ctrl\+x y this session · ctrl\+x o once · ?ctrl\+x d deny", re.I)
 DIALOG_BOTTOM_LINES = 15
-_SCREEN_DIALOG_MARKS = (*DIALOG_MARKS, "Press enter to confirm")
+# 예전 Claude·Codex 창 문구. 'Press enter to confirm' 은 Codex 창에만 나오는 줄이라 그것만으로 창
+_DIALOG_QUESTION_MARKS = DIALOG_MARKS
+_DIALOG_SELF_MARKS = ("Press enter to confirm",)
+# 창의 보기 줄 (❯ 1. Yes · › 1. Yes, proceed · 2. No) — 끝난 답변 속 'Would you like …?' 와 창을 가름
+_DIALOG_OPTION = re.compile(r"^(?:[❯›>]\s*)?[1-9][.)]\s+\S")
+
+
+def _footer_at_end(lines: list[str]) -> bool:
+    """맨 끝 1~3줄을 이으면 단축키 줄 하나 (그 뒤에 입력창·다른 글이 없음 = 살아 있는 창)."""
+    for k in (1, 2, 3):
+        tail = " ".join(" ".join(lines[-k:]).split()) if len(lines) >= k else ""
+        if tail and _DIALOG_FOOTER.fullmatch(tail):
+            return True
+    return False
 
 
 def dialog_shown(screen: str | None) -> bool:
     """화면 맨 아래(빈 줄 빼고 DIALOG_BOTTOM_LINES 줄)에 확인 창이 떠 있는지 — 예전·새 Claude 형식, Codex 형식.
-    위쪽 대화 기록에 인용된 문구로 오탐하지 않게 맨 아래만 봄. hook 기록 없이 화면만으로 보는 감시(promptwatch·failover)용.
-    작업 중 표시(watchdog.BUSY_MARKS)가 맨 아래에 있으면 창이 아님. 단축키 줄이 좁은 화면에서 줄바꿈돼도 잡음."""
+    hook 기록 없이 화면만으로 보는 감시(promptwatch·failover 자동 거부·lanes 대기 탭)용. 대소문자는 가리지 않음 (lanes 는 소문자 화면).
+    - 새 Claude 형식: 단축키 줄이 화면 맨 끝 (줄바꿈돼도). 대화 글 속 같은 글자·뒤에 입력창이 있으면 아님
+    - 예전 Claude·Codex: 창 문구 줄 아래에 보기 줄(1. …)이 있어야 창 (끝난 답변의 'Would you like …?' 로 오탐하지 않게)
+    - 작업 중 표시(watchdog.BUSY_MARKS): 창보다 아래에 있을 때만 작업 중 (창 위의 병렬 도구 스피너는 창을 가리지 않음,
+      12-10 처럼 병렬 도구가 도는 동안 뜬 창을 놓치지 않게)"""
     if not screen:
         return False
     from stoner import watchdog
-    lines = [line.strip(" │┃|") for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_LINES:]
-    bottom = "\n".join(lines)
-    if any(m in bottom.lower() for m in watchdog.BUSY_MARKS):
+    lines = [line.strip().strip("│┃|").strip() for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_LINES:]
+    lines = [line for line in lines if line]
+    if not lines:
         return False
-    return bool(_DIALOG_FOOTER.search(" ".join(bottom.split()))) or any(m in bottom for m in _SCREEN_DIALOG_MARKS)
+    if _footer_at_end(lines):
+        return True
+    busy = max((i for i, line in enumerate(lines) if any(m in line.lower() for m in watchdog.BUSY_MARKS)), default=-1)
+    for i in range(len(lines) - 1, busy, -1):
+        line = lines[i]
+        low = line.lower()
+        if any(m.lower() in low for m in _DIALOG_SELF_MARKS):
+            return True
+        if any(m.lower() in low for m in _DIALOG_QUESTION_MARKS) and any(_DIALOG_OPTION.match(x) for x in lines[i + 1:]):
+            return True
+    return False
 
 
 # 자리 비움 중 원격 허용이 가능한 것 (safe). 위험 패턴(DANGER)이 차단 목록이라 못 잡는 것(python -c, 스크립트 실행, 2단계)을 허용 목록으로 막음
