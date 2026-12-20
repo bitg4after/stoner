@@ -1015,6 +1015,29 @@ def test_new_turn_supersedes_manual_task_wait_but_not_live_dialog(conn, monkeypa
 
 
 @pytest.mark.parametrize("screen", [
+    "⏺ Bash(ls)\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n esc to cancel",  # 예전 Claude 창
+    "Would you like to run the following command?\n  $ make test\n› 1. Yes, proceed\n  2. No",  # Codex 창
+    "╭ Run anyway? Auto mode blocked it\n╰ ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more\n"
+    + "─" * 40 + "\n❯ \n" + "─" * 40 + "\n  Opus 5.5 · 5h 10%",  # v2.1.353 auto mode 카드 + 입력창·상태줄
+])
+def test_signals_sees_screen_prompt_formats_as_permission(conn, monkeypatch, screen):
+    turn(conn, NOW - 5)
+    monkeypatch.setattr(remote, "_screen", lambda term: screen)
+    assert lanes.signals(conn, SID, NOW, term=adapters.Term("cmux", "S1")).wait_reason == "permission"
+    assert lanes.lane_for(conn, SID, NOW, term=adapters.Term("cmux", "S1")) == lanes.WAIT
+
+
+@pytest.mark.parametrize("screen", [
+    "⏺ Would you like me to:\n  1. Open a PR\n  2. Keep testing\n" + "─" * 40 + "\n❯ \n" + "─" * 40 + "\n  Opus 5.5",
+    "⏺ Would you like me to:\n  1. Open a PR\n  2. Keep testing\n╭──────────╮\n│ >        │\n╰──────────╯\n  ? for shortcuts",
+])
+def test_signals_numbered_answer_above_input_is_not_permission(conn, monkeypatch, screen):
+    turn(conn, NOW - 5)
+    monkeypatch.setattr(remote, "_screen", lambda term: screen)
+    assert lanes.signals(conn, SID, NOW, term=adapters.Term("cmux", "S1")).wait_reason is None
+
+
+@pytest.mark.parametrize("screen", [
     "Example: ctrl+x y this session · ctrl+x o once · ctrl+x d deny",
     "Output\nctrl+x d deny",
     "ctrl+x y this session · ctrl+x o once · ctrl+x d deny\n❯",

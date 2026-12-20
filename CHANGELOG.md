@@ -17,6 +17,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- Screen prompt detection (`remote.dialog_shown`): the Claude Code v2.1.353 auto-mode denial card (`ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more`, with the input box and status lines below it) now counts as a prompt, checked against a real screen. An answer ending in a question and a numbered list is not a prompt when the input box shows below it.
 - Screen prompt detection: a prompt counts even when a parallel tool spinner shows above it (only a busy line below the prompt means busy). A finished answer ending in "Would you like …?" is not a prompt without option lines. The new Claude footer counts only at the very end of the screen. Lane wait-tab detection now uses the same check (`remote.dialog_shown`), so old Claude and Codex prompts also count as waiting.
 - Tabs with a Claude Code Ctrl+X permission prompt or a task marked `waiting-user` now move to `stoner-wait` even when the wait hook was missed.
 - Answering a prompt or approving a tool no longer waits for a full cmux lane scan. Hooks wait up to 300 ms for the tab lock and defer restoration on contention. The lane watchdog retries pending restores for live sessions even if no further hook runs. A busy terminal can skip a title update without logging a hook error.
