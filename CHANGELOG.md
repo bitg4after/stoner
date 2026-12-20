@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- [Role and goal autonomy](docs/spec/autonomy.md) with handoff guidance, decision notes and periodic reporting reminders. Goal orchestrators default to high.
+
 ## [0.2.15] - 2026-12-20
 
 ### Added

@@ -978,6 +978,11 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
             lines.append(task_line)
         if conn is not None and (line := scope_line(conn, m)):
             lines.append(line)
+    if conn is not None:
+        from stoner import autonomy
+        for sid in dict.fromkeys(m.to_value for m in messages if m.kind == "handoff" and m.to_type == "session"):
+            if policy := autonomy.context(conn, sid):
+                lines.append(policy)
     lines.extend(handoff_lines(conn, messages))
     lines.append(shared.text("mailbox.footer"))
     return "\n".join(lines)

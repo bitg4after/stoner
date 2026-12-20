@@ -574,6 +574,9 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
 
     wake_sec, alert_sec, stall_sec, busy_sec, app_wake_sec = (setting(conn, k) for k in SETTINGS)
     from stoner import remote
+    from stoner import autonomy
+    with conn:
+        autonomy.remind(conn, now)
     remote.notify_dispatcher_of_waits(conn, now, wake_sec + alert_sec, WINDOW)
     alerts: list[Alert] = []
     pending = undelivered(conn, now, exclude)
