@@ -14,6 +14,7 @@ from stoner import adapters, classify, i18n, store
 from stoner.proc import run
 
 _EN = {
+    "herdr 관리 대상 탭을 확인할 수 없음": "cannot verify managed herdr pane",
     "실행 중: {name}": "running: {name}",
     "에이전트 작업 중": "agent working",
     "권한 요청·입력 대기 중": "waiting on a permission prompt or input",
@@ -105,8 +106,21 @@ def _herdr_json(*args: str) -> dict:
         return {}
 
 
-def _herdr_tabs(paths: list[Path], sessions: dict[str, Path], asking: set[str], live: set[str]) -> list[Tab]:
+def managed_herdr_panes(workspaces: set[str]) -> list[dict]:
     panes = _herdr_json("pane", "list").get("panes") or []
+    if not panes:
+        return []
+    rows = _herdr_json("workspace", "list").get("workspaces") or []
+    allowed = {ws["workspace_id"] for ws in rows if ws.get("workspace_id") and ws.get("label") in workspaces}
+    return [p for p in panes if p.get("pane_id") and p.get("workspace_id") in allowed]
+
+
+def herdr_managed(pane_id: str, workspaces: set[str]) -> bool:
+    return any(p["pane_id"] == pane_id for p in managed_herdr_panes(workspaces))
+
+
+def _herdr_tabs(paths: list[Path], sessions: dict[str, Path], asking: set[str], live: set[str]) -> list[Tab]:
+    panes = managed_herdr_panes(_managed_workspaces())
     if not panes:
         return []
     me = (_herdr_json("pane", "current").get("pane") or {}).get("pane_id") if os.environ.get("HERDR_ENV") == "1" else None
@@ -188,6 +202,15 @@ def _cwds(pids: list[int]) -> dict[int, str]:
     return found
 
 
+def _managed_workspaces() -> set[str]:
+    from stoner import lanes
+    conn = store.connect()
+    try:
+        return lanes.managed_workspaces(conn)
+    finally:
+        conn.close()
+
+
 def _cmux_tabs(paths: list[Path], by_pid: dict[int, str], by_surface: dict[str, int], sessions: dict[str, Path],
                asking: set[str], live: set[str]) -> list[Tab]:
     exe = adapters.cmux_cli()
@@ -201,8 +224,11 @@ def _cmux_tabs(paths: list[Path], by_pid: dict[int, str], by_surface: dict[str, 
     me_tty = (run(["ps", "-o", "tty=", "-p", str(os.getpid())], timeout=5) or "").strip()
     me_surface = os.environ.get("CMUX_SURFACE_ID")
     tabs = []
+    managed = _managed_workspaces()
     for win in data.get("windows") or []:
         for ws in win.get("workspaces") or []:
+            if ws.get("title") not in managed:
+                continue
             for pane in ws.get("panes") or []:
                 for s in pane.get("surfaces") or []:
                     tty = s.get("tty")
@@ -322,31 +348,33 @@ def find_all() -> list[Tab]:
             + _orca_tabs([], by_pid, sessions, asking, set()))
 
 
-def _cmux_close_args(exe: str, surface: str) -> list[str]:
-    """workspace 의 마지막 탭은 close-surface 가 거절함("Cannot close the last surface") → 그 workspace 를 닫음.
-    --command 로 띄운 탭은 보통 workspace 에 탭이 하나뿐. close-workspace 는 프로세스가 돌면 --force 를 요구하는데,
-    닫아도 되는지는 find 의 skip 판정에서 이미 거름."""
+def _cmux_close_args(exe: str, surface: str) -> list[str] | None:
+    from stoner import remote
     out = run([exe, "--json", "--id-format", "both", "tree", "--all"], timeout=5, env=adapters._cmux_env())
     try:
         data = json.loads(out) if out else {}
     except ValueError:
-        data = {}
-    for win in data.get("windows") or []:
-        for ws in win.get("workspaces") or []:
-            ids = [x.get("id") for pane in ws.get("panes") or [] for x in pane.get("surfaces") or []]
-            if ids == [surface] and ws.get("id") and win.get("id"):
-                return ["close-workspace", "--workspace", ws["id"], "--window", win["id"], "--force"]
-    return ["close-surface", "--surface", surface]
+        return None
+    return remote.cmux_close_args(data, surface, _managed_workspaces())
 
 
 def close(tab: Tab) -> tuple[bool, str]:
     if tab.kind == "herdr":
+        if not herdr_managed(tab.id, _managed_workspaces()):
+            return False, t("herdr 관리 대상 탭을 확인할 수 없음")
         ok = run(["herdr", "pane", "close", tab.id], timeout=10) is not None
     elif tab.kind == "orca":
         from stoner import remote
         ok = remote.close(adapters.Term("orca", tab.id))
     else:
         exe = adapters.cmux_cli()
-        ok = bool(exe) and run([exe, *_cmux_close_args(exe, tab.id)], timeout=10,
-                               env=adapters._cmux_env()) is not None
+        args = _cmux_close_args(exe, tab.id) if exe else None
+        if not args:
+            return False, "cmux: no managed target or last tab in pinned workspace"
+        errors = []
+        ok = run([exe, *args], timeout=10, env=adapters._cmux_env(), errors=errors) is not None
+        if not ok:
+            from stoner.channels import redact
+            detail = redact(" ".join(errors))[:240]
+            return False, f"cmux {args[0]} failed ({tab.id}) {detail}".strip()
     return ok, "" if ok else f"{tab.kind} close failed"

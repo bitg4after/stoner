@@ -108,12 +108,15 @@ def classify(
     """prs 는 이 worktree 브랜치를 head 로 하는 PR 만. jira_ok·pr_ok: 조회 성공 여부 (실패면 그 정보로 자동정리 안 함).
     pr_ok 를 안 주면 jira_ok 와 같게 봄 (예전 호출 호환)."""
     pr_ok = jira_ok if pr_ok is None else pr_ok
-    if wt.prunable:
+    if wt.prunable and not wt.path.exists():
         return Verdict(AUTO, ["디렉터리 없음 (git worktree prune 대상)"])
     if any(is_under(c, wt.path) for c in agent_cwds):
         return Verdict(PROTECT, ["에이전트 실행 중"])
     if wt.is_main or wt.branch in BASE_BRANCHES:
         return Verdict(PROTECT, ["기준 브랜치/원본 checkout"])
+
+    if wt.prunable:
+        return Verdict(ASK, ["Git 연결 손상 · 폴더 남음"])
 
     merged = [p for p in prs if p.state == "MERGED"]
     has_open = any(p.state == "OPEN" for p in prs)

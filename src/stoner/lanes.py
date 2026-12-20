@@ -14,7 +14,7 @@
 stoner-wait 안인데 기다리는 게 아닌 탭(손으로 넣음·되돌리기 실패)은 감시기 회차가 상태 레인으로 꺼냄.
 running ↔ idle 는 감시기 회차(failover.run, 60초)에서 맞춤: 턴이 끝나고 lane_idle_after_sec 동안 새 턴이 없으면 유휴로,
 유휴 탭의 턴이 lane_running_after_sec 넘게 이어지면 진행 중으로 (짧은 턴마다 출렁이지 않게).
-cmux 대상은 진행 중·유휴·대기 workspace 안 탭만 해당한다. 새 작업도 개인 workspace 에서는 옮기지 않는다.
+cmux·herdr 대상은 진행 중·유휴·대기 workspace 안 탭만 해당한다. 새 작업도 개인 workspace 에서는 옮기지 않는다.
 레인 workspace 는 미리 만들어 고정(pin)하고 빈 셸 탭을 하나 두어 비어도 없어지지 않게 함.
 보고 있는 탭은 옮기지 않음, 이동은 모두 포커스 없이. 실패는 무시 (다음 회차에 다시).
 
@@ -111,6 +111,10 @@ def names(conn) -> dict[str, str]:
     return {RUNNING: run_ws, IDLE: idle_ws, DONE: idle_ws}
 
 
+def managed_workspaces(conn) -> set[str]:
+    return {*names(conn).values(), waittab.wait_workspace(conn)}
+
+
 def spawn_workspace(conn) -> str:
     """--to new 작업 세션을 열 cmux workspace (ingress.WORK_TEMPLATES)."""
     return names(conn)[RUNNING] if enabled(conn) else LEGACY
@@ -118,7 +122,7 @@ def spawn_workspace(conn) -> str:
 
 # ---------- 판단층 (순수 함수: 입력은 Signals 값뿐) ----------
 
-SIGNALS_VERSION = 2
+SIGNALS_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -127,13 +131,13 @@ class Signals:
     필드를 바꾸면 SIGNALS_VERSION 을 올리고 docs/spec/session-lanes-v1.md 의 표도 고칠 것."""
     v: int
     now: float
-    wait_reason: str | None        # 열린 session_wait 의 reason (permission·question·ask-text·ask-reply), 없으면 None
+    wait_reason: str | None        # session_wait 사유 또는 화면 permission·할 일 waiting-user
     turn_started_at: float | None  # 마지막 프롬프트 (띄운 작업 세션은 기록 전이면 세션 시작)
     turn_ended_at: float | None    # 마지막 Stop·SessionEnd
     last_seen_at: float            # 마지막 hook
     handoff: str | None            # 넘겨받은 handoff: open | completed(모두 끝, 하나라도 completed) | failed(모두 실패·거절)
                                    # | handed(맡은 일이 다른 세션으로 넘어감) | None(없음)
-    current: str | None            # 지금 레인 (running·idle·done), 모르거나 처음이면 None → 타이머 안 씀
+    current: str | None            # 지금 레인 (running·idle·done·wait), 모르거나 처음이면 None → 타이머 안 씀
     screen_busy: bool | None       # 턴이 열린 채 stuck_sec 넘게 조용할 때만 본 화면 (작업 중 표시), 그 밖 None
     idle_after_sec: float
     running_after_sec: float
@@ -215,22 +219,54 @@ def handoff_end(conn, sid: str) -> str | None:
     return {"completed": DONE_MARK, "failed": FAILED_MARK, HANDED: HANDED_MARK}.get(_handoff(conn, sid) or "")
 
 
-def signals(conn, sid: str, now: float, current: str | None = None, busy=None) -> Signals:
-    """판단층 입력을 모음. busy: 화면이 작업 중인지 보는 함수 — 턴이 열린 채 stuck_sec 넘게 조용할 때만 부름."""
+def _waiting_task(conn, sid: str) -> bool:
+    row = conn.execute("SELECT MAX(COALESCE(manual_state_at, created_at)) FROM task "
+                       "WHERE owner = ? AND state = 'waiting-user'", (sid,)).fetchone()
+    if row[0] is None:
+        return False
+    start, end, _ = _turn(conn, sid)
+    return not (start and start > (end or 0) and start > row[0])
+
+
+def _claude_screen(conn, sid, term):
+    if not conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND agent = 'claude'", (sid,)).fetchone():
+        return None
+    from stoner import remote
+    return remote._screen(term).lower()
+
+
+def signals(conn, sid: str, now: float, current: str | None = None, busy=None, term=None) -> Signals:
+    """term 이 있으면 Claude 턴 중 권한 창을 확인. busy: 화면이 작업 중인지 보는 함수 — 턴이 열린 채 stuck_sec 넘게 조용할 때만 부름."""
     row = conn.execute("SELECT reason FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
     start, end, seen = _turn(conn, sid)
     stuck = _num(conn, "lane_stuck_sec")
-    screen = bool(busy()) if busy is not None and start and start > (end or 0) and now - seen >= stuck else None
-    return Signals(v=SIGNALS_VERSION, now=now, wait_reason=(row[0] or "wait") if row else None,
+    reason = (row[0] or "wait") if row else None
+    if (not reason or reason in ASK_REASONS) and _waiting_task(conn, sid):
+        reason = "waiting-user"
+    screen = None
+    if start and start > (end or 0):
+        if term and not reason and (text := _claude_screen(conn, sid, term)) is not None:
+            from stoner import remote, watchdog
+            if remote.dialog_shown(text):
+                reason = "permission"
+            if now - seen >= stuck:
+                screen = any(mark in text for mark in watchdog.BUSY_MARKS)
+        elif busy is not None and now - seen >= stuck:
+            screen = bool(busy())
+    return Signals(v=SIGNALS_VERSION, now=now, wait_reason=reason,
                    turn_started_at=start, turn_ended_at=end, last_seen_at=seen, handoff=_handoff(conn, sid),
                    current=current, screen_busy=screen, idle_after_sec=_num(conn, "lane_idle_after_sec"),
                    running_after_sec=_num(conn, "lane_running_after_sec"), stuck_sec=stuck)
 
 
-def lane_for(conn, sid: str, now: float, current: str | None = None, busy=None) -> str:
+def lane_for(conn, sid: str, now: float, current: str | None = None, busy=None, term=None) -> str:
     """그 세션 탭이 있어야 할 상태 (signals → JUDGE). current(지금 레인)를 주면 출렁임 막기 타이머를 적용.
     판단기가 모르는 값을 내면 유휴로 봄 (탭을 엉뚱한 데로 옮기지 않게)."""
-    state = JUDGE(signals(conn, sid, now, current, busy))
+    return _state(signals(conn, sid, now, current, busy, term))
+
+
+def _state(sig: Signals) -> str:
+    state = JUDGE(sig)
     return state if state in LABELS else IDLE
 
 
@@ -314,7 +350,11 @@ def _secret(command: str) -> bool:
 
 def _wait_label(conn, sid: str) -> str:
     row = conn.execute("SELECT reason, since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
-    reason, since = (row[0], row[1]) if row else (None, 0.0)
+    if not row:
+        if _waiting_task(conn, sid):
+            return QUESTION_MARK + "답 대기"
+        return PERMISSION_MARK + permission_label(None, None)
+    reason, since = row
     if reason == "permission":
         ask = conn.execute("SELECT command, tool_name, danger FROM remote_ask WHERE session_id = ? AND kind = 'permission' "
                            "AND created_at >= ? ORDER BY created_at DESC LIMIT 1", (sid, since - 5)).fetchone()
@@ -365,11 +405,6 @@ def _managed(conn, sid: str) -> bool:
                         "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL", (sid, sid)).fetchone() is not None
 
 
-def _first(conn, sid: str) -> bool:
-    return conn.execute("SELECT 1 FROM spawned_work w WHERE session_id = ? AND closed_at IS NULL AND NOT EXISTS "
-                        "(SELECT 1 FROM session_lane l WHERE l.session_id = w.session_id)", (sid,)).fetchone() is not None
-
-
 def _note(conn, sid: str, lane: str, now: float) -> None:
     with conn:
         conn.execute("INSERT INTO session_lane (session_id, lane, at) VALUES (?, ?, ?) ON CONFLICT(session_id) "
@@ -398,10 +433,11 @@ def reconcile(conn: sqlite3.Connection, now: float, live=None) -> list[tuple[str
             waittab._safe(lambda sid=sid: ask_text(conn, sid, now))
     moved: list[tuple[str, str]] = []
     done: set[str] = set()
-    waittab._safe(lambda: waittab._locked(lambda: _cmux(conn, now, ids, moved, done)))
+    waittab._safe(lambda: _cmux(conn, now, ids, moved, done))
     for sid, pid in workers.items():
         if sid not in done and _managed(conn, sid):
             waittab._safe(lambda sid=sid, pid=pid: _other(conn, sid, pid, now, moved))
+    waittab.retry_restores(conn, now, ids)
     return moved
 
 
@@ -600,7 +636,7 @@ def _wait_tab_state(conn, sid: str, surface: str, now: float) -> str | None:
     if not row or conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? "
                                "AND state IN ('recorded', 'queued', 'forwarded', 'sent')", (sid,)).fetchone():
         return None
-    state = lane_for(conn, sid, now, busy=_busy(surface))
+    state = lane_for(conn, sid, now, busy=_busy(surface), term=adapters.Term("cmux", surface))
     if state == WAIT:
         return None
     _, end, _ = _turn(conn, sid)
@@ -614,8 +650,54 @@ def _wait_tab_screen_ok(surface: str, state: str) -> bool:
     from stoner import remote, watchdog
     screen = remote._screen(adapters.Term("cmux", surface)).lower()
     marks = (*remote.DIALOG_MARKS, *(() if state == RUNNING else watchdog.BUSY_MARKS))
-    return (bool(screen.strip()) and not re.search(r"^\s*[❯›>]\s*\d+[.)]\s", screen, re.MULTILINE)
+    return (bool(screen.strip()) and not remote.dialog_shown(screen) and not re.search(r"^\s*[❯›>]\s*\d+[.)]\s", screen, re.MULTILINE)
             and not any(mark.lower() in screen for mark in marks))
+
+
+def _change_tab(conn, sid: str, state: str, change, surface=None) -> bool:
+    # Never hold the hook lock while reading cmux. Discard the dialog if a hook
+    # changes the turn between the screen read and the actual move or rename.
+    dialog_turn = None
+    if state == WAIT and surface and not waittab.waiting(conn, sid) and not _waiting_task(conn, sid):
+        turn = _turn(conn, sid)
+        start, end, _ = turn
+        if start and start > (end or 0):
+            from stoner import remote
+            text = _claude_screen(conn, sid, adapters.Term("cmux", surface))
+            if text and remote.dialog_shown(text):
+                dialog_turn = turn
+
+    # Tree and screen reads can take seconds. Recheck after acquiring the lock,
+    # and leave a busy tab to the next sweep instead of queuing behind a hook.
+    def apply():
+        if ingress.is_active_dispatcher(conn, sid):
+            return False
+        if state == WAIT:
+            if not waittab.waiting(conn, sid) and not _waiting_task(conn, sid) and dialog_turn != _turn(conn, sid):
+                return False
+        elif _waiting_task(conn, sid) or conn.execute(
+                f"SELECT 1 FROM session_wait WHERE session_id = ? AND ({waittab.PENDING_SQL})", (sid,)).fetchone():
+            return False
+        return change()
+
+    return bool(waittab._locked(apply, wait=0))
+
+
+def _move_tab(conn, exe, sid, state, surface, source, target, guarded=False):
+    def move():
+        if guarded:
+            return waittab.cmux_background_move(exe, surface, source, target)
+        _cmux_run(exe, "move-surface", "--surface", surface, "--workspace", target, "--focus", "false")
+        return True
+
+    return _change_tab(conn, sid, state, move, surface)
+
+
+def _rename_tab(conn, exe, sid, state, surface, name):
+    want = tab_title(conn, sid, state, name)
+    if want != name:
+        _change_tab(conn, sid, state, lambda: _cmux_run(exe, "rename-tab", "--surface", surface, "--", want),
+                    surface)
 
 
 def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target: str, state: str,
@@ -629,7 +711,8 @@ def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target:
         return False
     here, _ = found
     if len(waittab._surfaces(here)) == 1:
-        _cmux_run(exe, "new-surface", "--workspace", here["id"], "--focus", "false")
+        _change_tab(conn, sid, state, lambda: _cmux_run(
+            exe, "new-surface", "--workspace", here["id"], "--focus", "false"))
     if surface_sessions(conn, tree, ids).get(sid_surface) != sid:
         return False
     fresh = waittab.locate(waittab._tree(exe), sid_surface)
@@ -637,7 +720,8 @@ def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target:
         return False
     if ingress.is_active_dispatcher(conn, sid) or _wait_tab_state(conn, sid, sid_surface, now) != state:
         return False
-    _cmux_run(exe, "move-surface", "--surface", sid_surface, "--workspace", target, "--focus", "false")
+    if not _move_tab(conn, exe, sid, state, sid_surface, ws["id"], target):
+        return False
     after = waittab.locate(waittab._tree(exe), sid_surface)
     return bool(after and after[0]["id"] == target)
 
@@ -647,9 +731,21 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
     tree = waittab._tree(exe) if exe else []
     if not tree:
         return
-    tree = ensure(conn, exe, tree)
-    owner = surface_sessions(conn, tree, ids)
     lanes = names(conn)
+
+    # A hook can create a missing workspace between the scan and lock acquisition.
+    # Re-read only when setup could mutate the workspace list.
+    def prepare():
+        wanted = {lanes[RUNNING], lanes[IDLE], waittab.wait_workspace(conn)}
+        if wanted <= {w.get("title") for w in tree if w.get("pinned")}:
+            return tree
+        fresh = waittab._tree(exe)
+        return ensure(conn, exe, fresh) if fresh else []
+
+    tree = waittab._locked(prepare, wait=0)
+    if not tree:
+        return
+    owner = surface_sessions(conn, tree, ids)
     at_lane = {lanes[RUNNING]: RUNNING, lanes[IDLE]: IDLE}
     ws_id = {w.get("title"): w["id"] for w in reversed(tree)}  # 같은 이름이 여럿이면 첫 것
     wait_ws = waittab.wait_workspace(conn)
@@ -665,9 +761,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
             done.add(sid)
             if waittab.waiting(conn, sid):
                 if title == wait_ws and _managed(conn, sid):  # 옮기기·되돌리기는 waittab, 이름만 무엇을 기다리는지로
-                    name = s.get("title") or ""
-                    if (want := tab_title(conn, sid, WAIT, name)) != name:
-                        _cmux_run(exe, "rename-tab", "--surface", s["id"], "--", want)
+                    _rename_tab(conn, exe, sid, WAIT, s["id"], s.get("title") or "")
                 continue
             current = at_lane.get(title)
             recovering = title == wait_ws
@@ -679,10 +773,10 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
             else:
                 last = _last(conn, sid)
                 state = lane_for(conn, sid, now, current=last if current == IDLE and last in (IDLE, DONE) else current,
-                                 busy=_busy(s["id"]))
-            if state == WAIT:
+                                 busy=_busy(s["id"]), term=adapters.Term("cmux", s["id"]))
+            if state == WAIT and not waittab.enabled(conn):
                 continue
-            target = lanes[state]
+            target = wait_ws if state == WAIT else lanes[state]
             if title != target:
                 viewing = bool(ws.get("selected") and s.get("selected_in_pane"))
                 if viewing or budget <= 0 or (ws.get("selected") and selected_moved) or target not in ws_id:
@@ -707,19 +801,13 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                     source_selected = fresh[0].get("selected")
                     if ingress.is_active_dispatcher(conn, sid) or (source_selected and selected_moved):
                         continue
-                    if guarded_move:
-                        if not waittab.cmux_background_move(exe, s["id"], ws["id"], ws_id[target]):
-                            continue
-                    else:
-                        _cmux_run(exe, "move-surface", "--surface", s["id"], "--workspace", ws_id[target], "--focus", "false")
+                    if not _move_tab(conn, exe, sid, state, s["id"], ws["id"], ws_id[target], guarded_move):
+                        continue
                 budget -= 1
                 selected_moved |= bool(source_selected)
                 moved.append((sid, state))
                 waittab._log(f"lane {sid[:8]} surface={s['id']} {title} -> {target} ({state})")
-            name = s.get("title") or ""
-            want = tab_title(conn, sid, state, name)
-            if want != name:
-                _cmux_run(exe, "rename-tab", "--surface", s["id"], "--", want)
+            _rename_tab(conn, exe, sid, state, s["id"], s.get("title") or "")
             _note(conn, sid, state, now)
 
 
@@ -734,8 +822,8 @@ def _other(conn, sid: str, pid: int, now: float, moved: list) -> None:
     if (term and term.kind == "cmux") or (in_herdr and term is None):
         return
     last = _last(conn, sid)
-    state = lane_for(conn, sid, now, current=last if last in (RUNNING, IDLE, DONE) else None)
-    if state == WAIT:
+    state = lane_for(conn, sid, now, current=last if last in (RUNNING, IDLE, DONE) else None, term=term)
+    if state == WAIT and not waittab.enabled(conn):
         return
     name = tab_title(conn, sid, state)
     if term and term.kind == "herdr":
@@ -760,12 +848,17 @@ def _herdr(conn, sid: str, pane_id: str, state: str, name: str, now: float, move
     tab = next((x for x in tabs if x.get("tab_id") == pane.get("tab_id")), None)
     lanes = names(conn)
     label = ws.get("label") if ws else None
-    if not ws or not tab or label == waittab.wait_workspace(conn):
+    if not ws or not tab:
         return
-    if label not in (lanes[RUNNING], lanes[IDLE], LEGACY) and not _first(conn, sid):
+    wait_ws = waittab.wait_workspace(conn)
+    if label == wait_ws and _last(conn, sid) != WAIT:
         return
-    target = lanes[state]
-    if label != target and tab.get("pane_count", 1) <= 1 and not waittab._herdr_viewing(ws, pane):
+    if label != wait_ws and label not in lanes.values():
+        return
+    target = wait_ws if state == WAIT else lanes[state]
+    if label != target:
+        if tab.get("pane_count", 1) > 1 or waittab._herdr_viewing(ws, pane):
+            return
         dest = next((w for w in workspaces if w.get("label") == target), None)
         args = ["--new-tab", "--workspace", dest["workspace_id"]] if dest else ["--new-workspace", "--label", target]
         if ingress.is_active_dispatcher(conn, sid):
@@ -784,27 +877,31 @@ def _herdr(conn, sid: str, pane_id: str, state: str, name: str, now: float, move
 
 # ---------- stoner lanes ----------
 
-def rows(conn, now: float, live=None) -> list[tuple[str, str, str]]:
-    """(세션 ID, 이름, 상태) — 살아 있는 세션 가운데 레인이 관리하는 것 (stoner lanes)."""
+def _signal_rows(conn, now: float, live=None):
+    """(세션 ID, 이름, 상태, 신호) — 살아 있는 세션 가운데 레인이 관리하는 것 (stoner lanes)."""
     from stoner import agents
     live = agents.live_sessions() if live is None else live
     out = []
     for sid in store.live_ids(conn, live):
         if _managed(conn, sid):
-            title = conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
-            out.append((sid, (title[0] if title else None) or "", lane_for(conn, sid, now, current=_last(conn, sid))))
+            title, surface = conn.execute("SELECT title, cmux_surface FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+            term = adapters.Term("cmux", surface) if surface else None
+            sig = signals(conn, sid, now, current=_last(conn, sid), term=term)
+            out.append((sid, title or "", _state(sig), sig))
     order = (WAIT, RUNNING, IDLE, DONE)
     return sorted(out, key=lambda r: (order.index(r[2]), r[1]))
+
+
+def rows(conn, now: float, live=None) -> list[tuple[str, str, str]]:
+    return [(sid, title, state) for sid, title, state, _ in _signal_rows(conn, now, live)]
 
 
 def signals_json(conn, now: float, live=None) -> str:
     """stoner lanes --json: 관리하는 세션마다 판단층 입력(Signals)과 판단 결과 — 다른 판단기를 만들거나 견줄 때 씀."""
     import json
     out = []
-    for sid, title, state in rows(conn, now, live):
-        last = _last(conn, sid)
-        out.append({"session_id": sid, "title": title, "state": state,
-                    "signals": asdict(signals(conn, sid, now, current=last if last in (RUNNING, IDLE, DONE) else None))})
+    for sid, title, state, sig in _signal_rows(conn, now, live):
+        out.append({"session_id": sid, "title": title, "state": state, "signals": asdict(sig)})
     return json.dumps(out, ensure_ascii=False, indent=1)
 
 

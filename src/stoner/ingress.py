@@ -1631,6 +1631,19 @@ WORK_TEMPLATES["cmux"] = (
     "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
     "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")
 
+# herdr 도 cmux 처럼 {workspace}(레인) 안에 탭을 더함 (없을 때만 그 이름으로 새로). --workspace 를 안 주면
+# 지금 보고 있는 workspace 에 생겨서 레인 밖(개인 workspace)이라 레인 이동·자동 종료·AI 정리에서 빠짐.
+# 새 workspace 의 첫 탭은 이름이 없어서 tab rename 으로 {name} 을 붙임. pane run 은 셸에 입력하므로 짧은 {script}.
+WORK_TEMPLATES["herdr"] = (
+    "ws=$(herdr workspace list | python3 -c 'import json,sys\ntry: d=json.load(sys.stdin)[\"result\"][\"workspaces\"]\n"
+    "except Exception: d=[]\nprint(next((w[\"workspace_id\"] for w in d if w.get(\"label\") == sys.argv[1]), \"\"))' "
+    "{workspace}); "
+    "if [ -n \"$ws\" ]; then out=$(herdr tab create --workspace \"$ws\" --cwd {cwd} --label {name} --no-focus); "
+    "else out=$(herdr workspace create --cwd {cwd} --label {workspace} --no-focus); fi && "
+    "set -- $(printf '%s' \"$out\" | python3 -c 'import json,sys; r=json.load(sys.stdin)[\"result\"]; "
+    "print(r[\"tab\"][\"tab_id\"], r[\"root_pane\"][\"pane_id\"])') && [ -n \"$2\" ] && "
+    "{ [ -n \"$ws\" ] || herdr tab rename \"$1\" {name}; } && herdr pane run \"$2\" {script}")
+
 
 # dispatcher_command 가 cmux 기본 틀이면 실제로는 이것으로 띄움: 이름이 stoner-dispatcher 인 workspace 가 있으면
 # (여럿이면 고정(pinned)된 것 먼저) 그 안에 탭을 더하고, 없을 때만 그 이름으로 새로 만듦.

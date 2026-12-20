@@ -1,4 +1,5 @@
 """사용자 응답 대기 탭 옮기기 (waittab.py): 권한 확인·질문 창이 뜨면 기록·탭 옮김, 답하면 지우고 되돌림."""
+import errno
 import fcntl
 import json
 import os
@@ -347,7 +348,7 @@ def use_herdr(monkeypatch, fake: FakeHerdr, term="T1"):
 def test_herdr_tab_moves_to_wait_workspace_and_back(conn, monkeypatch):
     with conn:
         store.set_setting(conn, "lane_tabs", "off")  # 레인을 켜면 빈 대기 workspace 를 안 닫음 (test_lanes)
-    fake = FakeHerdr({"w1": ("prod", [("schema", ["T0"]), ("my-work", ["T1"])])}, focused="w9")
+    fake = FakeHerdr({"w1": ("stoner-running", [("schema", ["T0"]), ("my-work", ["T1"])])}, focused="w9")
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert row(conn)[1:] == ("herdr-move", "T1", "w1", None, "my-work")
@@ -358,8 +359,8 @@ def test_herdr_tab_moves_to_wait_workspace_and_back(conn, monkeypatch):
     assert "new1" not in fake.ws and fake.focused == "w9"  # 빈 대기 workspace 는 닫고 화면은 그대로
 
 
-def test_herdr_auto_tab_label_is_not_pinned(conn, monkeypatch):
-    fake = FakeHerdr({"w1": ("prod", [("1 · prod › claude › 작업", ["T0"]), ("2 · prod › claude › 다른", ["T1"])])})
+def test_herdr_auto_tab_label_is_not_pinned(conn, origin_restore, monkeypatch):
+    fake = FakeHerdr({"w1": ("stoner-running", [("1 · prod › claude › 작업", ["T0"]), ("2 · prod › claude › 다른", ["T1"])])})
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     waittab.clear(conn, SID, NOW + 1, event="Stop")
@@ -368,27 +369,27 @@ def test_herdr_auto_tab_label_is_not_pinned(conn, monkeypatch):
 
 
 def test_herdr_split_or_lone_tab_gets_pane_label_instead(conn, monkeypatch):
-    fake = FakeHerdr({"w1": ("prod", [("split", ["T0", "T1"]), ("other", ["T2"])])})
+    fake = FakeHerdr({"w1": ("stoner-running", [("split", ["T0", "T1"]), ("other", ["T2"])])})
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     waittab.clear(conn, SID, NOW + 1, event="Stop")
     pane = fake.pane_of("T1")
     assert fake.calls == [["pane", "rename", pane, "⏳ 할 일표 작업"], ["pane", "rename", pane, "--clear"]]
-    fake2 = FakeHerdr({"w1": ("solo", [("only", ["T1"])])})
+    fake2 = FakeHerdr({"w1": ("stoner-idle", [("only", ["T1"])])})
     use_herdr(monkeypatch, fake2)
     waittab.mark(conn, SID, "permission", NOW + 100)
     assert fake2.calls == [["pane", "rename", fake2.pane_of("T1"), "⏳ 할 일표 작업"]]
 
 
 def test_herdr_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
-    fake = FakeHerdr({"w1": ("prod", [("a", ["T0"]), ("b", ["T1"])])}, focused="w1", active="w1:t1")
+    fake = FakeHerdr({"w1": ("stoner-running", [("a", ["T0"]), ("b", ["T1"])])}, focused="w1", active="w1:t1")
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert row(conn)[1] == "none" and fake.calls == []
 
 
-def test_herdr_answer_goes_to_next_waiting_tab(conn, monkeypatch):
-    fake = FakeHerdr({"w1": ("prod", [("a", ["T0"]), ("b", ["T1"])]), "WAIT": ("stoner-wait", [("⏳ x", ["X"])])})
+def test_herdr_answer_goes_to_next_waiting_tab(conn, origin_restore, monkeypatch):
+    fake = FakeHerdr({"w1": ("stoner-running", [("a", ["T0"]), ("b", ["T1"])]), "WAIT": ("stoner-wait", [("⏳ x", ["X"])])})
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert fake.tabs("WAIT") == [("⏳ x", ["X"]), ("⏳ b", ["T1"])]
@@ -856,7 +857,11 @@ def test_clear_during_flock_timeout_does_not_strand_late_move(conn, monkeypatch)
                 raise BlockingIOError("other hook still holds the flock")
 
             while_move_paused.setattr(fcntl, "flock", busy_flock)
-            while_move_paused.setattr(waittab, "_locked", lambda fn: lock(fn, wait=0))
+            def short_lock(fn, wait=5):
+                assert wait == 0.3
+                return lock(fn, wait=0)
+
+            while_move_paused.setattr(waittab, "_locked", short_lock)
             hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse",
                                    "tool_use_id": "tool_A"}, NOW + 6)
         return adapters.Term("cmux", "S1")
@@ -906,6 +911,28 @@ def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):
     assert conn.execute("SELECT COUNT(*) FROM session_wait").fetchone() == (0,)
 
 
+def test_busy_tty_defers_restore_and_closes_fd(conn, monkeypatch):
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid: None)
+    monkeypatch.setattr(waittab, "_tty", lambda pid: "/dev/ttys001")
+    closed = []
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", lambda *args: 42)
+        patch.setattr(os, "close", closed.append)
+
+        def busy(fd, data):
+            raise BlockingIOError(errno.EAGAIN, "busy")
+
+        patch.setattr(os, "write", lambda fd, data: len(data))
+        waittab.mark(conn, SID, "permission", NOW)
+        patch.setattr(os, "write", busy)
+        waittab.clear(conn, SID, NOW + 1, event="Stop")
+        assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (1,)
+        patch.setattr(os, "write", lambda fd, data: len(data))
+        waittab.clear(conn, SID, NOW + 2)
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+    assert closed == [42, 42, 42]
+
+
 def test_personal_workspace_keeps_waiting_tab(conn, monkeypatch):
     fake = FakeCmux({"W": ("personal", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
@@ -914,3 +941,11 @@ def test_personal_workspace_keeps_waiting_tab(conn, monkeypatch):
     assert titles(fake, "W") == ["S0", "S1"]
     assert waittab.clear(conn, SID)
     assert not fake.calls
+
+
+def test_herdr_private_wait(conn, monkeypatch):
+    fake = FakeHerdr({"w": ("personal", [("a", ["T0"]), ("b", ["T1"])])})
+    use_herdr(monkeypatch, fake)
+    assert waittab.mark(conn, SID, "permission", NOW)
+    assert waittab.waiting(conn, SID) and not fake.calls
+    assert waittab.clear(conn, SID) and not fake.calls

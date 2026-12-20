@@ -254,3 +254,10 @@ def test_new_footer_live(screen):
 ])
 def test_new_footer_not_live(screen):
     assert not remote.dialog_shown(screen)
+
+
+def test_dialog_shown_ignores_case():
+    """lanes 는 소문자로 바꾼 화면을 넘김 — 예전 Claude·Codex 창도 같은 판정."""
+    assert remote.dialog_shown("bash(ls)\ndo you want to proceed?\n❯ 1. yes\n  2. no")
+    assert remote.dialog_shown("run command?\npress enter to confirm or esc to cancel")
+    assert remote.dialog_shown(FOOTER.upper())

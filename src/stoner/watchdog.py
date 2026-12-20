@@ -581,6 +581,9 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         setting(conn, k) for k in ("watchdog_wake_sec", "watchdog_alert_sec", "watchdog_stall_sec", "watchdog_busy_sec",
                                    "watchdog_app_wake_sec"))
     from stoner import remote
+    from stoner import autonomy
+    with conn:
+        autonomy.remind(conn, now)
     remote.notify_dispatcher_of_waits(conn, now, wake_sec + alert_sec, WINDOW)
     alerts: list[Alert] = []
     pending = undelivered(conn, now, exclude)

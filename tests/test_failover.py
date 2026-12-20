@@ -985,7 +985,8 @@ def tabs(env, monkeypatch):
     state = {"screens": {}, "closed": []}
     monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid: adapters.Term("cmux", f"surf-{pid}"))
     monkeypatch.setattr(remote, "_screen", lambda term: state["screens"].get(term.id, IDLE_SCREEN))
-    monkeypatch.setattr(remote, "close", lambda term: state["closed"].append(term.id) or True)
+    monkeypatch.setattr(remote, "_cmux_close_args", lambda sid, allowed: ["close-surface"])
+    monkeypatch.setattr(remote, "close", lambda term, **kwargs: state["closed"].append(term.id) or True)
     return state
 
 

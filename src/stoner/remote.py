@@ -209,7 +209,7 @@ DANGER = [
 DIALOG_MARKS = ("Do you want", "Would you like", "proceed?")  # Claude 확인 창 문구
 DIALOG_TYPES = ("permission_prompt", "elicitation_dialog")  # 창이 떠 있다는 Notification (idle_prompt 는 쉬는 중이라 아님)
 # 새 Claude 권한 창은 '하고 싶나요' 문구 없이 맨 아래 단축키 줄만 보임 (12-20 실측: ctrl+x y this session · ctrl+x o once ·
-# ctrl+x d deny, 좁으면 줄바꿈). 살아 있는 창이면 그 줄이 화면 맨 끝 (lanes._permission_footer 와 같은 기준)
+# ctrl+x d deny, 좁으면 줄바꿈). 살아 있는 창이면 그 줄이 화면 맨 끝
 _DIALOG_FOOTER = re.compile(r"ctrl\+x y this session · ctrl\+x o once · ?ctrl\+x d deny", re.I)
 DIALOG_BOTTOM_LINES = 15
 # 예전 Claude·Codex 창 문구. 'Press enter to confirm' 은 Codex 창에만 나오는 줄이라 그것만으로 창
@@ -230,7 +230,7 @@ def _footer_at_end(lines: list[str]) -> bool:
 
 def dialog_shown(screen: str | None) -> bool:
     """화면 맨 아래(빈 줄 빼고 DIALOG_BOTTOM_LINES 줄)에 확인 창이 떠 있는지 — 예전·새 Claude 형식, Codex 형식.
-    hook 기록 없이 화면만으로 보는 감시(promptwatch·failover 자동 거부)용.
+    hook 기록 없이 화면만으로 보는 감시(promptwatch·failover 자동 거부·lanes 대기 탭)용. 대소문자는 가리지 않음 (lanes 는 소문자 화면).
     - 새 Claude 형식: 단축키 줄이 화면 맨 끝 (줄바꿈돼도). 대화 글 속 같은 글자·뒤에 입력창이 있으면 아님
     - 예전 Claude·Codex: 창 문구 줄 아래에 보기 줄(1. …)이 있어야 창 (끝난 답변의 'Would you like …?' 로 오탐하지 않게)
     - 작업 중 표시(watchdog.BUSY_MARKS): 창보다 아래에 있을 때만 작업 중 (창 위의 병렬 도구 스피너는 창을 가리지 않음,
@@ -247,9 +247,10 @@ def dialog_shown(screen: str | None) -> bool:
     busy = max((i for i, line in enumerate(lines) if any(m in line.lower() for m in watchdog.BUSY_MARKS)), default=-1)
     for i in range(len(lines) - 1, busy, -1):
         line = lines[i]
-        if any(m in line for m in _DIALOG_SELF_MARKS):
+        low = line.lower()
+        if any(m.lower() in low for m in _DIALOG_SELF_MARKS):
             return True
-        if any(m in line for m in _DIALOG_QUESTION_MARKS) and any(_DIALOG_OPTION.match(x) for x in lines[i + 1:]):
+        if any(m.lower() in low for m in _DIALOG_QUESTION_MARKS) and any(_DIALOG_OPTION.match(x) for x in lines[i + 1:]):
             return True
     return False
 
@@ -1576,18 +1577,22 @@ def escape(term: adapters.Term) -> bool:
     return _cmux("send-key", "--force", "--surface", term.id, "escape")
 
 
-def close(term: adapters.Term) -> bool:
+def close(term: adapters.Term, *, workspaces: set[str] | None = None) -> bool:
     """그 터미널(cmux 탭·herdr pane·Orca 터미널)을 닫음. 거기서 도는 에이전트 프로세스도 같이 끝남 (cmux 는 그래서 --force 필요)
     → 닫아도 되는 세션인지는 부르는 쪽이 확인 (failover.close_old)."""
     if term.kind == "herdr":
+        if workspaces is not None:
+            from stoner import worktree_tabs
+            if not worktree_tabs.herdr_managed(term.id, workspaces):
+                return False
         return _herdr("pane", "close", term.id)
     if term.kind == "orca":
         return run(["orca", "terminal", "close", "--terminal", term.id, *_orca_tab_flag(term.id)], timeout=10) is not None
-    args = _cmux_close_args(term.id)
+    args = _cmux_close_args(term.id, workspaces)
     return bool(args) and _cmux(*args)
 
 
-def _cmux_close_args(surface: str) -> list[str] | None:
+def _cmux_close_args(surface: str, workspaces: set[str] | None = None) -> list[str] | None:
     """그 탭을 닫는 cmux 명령 인자. 탭이 있는 workspace·창을 늘 밝힘 — cmux 밖(launchd 감시기)에서는 workspace 를 안 주면
     close-surface 가 거절하고("requires --workspace or --window"), cmux 안에서는 부른 쪽 workspace 로 해석됨.
     workspace 의 마지막 탭은 close-surface 가 거절해서 그 workspace 를 닫음 (worktree_tabs 와 같음).
@@ -1598,8 +1603,14 @@ def _cmux_close_args(surface: str) -> list[str] | None:
         data = json.loads(out) if out else {}
     except ValueError:
         return None
+    return cmux_close_args(data, surface, workspaces)
+
+
+def cmux_close_args(data: dict, surface: str, workspaces: set[str] | None) -> list[str] | None:
     for win in data.get("windows") or []:
         for ws in win.get("workspaces") or []:
+            if workspaces is not None and ws.get("title") not in workspaces:
+                continue
             ids = [x.get("id") for pane in ws.get("panes") or [] for x in pane.get("surfaces") or []]
             if surface not in ids or not ws.get("id") or not win.get("id"):
                 continue

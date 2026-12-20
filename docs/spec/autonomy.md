@@ -1,0 +1,51 @@
+# 역할과 목표의 적극도 / Role and goal autonomy
+
+일반 역할은 보통, 목표 오케스트레이터는 높음으로 시작한다. 목표별 설정이 역할 기본값보다 우선한다.
+담당 세션이 있는 역할과 열린 목표에 적용한다. 목표 태그만 붙은 워커는 오케스트레이터가 아니다.
+목표 담당자가 보낸 진행 중인 직접 handoff는 같은 규칙을 전달한다. 워커에게 별도 역할이 있으면 그 역할이 우선한다.
+
+| 종류 | 예 | 낮음 low | 보통 normal | 높음 high |
+|---|---|---|---|---|
+| 되돌릴 수 있는 작업 진행 | 워커 기동·엔진 선택·리뷰 반영 | 물음 | 스스로 | 스스로 |
+| 방향 선택 | 추천안 분명한 A/B·다음 단계·우선순위 | 물음 | 물음 | 결정→기록→알림 |
+| 범위·자원 | 조사 트랙 추가·일정·실험 범위 | 물음 | 물음 | 기록·알림 후 이의 없으면 기본 30분 뒤 진행 |
+
+**항상 사용자 명시 승인이 필요하다.** 주문·비용 지출·계좌, merge·삭제·강제 push·release, 외부 게시·제출,
+키·설정 변경, 서버 재시작·clear-halt·accept-exposure에는 이의 대기 규칙을 적용하지 않는다.
+적극도는 권한을 부여하지 않는다. 정책 표와 승인 목록은 코드에서 고정한다. 실제 도구 사용은 기존 승인 절차를 따른다.
+30분 대기와 알림은 에이전트가 수행한다.
+
+```sh
+stoner role show dispatcher
+stoner role set dispatcher --autonomy normal
+stoner role set goal-orchestrator --autonomy high --report-hours 3
+stoner goal set demo --autonomy low
+stoner goal show demo
+stoner decision add --goal demo "A부터 검증" --why "의존성이 적음" --undo "B로 복귀"
+stoner decision list --goal demo
+```
+
+설정은 사용자 확인 후 터미널이나 dispatcher에서 바꾼다. 역할을 넘기는 명령과 분리해 실행한다.
+MCP 전용 세션은 routine의 memo 작업에 kind=note, 제목 `[decision goal:demo] A부터 검증`,
+본문에 이유와 복구 방법을 넣는다. dispatcher의 제목은 `[decision dispatcher] 결정 내용`이다.
+높음 역할을 감시기가 처음 확인한 시점부터 기본 3시간마다(1~24시간) 담당 세션에 보고를 요청한다.
+담당자는 진행 요약과 직전 구간의 결정 건수를 dispatcher 또는 승인된 채널로 보낸다. 보통은 결과만 보고한다.
+
+## English
+
+Roles default to normal. Goal orchestrators default to high. A goal can override the level and reporting interval independently.
+Use the commands above with an open goal. Policy changes preserve role ownership. Direct workers inherit the goal policy
+during an active handoff unless they have their own role. Only the lead receives watchdog reminders.
+
+| Decision | Examples | Low | Normal | High |
+|---|---|---|---|---|
+| Reversible work | Launch workers, select engines, apply review feedback | Ask | Proceed | Proceed |
+| Direction | Choose between approaches, order priorities | Ask | Ask | Decide, record and notify |
+| Scope or resources | Add research, adjust schedule or experiments | Ask | Ask | Record and notify, then wait 30 minutes for objections |
+
+Always obtain explicit approval for orders, spending, account operations, merges, deletion, force pushes, releases,
+external posts or submissions, key or settings changes, server restarts, clear-halt and accept-exposure.
+No level grants permissions. Agents handle the objection window and notifications. The watchdog reminds high-level
+owners to report progress and the decision count to the dispatcher or an approved channel every three hours by default.
+Use decision list to read ordinary note memos. MCP sessions can save the same record with routine memo, kind note,
+title `[decision goal:demo] Choice` and a body explaining the rationale and rollback.

@@ -8,7 +8,7 @@
   const $ = (id) => document.getElementById(id);
   const ui = {
     open: $("clean-open"), dialog: $("clean-dialog"), status: $("clean-status"), items: $("clean-items"),
-    results: $("clean-results"), rerun: $("clean-rerun"), all: $("clean-all"), apply: $("clean-apply"),
+    results: $("clean-results"), rerun: $("clean-rerun"), all: $("clean-all"), failed: $("clean-failed"), apply: $("clean-apply"),
     close: $("clean-close"), chip: $("clean-chip"), only: $("clean-only")
   };
   const STALE_SEC = 30 * 60;  // 이보다 오래된 판정은 '이전 판정 결과' 로 보임
@@ -163,6 +163,8 @@
     spinner.setAttribute("aria-hidden", "true");
     ui.rerun.replaceChildren(...(state.state === "running" ? [spinner, document.createTextNode(L("판정 중…", "Judging…"))]
       : [document.createTextNode(L("다시 판정", "Re-judge"))]));
+    ui.failed.hidden = busy() || !state.retry_ids?.length;
+    ui.failed.textContent = L("실패만 선택", "Select failed");
     ui.all.disabled = busy() || !selectable().length;
     ui.apply.disabled = busy() || !picked.size;
     ui.apply.textContent = confirming
@@ -232,6 +234,11 @@
     picked.clear();
     confirming = false;
     post("/api/clean/start", {});
+  });
+  ui.failed.addEventListener("click", () => {
+    picked = new Set(state.retry_ids || []);
+    confirming = false;
+    render();
   });
   ui.all.addEventListener("click", () => {
     const every = selectable();

@@ -14,6 +14,17 @@ stoner is maintained by [@Leondon9](https://github.com/Leondon9), who reviews pu
 Requirements: Python 3.12+, git, [uv](https://docs.astral.sh/uv/). Run `uv run pytest -q`; the whole suite must pass with Python alone.
 The CLI uses the standard library only — no new runtime dependencies. If you change a path that Rust also implements (`native/`, `scanner/`), run `tests/test_native_compare.py` with the binaries built ([install guide](docs/install.md)).
 
+For a focused check inside a worktree, run these Git discovery tests from the repository root.
+The fixtures isolate their own repositories. Keep Git discovery settings local to the fixture.
+
+```sh
+mkdir -p .stoner-tmp
+TMPDIR="$PWD/.stoner-tmp" uv run --locked pytest -q tests/test_updates.py tests/test_readonly.py tests/test_readonly_subst.py
+```
+
+Use the same command on the base branch when comparing failures. This checks only the listed modules.
+Some guard tests require a path without `stoner` or a directory outside the installed checkout.
+
 ## Branches
 
 Branch from `main` as `feat/`, `fix/`, `docs/` or `chore/` plus a short kebab-case name, e.g. `fix/watchdog-new-message`. Do not push to `main` directly.

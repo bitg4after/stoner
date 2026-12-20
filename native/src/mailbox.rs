@@ -82,6 +82,17 @@ pub fn parse_refs(raw: Option<String>) -> Result<Vec<String>, Delegate> {
     }
 }
 
+/// Delegate policy rendering to Python for roles and possible goal workers.
+pub fn needs_policy(conn: &Connection, sid: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_role WHERE session_id=?) OR \
+         (EXISTS(SELECT 1 FROM goal WHERE state='open') AND \
+          EXISTS(SELECT 1 FROM message WHERE kind='handoff' AND to_type || ':' || to_value='session:' || ?))",
+        [sid, sid],
+        |r| r.get(0),
+    )
+}
+
 /// mailbox.pending_for: 이 세션이 아직 전달받지 않은, 만료 전 메시지
 pub fn pending_for(
     conn: &Connection,

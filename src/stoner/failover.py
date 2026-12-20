@@ -500,7 +500,7 @@ def close_old(conn: sqlite3.Connection, ch, now: float, live=None, log=None) -> 
     closed = []
     for (sid,) in conn.execute("SELECT session_id FROM spawned_session WHERE closed_at IS NULL ORDER BY spawned_at").fetchall():
         # 띄운 기록·지금 디스패처 아님·프로세스·쉬는 화면 확인, 못 받은 메시지 옮기기, 닫은 기록은 tabs.close (stoner close 와 같은 판정)
-        if tabs.close(conn, sid, now, live, idle_sec)[0]:
+        if tabs.close(conn, sid, now, live, idle_sec, automatic=True)[0]:
             closed.append(sid)
     if closed:
         _notify(conn, ch, None, t("🧹 쉬고 있는 옛 디스패처 탭 닫음") + "\n" + "\n".join(

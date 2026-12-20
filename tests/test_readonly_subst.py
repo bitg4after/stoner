@@ -75,7 +75,7 @@ def test_substitution_after_cd_is_checked_in_the_new_folder(home):  # noqa: F811
 
 def test_hook_allows_substitution_reads_in_a_stoner_worktree(home):  # noqa: F811
     work = home / "stoner-wt/guard-subst"
-    work.mkdir(parents=True)
+    (work / ".git").mkdir(parents=True)
     conn = store.connect()
     with conn:
         store.insert_session(conn, "work", "claude", None, [], str(work), None, time.time())

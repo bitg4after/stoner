@@ -20,6 +20,7 @@
 어디서든 실패는 무시함 (hook 을 막거나 세션을 실패시키지 않음). cmux 가 없으면 다른 방법으로 넘어감.
 """
 import json
+import errno
 import os
 import re
 import hashlib
@@ -161,7 +162,8 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
     그 도구는 tool_use_id 또는 (Claude 처럼 확인 창 입력에 ID 가 없으면) 도구 이름·입력 키(input_key)로 맞춤."""
     now = time.time() if now is None else now
     # Read the restore record under the same lock as the asynchronous move.
-    result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key))
+    result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key),
+                     wait=0.3 if event else 5.0)
     if result is not None:
         return result
     # A move may still be in flight. Clear the approval without racing its terminal command.
@@ -177,6 +179,17 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
         # The mover may have finished while the database update was being written.
         _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, retry_only=True, input_key=input_key), wait=0)
     return row is not None
+
+
+def retry_restores(conn, now: float, live: dict[str, int]) -> None:
+    """A final Stop may leave a restore pending with no subsequent hook."""
+    pending = conn.execute(
+        "SELECT session_id FROM session_wait WHERE cleared_at IS NOT NULL AND restore_failures BETWEEN 1 AND ?",
+        (RESTORE_TRIES - 1,),
+    ).fetchall()
+    for (sid,) in pending:
+        if sid in live:
+            _locked(lambda sid=sid: _clear(conn, sid, now, None, None, retry_only=True), wait=0)
 
 
 def _clear(conn, session_id: str, now: float, event: str | None, tool_use_id: str | None, *,
@@ -318,7 +331,7 @@ def _restore(conn, session_id: str, mode: str, target: str, origin: str | None, 
     elif mode == "orca-title":  # 제목을 빼면 Orca 가 자동 제목으로 되돌림
         run(["orca", "terminal", "rename", "--terminal", target], timeout=TIMEOUT)
     elif mode == "tty-title":
-        _write_title(target, old_title or "")
+        return _write_title(target, old_title or "")
     return True
 
 
@@ -537,6 +550,7 @@ def _herdr_viewing(ws: dict | None, pane: dict) -> bool:
 
 
 def _herdr_move(conn, session_id: str, pane_id: str, title: str | None) -> None:
+    from stoner import lanes
     state = _herdr_state()
     pane = next((x for x in state[2] if x.get("pane_id") == pane_id), None) if state else None
     if not pane:
@@ -546,7 +560,8 @@ def _herdr_move(conn, session_id: str, pane_id: str, title: str | None) -> None:
     ws = next((w for w in workspaces if w.get("workspace_id") == pane.get("workspace_id")), None)
     tab = next((x for x in tabs if x.get("tab_id") == pane.get("tab_id")), None)
     name = wait_workspace(conn)
-    if not ws or not tab or ws.get("label") == name or _herdr_viewing(ws, pane):
+    if (not ws or not tab or ws.get("label") not in lanes.names(conn).values()
+            or ws.get("label") == name or _herdr_viewing(ws, pane)):
         _record(conn, session_id, "none", None)  # 이미 모아 둔 곳이거나 사용자가 보고 있는 탭
         return
     if tab.get("pane_count", 1) > 1 or ws.get("tab_count", 1) <= 1 or not pane.get("terminal_id"):
@@ -629,12 +644,17 @@ def _tty(pid: int | None) -> str | None:
     return path if TTY_RE.fullmatch(path) else None
 
 
-def _write_title(tty: str, title: str) -> None:
+def _write_title(tty: str, title: str) -> bool:
     if not TTY_RE.fullmatch(tty):  # DB 값이라 터미널 장치 경로만 (다른 파일에 쓰지 않게)
-        return
+        return False
     clean = "".join(ch for ch in title if ch >= " " and ch != "\x7f")[:120]
     fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
     try:
-        os.write(fd, f"\x1b]2;{clean}\x07".encode())
+        data = f"\x1b]2;{clean}\x07".encode()
+        return os.write(fd, data) == len(data)
+    except BlockingIOError as exc:
+        if exc.errno != errno.EAGAIN:
+            raise
+        return False
     finally:
         os.close(fd)

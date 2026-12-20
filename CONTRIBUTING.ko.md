@@ -14,6 +14,17 @@ stoner 의 메인테이너는 [@Leondon9](https://github.com/Leondon9) 이고, P
 필요한 것: Python 3.12+, git, [uv](https://docs.astral.sh/uv/). `uv run pytest -q` 로 Python 만으로 전체 테스트가 통과해야 함.
 CLI 는 표준 라이브러리만 씀 — 실행 의존성 추가 금지. Rust 도 구현한 경로(`native/`, `scanner/`)를 바꾸면 바이너리를 빌드해 `tests/test_native_compare.py` 도 돌릴 것 ([설치 문서](docs/install.ko.md)).
 
+worktree 안에서 Git 저장소 탐색을 검증할 때는 저장소 루트에서 아래 명령을 실행합니다.
+각 fixture가 테스트 저장소를 격리하므로 Git 탐색 설정은 해당 fixture에만 적용합니다.
+
+```sh
+mkdir -p .stoner-tmp
+TMPDIR="$PWD/.stoner-tmp" uv run --locked pytest -q tests/test_updates.py tests/test_readonly.py tests/test_readonly_subst.py
+```
+
+실패를 비교할 때는 기준 브랜치에서도 같은 명령을 실행합니다. 이 명령은 나열한 모듈만 검사합니다.
+일부 보호 규칙 테스트는 `stoner`가 없는 경로나 설치된 소스 저장소 밖의 디렉터리가 필요합니다.
+
 ## 브랜치
 
 `main` 에서 `feat/`, `fix/`, `docs/`, `chore/` + 짧은 kebab-case 이름으로 만듦 (예: `fix/watchdog-new-message`). `main` 에 직접 push 하지 않음.
