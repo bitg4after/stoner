@@ -2679,3 +2679,44 @@ def test_ingest_retry_exits_when_manage_thread_dies(conn, monkeypatch):
     assert len(tries) == 3
     assert ingress.get_cursor(conn, "telegram") is None
     assert conn.execute("SELECT COUNT(*) FROM inbound").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("mcp", [True, False])
+def test_launch_goal_orchestrator(conn, disp, monkeypatch, capsys, mcp):
+    from stoner import goals
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+    monkeypatch.setattr(mailbox, "sender_verified", lambda *a, **kw: True)
+    if mcp:
+        res = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "send", "arguments": {"to": "new", "kind": "handoff", "session": "disp",
+                                         "body": "일", "goal_orchestrator": "demo"}}})["result"]
+        assert not res.get("isError"), res
+    else:
+        send_cli(monkeypatch, capsys, "일", "--kind", "handoff", "--to", "new", "--goal-orchestrator", "demo")
+    sid = disp[1][0][1]
+    assert ingress.get_role(conn, "goal:demo").session_id == sid
+    assert goals.orchestrator_goal(conn, sid) == "demo"
+    assert ingress.get_role(conn).session_id == "disp"
+    with pytest.raises(ValueError):
+        ingress.handoff_new(conn, "disp", "", "일", 50, goal_orchestrator="demo", sender_verified=True)
+    assert len(disp[1]) == 1
+
+
+def test_goal_launch_requires_verification_and_rolls_back_on_spawn_error(conn, disp, monkeypatch):
+    from stoner import goals
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+    with pytest.raises(ValueError, match="verified"):
+        ingress.handoff_new(conn, "disp", "", "일", 50, goal_orchestrator="demo", sender_verified=False)
+    assert not disp[1]
+
+    def fail(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(ingress, "spawn", fail)
+    with pytest.raises(ValueError, match="spawn failed"):
+        ingress.handoff_new(conn, "disp", "", "일", 51, goal_orchestrator="demo", sender_verified=True)
+    assert ingress.get_role(conn, "goal:demo") is None

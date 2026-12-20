@@ -2402,3 +2402,13 @@ def test_recent_top_review_defers_codex_notice_once_but_never_decides(codex_work
     _codex_request(190.0, command="pwd")
     ingress.watch(conn, ch, 206.0)
     assert len(_wait_notices(conn)) == 2
+
+
+def test_goal_role_keeps_codex_worker_notice(codex_worker):
+    conn, _ = codex_worker
+    with conn:
+        ingress.assign(conn, "s1", 90, role="goal:demo")
+    ch = ButtonChannel()
+    _codex_request(100.0)
+    remote.flush(conn, ch, 101.0, CHAT)
+    assert len(ch.sent) == 1

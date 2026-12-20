@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - Keep goal orchestrator tabs in `stoner-goal` with the goal name visible. Approval and question prompts still move them to `stoner-wait`.
+- A verified dispatcher can launch an orchestrator with `send --kind handoff --to new --goal-orchestrator NAME` or MCP `goal_orchestrator`. The role follows confirmed failover of the original assignment.
 
 ### Fixed
 

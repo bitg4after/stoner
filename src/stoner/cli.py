@@ -852,6 +852,8 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise failed(str(e))
     if args.json and not args.explain:
         raise failed(t("--json 은 --explain 과 함께만"))
+    if args.goal_orchestrator is not None and (args.reply or not args.to or args.to.partition(":")[0] != "new"):
+        raise failed("--goal-orchestrator requires --to new")
     if args.reassign and (args.kind != "handoff" or args.reply):
         raise failed(t("--reassign 은 --kind handoff 에만"))
     if args.supersedes and (args.kind != "handoff" or args.reply):
@@ -896,7 +898,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                                                   priority=args.priority, engine=args.engine, model=args.model, light=args.light,
                                                   bypass=args.bypass, tags=args.tag, tag_new=args.tag_new,
                                                   sender_verified=verified, reassign=args.reassign, supersedes=args.supersedes, lineage=lineage,
-                                                  scope=args.scope)
+                                                  scope=args.scope, goal_orchestrator=args.goal_orchestrator)
             except ValueError as e:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
@@ -1913,6 +1915,7 @@ def _main() -> None:
     send.add_argument("--scope", default="", metavar="push,pr",
                       help=t("handoff 승인 범위: 작업 브랜치 push·PR 생성. 확인된 dispatcher 가 사용자 원문 --ref 와 함께 줄 때만 기록, "
                              "받는 쪽에 '승인 범위' 줄이 붙어 그 안에서는 다시 묻지 않음"))
+    send.add_argument("--goal-orchestrator", metavar="NAME", help=shared.text("mcp.send_goal_orchestrator"))
     send.add_argument("--reassign", action="store_true",
                       help=t("--ref 로 단 사용자 원문의 할 일을 다른 세션이 아직 살아서 맡고 있어도 이 handoff 의 받는 세션이 넘겨받음 "
                              "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, "

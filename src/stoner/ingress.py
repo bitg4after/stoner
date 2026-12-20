@@ -1671,7 +1671,7 @@ class OutsideRoot(ValueError):
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine=None,
                 model=None, light=False, bypass=False, tags=(), tag_new=None, approved_dir: str | None = None, approved_profile=False,
-                sender_verified: bool | None = None, reassign: bool = False, supersedes=(),
+                sender_verified: bool | None = None, reassign: bool = False, supersedes=(), goal_orchestrator=None,
                 lineage: dict[int, str | None] | None = None, scope=()) -> tuple[str, str]:
     """`send --to new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 일을 넘김. (메시지 ID, 기동 보고). 안 되면 ValueError.
     작업 폴더 밖이면 OutsideRoot. approved_dir: S9 일회 승인(oprequest)으로 사용자가 승인한 그 실제 폴더만 작업 폴더 밖이어도 띄움.
@@ -1704,6 +1704,8 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     inside = any(path.is_relative_to(r) for r in roots)
     if bypass and (not sender_verified or not path.is_dir() or not inside):
         raise ValueError(t("--bypass 는 확인된 dispatcher 가 작업 폴더 안에서 띄울 때만 쓸 수 있음"))
+    if goal_orchestrator is not None and (not sender_verified or not inside):
+        raise ValueError("goal_orchestrator requires a verified dispatcher and a trusted work root")
     if not path.is_dir() or not (inside or str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=" · ".join(map(str, roots)), cwd=path),
                           path, profile)
@@ -1715,6 +1717,10 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
         with conn:
             if bypass and not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
+            if goal_orchestrator is not None:
+                from stoner import goals
+                goal = goals.register_orchestrator(conn, goal_orchestrator, sid, now)
+                tags = [*(tags or ()), goal]
             skip_prompts = worker_bypass(conn, path, requested=bypass)
             if bypass and (not skip_prompts or mailbox._guarded_send(conn, sender, now, refs)):
                 raise ValueError(t("--bypass 는 승인된 권한 생략 폴더의 보호 표시 없는 요청에만 쓸 수 있음"))

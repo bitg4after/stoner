@@ -609,6 +609,8 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
         return False
     _forward_held_results(conn, task_id, epoch, owner, now)
     new_epoch, _ = assignment._reassign(conn, task_id, epoch, session_id, now)
+    from stoner import goals
+    goals.inherit_orchestrator(conn, owner, session_id, latest[2], now)
     conn.execute("INSERT INTO launch_intent (id, task_id, epoch, state, created_at, updated_at) "
                  "VALUES (?, ?, ?, 'launched', ?, ?)", (launch_id, task_id, new_epoch, started_at, now))
     conn.execute("DELETE FROM assignment_launch_attempt WHERE launch_id = ?", (launch_id,))

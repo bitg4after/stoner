@@ -984,3 +984,13 @@ def test_workspace_setup_skips_busy_lock(conn, monkeypatch):
     monkeypatch.setattr(waittab, "_locked", lambda fn, wait: None)
     reconcile(conn, NOW)
     assert list(fake.ws) == ["W"]
+
+
+def test_existing_pinned_lanes_still_create_goal_workspace(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}]),
+                     "R": ("stoner-running", [{"id": "R0"}]), "A": ("stoner-wait", [{"id": "A0"}])})
+    for ws in fake.ws.values():
+        ws["pinned"] = True
+    use_cmux(monkeypatch, fake)
+    reconcile(conn, NOW)
+    assert any(ws["title"] == "stoner-goal" and ws["pinned"] for ws in fake.ws.values())

@@ -34,7 +34,7 @@ import sqlite3
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 
-from stoner import adapters, i18n, ingress, store, tags, waittab
+from stoner import adapters, goals, i18n, ingress, store, waittab
 from stoner.proc import run
 
 CLOSED_QUESTION = ("⚠️ {name} 가 #{id} 를 {state} 로 닫았는데 터미널 마지막 글이 질문으로 끝남 — 회신에 없는 질문이면 "
@@ -244,32 +244,6 @@ def view_state(conn, sid: str | None, now: float) -> str | None:
     return lane_for(conn, sid, now, current=RUNNING)
 
 
-def _goal_name(conn, sid: str) -> str | None:
-    """탭 배치 전용. 역할이 없던 세션은 최초 인계의 목표 태그와 오케스트레이터 지시를 함께 확인."""
-    role = conn.execute("SELECT role FROM session_role WHERE session_id = ? AND role GLOB 'goal:?*' LIMIT 1",
-                        (sid,)).fetchone()
-    if role:
-        name = role[0].removeprefix("goal:")
-    else:
-        row = conn.execute(
-            "SELECT subject, body, tags FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ? "
-            "ORDER BY created_at, rowid LIMIT 1", (sid,)).fetchone()
-        if not row or not row[2]:
-            return None
-        # 하위 워커도 같은 목표 태그를 받는다. 역할을 지시한 첫 줄만 이전 형식으로 인정한다.
-        labels = (row[0] or "", ingress.work_title(None, row[1]) or "")
-        candidates = {match[1].lower() for label in labels if (match := re.match(
-            r"^(?:당신은\s+)?(?:goal|목표)\s+#?([^\s,]+)\s+(?:전용\s+)?(?:오케스트레이터|orchestrator)\b",
-            label.strip(), re.I))}
-        if len(candidates) != 1:
-            return None
-        name = candidates.pop()
-        if name not in json.loads(row[2]) or ingress.get_role(conn, f"goal:{name}"):
-            return None
-    name = tags.aliases(conn).get(name, name)
-    return name if conn.execute("SELECT 1 FROM goal WHERE name = ? AND state = 'open'", (name,)).fetchone() else None
-
-
 def restore_workspace(conn, sid: str, origin_title: str | None, now: float) -> str | None:
     """선택 대기가 풀린 탭을 되돌릴 레인 workspace 이름. 원래 자리가 레인(옛 stoner-work 포함)이 아니면 None (원래 자리로)."""
     if not enabled(conn):
@@ -278,7 +252,7 @@ def restore_workspace(conn, sid: str, origin_title: str | None, now: float) -> s
     if origin_title not in (*lanes.values(), LEGACY):
         return None
     state = lane_for(conn, sid, now)
-    return lanes[GOAL] if _goal_name(conn, sid) else lanes.get(state, lanes[IDLE])
+    return lanes[GOAL] if goals.orchestrator_goal(conn, sid) else lanes.get(state, lanes[IDLE])
 
 
 # ---------- 탭 이름 표시 ----------
@@ -375,7 +349,7 @@ def tab_title(conn, sid: str, state: str, current: str = "") -> str:
         mark = handoff_end(conn, sid) or DONE_MARK
     else:
         mark = IDLE_MARK
-    goal = _goal_name(conn, sid)
+    goal = goals.orchestrator_goal(conn, sid)
     base = f"#{goal}" if goal else summary(conn, sid) or strip_mark(current)
     if base == sid[:8]:
         base = ""  # 할 일을 모르는 탭의 이름이 세션 8자리뿐이면 두 번 쓰지 않음
@@ -718,7 +692,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
     # A hook can create a missing workspace between the scan and lock acquisition.
     # Re-read only when setup could mutate the workspace list.
     def prepare():
-        wanted = {lanes[RUNNING], lanes[IDLE], waittab.wait_workspace(conn)}
+        wanted = {*lanes.values(), waittab.wait_workspace(conn)}
         if wanted <= {w.get("title") for w in tree if w.get("pinned")}:
             return tree
         fresh = waittab._tree(exe)
@@ -758,7 +732,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                                  busy=_busy(s["id"]))
             if state == WAIT:
                 continue
-            target = lanes[GOAL if _goal_name(conn, sid) else state]
+            target = lanes[GOAL if goals.orchestrator_goal(conn, sid) else state]
             if title != target:
                 viewing = bool(ws.get("selected") and s.get("selected_in_pane"))
                 if viewing or budget <= 0 or (ws.get("selected") and selected_moved) or target not in ws_id:
@@ -834,7 +808,7 @@ def _herdr(conn, sid: str, pane_id: str, state: str, name: str, now: float, move
         return
     if label not in (*lanes.values(), LEGACY) and not _first(conn, sid):
         return
-    target = lanes[GOAL if _goal_name(conn, sid) else state]
+    target = lanes[GOAL if goals.orchestrator_goal(conn, sid) else state]
     if label != target and tab.get("pane_count", 1) <= 1 and not waittab._herdr_viewing(ws, pane):
         dest = next((w for w in workspaces if w.get("label") == target), None)
         args = ["--new-tab", "--workspace", dest["workspace_id"]] if dest else ["--new-workspace", "--label", target]

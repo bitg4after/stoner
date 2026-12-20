@@ -248,7 +248,7 @@ def _queue_worker_notice(conn, sid: str, now: float, wait_key: str | None) -> No
     if not conn.execute(
             "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL "
             "AND NOT EXISTS (SELECT 1 FROM session_guard WHERE session_id = ?1) "
-            "AND NOT EXISTS (SELECT 1 FROM session_role WHERE session_id = ?1)", (sid,)).fetchone():
+            "AND NOT EXISTS (SELECT 1 FROM session_role WHERE session_id = ?1 AND role NOT GLOB 'goal:?*')", (sid,)).fetchone():
         return
     if not any(_worker_channel(conn, channel, store.get_setting(conn, f"{channel}_chat", ""))
                for channel in ("telegram", "slack")):
@@ -600,12 +600,12 @@ def from_channel(conn, sid: str) -> bool:
     """채널(Slack·Telegram)에서 시작한 작업의 세션: dispatcher(지금·예전), 채널 메시지나 dispatcher 가 넘긴 일을 받은 세션.
     발신자 stoner 의 handoff(assignment: failover 재배정·수동 --reassign)도 원래 dispatcher·채널 일을 다시 넘긴 것이라 포함.
     컴퓨터 앞에서 직접 대화하는 세션의 확인 창까지 채널로 보내면 시끄러워서 거름 (자리 비움 중이면 전부 보냄)."""
-    from stoner import ingress
+    from stoner import ingress, mailbox
     ids = (sid, store.resolve_session(conn, sid))
     role = ingress.get_role(conn)
     if role and role.session_id in ids:
         return True
-    rows = [d for (d,) in conn.execute("SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role")]
+    rows = [d for (d,) in conn.execute(mailbox.DISPATCHERS)]
     dispatchers = set(rows) | {store.resolve_session(conn, d) for d in rows}  # 기록이 옛 ID 에 남은 이어진 세션까지
     if dispatchers & set(ids):
         return True
