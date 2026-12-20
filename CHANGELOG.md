@@ -6,10 +6,17 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Stuck-prompt alert (`watchdog_prompt_sec`, default 300 s, 0 = off): when a permission or question prompt of the dispatcher, a worker or a session working on a channel request stays open for 5 minutes, seen from hook records or the screen, the channel gets one direct alert. Prompts already posted to the channel are not repeated; the dispatcher's own prompt always alerts and does not go through the dispatcher. Screen detection covers the new Claude permission prompt (`ctrl+x y … · ctrl+x d deny`) and Codex prompts.
+
 ### Fixed
 
 - Tabs with a Claude Code Ctrl+X permission prompt or a task marked `waiting-user` now move to `stoner-wait` even when the wait hook was missed.
 - Answering a prompt or approving a tool no longer waits for a full cmux lane scan. Hooks wait up to 300 ms for the tab lock and defer restoration on contention. The lane watchdog retries pending restores for live sessions even if no further hook runs. A busy terminal can skip a title update without logging a hook error.
+- Dispatcher prompt detection (stoner watchdog): when parallel tools bumped the activity time while a prompt was open, it showed only as "no response" and was never auto-denied or replaced. A prompt whose wait record is still open now counts as open; screen detection also sees the new Claude format.
+- After a PreToolUse remote wait ended without a decision, the regular prompt's Notification was swallowed by that record and never reached the channel again.
+- The dispatcher nudge no longer types into a new-format prompt.
 
 ## [0.2.15] - 2026-12-20
 
