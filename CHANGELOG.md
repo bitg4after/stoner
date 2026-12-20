@@ -6,9 +6,16 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `stoner close --stale` lists the finished tabs that can close and, for every other done (✓·✗·↪) tab, why it stays open (open PR, uncommitted changes, ends with a question, in view, in a personal workspace, and so on).
+- `stoner top --web`: a **Finished tabs** button on the tasks, work and sessions views (operator browser only). It shows whether each done tab can close and why, and closes every eligible tab at once. A tab of a session stoner did not spawn can be closed one at a time, only when it passes the same checks. Closing takes two clicks.
+- `stoner log --file waittab` shows the wait-tab move and restore log.
+
 ### Fixed
 
 - Answering a prompt or approving a tool no longer waits for a full cmux lane scan. Hooks wait up to 300 ms for the tab lock and defer restoration on contention. The lane watchdog retries pending restores for live sessions even if no further hook runs. A busy terminal can skip a title update without logging a hook error.
+- A message whose last paragraph asks for approval ("허용해 주면 진행", "push 승인 필요", "waiting for your approval") now counts as waiting, like a question. A tab waiting for approval without a question mark was moved from `stoner-wait` back to `stoner-idle`, or closed automatically.
 
 ## [0.2.15] - 2026-12-20
 
@@ -40,15 +47,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - The watchdog no longer reports "waiting for Codex approval" while Codex runs a long command that was already approved. The `PermissionRequest` record stays open until that tool finishes, so when the screen shows `esc to interrupt` and no approval prompt, the alert now says Codex is working and the message is delivered at its next tool call (hook-inject).
-### Added
-
-- `stoner close --stale` lists the finished tabs that can close and, for every other done (✓·✗·↪) tab, why it stays open (open PR, uncommitted changes, ends with a question, in view, and so on).
-- `stoner top --web`: a **Finished tabs** button on the tasks, work and sessions views (operator browser only). It shows whether each done tab can close and why, and closes every eligible tab at once. A tab of a session stoner did not spawn can be closed one at a time, only when it passes the same checks. Closing takes two clicks.
-- `stoner log --file waittab` shows the wait-tab move and restore log.
-
-### Fixed
-
-- A message whose last paragraph asks for approval ("허용해 주면 진행", "push 승인 필요", "waiting for your approval") now counts as waiting, like a question. A tab waiting for approval without a question mark was moved from `stoner-wait` back to `stoner-idle`, or closed automatically.
 
 ## [0.2.13] - 2026-12-17
 

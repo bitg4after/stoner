@@ -42,6 +42,7 @@ _EN = {
     "맡은 요청이 아직 열려 있음": "an assigned request is still open",
     "작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}": "created PR is open or its status is unknown: {url}",
     "지금 보고 있는 탭": "the tab is in view",
+    "stoner 작업 공간 밖 탭 (개인 작업 공간은 닫지 않음)": "tab outside stoner workspaces (personal workspaces are not closed)",
     "끝난 탭이 아님": "not a finished tab",
     "stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기":
         "not a session stoner spawned — close it one at a time from 'Finished tabs' in top web",
@@ -200,7 +201,7 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
         from stoner import lanes
         workspaces = lanes.managed_workspaces(conn)
         if (preview or kind == "dispatcher") and not remote._cmux_close_args(term.id, workspaces):
-            return False, sid
+            return False, t("stoner 작업 공간 밖 탭 (개인 작업 공간은 닫지 않음)") if preview else sid
     if preview:
         return _background(term), sid
     if kind == "dispatcher" and role:

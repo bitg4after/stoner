@@ -524,10 +524,13 @@ def test_done_tabs_reports_each_finished_tab_without_closing(env, said, monkeypa
     _handed(conn, "wait-0001", 12, live)  # 확인 창 대기: 완료 레인이 아니라 목록에 안 나옴
     waittab.mark(conn, "wait-0001", "permission", T0, move=False)
     monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    monkeypatch.setattr(remote, "_cmux_close_args", lambda sid, allowed: None if sid == "surf-13" else ["close-surface"])
+    _handed(conn, "home-0001", 13, live)  # 개인 작업 공간 탭: 레인 밖이라 안 닫음
     monkeypatch.setattr(tabs, "_background", lambda term: term.id != "surf-9" or env.get("mine_hidden", True))
     now = T0 + WAIT
     found = {x["session"]: x for x in tabs.done_tabs(conn, now, live)}
-    assert set(found) == {WORK, "mine-0001", "busy-0001"}
+    assert set(found) == {WORK, "mine-0001", "busy-0001", "home-0001"}
+    assert not found["home-0001"]["ok"] and "작업 공간 밖" in found["home-0001"]["reason"]
     assert found[WORK]["ok"] and not found[WORK]["manual"] and found[WORK]["reason"] is None
     assert found["mine-0001"]["ok"] and found["mine-0001"]["manual"]
     assert not found["busy-0001"]["ok"] and "쉬는 중이 아니거나" in found["busy-0001"]["reason"]
