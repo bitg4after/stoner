@@ -200,7 +200,7 @@ def test_rewake_only_for_unresponsive_not_prompt(env):
     """확인 창에 멈춘 경우는 다시 깨워도 못 받음 → 전달 기록을 건드리지 않음."""
     conn, ch = env["conn"], env["ch"]
     dispatcher(conn)
-    env["screen"]["text"] = "Do you want to proceed?"
+    env["screen"]["text"] = "Do you want to proceed?\n❯ 1. Yes\n  2. No"
     mid = request(conn, T0)
     deliver(conn, mid, now=T0)
     assert run(env, T0 + 5 * MIN) == "alert" and "확인 창" in ch.sent[0] and "다시 깨워" not in ch.sent[0]
@@ -886,7 +886,7 @@ def test_ping_off_replaces_without_checking(benv, nudged):
 def test_dispatcher_stuck_at_a_prompt_or_dead_is_replaced_without_a_wake(benv, nudged):
     conn, ch = benv["conn"], benv["ch"]
     dispatcher(conn)
-    benv["screen"]["text"] = "Do you want to proceed?"  # 확인 창에 멈춘 세션은 깨워도 못 받음
+    benv["screen"]["text"] = "Do you want to proceed?\n❯ 1. Yes\n  2. No"  # 확인 창에 멈춘 세션은 깨워도 못 받음
     request(conn, T0)
     assert run(benv, T0 + 5 * MIN) == "alert" and "확인 창" in ch.sent[0] and nudged == []
     assert "교체함" in press(conn, ch.posts[0], "교체", T0 + 5 * MIN + 5).edit

@@ -12,6 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- Screen prompt detection: a prompt counts even when a parallel tool spinner shows above it (only a busy line below the prompt means busy). A finished answer ending in "Would you like …?" is not a prompt without option lines. The new Claude footer counts only at the very end of the screen.
 - Dispatcher prompt detection (stoner watchdog): when parallel tools bumped the activity time while a prompt was open, it showed only as "no response" and was never auto-denied or replaced. A prompt whose wait record is still open now counts as open; screen detection also sees the new Claude format.
 - After a PreToolUse remote wait ended without a decision, the regular prompt's Notification was swallowed by that record and never reached the channel again.
 - The dispatcher nudge no longer types into a new-format prompt.

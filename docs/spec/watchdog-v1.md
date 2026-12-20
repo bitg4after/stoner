@@ -130,5 +130,5 @@ hook 길(`remote.py`: PermissionRequest·Notification → 채널 버튼)은 Noti
 - 그 대기를 이미 채널 글로 올렸으면(`remote_ask.sent_at`) 따로 안 보냄. dispatcher 자신의 창은 예외로 늘 알리되, stoner watchdog(failover)이 그 사건을 이미 알렸으면 안 보냄. failover 가 돌고 있으면(마지막 회차가 `LEASE_SEC` 안) dispatcher 창은 `failover_dialog_sec` + 180초 뒤에만 봄 — 교체 버튼이 달린 failover 알림이 먼저 가고, 그걸 못 본 창만 여기서 알림
 - hook 기록은 PostToolUse 에만 풀려서 터미널에서 허용한 뒤 도구가 오래 돌면 계속 열려 있음 → 알릴 때가 됐는데 화면이 작업 중(`esc to interrupt`, 확인 창 없음)이면 대기로 보지 않음
 - 화면으로만 본 대기는 세션이 그대로 조용한 동안 새로 읽은 화면에서 3번 연달아 안 보여야 풀린 것으로 봄 (한 번 읽기 실패로 같은 창을 다시 알리지 않게)
-- `remote.dialog_shown` 은 맨 아래에 작업 중 표시가 있으면 창이 아님, 단축키 줄이 줄바꿈돼도 잡음. failover 자동 거부(Esc)도 이 판정으로 새 형식 창을 봄 (허용 키 입력은 새 형식에서 확인 전이라 그대로)
+- `remote.dialog_shown`: 새 Claude 단축키 줄은 화면 맨 끝일 때만(줄바꿈돼도, 뒤에 입력창·글이 있으면 지난 창). 예전 Claude·Codex 창 문구는 그 아래에 보기 줄(`1. …`)이 있어야 창 (끝난 답변 속 'Would you like …?' 오탐 방지). 작업 중 표시는 창보다 아래에 있을 때만 작업 중 — 창 위의 병렬 도구 스피너는 창을 가리지 않음. failover 자동 거부(Esc)도 이 판정으로 새 형식 창을 봄 (허용 키 입력은 새 형식에서 확인 전이라 그대로)
 - failover: 창 기록 뒤 활동 시각이 올랐어도 그 창의 대기가 안 풀렸으면 '확인 창' 으로 알리지만, 버튼 없는 교체(`failover_dialog_replace_sec`)의 근거로는 쓰지 않음
