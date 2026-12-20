@@ -13,6 +13,8 @@ def git(*args, cwd):
 def src(tmp_path, monkeypatch):
     """원격(origin) + 설치된 checkout. stoner 소스는 레포 안 하위 폴더 packages/stoner (모노레포 배치)."""
     monkeypatch.delenv("STONER_NO_UPDATE_CHECK", raising=False)
+    # TMPDIR may be inside a checkout. Discover fixture clones, never the enclosing repository.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent.resolve()))
     origin, work, installed = tmp_path / "origin.git", tmp_path / "work", tmp_path / "installed"
     git("init", "-q", "--bare", "-b", "prod", str(origin), cwd=tmp_path)
     git("clone", "-q", str(origin), str(work), cwd=tmp_path)
