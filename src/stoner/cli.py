@@ -2315,10 +2315,16 @@ def _main() -> None:
         conn = store.connect()
         try:
             role = "goal:" + goals._require(conn, args.goal)["name"] if args.goal else args.role
+            caller = mailbox.caller_session(conn)
+            if caller is not None and not (mailbox.sender_verified(conn, caller) or
+                                           mailbox.codex_cli_sender_verified(conn, caller)):
+                raise ValueError("결정 기록·조회 세션을 확인할 수 없음")
+            if caller is None and not exception_mod.person_at_terminal():
+                raise ValueError("결정 기록·조회는 사용자 터미널 또는 담당 세션에서만 가능")
             if args.action == "list":
-                print(autonomy.decisions(conn, role))
+                print(autonomy.decisions(conn, role, caller))
             else:
-                print(autonomy.record(conn, role, args.text, args.why, args.undo, mailbox.caller_session(conn), time.time()))
+                print(autonomy.record(conn, role, args.text, args.why, args.undo, caller, time.time()))
         except ValueError as e:
             raise SystemExit(str(e))
     elif args.command == "role":

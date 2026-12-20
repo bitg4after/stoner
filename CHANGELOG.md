@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Cap inherited worker autonomy at normal, restrict dispatcher policy changes to the user terminal and check decision ownership.
+
 ## [0.2.16] - 2026-12-21
 
 ### Added

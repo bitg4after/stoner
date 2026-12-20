@@ -1,8 +1,11 @@
 """Decision guidance only. Never issues a grant or changes an assignment."""
-from stoner import goals, mailbox, memo, store
+import hashlib
+
+from stoner import goals, guard_exception, mailbox, memo, store
 
 LEVELS = ("low", "normal", "high")
 PROTECTED = ("주문", "비용 지출", "계좌", "merge", "삭제", "강제 push", "release", "외부 게시·제출",
+             "Jira 변경", "기본 브랜치 push", "승인 범위 없는 작업 브랜치 push·PR",
              "키·설정 변경", "서버 재시작", "clear-halt", "accept-exposure")
 RULES = {
     "되돌릴 수 있는 작업 진행": ("ask", "self", "self"),
@@ -10,7 +13,7 @@ RULES = {
     "범위·자원": ("ask", "ask", "notice"),
 }
 LABELS = {"ask": "물음", "self": "스스로", "record": "결정→기록→알림",
-          "notice": "기록·알림 후 이의 없으면 30분 뒤 진행"}
+          "notice": "기록·알림 후 이의 없으면 30분 뒤 진행 (비용 드는 경우 제외)"}
 EXAMPLES = ("워커 기동·엔진 선택·리뷰 반영", "추천안 분명한 A/B·다음 단계·우선순위", "조사 트랙 추가·일정·실험 범위")
 
 
@@ -35,6 +38,8 @@ def describe(conn, role):
 
 
 def configure(conn, role, level, hours, caller):
+    if role == "dispatcher" and (caller is not None or not guard_exception.person_at_terminal()):
+        raise ValueError("dispatcher 적극도 변경은 사용자 터미널에서만 가능")
     goals.may_change(conn, caller)
     if (level is not None and level not in LEVELS) or (hours is not None and hours not in range(1, 25)):
         raise ValueError("low|normal|high, 1–24h")
@@ -52,10 +57,6 @@ def owner(conn, sid):
         return row[0]
     if not conn.execute("SELECT 1 FROM goal WHERE state='open' LIMIT 1").fetchone():
         return None
-    # Until #338 is available, only use explicitly assigned roles.
-    if not hasattr(goals, "orchestrator_goal"):
-        return row[0] if row and conn.execute(
-            "SELECT 1 FROM goal WHERE 'goal:'||name=? AND state='open'", row).fetchone() else None
     name = goals.orchestrator_goal(conn, sid)
     if not name:
         return None
@@ -68,9 +69,7 @@ def owner(conn, sid):
     return "goal:" + name
 
 
-def effective(conn, sid):
-    if role := owner(conn, sid):
-        return role
+def _parent_goal(conn, sid):
     if not conn.execute("SELECT 1 FROM goal WHERE state='open' LIMIT 1").fetchone():
         return None
     row = conn.execute(
@@ -84,35 +83,63 @@ def effective(conn, sid):
 
 
 def context(conn, sid):
-    if not (role := effective(conn, sid)):
+    own = owner(conn, sid)
+    if not (role := own or _parent_goal(conn, sid)):
         return ""
     level, hours = policy(conn, role)
+    if not own and level == "high":
+        level = "normal"
     lines = [f"[stoner] 적극도 {role} = {level} (권한 부여 아님)",
              "| 종류 | 예 | 낮음 low | 보통 normal | 높음 high |", "|---|---|---|---|---|"]
     for action, example in zip(RULES, EXAMPLES):
         cells = [LABELS[rule(level_name, action)] for level_name in LEVELS]
         lines.append(" | ".join(["", action, example, *cells, ""]))
     lines.append("항상 사용자 명시 승인 필요 (이의 시간 제외) — " + ", ".join(PROTECTED))
+    lines.append("실제 도구 사용은 기존 승인 절차를 따른다.")
     if level == "high":
         lines.append(f"MCP routine memo(kind=note, title='[decision {role}] 결정', body='이유와 복구 방법')로 기록 후 사용자에게 알림. "
                      f"역할 담당자는 {hours}시간마다 dispatcher/승인된 채널에 진행 요약과 결정 건수 보고.")
     return "\n".join(lines)
 
 
+def start_context(conn, sid, now):
+    """Suppress identical startup guidance on repeated SessionStart hooks."""
+    policy_text = context(conn, sid)
+    digest = hashlib.sha256(policy_text.encode()).hexdigest()
+    row = conn.execute("SELECT tried FROM watchdog WHERE kind='autonomy-context' AND ref=?", (sid,)).fetchone()
+    if not policy_text:
+        if row:
+            conn.execute("DELETE FROM watchdog WHERE kind='autonomy-context' AND ref=?", (sid,))
+        return ""
+    if row and row[0] == digest:
+        return ""
+    conn.execute("INSERT INTO watchdog(kind,ref,since,tried) VALUES ('autonomy-context',?,?,?) "
+                 "ON CONFLICT(kind,ref) DO UPDATE SET since=excluded.since,tried=excluded.tried", (sid, now, digest))
+    return policy_text
+
+
+def _check_access(conn, role, caller):
+    if caller is not None and owner(conn, caller) != role:
+        raise ValueError("해당 역할 담당자만 결정 기록·조회 가능")
+
+
 def record(conn, role, text, why, undo, author, now):
+    _check_access(conn, role, author)
     if not all(value and value.strip() for value in (text, why, undo)):
         raise ValueError("decision, --why, --undo required")
     return memo.add(conn, f"[decision {role}] {text}\nwhy: {why}\nundo: {undo}", now=now, author=author,
                     kind="note", notify=False)
 
 
-def _entries(conn, role, since=0):
+def _entries(conn, role, since=0, limit=50, author=None):
     return conn.execute("SELECT id,body FROM memo WHERE kind='note' AND instr(body,?)=1 AND created_at>? "
-                        "ORDER BY id DESC", (f"[decision {role}] ", since))
+                        "AND (? IS NULL OR author=?) ORDER BY id DESC LIMIT ?",
+                        (f"[decision {role}] ", since, author, author, limit))
 
 
-def decisions(conn, role):
-    return "\n".join(f"#{key} {body}" for key, body in _entries(conn, role)) or "—"
+def decisions(conn, role, caller=None):
+    _check_access(conn, role, caller)
+    return "\n".join(f"#{key} {body}" for key, body in _entries(conn, role, author=caller)) or "—"
 
 
 def remind(conn, now):
@@ -122,20 +149,28 @@ def remind(conn, now):
         "(EXISTS (SELECT 1 FROM goal WHERE state='open') AND EXISTS "
         "(SELECT 1 FROM message WHERE to_type || ':' || to_value='session:' || a.session_id "
         "AND kind='handoff' AND tags IS NOT NULL)))").fetchall()
+    active = set()
     for (sid,) in candidates:
         role = owner(conn, sid)
         if not role:
             continue
         level, hours = policy(conn, role)
         ref = f"{role}/{sid}"
-        row = conn.execute("SELECT since FROM watchdog WHERE kind='autonomy' AND ref=?", (ref,)).fetchone()
         if level != "high":
-            if row:
-                conn.execute("DELETE FROM watchdog WHERE kind='autonomy' AND ref=?", (ref,))
-        elif not row:
+            continue
+        active.add(ref)
+        row = conn.execute("SELECT since FROM watchdog WHERE kind='autonomy' AND ref=?", (ref,)).fetchone()
+        if not row:
             conn.execute("INSERT OR IGNORE INTO watchdog(kind,ref,since) VALUES ('autonomy',?,?)", (ref, now))
         elif now - row[0] >= hours * 3600 and conn.execute(
                 "UPDATE watchdog SET since=? WHERE kind='autonomy' AND ref=? AND since=?", (now, ref, row[0])).rowcount:
-            count = sum(1 for _ in _entries(conn, role, row[0]))
+            count = sum(1 for _ in _entries(conn, role, row[0], limit=-1, author=sid))
             mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
                          body=f"{role} 정기 보고 — 진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요.")
+    # Avoid acquiring a write lock during an idle watchdog pass.
+    stale = [(kind, ref) for kind, ref in conn.execute(
+        "SELECT kind,ref FROM watchdog WHERE kind='autonomy' OR (kind='autonomy-context' AND NOT EXISTS "
+        "(SELECT 1 FROM agent_session WHERE session_id=watchdog.ref AND ended_at IS NULL AND continued_in IS NULL))")
+        if kind == "autonomy-context" or ref not in active]
+    if stale:
+        conn.executemany("DELETE FROM watchdog WHERE kind=? AND ref=?", stale)
