@@ -180,7 +180,8 @@ REPLACE, WAIT, FORCE = "fr", "fw", "fx"
 RETRY_SEC = 300.0
 # 창이 아직 열려 있을 수 있는 기록. expired 는 버튼만 만료된 것 (listen 이 먼저 만료시켜도 창은 그대로 → 자동 거부·감시 대상)
 OPEN_ASK = ("recorded", "queued", "forwarded", "sent", "expired")
-DIALOG_MARKS = ("Do you want to", "Would you like to")  # Claude 확인 창 문구 (cmux 화면)
+WAIT_SLACK = 2.0  # 대기 기록(waittab.mark)과 창 기록(remote_ask)은 같은 hook 에서 거의 같은 시각
+WAIT_LEAD = 15.0  # PermissionRequest 기록 없이 Notification 이 만든 창 기록은 대기(PermissionRequest 때 엶)보다 몇 초 늦음
 # 위험 작업 확인 창은 채널에 버튼 없이 알리고 바로 state 'done' 이 됨 (remote.post) — 답이 없으면 창은 아직 열려 있음
 OPEN_ASK_SQL = (f"(state IN ({','.join(repr(s) for s in OPEN_ASK)}) "
                 "OR (state = 'done' AND danger IS NOT NULL AND answered_at IS NULL))")
@@ -266,17 +267,31 @@ def open_dialog(conn: sqlite3.Connection, s: watchdog.Session, now: float) -> tu
     (허용하면 도구가 돌아 PostToolUse 가, 거부하면 다음 동작이 기록됨). 기록이 없으면 cmux 화면 문구로.
     화면 경로의 '열린 시각' 은 마지막 활동 시각일 뿐 창이 뜬 시각이 아님 (오래 쉬다 처음 보인 창·문구 오탐·Esc 직후
     갱신 전 화면일 수 있음) → 버튼 없는 교체(dialog_replace_sec)의 근거로 쓰지 않음 (세 번째 값 False)."""
+    from stoner import remote
     row = conn.execute(
         f"SELECT COALESCE(origin_at, created_at), tool_name, kind FROM remote_ask WHERE session_id = ? AND kind != 'question' "
         f"AND {OPEN_ASK_SQL} AND created_at > ? ORDER BY created_at DESC LIMIT 1",
         (s.session_id, now - watchdog.WINDOW)).fetchone()
     if row and s.last_seen_at <= row[0]:
         return row[0], row[1] or t("확인 창"), True
+    # 창이 열린 동안에도 병렬 도구·백그라운드 작업의 PostToolUse 가 last_seen_at 을 올림 (12-10 디스패처가 gh api 창에 1.5시간
+    # 멈췄는데 '응답 없음' 으로만 잡힘) → 이 창과 함께 연 대기(session_wait)가 안 풀렸으면 '확인 창' 으로 알림.
+    # 단 그 대기는 PostToolUse 에만 풀려 터미널에서 허용한 뒤 도구가 오래 돌아도 열려 있음 → 버튼 없는 교체의 근거로 쓰지 않음
+    if row and _wait_open(conn, s.session_id, row[0]):
+        return row[0], row[1] or t("확인 창"), False
     surface = watchdog.locate_surface(s)
     scr = watchdog.screen(surface) if surface else None
-    if scr and any(m in scr for m in DIALOG_MARKS):
+    if remote.dialog_shown(scr):
         return s.last_seen_at, t("터미널 화면"), False
     return None
+
+
+def _wait_open(conn: sqlite3.Connection, sid: str, since: float) -> bool:
+    """그 창을 기록할 때 연 확인 창 대기(권한·질문)가 아직 안 풀림. 대기는 그 도구 실행·프롬프트·Stop·세션 끝에만 풀림.
+    대기가 열린 시각이 창 기록과 가까울 때만 (정리 hook 이 빠져 남은 더 오래된 대기는 근거로 쓰지 않음 — 버튼 없는 교체의 근거라서)."""
+    return conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND cleared_at IS NULL "
+                        "AND reason IN ('permission', 'question') AND since BETWEEN ? AND ?",
+                        (sid, since - WAIT_LEAD, since + WAIT_SLACK)).fetchone() is not None
 
 
 def mark_run(conn: sqlite3.Connection, now: float) -> None:

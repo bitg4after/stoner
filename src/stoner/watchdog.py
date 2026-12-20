@@ -28,6 +28,9 @@ _EN = {
     "  질문 #{id} · 보낸 때 {ago} · PENDING 메모 {memos}": "  question #{id} · sent {ago} · pending memo {memos}",
     "깨운 뒤 다시 확인하기까지 기다리는 초": "seconds to wait after a wake attempt before checking again",
     "두 번 깨워도 안 가져가면 알리기까지 더 기다리는 초": "extra seconds after the second wake before alerting",
+    "확인 창(권한·질문)이 이만큼 열려 있으면 채널에 한 번 알림 — hook 기록 또는 화면 감지 (초, 0 이면 끔, promptwatch.py)":
+        "alert the channel once when a prompt (permission or question) stays open this long — from hook records or the "
+        "screen (seconds, 0 = off, promptwatch.py)",
     "handoff 를 받고 확인 없이 이만큼 지나면 알림 (초, 0 이면 끔)":
         "alert when a delivered handoff has no ack for this long (seconds, 0 = off)",
     "최근 hook 활동이 이 안이면 바쁜 세션으로 보고 판정 안 함 (초)":
@@ -92,6 +95,8 @@ SETTINGS = {
     "watchdog_busy_sec": (60.0, "최근 hook 활동이 이 안이면 바쁜 세션으로 보고 판정 안 함 (초)"),
     "watchdog_app_wake_sec": (300.0, "살아 있는 Claude 세션이 안 가져가면 사용자에게 알리기 전에 dispatcher 에게 앱으로 깨워 "
                                      "달라고 하고 기다리는 초 (0 이면 바로 알림)"),
+    "watchdog_prompt_sec": (300.0, "확인 창(권한·질문)이 이만큼 열려 있으면 채널에 한 번 알림 — hook 기록 또는 화면 감지 "
+                                   "(초, 0 이면 끔, promptwatch.py)"),
 }
 WAKE_TERMINAL = "wake_terminal"
 WAKE_TERMINAL_HELP = "기본 on: 쉬는 세션 입력창에 고정 알림 문구를 넣고 보냄 (입력 중·확인 창이면 안 넣음). off 면 끔"
@@ -572,8 +577,13 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             by_session[s.session_id] = locate_surface(s, surfaces=surfaces)
         return by_session[s.session_id]
 
-    wake_sec, alert_sec, stall_sec, busy_sec, app_wake_sec = (setting(conn, k) for k in SETTINGS)
+    wake_sec, alert_sec, stall_sec, busy_sec, app_wake_sec = (
+        setting(conn, k) for k in ("watchdog_wake_sec", "watchdog_alert_sec", "watchdog_stall_sec", "watchdog_busy_sec",
+                                   "watchdog_app_wake_sec"))
     from stoner import remote
+    from stoner import autonomy
+    with conn:
+        autonomy.remind(conn, now)
     remote.notify_dispatcher_of_waits(conn, now, wake_sec + alert_sec, WINDOW)
     alerts: list[Alert] = []
     pending = undelivered(conn, now, exclude)
