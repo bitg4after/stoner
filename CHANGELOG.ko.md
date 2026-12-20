@@ -4,6 +4,8 @@
 
 버전 규칙: [Semantic Versioning](https://semver.org/lang/ko/). 형식: [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/).
 
+[미출시 변경 조각](https://github.com/bitg4after/stoner/tree/main/changelog.d)
+
 ## [Unreleased]
 
 ### 수정

@@ -4,6 +4,8 @@
 
 Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+[Pending change fragments](https://github.com/bitg4after/stoner/tree/main/changelog.d)
+
 ## [Unreleased]
 
 ### Fixed

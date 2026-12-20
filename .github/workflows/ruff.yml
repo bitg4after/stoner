@@ -22,3 +22,5 @@ jobs:
           version: "0.9.11"
           enable-cache: false
       - run: uv run --locked ruff check
+      - run: uv run --locked python scripts/changelog.py --check
+      - run: uv run --locked pytest -q tests/test_changelog.py tests/test_changelog_fragments.py

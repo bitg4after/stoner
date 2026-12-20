@@ -10,6 +10,8 @@ stoner 는 티켓·worktree·에이전트 세션·PR 상태를 로컬 SQLite 에
 규격: 레포 `docs/spec/message-v1.md`
 표시 언어: 기본 한국어. `stoner top` 설정 탭 또는 `STONER_LANG=en` 으로 영어 출력
 
+stoner 자체에 기여할 때 사용자에게 보이는 변경은 같은 PR에 `changelog.d/<고유-id>.<added|changed|fixed>.toml` 한영 조각(en·ko)을 추가한다. 불필요하면 PR에 이유를 적는다. 두 CHANGELOG는 버전 PR에서만 조립한다. 저장소의 CONTRIBUTING.ko.md 참고.
+
 ## 조회
 
 | 질문 | 명령 |

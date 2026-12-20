@@ -13,4 +13,4 @@
 ## Checklist
 
 - [ ] Docs updated in both English and Korean (or not needed)
-- [ ] CHANGELOG updated for user-visible changes (or not needed)
+- [ ] Added a bilingual [changelog fragment](https://github.com/bitg4after/stoner/blob/main/CONTRIBUTING.md#changelog-fragments) or explained why none is needed
