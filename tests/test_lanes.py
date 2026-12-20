@@ -881,3 +881,61 @@ def test_wait_tab_title_says_what_it_waits_for(conn, monkeypatch):
     reconcile(conn, NOW)
     s1 = next(s for w in fake.ws.values() for s in w["surfaces"] if s["id"] == "S1")
     assert where(fake) == "stoner-wait" and s1["title"] == "🔐 push 승인 · 탭 제목 개선 · aaaaaaaa"
+
+
+@pytest.mark.parametrize("source", ["task", "dialog"])
+def test_missing_wait_hook_routes_decision_and_releases(conn, monkeypatch, source):
+    import json
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    screen = "❯ "
+    monkeypatch.setattr(remote, "_screen", lambda term: screen)
+    agent = "codex" if source == "task" else "claude"
+    live = agents.LiveSessions({SID: os.getpid()}, {agent})
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = ?, cmux_surface = 'S1'", (agent,))
+        tabs.record_work(conn, SID, NOW - 900)
+        if source == "task":
+            handoff(conn, "completed")
+            tid = tasks.add(conn, "PR을 열까요?", NOW - 50, owner=SID, state="waiting-user")
+        else:
+            screen = "Auto mode denied\n ctrl+x y this session · ctrl+x o once ·\n ctrl+x d deny"
+    turn(conn, NOW - 800, NOW - 100 if source == "task" else None)
+    lanes.reconcile(conn, NOW, live)
+    row, = json.loads(lanes.signals_json(conn, NOW, live))
+    assert row["state"] == lanes.WAIT
+    assert row["signals"]["wait_reason"] == ("waiting-user" if source == "task" else "permission")
+    assert where(fake) == "stoner-wait"
+    lanes.reconcile(conn, NOW + 20, live)
+    assert where(fake) == "stoner-wait"
+    with conn:
+        if source == "task":
+            conn.execute("UPDATE task SET state = 'working' WHERE id = ?", (tid,))
+        else:
+            screen += "\n❯ ready"
+    lanes.reconcile(conn, NOW + 60, live)
+    assert where(fake) == "stoner-idle"
+
+
+def test_herdr_task_wait_returns_after_viewing(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("stoner-idle", [("a", ["T0"]), ("worker", ["T1"])])})
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid: adapters.Term("herdr", fake.pane_of("T1")))
+    monkeypatch.setattr(waittab, "run", fake.run)
+    monkeypatch.setattr(lanes, "run", fake.run)
+    turn(conn, NOW - 300, NOW - 200)
+    lanes._note(conn, SID, lanes.IDLE, NOW - 100)
+    with conn:
+        tid = tasks.add(conn, "결정", NOW, owner=SID, state="waiting-user")
+    moved = []
+    lanes._other(conn, SID, 1, NOW, moved)
+    assert moved == [(SID, lanes.WAIT)]
+    wid, tab, _ = fake._find(fake.pane_of("T1"))
+    assert fake.ws[wid]["label"] == "stoner-wait"
+    fake.focused, fake.active = wid, tab["id"]
+    with conn:
+        conn.execute("UPDATE task SET state = 'working' WHERE id = ?", (tid,))
+    lanes._other(conn, SID, 1, NOW + 10, moved)
+    assert len(moved) == 1
+    fake.focused = None
+    lanes._other(conn, SID, 1, NOW + 20, moved)
+    assert moved[-1] == (SID, lanes.IDLE)

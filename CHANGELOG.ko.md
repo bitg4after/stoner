@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 수정
+
+- 대기 hook 기록이 없어도 Claude Code Ctrl+X 권한 창이 뜨거나 소유한 할 일이 `waiting-user`인 탭을 `stoner-wait`로 옮김.
+
 ## [0.2.15] - 2026-12-20
 
 ### 추가

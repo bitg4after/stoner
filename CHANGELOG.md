@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- Tabs with a Claude Code Ctrl+X permission prompt or a task marked `waiting-user` now move to `stoner-wait` even when the wait hook was missed.
+
 ## [0.2.15] - 2026-12-20
 
 ### Added
