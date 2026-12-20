@@ -221,7 +221,7 @@ def test_cmux_custom_wait_workspace_is_created_and_pinned_by_the_fake(conn, monk
         store.set_setting(conn, waittab.WORKSPACE, "답 기다림")
     waittab.mark(conn, SID, "permission", NOW)
     workspaces = {ws["title"]: ws for ws in fake.ws.values()}
-    assert set(workspaces) == {"stoner-running", "답 기다림", "stoner-idle"}
+    assert set(workspaces) == {"stoner-running", "답 기다림", "stoner-idle", "stoner-goal"}
     wait = workspaces["답 기다림"]
     assert wait["pinned"]
     assert len(wait["surfaces"]) == 2 and wait["surfaces"][-1]["id"] == "S1"
@@ -798,8 +798,9 @@ def test_approval_clear_restores_last_tab_in_pinned_wait_workspace(conn, monkeyp
         "W": ("stoner-running", [{"id": "running-shell"}, {"id": "S1"}]),
         "WAIT": ("stoner-wait", [{"id": "shell"}]),
         "IDLE": ("stoner-idle", [{"id": "idle-shell"}]),
+        "GOAL": ("stoner-goal", [{"id": "goal-shell"}]),
     })
-    for key in ("W", "WAIT", "IDLE"):
+    for key in ("W", "WAIT", "IDLE", "GOAL"):
         fake.ws[key]["pinned"] = True
     use_cmux(monkeypatch, fake)
     assert waittab.mark(conn, SID, "permission", NOW, tool_use_id="toolu_A")

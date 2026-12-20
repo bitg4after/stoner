@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Keep goal orchestrator tabs in `stoner-goal` with the goal name visible. Approval and question prompts still move them to `stoner-wait`.
+
 ## [0.2.15] - 2026-12-20
 
 ### Added
