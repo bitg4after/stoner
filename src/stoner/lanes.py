@@ -402,6 +402,7 @@ def reconcile(conn: sqlite3.Connection, now: float, live=None) -> list[tuple[str
     for sid, pid in workers.items():
         if sid not in done and _managed(conn, sid):
             waittab._safe(lambda sid=sid, pid=pid: _other(conn, sid, pid, now, moved))
+    waittab.retry_restores(conn, now, ids)
     return moved
 
 
@@ -666,7 +667,8 @@ def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target:
         return False
     here, _ = found
     if len(waittab._surfaces(here)) == 1:
-        _cmux_run(exe, "new-surface", "--workspace", here["id"], "--focus", "false")
+        _change_tab(conn, sid, state, lambda: _cmux_run(
+            exe, "new-surface", "--workspace", here["id"], "--focus", "false"))
     if surface_sessions(conn, tree, ids).get(sid_surface) != sid:
         return False
     fresh = waittab.locate(waittab._tree(exe), sid_surface)
@@ -685,9 +687,21 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
     tree = waittab._tree(exe) if exe else []
     if not tree:
         return
-    tree = ensure(conn, exe, tree)
-    owner = surface_sessions(conn, tree, ids)
     lanes = names(conn)
+
+    # A hook can create a missing workspace between the scan and lock acquisition.
+    # Re-read only when setup could mutate the workspace list.
+    def prepare():
+        wanted = {lanes[RUNNING], lanes[IDLE], waittab.wait_workspace(conn)}
+        if wanted <= {w.get("title") for w in tree if w.get("pinned")}:
+            return tree
+        fresh = waittab._tree(exe)
+        return ensure(conn, exe, fresh) if fresh else []
+
+    tree = waittab._locked(prepare, wait=0)
+    if not tree:
+        return
+    owner = surface_sessions(conn, tree, ids)
     at_lane = {lanes[RUNNING]: RUNNING, lanes[IDLE]: IDLE, LEGACY: IDLE}
     ws_id = {w.get("title"): w["id"] for w in reversed(tree)}  # 같은 이름이 여럿이면 첫 것
     wait_ws = waittab.wait_workspace(conn)

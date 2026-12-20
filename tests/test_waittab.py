@@ -903,7 +903,9 @@ def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):
     assert conn.execute("SELECT COUNT(*) FROM session_wait").fetchone() == (0,)
 
 
-def test_busy_tty_drops_title_and_closes_fd(monkeypatch):
+def test_busy_tty_defers_restore_and_closes_fd(conn, monkeypatch):
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid: None)
+    monkeypatch.setattr(waittab, "_tty", lambda pid: "/dev/ttys001")
     closed = []
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", lambda *args: 42)
@@ -912,6 +914,12 @@ def test_busy_tty_drops_title_and_closes_fd(monkeypatch):
         def busy(fd, data):
             raise BlockingIOError(errno.EAGAIN, "busy")
 
+        patch.setattr(os, "write", lambda fd, data: len(data))
+        waittab.mark(conn, SID, "permission", NOW)
         patch.setattr(os, "write", busy)
-        waittab._write_title("/dev/ttys001", "waiting")
-    assert closed == [42]
+        waittab.clear(conn, SID, NOW + 1, event="Stop")
+        assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (1,)
+        patch.setattr(os, "write", lambda fd, data: len(data))
+        waittab.clear(conn, SID, NOW + 2)
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+    assert closed == [42, 42, 42]

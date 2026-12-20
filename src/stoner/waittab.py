@@ -181,6 +181,17 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
     return row is not None
 
 
+def retry_restores(conn, now: float, live: dict[str, int]) -> None:
+    """A final Stop may leave a restore pending with no subsequent hook."""
+    pending = conn.execute(
+        "SELECT session_id FROM session_wait WHERE cleared_at IS NOT NULL AND restore_failures BETWEEN 1 AND ?",
+        (RESTORE_TRIES - 1,),
+    ).fetchall()
+    for (sid,) in pending:
+        if sid in live:
+            _locked(lambda sid=sid: _clear(conn, sid, now, None, None, retry_only=True), wait=0)
+
+
 def _clear(conn, session_id: str, now: float, event: str | None, tool_use_id: str | None, *,
            retry_only: bool = False, input_key: str | None = None) -> bool:
     row = conn.execute("SELECT mode, target, origin, origin_index, old_title, cleared_at, restore_failures, tool_use_id, since "
@@ -320,7 +331,7 @@ def _restore(conn, session_id: str, mode: str, target: str, origin: str | None, 
     elif mode == "orca-title":  # 제목을 빼면 Orca 가 자동 제목으로 되돌림
         run(["orca", "terminal", "rename", "--terminal", target], timeout=TIMEOUT)
     elif mode == "tty-title":
-        _write_title(target, old_title or "")
+        return _write_title(target, old_title or "")
     return True
 
 
@@ -629,15 +640,17 @@ def _tty(pid: int | None) -> str | None:
     return path if TTY_RE.fullmatch(path) else None
 
 
-def _write_title(tty: str, title: str) -> None:
+def _write_title(tty: str, title: str) -> bool:
     if not TTY_RE.fullmatch(tty):  # DB 값이라 터미널 장치 경로만 (다른 파일에 쓰지 않게)
-        return
+        return False
     clean = "".join(ch for ch in title if ch >= " " and ch != "\x7f")[:120]
     fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
     try:
-        os.write(fd, f"\x1b]2;{clean}\x07".encode())
+        data = f"\x1b]2;{clean}\x07".encode()
+        return os.write(fd, data) == len(data)
     except BlockingIOError as exc:
         if exc.errno != errno.EAGAIN:
             raise
+        return False
     finally:
         os.close(fd)
