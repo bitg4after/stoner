@@ -422,6 +422,12 @@ def test_recovery_respects_active_approval_and_restore_target(conn, orphan, mode
         conn.execute("INSERT INTO session_wait (session_id, since, reason, mode, target, cleared_at, restore_failures) "
                      "VALUES (?, ?, 'permission', ?, ?, ?, ?)",
                      (SID, NOW - 40, mode, target, NOW - 30 if cleared else None, failures))
+    if cleared and 0 < failures < waittab.RESTORE_TRIES:
+        assert lanes._wait_tab_state(conn, SID, "S1", NOW + 30) is None
+        assert reconcile(conn, NOW + 30) == []
+        assert where(orphan) != "stoner-wait"
+        assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+        return
     assert reconcile(conn, NOW + 29) == []
     assert reconcile(conn, NOW + 30) == ([(SID, lanes.DONE)] if moves else [])
     assert where(orphan) == ("stoner-idle" if moves else "stoner-wait")
@@ -934,3 +940,47 @@ def test_goal_role_supersedes_legacy_handoff(conn):
     with conn:
         ingress.assign(conn, "other", NOW, role="goal:demo")
     assert lanes.restore_workspace(conn, SID, "stoner-goal", NOW) == "stoner-idle"
+
+
+def test_reconcile_rechecks_wait_after_unlocked_tree_read(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 60, None)
+    lock = waittab._locked
+
+    prepared = False
+
+    def interrupt(fn, wait=5):
+        nonlocal prepared
+        assert fake.tree_reads and wait == 0
+        if prepared:
+            waittab.mark(conn, SID, "permission", NOW, move=False)
+        prepared = True
+        return lock(fn, wait)
+
+    monkeypatch.setattr(waittab, "_locked", interrupt)
+    assert reconcile(conn, NOW) == []
+    assert waittab.waiting(conn, SID) and where(fake) == "stoner-idle"
+
+
+def test_watchdog_restores_after_last_stop_misses_lock(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    with monkeypatch.context() as busy:
+        busy.setattr(waittab, "_locked", lambda fn, wait: None)
+        hook.handle("claude", {"session_id": SID, "hook_event_name": "Stop"}, NOW + 1)
+        reconcile(conn, NOW + 2)
+    assert where(fake) == "stoner-wait"
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (1,)
+    reconcile(conn, NOW + 3)
+    assert where(fake) == "stoner-idle"
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+
+
+def test_workspace_setup_skips_busy_lock(conn, monkeypatch):
+    fake = FakeCmux({"W": ("original", [{"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    monkeypatch.setattr(waittab, "_locked", lambda fn, wait: None)
+    reconcile(conn, NOW)
+    assert list(fake.ws) == ["W"]

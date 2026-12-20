@@ -1,4 +1,5 @@
 """사용자 응답 대기 탭 옮기기 (waittab.py): 권한 확인·질문 창이 뜨면 기록·탭 옮김, 답하면 지우고 되돌림."""
+import errno
 import fcntl
 import json
 import os
@@ -857,7 +858,11 @@ def test_clear_during_flock_timeout_does_not_strand_late_move(conn, monkeypatch)
                 raise BlockingIOError("other hook still holds the flock")
 
             while_move_paused.setattr(fcntl, "flock", busy_flock)
-            while_move_paused.setattr(waittab, "_locked", lambda fn: lock(fn, wait=0))
+            def short_lock(fn, wait=5):
+                assert wait == 0.3
+                return lock(fn, wait=0)
+
+            while_move_paused.setattr(waittab, "_locked", short_lock)
             hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse",
                                    "tool_use_id": "tool_A"}, NOW + 6)
         return adapters.Term("cmux", "S1")
@@ -905,6 +910,28 @@ def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):
     with conn:
         store.reconcile_sessions(conn, agents.LiveSessions({}, {"claude"}), NOW)
     assert conn.execute("SELECT COUNT(*) FROM session_wait").fetchone() == (0,)
+
+
+def test_busy_tty_defers_restore_and_closes_fd(conn, monkeypatch):
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid: None)
+    monkeypatch.setattr(waittab, "_tty", lambda pid: "/dev/ttys001")
+    closed = []
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", lambda *args: 42)
+        patch.setattr(os, "close", closed.append)
+
+        def busy(fd, data):
+            raise BlockingIOError(errno.EAGAIN, "busy")
+
+        patch.setattr(os, "write", lambda fd, data: len(data))
+        waittab.mark(conn, SID, "permission", NOW)
+        patch.setattr(os, "write", busy)
+        waittab.clear(conn, SID, NOW + 1, event="Stop")
+        assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (1,)
+        patch.setattr(os, "write", lambda fd, data: len(data))
+        waittab.clear(conn, SID, NOW + 2)
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+    assert closed == [42, 42, 42]
 
 
 def test_personal_workspace_keeps_waiting_tab(conn, monkeypatch):

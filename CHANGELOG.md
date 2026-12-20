@@ -10,6 +10,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Keep goal orchestrator tabs in `stoner-goal` with the goal name visible. Approval and question prompts still move them to `stoner-wait`.
 
+### Fixed
+
+- Answering a prompt or approving a tool no longer waits for a full cmux lane scan. Hooks wait up to 300 ms for the tab lock and defer restoration on contention. The lane watchdog retries pending restores for live sessions even if no further hook runs. A busy terminal can skip a title update without logging a hook error.
+
 ## [0.2.15] - 2026-12-20
 
 ### Added
