@@ -9,7 +9,9 @@ def test_real_merge_tree(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     def git(*args):
-        return subprocess.check_output(["git", "-c", "user.name=test", "-c", "user.email=t@example.org", *args], text=True).strip()
+        return subprocess.check_output(
+            ["git", "-c", "user.name=test", "-c", "commit.gpgsign=false", "-c", "user.email=t@example.org", *args], text=True
+        ).strip()
 
     git("init", "-q", "-b", "main")
     for name in ("CHANGELOG.md", "a b.py"):
@@ -36,8 +38,17 @@ def test_real_merge_tree(tmp_path, monkeypatch):
     assert "Next: #3" in report
     assert git("status", "--porcelain") == ""
     assert git("rev-parse", "HEAD") == main
+    # The new PR inherits main's edit but touches only an unrelated file.
+    git("checkout", "-qb", "new", main)
+    (tmp_path / "new.py").write_text("new")
+    git("add", "new.py")
+    git("commit", "-qm", "unrelated")
+    new = git("rev-parse", "HEAD")
+    mixed = check.report(main, {1: first, 4: new})
+    assert "main / #1 docs-only" in mixed
+    assert "#1 / #4" not in mixed
     with pytest.raises(subprocess.CalledProcessError):
-        check.conflicts(main, "missing")
+        check.merge_tree(main, "missing")
 
 
 def test_stale_results_discarded(monkeypatch, capsys):
@@ -60,7 +71,7 @@ def test_rank_by_code_then_document_conflicts(monkeypatch):
     heads = {n: str(n) * 40 for n in range(1, 5)}
     states = {"12": ["CONTRIBUTING.md"], "13": ["src/cli.py", "README.md"]}
     monkeypatch.setattr(check.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0))
-    monkeypatch.setattr(check, "conflicts", lambda a, b: states.get(a[0] + b[0], []))
+    monkeypatch.setattr(check, "merge_tree", lambda a, b, base=None: (b, states.get(a[0] + b[0], [])))
     result = check.report("a" * 40, heads)
     assert "Next: #4 → #2 → #3 → #1" in result
     assert "#1 / #2 docs-only" in result

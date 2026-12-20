@@ -26,18 +26,15 @@ def snapshot():
     return main, {row["number"]: row["headRefOid"] for row in rows}
 
 
-def conflicts(left, right):
+def merge_tree(left, right, base=None):
+    options = [f"--merge-base={base}"] if base else []
     result = subprocess.run(
-        ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", left, right], stdout=subprocess.PIPE
+        ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", *options, left, right], stdout=subprocess.PIPE
     )
-    if result.returncode == 0:
-        return []
-    if result.returncode != 1:
+    tree, *paths = result.stdout.decode(errors="replace").rstrip("\0").split("\0")
+    if result.returncode != 1 or not paths:
         result.check_returncode()
-    paths = result.stdout.decode(errors="replace").rstrip("\0").split("\0")[1:]
-    if not paths:
-        result.check_returncode()
-    return paths
+    return tree, paths
 
 
 def is_doc(path):
@@ -54,13 +51,18 @@ def report(main, prs):
         if subprocess.run(["git", "cat-file", "-e", sha + "^{commit}"], stderr=subprocess.DEVNULL).returncode:
             missing.append(sha)
     if missing:
-        output("git", "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "origin", *missing)
+        output("git", "fetch", "--no-tags", "--no-auto-maintenance", "--no-write-fetch-head", "--no-recurse-submodules", "origin", *missing)
 
     lines = [f"{name} {sha}" for name, sha in heads.items()]
     blocked = set()
     costs = {f"#{n}": [0, 0, n] for n in prs}
+    # Compare changes relative to the same main, even when PRs forked at different times.
+    trees = {}
     for left, right in combinations(heads, 2):
-        paths = conflicts(heads[left], heads[right])
+        if left == "main":
+            trees[right], paths = merge_tree(main, heads[right])
+        else:
+            _, paths = merge_tree(trees[left], trees[right], base=main)
         if not paths:
             continue
         docs = all(map(is_doc, paths))

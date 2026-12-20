@@ -29,7 +29,7 @@ TMPDIR="$PWD/.stoner-tmp" uv run --locked pytest -q tests/test_updates.py tests/
 
 `main` 에서 `feat/`, `fix/`, `docs/`, `chore/` + 짧은 kebab-case 이름으로 만듦 (예: `fix/watchdog-new-message`). `main` 에 직접 push 하지 않음.
 
-병렬 PR 통합 전 GitHub CLI에 로그인하고 `merge-tree --write-tree`를 지원하는 Git으로 `python3 scripts/pr_conflicts.py`를 실행합니다.
+병렬 PR 통합 전 GitHub CLI에 로그인하고 `merge-tree --write-tree --merge-base`를 지원하는 Git으로 `python3 scripts/pr_conflicts.py`를 실행합니다.
 GitHub origin의 main 대상 열린 PR을 최대 100개까지 main 및 서로 대조합니다. 브랜치를 전환하지 않고 필요한 Git 객체를 가져옵니다.
 Markdown, reStructuredText, 변경 기록 TOML만 충돌하면 문서로 분류합니다. main과 충돌하는 PR은 제외하고 코드·혼합 충돌 수, 문서 충돌 수, PR 번호가 작은 순으로 추천합니다.
 검사 중 커밋이 바뀌면 한 번 다시 계산합니다. 두 개씩 비교하므로 병합할 때마다 다시 실행하고 리뷰와 CI는 따로 확인합니다.
