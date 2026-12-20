@@ -1387,3 +1387,33 @@ def test_approval_scope_line_same_in_native_hook_mcp_and_cli(native_dir, tmp_pat
         assert len(scope_lines) == 1, result  # scoped 만
         assert shared.STRINGS["mailbox.scope_push"][lang] in scope_lines[0]
         assert scope_lines[0].index(shared.STRINGS["mailbox.scope_push"][lang]) < scope_lines[0].index("PR")
+
+
+def test_goal_autonomy_native_hook_and_inbox(native_dir, tmp_path):
+    from stoner import goals
+    now = time.time()
+    (tmp_path / "home").mkdir()
+
+    def fill(conn):
+        goals.add(conn, "demo", "test", "2099-12-31", ["ship"], now)
+        store.insert_session(conn, "worker", "codex", None, [], str(tmp_path), None, now - 5)
+        conn.execute("INSERT INTO session_role VALUES ('goal:demo', 'lead', ?, NULL)", (now,))
+        mailbox.send(conn, kind="handoff", sender="lead", to_type="session", to_value="worker",
+                     body="test", now=now - 1, sender_verified=True)
+
+    seed_db(tmp_path / "db.sqlite", fill)
+
+    def run(binary, payload, *args):
+        result = subprocess.run([str(native_dir / binary), *args], env=base_env(tmp_path), cwd=tmp_path,
+                                input=json.dumps(payload) + "\n", text=True, capture_output=True, check=True, timeout=30)
+        return json.loads(result.stdout)
+
+    event = {"session_id": "worker", "hook_event_name": "PostToolUse", "cwd": str(tmp_path)}
+    context = run("stoner-hook", event, "codex")["hookSpecificOutput"]["additionalContext"]
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "inbox", "arguments": {"session": "worker"}}}
+    inbox = run("stoner-mcp", request)["result"]["content"][0]["text"]
+    cli = subprocess.run([str(native_dir / "stoner-cli"), "inbox", "--session", "worker"],
+                         env=base_env(tmp_path), cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
+    for output in (context, inbox, cli.stdout):
+        assert "goal:demo = high" in output and "accept-exposure" in output

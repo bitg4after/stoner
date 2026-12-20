@@ -287,6 +287,9 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
     let mut lines = Vec::new();
     let mut seen = Vec::new(); // mailbox.handoff_lines 판정용 (id, kind, sender, state) (#244)
     for (id, kind, sender, subject, body, state, refs, acked, tags) in rows {
+        if kind == "handoff" && mailbox::needs_policy(conn, &sid)? {
+            return delegate("autonomy");
+        }
         seen.push((id.clone(), kind.clone(), sender.clone(), state.clone()));
         // mailbox.inbox 가 refs 를 json.loads 함: 깨진 refs 면 Python 오류 문구로
         if serde_json::from_str::<Value>(refs.as_deref().filter(|s| !s.is_empty()).unwrap_or("[]"))

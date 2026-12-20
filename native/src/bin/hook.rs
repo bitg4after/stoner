@@ -364,6 +364,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     let prs = created_prs(payload, event)?;
 
     let mut conn = db::open()?;
+    if RETRY_PID_EVENTS.contains(&event) && mailbox::needs_policy(&conn, session_id)? {
+        return Err(Fail::Delegate);
+    }
     let state: Option<(Option<f64>, Option<i64>, Option<String>, bool)> = conn
         .query_row(
             "SELECT ended_at, pid, continued_in, agent = 'claude' AND pid_start_id IS NULL \
@@ -679,6 +682,9 @@ fn deliver_mail(tx: &rusqlite::Transaction, session_id: &str, now: f64) -> R<Opt
     let pending = mailbox::pending_for(tx, session_id, now)?;
     if pending.is_empty() {
         return Ok(None);
+    }
+    if pending.iter().any(|m| m.kind == "handoff") && mailbox::needs_policy(tx, session_id)? {
+        return Err(Fail::Delegate);
     }
     if sending_hold(tx, session_id)? {
         return Err(Fail::Delegate);

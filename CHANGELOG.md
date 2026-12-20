@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - Stuck-prompt alert (`watchdog_prompt_sec`, default 300 s, 0 = off): when a permission or question prompt of the dispatcher, a worker or a session working on a channel request stays open for 5 minutes, seen from hook records or the screen, the channel gets one direct alert. Prompts already posted to the channel are not repeated; the dispatcher's own prompt always alerts and does not go through the dispatcher. Screen detection covers the new Claude permission prompt (`ctrl+x y … · ctrl+x d deny`) and Codex prompts.
+- [Role and goal autonomy](docs/spec/autonomy.md) with handoff guidance, decision notes and periodic reporting reminders. Goal orchestrators default to high.
 
 ### Changed
 
