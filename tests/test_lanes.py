@@ -910,6 +910,8 @@ def test_missing_wait_hook_routes_decision_and_releases(conn, monkeypatch, sourc
     assert row["state"] == lanes.WAIT
     assert row["signals"]["wait_reason"] == ("waiting-user" if source == "task" else "permission")
     assert where(fake) == "stoner-wait"
+    title = next(s["title"] for w in fake.ws.values() for s in w["surfaces"] if s["id"] == "S1")
+    assert title.startswith(lanes.QUESTION_MARK if source == "task" else lanes.PERMISSION_MARK)
     lanes.reconcile(conn, NOW + 20, live)
     assert where(fake) == "stoner-wait"
     with conn:
@@ -987,3 +989,53 @@ def test_workspace_setup_skips_busy_lock(conn, monkeypatch):
     monkeypatch.setattr(waittab, "_locked", lambda fn, wait: None)
     reconcile(conn, NOW)
     assert list(fake.ws) == ["W"]
+
+
+def test_new_turn_supersedes_manual_task_wait_but_not_live_dialog(conn, monkeypatch):
+    with conn:
+        tid = tasks.add(conn, "결정", NOW - 100, owner=SID)
+        tasks.update(conn, tid, NOW - 30, state="waiting-user")
+    turn(conn, NOW - 60)
+    assert lanes.lane_for(conn, SID, NOW) == lanes.WAIT
+    turn(conn, NOW - 5)
+    assert lanes.lane_for(conn, SID, NOW) == lanes.RUNNING
+    monkeypatch.setattr(remote, "_screen", lambda term: "Allow Bash?\nctrl+x y this session · ctrl+x o once · ctrl+x d deny")
+    assert lanes.lane_for(conn, SID, NOW, term=adapters.Term("cmux", "S1")) == lanes.WAIT
+
+
+@pytest.mark.parametrize("screen", [
+    "Example: ctrl+x y this session · ctrl+x o once · ctrl+x d deny",
+    "Output\nctrl+x d deny",
+    "ctrl+x y this session · ctrl+x o once · ctrl+x d deny\n❯",
+])
+def test_permission_hint_in_output_is_not_a_live_footer(conn, monkeypatch, screen):
+    turn(conn, NOW - 700)
+    monkeypatch.setattr(remote, "_screen", lambda term: screen)
+    assert lanes.lane_for(conn, SID, NOW, term=adapters.Term("cmux", "S1")) == lanes.IDLE
+
+
+@pytest.mark.parametrize("source", ["task", "dialog"])
+def test_change_tab_drops_stale_wait_at_lock(conn, monkeypatch, source):
+    turn(conn, NOW - 700)
+    if source == "task":
+        with conn:
+            tid = tasks.add(conn, "결정", NOW - 50, owner=SID, state="waiting-user")
+    reads = []
+
+    def screen(term):
+        reads.append(term.id)
+        return "Allow Bash?\nctrl+x y this session · ctrl+x o once · ctrl+x d deny"
+
+    def interrupt(fn, wait):
+        if source == "task":
+            with conn:
+                tasks.update(conn, tid, NOW, state="working")
+        else:
+            assert reads == ["S1"]
+            turn(conn, NOW - 700, NOW)
+        return fn()
+
+    monkeypatch.setattr(remote, "_screen", screen)
+    monkeypatch.setattr(waittab, "_locked", interrupt)
+    monkeypatch.setattr(lanes, "_cmux_run", lambda *args: pytest.fail("stale wait moved"))
+    assert not lanes._move_tab(conn, "cmux", SID, lanes.WAIT, "S1", "src", "dest")

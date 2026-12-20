@@ -216,7 +216,19 @@ def handoff_end(conn, sid: str) -> str | None:
 
 
 def _waiting_task(conn, sid: str) -> bool:
-    return conn.execute("SELECT 1 FROM task WHERE owner = ? AND state = 'waiting-user' LIMIT 1", (sid,)).fetchone() is not None
+    row = conn.execute("SELECT MAX(COALESCE(manual_state_at, created_at)) FROM task "
+                       "WHERE owner = ? AND state = 'waiting-user'", (sid,)).fetchone()
+    if row[0] is None:
+        return False
+    start, end, _ = _turn(conn, sid)
+    return not (start and start > (end or 0) and start > row[0])
+
+
+def _claude_screen(conn, sid, term):
+    if not conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND agent = 'claude'", (sid,)).fetchone():
+        return None
+    from stoner import remote
+    return remote._screen(term).lower()
 
 
 def signals(conn, sid: str, now: float, current: str | None = None, busy=None, term=None) -> Signals:
@@ -229,10 +241,8 @@ def signals(conn, sid: str, now: float, current: str | None = None, busy=None, t
         reason = "waiting-user"
     screen = None
     if start and start > (end or 0):
-        if term and not reason and conn.execute(
-                "SELECT 1 FROM agent_session WHERE session_id = ? AND agent = 'claude'", (sid,)).fetchone():
-            from stoner import remote, watchdog
-            text = remote._screen(term).lower()
+        if term and not reason and (text := _claude_screen(conn, sid, term)) is not None:
+            from stoner import watchdog
             if _permission_footer(text):
                 reason = "permission"
             if now - seen >= stuck:
@@ -650,17 +660,28 @@ def _wait_tab_screen_ok(surface: str, state: str) -> bool:
             and not any(mark.lower() in screen for mark in marks))
 
 
-def _change_tab(conn, sid: str, state: str, change) -> bool:
+def _change_tab(conn, sid: str, state: str, change, surface=None) -> bool:
+    # Never hold the hook lock while reading cmux. Discard the footer if a hook
+    # changes the turn between the screen read and the actual move or rename.
+    dialog_turn = None
+    if state == WAIT and surface and not waittab.waiting(conn, sid) and not _waiting_task(conn, sid):
+        turn = _turn(conn, sid)
+        start, end, _ = turn
+        if start and start > (end or 0):
+            text = _claude_screen(conn, sid, adapters.Term("cmux", surface))
+            if text and _permission_footer(text):
+                dialog_turn = turn
+
     # Tree and screen reads can take seconds. Recheck after acquiring the lock,
     # and leave a busy tab to the next sweep instead of queuing behind a hook.
     def apply():
         if ingress.is_active_dispatcher(conn, sid):
             return False
         if state == WAIT:
-            if not waittab.waiting(conn, sid):
+            if not waittab.waiting(conn, sid) and not _waiting_task(conn, sid) and dialog_turn != _turn(conn, sid):
                 return False
-        elif conn.execute(f"SELECT 1 FROM session_wait WHERE session_id = ? AND ({waittab.PENDING_SQL})",
-                          (sid,)).fetchone():
+        elif _waiting_task(conn, sid) or conn.execute(
+                f"SELECT 1 FROM session_wait WHERE session_id = ? AND ({waittab.PENDING_SQL})", (sid,)).fetchone():
             return False
         return change()
 
@@ -674,13 +695,14 @@ def _move_tab(conn, exe, sid, state, surface, source, target, guarded=False):
         _cmux_run(exe, "move-surface", "--surface", surface, "--workspace", target, "--focus", "false")
         return True
 
-    return _change_tab(conn, sid, state, move)
+    return _change_tab(conn, sid, state, move, surface)
 
 
 def _rename_tab(conn, exe, sid, state, surface, name):
     want = tab_title(conn, sid, state, name)
     if want != name:
-        _change_tab(conn, sid, state, lambda: _cmux_run(exe, "rename-tab", "--surface", surface, "--", want))
+        _change_tab(conn, sid, state, lambda: _cmux_run(exe, "rename-tab", "--surface", surface, "--", want),
+                    surface)
 
 
 def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target: str, state: str,

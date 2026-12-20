@@ -28,6 +28,8 @@
 
 - 시작: `UserPromptSubmit` → `agent_session.last_prompt_at` (전부터 있던 열). `--to new` 로 띄운 세션의 첫 프롬프트가 기록되기 전이면 `started_at`
 - 끝: `Stop`·`SessionEnd` → `agent_session.turn_ended_at` (새 열). Python `hook.py`·Rust `hook.rs` 모두 같은 UPDATE 에서 씀 (추가 쿼리 없음)
+- 수동으로 `waiting-user`를 지정한 시각(`manual_state_at`, 없으면 생성 시각) 뒤에 시작한 턴이 열려 있으면 그 할 일의 대기 표시는 무시함. 실제 권한·질문 창은 여전히 우선함.
+- cmux 탭 이동·이름 변경 직전에는 잠금 밖에서 권한 창 하단을 다시 읽고, 잠금 안에서 턴 기록이 그대로인지 또는 대기 기록·할 일이 유효한지 확인함.
 - Esc 로 끊거나 API 오류(`StopFailure`)로 끝나면 Stop 이 안 옴 → 턴이 열린 채 `lane_stuck_sec`(600초) 동안 hook 이 없고 화면에 `esc to interrupt` 가 없으면 끝난 턴으로 봄. 오래 도는 도구는 화면으로 진행 중 유지
 
 ### 질문으로 끝난 글 (`ask-text`)
