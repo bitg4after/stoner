@@ -188,12 +188,18 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
         from stoner import tasks
         if tasks.has_open_for_session(conn, sid):
             return False, t("맡은 요청이 아직 열려 있음")
+    workspaces = None
+    if automatic and term.kind == "cmux":
+        from stoner import lanes
+        workspaces = lanes.managed_workspaces(conn)
+        if (preview or kind == "dispatcher") and not remote._cmux_close_args(term.id, workspaces):
+            return False, sid
     if preview:
         return _background(term), sid
     if kind == "dispatcher" and role:
         with conn:
             ingress.readdress(conn, role.session_id, now, old_sid=sid)
-    if not remote.close(term):
+    if not (remote.close(term, workspaces=workspaces) if workspaces else remote.close(term)):
         return False, t("터미널 닫기 실패")
     with conn:  # 한 번만 닫음: 닫은 기록은 띄운 기록과 같이 남음 (사용자가 다시 연 뒤에 또 닫지 않게)
         conn.execute(f"UPDATE {TABLES[kind]} SET closed_at = ? WHERE session_id = ?", (now, sid))
