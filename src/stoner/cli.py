@@ -726,10 +726,20 @@ def cmd_goal(args: argparse.Namespace) -> None:
     conn = store.connect()
     text = " ".join(args.text) if args.text else None
     try:
+        from stoner import autonomy
+        if args.autonomy or args.report_hours is not None:
+            if args.action != "set" or not args.name or any((text, args.due, args.kr, args.kr_rm, args.evidence,
+                                                             args.epic is not None)):
+                raise ValueError("goal set NAME --autonomy LEVEL [--report-hours N]")
+            role = "goal:" + goals._require_open(conn, args.name)["name"]
+            print(autonomy.configure(conn, role, args.autonomy, args.report_hours, mailbox.caller_session(conn)))
+            return
         print(goals.command(conn, args.action, args.name, time.time(), caller=_current_session(None),
                             root=store.work_root(), desired=None if args.action == "check" else text, due=args.due,
                             krs=args.kr, epic=args.epic, kr_rm=args.kr_rm, seq=text if args.action == "check" else None,
                             evidence=args.evidence))
+        if args.action == "show":
+            print(autonomy.describe(conn, "goal:" + goals.get(conn, args.name)["name"]))
     except ValueError as e:
         raise SystemExit(str(e))
 
@@ -1104,6 +1114,9 @@ def cmd_inbox(args: argparse.Namespace) -> None:
                               ids=" ".join(f"#{i}" for i in folded[:10]) + (" …" if len(folded) > 10 else "")))
     # #244: 깨우기 알림을 받은 Codex 가 읽는 곳. 열린 handoff 의 ack·착수 안내 (--all 은 남의 것도 섞여 생략)
     if not args.all:
+        from stoner import autonomy
+        if any(m.kind == "handoff" for m, *_ in rows) and (policy := autonomy.context(conn, session)):
+            print(policy)
         for line in mailbox.handoff_lines(conn, [m for m, *_ in rows]):
             print(line)
 
@@ -1745,8 +1758,16 @@ def _main() -> None:
     listen_p.add_argument("--restart", action="store_true", help=t("상시 실행 중인 listen 을 다시 띄움 (업데이트 반영)"))
     role_p = sub.add_parser("role", help=t("세션 역할 보기·맡기·내려놓기 (dispatcher)"))
     role_p.add_argument("action", nargs="?", choices=["show", "set", "unset"], default="show")
-    role_p.add_argument("role", nargs="?", choices=["dispatcher"], default="dispatcher")
+    role_p.add_argument("role", nargs="?", choices=["dispatcher", "goal-orchestrator"], default="dispatcher")
     role_p.add_argument("--session")
+    decision = sub.add_parser("decision", help="record or list autonomy decisions")
+    decision.add_argument("action", choices=["add", "list"])
+    decision.add_argument("text", nargs="?")
+    target = decision.add_mutually_exclusive_group()
+    target.add_argument("--goal")
+    target.add_argument("--role", default="dispatcher")
+    decision.add_argument("--why")
+    decision.add_argument("--undo")
     role_p.add_argument("--force", action="store_true", help=t("살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)"))
     role_p.add_argument("--principles", action="store_true", help=t("stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)"))
     lanes_p = sub.add_parser("lanes", help=t("작업 세션 상태 (선택 대기·진행 중·유휴·완료) 와 탭 레인 보기"))
@@ -2047,6 +2068,10 @@ def _main() -> None:
     tg.add_argument("--edit", action="store_true", help=t("def: 이미 있는 태그의 설명 고침"))
     gp = sub.add_parser("goal", help=t("목표: 태그 + 바라는 상태·핵심 결과·기한. 인자 없이 목록, add(기존 태그는 목표로 올림)·set·show·check·done·drop"))
     gp.add_argument("action", nargs="?", choices=["add", "set", "show", "check", "done", "drop"])
+    from stoner import autonomy
+    for command in (gp, role_p):
+        command.add_argument("--autonomy", choices=autonomy.LEVELS)
+        command.add_argument("--report-hours", type=int, metavar="N")
     gp.add_argument("name", nargs="?", help=t("목표 이름 (= 태그 이름)"))
     gp.add_argument("text", nargs="*", help=t("add·set: 바라는 상태 한 문장 · check: 핵심 결과 번호"))
     gp.add_argument("--due", help=t("기한 YYYY-MM-DD (add 에서 필수)"))
@@ -2282,12 +2307,37 @@ def _main() -> None:
             raise SystemExit(0 if install.restart_listen() else 1)
         from stoner import ingress
         ingress.run(args.channel, args.once)
+    elif args.command == "decision":
+        from stoner import goals
+        conn = store.connect()
+        try:
+            role = "goal:" + goals._require(conn, args.goal)["name"] if args.goal else args.role
+            if args.action == "list":
+                print(autonomy.decisions(conn, role))
+            else:
+                print(autonomy.record(conn, role, args.text, args.why, args.undo, mailbox.caller_session(conn), time.time()))
+        except ValueError as e:
+            raise SystemExit(str(e))
     elif args.command == "role":
         from stoner import ingress
-        if args.principles:
+        if args.autonomy or args.report_hours is not None:
+            if args.action != "set" or args.force or args.session or args.principles:
+                raise SystemExit("role set ROLE --autonomy LEVEL [--report-hours N]")
+            try:
+                conn = store.connect()
+                print(autonomy.configure(conn, args.role, args.autonomy, args.report_hours, mailbox.caller_session(conn)))
+            except ValueError as e:
+                raise SystemExit(str(e))
+        elif args.role == "goal-orchestrator":
+            if args.action != "show" or args.principles or args.force or args.session:
+                raise SystemExit("role set goal-orchestrator --autonomy LEVEL")
+            print(autonomy.describe(store.connect(), args.role))
+        elif args.principles:
             print(ingress.default_principles())
         else:
             ingress.role_main(args.action, args.role, args.session, args.force)
+            if args.action == "show":
+                print(autonomy.describe(store.connect(), args.role))
     elif args.command == "close":
         cmd_close(args)
     elif args.command == "lanes":

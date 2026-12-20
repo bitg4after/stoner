@@ -13,7 +13,7 @@
 
 | 상태 | 코드 | 판단 근거 | cmux workspace |
 |---|---|---|---|
-| 선택 대기 | `wait` | 권한·질문 창(`session_wait` 열림) 또는 턴이 질문으로 끝난 글(`reason=ask-text`)·handoff 회신(`reason=ask-reply`) | `stoner-wait` |
+| 선택 대기 | `wait` | 소유한 할 일이 `waiting-user`, 권한·질문 창(`session_wait` 열림 또는 Claude 턴 중 화면 하단의 `ctrl+x y this session · ctrl+x o once · ctrl+x d deny`) 또는 턴이 질문으로 끝난 글(`reason=ask-text`)·handoff 회신(`reason=ask-reply`) | `stoner-wait` |
 | 진행 중 | `running` | 턴 진행 중: `last_prompt_at > turn_ended_at` | `stoner-running` |
 | 완료 | `done` | 턴 끝 + 넘겨받은 handoff 가 모두 completed·failed·declined, 또는 맡은 일이 다른 세션으로 넘어감 (넘겨짐) | `stoner-idle`, 탭 이름 앞 `✓ ` (completed 가 없으면 `✗ `, 넘겨짐은 `↪ `) |
 | 유휴 | `idle` | 그 밖. handoff 없이 직접 연 세션은 완료를 몰라서 늘 유휴 | `stoner-idle` |
@@ -28,6 +28,8 @@
 
 - 시작: `UserPromptSubmit` → `agent_session.last_prompt_at` (전부터 있던 열). `--to new` 로 띄운 세션의 첫 프롬프트가 기록되기 전이면 `started_at`
 - 끝: `Stop`·`SessionEnd` → `agent_session.turn_ended_at` (새 열). Python `hook.py`·Rust `hook.rs` 모두 같은 UPDATE 에서 씀 (추가 쿼리 없음)
+- 수동으로 `waiting-user`를 지정한 시각(`manual_state_at`, 없으면 생성 시각) 뒤에 시작한 턴이 열려 있으면 그 할 일의 대기 표시는 무시함. 실제 권한·질문 창은 여전히 우선함.
+- cmux 탭 이동·이름 변경 직전에는 잠금 밖에서 권한 창 하단을 다시 읽고, 잠금 안에서 턴 기록이 그대로인지 또는 대기 기록·할 일이 유효한지 확인함.
 - Esc 로 끊거나 API 오류(`StopFailure`)로 끝나면 Stop 이 안 옴 → 턴이 열린 채 `lane_stuck_sec`(600초) 동안 hook 이 없고 화면에 `esc to interrupt` 가 없으면 끝난 턴으로 봄. 오래 도는 도구는 화면으로 진행 중 유지
 
 ### 질문으로 끝난 글 (`ask-text`)
@@ -113,18 +115,18 @@
 - `stoner lanes --json`: 관리하는 세션마다 `signals`·`state` — 다른 판단기를 만들거나 기본 판단과 견줄 때 씀
 - 이번에 안 한 것: 설정으로 판단기를 고르는 로더 (예: `lane_judge = cmd:<프로그램>` 에 Signals JSON 을 stdin 으로 주고 상태 한 줄을 받음, 시간 넘김·오류면 기본 판단). 붙일 때 이 계약을 그대로 씀
 
-`Signals` v2 (`SIGNALS_VERSION`, 필드·값을 바꾸면 올림. v2: `handoff` 에 `handed`):
+`Signals` v3 (v3에서 `waiting-user`와 현재 레인 `wait` 추가. `SIGNALS_VERSION`, 필드·값을 바꾸면 올림. v2: `handoff` 에 `handed`):
 
 | 필드 | 뜻 |
 |---|---|
-| `v` | 신호 버전 (2) |
+| `v` | 신호 버전 (3) |
 | `now` | 판단 시각 (epoch 초, 이하 시각 모두 같음) |
-| `wait_reason` | 열린 대기의 이유 `permission`·`question`·`ask-text`·`ask-reply`, 없으면 null |
+| `wait_reason` | 열린 대기의 이유 `permission`·`question`·`ask-text`·`ask-reply`·`waiting-user`, 없으면 null |
 | `turn_started_at` | 마지막 프롬프트 (띄운 작업 세션은 기록 전이면 세션 시작), 없으면 null |
 | `turn_ended_at` | 마지막 Stop·SessionEnd, 없으면 null |
 | `last_seen_at` | 마지막 hook |
 | `handoff` | 넘겨받은 handoff: `open` · `completed`(모두 끝, 하나라도 completed) · `failed`(모두 실패·거절) · `handed`(맡은 할 일의 뒤 배정이 다른 세션이거나 대체됐고 지금 맡은 배정·상관없는 열린 handoff 가 없음, v2) · null(없음) |
-| `current` | 지금 레인 `running`·`idle`·`done`, 처음이거나 모르면 null (타이머 안 씀) |
+| `current` | 지금 레인 `running`·`idle`·`done`·`wait`, 처음이거나 모르면 null (타이머 안 씀) |
 | `screen_busy` | 턴이 열린 채 `stuck_sec` 넘게 조용할 때만 본 화면의 작업 중 표시, 그 밖 null |
 | `idle_after_sec` · `running_after_sec` · `stuck_sec` | 설정값 |
 
@@ -181,6 +183,6 @@
 ## 테스트
 
 - `tests/test_lanes.py`: 상태 우선순위 표, Esc 로 끊긴 턴, 타이머, hook 의 턴 끝 기록, **답한 탭이 원래 자리(stoner-work·stoner-idle) 대신 진행 중 레인으로 감** (이 변경 전 코드에서 실패하는 재현 테스트), 사용자 workspace 탭은 원래 자리로, `lane_tabs off`, herdr, 옛 workspace 이름 바꾸기·고정·셸 탭·`--focus false`, 진행 중 → 완료(✓) → 다시 진행 중, 보고 있는 탭·사용자 workspace 건너뜀, 처음 자리 잡기 한 번, `lane_move_max`, 질문 글 한 턴 한 번·못 읽으면 안 찍음, 할 일표 유휴, `stoner-wait` 안 기다리지 않는 탭(완료·handoff 진행 중·손으로 넣은 직접 연 세션·다시 진행 중)을 상태 레인으로 꺼냄 (이 변경 전 코드에서 실패), 꺼내면 안 되는 탭(확인 창·선택지·작업 중 화면·원격 승인·주인 불명·디스패처·보고 있음·되돌리는 중)
-- 판단층: `judge` 표 테스트 (DB 없이), Signals JSON 왕복, `JUDGE`·`ASKS` 교체, 모르는 결과는 유휴, 화면은 오래 조용한 열린 턴에서만 읽음
+- 판단층: `judge` 표 테스트 (DB 없이), Signals JSON 왕복, `JUDGE`·`ASKS` 교체, 모르는 결과는 유휴, 작업 중 표시는 오래 조용한 열린 턴에서만 판단
 - `tests/test_native_compare.py`: Rust·Python hook 의 `turn_ended_at` 기록 비교
 - 기존 `test_waittab.py` 의 원래 자리 되돌리기 테스트는 사용자 workspace(`내 작업`) 기준으로, 빈 대기 workspace 닫기는 `lane_tabs off` 로
