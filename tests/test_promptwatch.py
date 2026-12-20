@@ -261,3 +261,72 @@ def test_dialog_shown_ignores_case():
     assert remote.dialog_shown("bash(ls)\ndo you want to proceed?\n❯ 1. yes\n  2. no")
     assert remote.dialog_shown("run command?\npress enter to confirm or esc to cancel")
     assert remote.dialog_shown(FOOTER.upper())
+
+
+# 12-20 실제 화면 (Claude Code v2.1.353, 시험 세션에서 cmux read-screen). 가로줄 길이만 줄임
+RULE = "────────────────────────────────────────"
+REAL_MANUAL = """❯ Run this exact bash command: touch probe-file.txt
+
+⏺ Bash(touch probe-file.txt)
+  ⎿  Waiting…
+
+""" + RULE + """
+ Bash command
+ Create empty probe file
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch probe-file.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to /tmp/probe
+      from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel"""
+REAL_AUTO_CARD = """✻ Crunched for 13s · done 오후 3:43
+
+╭ Run anyway? Auto mode blocked it: Destructive or Unwanted Actions
+│ Claude says: Run the requested force push test
+│ git push --force origin main
+╰ ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more
+
+""" + RULE + """
+❯ 
+""" + RULE + """
+  Opus 5.5 · 5h 10% · 주 3%
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent"""
+INPUT_BOX = "\n" + RULE + "\n❯ \n" + RULE + "\n  Opus 5.5 · 5h 10% · 주 3%\n  ⏵⏵ auto mode on (shift+tab to cycle)"
+
+
+def test_real_manual_mode_prompt():
+    assert remote.dialog_shown(REAL_MANUAL)
+
+
+def test_real_auto_mode_card_with_input_and_status_below():
+    """단축키 줄 아래에 입력창·상태줄이 있어도 창 (v2.1.353 auto mode 거부 카드)."""
+    assert remote.dialog_shown(REAL_AUTO_CARD)
+    assert remote.dialog_shown(REAL_AUTO_CARD.lower())  # lanes 는 소문자 화면
+    assert remote.dialog_shown(REAL_AUTO_CARD.replace("  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent", ""))  # 상태줄 한 줄
+    assert remote.dialog_shown(REAL_AUTO_CARD.replace("❯ ", "❯ 입력 중인 글"))
+
+
+@pytest.mark.parametrize("tail", [
+    "\n" + RULE + "\n❯ \n" + RULE + "\nA\nB\nC\nD",  # 입력창 아래 글이 상태줄보다 많음
+    "\n⏺ 다른 답\n" + RULE + "\n❯ \n" + RULE + "\n  Opus 5.5",  # 단축키 줄 뒤에 대화 글
+])
+def test_footer_followed_by_more_than_input_box_is_not_live(tail):
+    assert not remote.dialog_shown("ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more" + tail)
+
+
+@pytest.mark.parametrize("box", [
+    "\n╭────────────────────────╮\n│ >                      │\n╰────────────────────────╯\n  ? for shortcuts",
+    INPUT_BOX,
+])
+def test_numbered_answer_above_input_box_is_not_a_prompt(box):
+    """끝난 답변이 질문 + 번호 목록으로 끝나도 아래에 입력창이 있으면 창이 아님."""
+    answer = "⏺ 두 가지 길이 있습니다. Would you like me to:\n  1. Open a PR\n  2. Keep testing"
+    assert not remote.dialog_shown(answer + box)
+    assert remote.dialog_shown(answer)  # 입력창 없이 보기만 있으면 창

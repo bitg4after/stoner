@@ -208,49 +208,76 @@ DANGER = [
 ]
 DIALOG_MARKS = ("Do you want", "Would you like", "proceed?")  # Claude 확인 창 문구
 DIALOG_TYPES = ("permission_prompt", "elicitation_dialog")  # 창이 떠 있다는 Notification (idle_prompt 는 쉬는 중이라 아님)
-# 새 Claude 권한 창은 '하고 싶나요' 문구 없이 맨 아래 단축키 줄만 보임 (12-20 실측: ctrl+x y this session · ctrl+x o once ·
-# ctrl+x d deny, 좁으면 줄바꿈). 살아 있는 창이면 그 줄이 화면 맨 끝
-_DIALOG_FOOTER = re.compile(r"ctrl\+x y this session · ctrl\+x o once · ?ctrl\+x d deny", re.I)
+# 새 Claude 권한 창은 '하고 싶나요' 문구 없이 단축키 줄만 보임. 12-20 실측 두 가지:
+#  - 'ctrl+x y this session · ctrl+x o once · ctrl+x d deny' 가 화면 맨 끝 (좁으면 줄바꿈)
+#  - v2.1.353 auto mode 거부 카드: '╰ ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more' 아래에
+#    입력창(─ 줄 · ❯ · ─ 줄)과 상태줄 1~2줄
+_DIALOG_FOOTER = re.compile(r"ctrl\+x y (?:this session|always) · ctrl\+x o once · ?ctrl\+x d deny(?: · learn more)?", re.I)
 DIALOG_BOTTOM_LINES = 15
+_BOX = "│┃|╭╰╮╯"
 # 예전 Claude·Codex 창 문구. 'Press enter to confirm' 은 Codex 창에만 나오는 줄이라 그것만으로 창
 _DIALOG_QUESTION_MARKS = DIALOG_MARKS
 _DIALOG_SELF_MARKS = ("Press enter to confirm",)
 # 창의 보기 줄 (❯ 1. Yes · › 1. Yes, proceed · 2. No) — 끝난 답변 속 'Would you like …?' 와 창을 가름
 _DIALOG_OPTION = re.compile(r"^(?:[❯›>]\s*)?[1-9][.)]\s+\S")
+_INPUT_RULE = re.compile(r"^[─━]{10,}")  # 입력창 위아래 가로줄 (오른쪽에 세션 제목이 붙기도 함)
+STATUS_LINES = 3  # 입력창 아래 상태줄 (statusLine · 모드 줄)
 
 
-def _footer_at_end(lines: list[str]) -> bool:
-    """맨 끝 1~3줄을 이으면 단축키 줄 하나 (그 뒤에 입력창·다른 글이 없음 = 살아 있는 창)."""
-    for k in (1, 2, 3):
-        tail = " ".join(" ".join(lines[-k:]).split()) if len(lines) >= k else ""
-        if tail and _DIALOG_FOOTER.fullmatch(tail):
-            return True
+def _input_line(line: str) -> bool:
+    """대화 입력창 줄 (❯ · > 뒤 빈칸이나 입력 중인 글). 창의 보기 줄(❯ 1. Yes)은 아님."""
+    return bool(re.match(r"^[❯>](?:\s|$)", line)) and not _DIALOG_OPTION.match(line)
+
+
+def _input_box(lines: list[str]) -> bool:
+    """lines 가 입력창 아래쪽 화면: 입력 줄 (위 가로줄은 있어도 없어도), '? for shortcuts' · 아래 가로줄 뒤 상태줄."""
+    i = next((k for k, line in enumerate(lines) if _input_line(line)), None)
+    if i is None or any(not _INPUT_RULE.match(x) for x in lines[:i]):
+        return False
+    rest = lines[i + 1:]
+    if rest and _INPUT_RULE.match(rest[0]):
+        rest = rest[1:]
+    return len(rest) <= STATUS_LINES
+
+
+def _footer_live(lines: list[str]) -> bool:
+    """단축키 줄(1~3줄로 줄바꿈돼도)이 화면 맨 끝이거나, 그 아래가 가로줄로 시작하는 입력창·상태줄뿐 (살아 있는 창).
+    대화 글 속 같은 글자·바로 뒤에 맨 입력 줄만 있는 지난 창은 아님."""
+    for end in range(len(lines) - 1, -1, -1):
+        for k in (1, 2, 3):
+            if end - k + 1 < 0:
+                break
+            joined = " ".join(" ".join(lines[end - k + 1:end + 1]).split())
+            if _DIALOG_FOOTER.fullmatch(joined):
+                after = lines[end + 1:]
+                return not after or (bool(_INPUT_RULE.match(after[0])) and _input_box(after))
     return False
 
 
 def dialog_shown(screen: str | None) -> bool:
     """화면 맨 아래(빈 줄 빼고 DIALOG_BOTTOM_LINES 줄)에 확인 창이 떠 있는지 — 예전·새 Claude 형식, Codex 형식.
     hook 기록 없이 화면만으로 보는 감시(promptwatch·failover 자동 거부·lanes 대기 탭)용. 대소문자는 가리지 않음 (lanes 는 소문자 화면).
-    - 새 Claude 형식: 단축키 줄이 화면 맨 끝 (줄바꿈돼도). 대화 글 속 같은 글자·뒤에 입력창이 있으면 아님
-    - 예전 Claude·Codex: 창 문구 줄 아래에 보기 줄(1. …)이 있어야 창 (끝난 답변의 'Would you like …?' 로 오탐하지 않게)
+    - 새 Claude 형식: 단축키 줄이 화면 맨 끝이거나 그 아래가 입력창·상태줄뿐 (_footer_live)
+    - 예전 Claude·Codex: 창 문구 줄 아래에 보기 줄(1. …)이 있어야 창. 그 아래에 입력창이 보이면 끝난 답변 속 질문·번호 목록
     - 작업 중 표시(watchdog.BUSY_MARKS): 창보다 아래에 있을 때만 작업 중 (창 위의 병렬 도구 스피너는 창을 가리지 않음,
       12-10 처럼 병렬 도구가 도는 동안 뜬 창을 놓치지 않게)"""
     if not screen:
         return False
     from stoner import watchdog
-    lines = [line.strip().strip("│┃|").strip() for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_LINES:]
+    lines = [line.strip().strip(_BOX).strip() for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_LINES:]
     lines = [line for line in lines if line]
     if not lines:
         return False
-    if _footer_at_end(lines):
+    if _footer_live(lines):
         return True
     busy = max((i for i, line in enumerate(lines) if any(m in line.lower() for m in watchdog.BUSY_MARKS)), default=-1)
     for i in range(len(lines) - 1, busy, -1):
-        line = lines[i]
-        low = line.lower()
+        low = lines[i].lower()
         if any(m.lower() in low for m in _DIALOG_SELF_MARKS):
             return True
-        if any(m.lower() in low for m in _DIALOG_QUESTION_MARKS) and any(_DIALOG_OPTION.match(x) for x in lines[i + 1:]):
+        below = lines[i + 1:]
+        if (any(m.lower() in low for m in _DIALOG_QUESTION_MARKS) and any(_DIALOG_OPTION.match(x) for x in below)
+                and not any(_input_line(x) or "? for shortcuts" in x for x in below)):
             return True
     return False
 
