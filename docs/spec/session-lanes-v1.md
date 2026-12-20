@@ -80,7 +80,8 @@
 
 ### 대상
 
-- cmux 자동 이동은 설정된 진행 중·유휴·대기 workspace 안에서만 시작한다. 기본 이름은 `stoner-running`, `stoner-idle`, `stoner-wait`이다.
+- cmux와 herdr의 자동 이동은 설정된 진행 중·유휴·대기 workspace 안에서만 시작한다. 기본 이름은 `stoner-running`, `stoner-idle`, `stoner-wait`이다.
+- 감시기 자동 종료와 AI 정리도 이 세 workspace 안의 탭만 대상으로 삼는다. 종료 직전에 소속을 다시 확인하고 확인할 수 없으면 건너뛴다.
 - 그 밖의 workspace 에서는 새 작업도 옮기지 않는다. 승인·질문 대기는 기록만 한다.
 - `stoner-wait` 안 탭: 기다리는 동안은 waittab 이 맡음. 기다리는 게 아닌 탭(손으로 넣음·기다림이 풀렸는데 남음·되돌리기 포기)은 누가 옮겼든 상태 레인으로 꺼냄. 단 아래면 그대로 (다음 회차에 다시)
   - 대기가 열려 있거나 waittab 이 되돌리는 중 (`session_wait` 가 `waittab.PENDING_SQL` — 풀림 뒤 `restore_failures` 1~2). 되돌리기가 끝났거나(0) 포기한(3) 기록은 막지 않음

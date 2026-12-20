@@ -14,7 +14,7 @@ OTHER = Path("/r/APP-2-y")
 
 
 def herdr_pane(pane_id, cwd="/r/prod", sid=None, status="idle", agent="claude"):
-    return {"pane_id": pane_id, "cwd": cwd, "foreground_cwd": cwd, "agent": agent, "agent_status": status,
+    return {"workspace_id": "w", "pane_id": pane_id, "cwd": cwd, "foreground_cwd": cwd, "agent": agent, "agent_status": status,
             "agent_session": {"value": sid} if sid else {}, "terminal_title_stripped": f"t-{pane_id}"}
 
 
@@ -32,6 +32,8 @@ class Fake:
         self.closed = []
 
     def __call__(self, args, timeout=60, env=None, check=True, errors=None):
+        if args[:3] == ["herdr", "workspace", "list"]:
+            return json.dumps({"result": {"workspaces": [{"workspace_id": "w", "label": getattr(self, "label", "stoner-idle")}]}})
         if args[:3] == ["herdr", "pane", "list"]:
             return json.dumps({"result": {"panes": self.panes}})
         if args[:3] == ["herdr", "pane", "current"]:
@@ -375,3 +377,29 @@ def test_cmux_close_reports_cli_error(cmux, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1, "", "confirmation_required"))
     ok, msg = worktree_tabs.close(worktree_tabs.Tab("cmux", "S", "", WT, None))
     assert not ok and "confirmation_required" in msg
+
+
+@pytest.mark.parametrize("label", ["personal", "stoner-work", None])
+def test_herdr_private_cleanup_and_close(fake, label):
+    add_session("done", 21, {WT: 5})
+    fake.panes = [herdr_pane("p", sid="done")]
+    tab = worktree_tabs.find_all()[0]
+    fake.label = label
+    assert not worktree_tabs.find([WT])
+    assert not worktree_tabs.find_all()
+    assert not worktree_tabs.close(tab)[0]
+    assert not fake.closed
+
+
+def test_herdr_custom_workspace_and_missing_metadata(fake):
+    from stoner import lanes
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, lanes.IDLE_WS, "custom")
+    conn.close()
+    fake.panes = [herdr_pane("p", cwd=str(WT))]
+    assert not worktree_tabs.find([WT])
+    fake.label = "custom"
+    assert worktree_tabs.find([WT])[0].id == "p"
+    del fake.panes[0]["workspace_id"]
+    assert not worktree_tabs.find([WT])

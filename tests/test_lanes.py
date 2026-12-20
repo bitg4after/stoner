@@ -991,6 +991,17 @@ def test_workspace_setup_skips_busy_lock(conn, monkeypatch):
     assert list(fake.ws) == ["W"]
 
 
+def test_herdr_private_first_placement(conn, monkeypatch):
+    from stoner import tabs
+    with conn:
+        tabs.record_work(conn, SID, NOW - 30)
+    fake = FakeHerdr({"w": ("personal", [("a", ["T1"])])})
+    monkeypatch.setattr(waittab, "run", fake.run)
+    monkeypatch.setattr(lanes, "run", fake.run)
+    lanes._herdr(conn, SID, fake.pane_of("T1"), lanes.RUNNING, "test", NOW, [])
+    assert not fake.calls and lanes._last(conn, SID) is None
+
+
 def test_new_turn_supersedes_manual_task_wait_but_not_live_dialog(conn, monkeypatch):
     with conn:
         tid = tasks.add(conn, "결정", NOW - 100, owner=SID)

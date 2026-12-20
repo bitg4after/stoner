@@ -14,7 +14,7 @@
 stoner-wait 안인데 기다리는 게 아닌 탭(손으로 넣음·되돌리기 실패)은 감시기 회차가 상태 레인으로 꺼냄.
 running ↔ idle 는 감시기 회차(failover.run, 60초)에서 맞춤: 턴이 끝나고 lane_idle_after_sec 동안 새 턴이 없으면 유휴로,
 유휴 탭의 턴이 lane_running_after_sec 넘게 이어지면 진행 중으로 (짧은 턴마다 출렁이지 않게).
-cmux 대상은 진행 중·유휴·대기 workspace 안 탭만 해당한다. 새 작업도 개인 workspace 에서는 옮기지 않는다.
+cmux·herdr 대상은 진행 중·유휴·대기 workspace 안 탭만 해당한다. 새 작업도 개인 workspace 에서는 옮기지 않는다.
 레인 workspace 는 미리 만들어 고정(pin)하고 빈 셸 탭을 하나 두어 비어도 없어지지 않게 함.
 보고 있는 탭은 옮기지 않음, 이동은 모두 포커스 없이. 실패는 무시 (다음 회차에 다시).
 
@@ -403,11 +403,6 @@ def _managed(conn, sid: str) -> bool:
     """레인이 관리하는 세션: 이미 자리 잡은 적 있음 또는 아직 안 닫은 --to new 작업 세션."""
     return conn.execute("SELECT 1 FROM session_lane WHERE session_id = ? UNION ALL "
                         "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL", (sid, sid)).fetchone() is not None
-
-
-def _first(conn, sid: str) -> bool:
-    return conn.execute("SELECT 1 FROM spawned_work w WHERE session_id = ? AND closed_at IS NULL AND NOT EXISTS "
-                        "(SELECT 1 FROM session_lane l WHERE l.session_id = w.session_id)", (sid,)).fetchone() is not None
 
 
 def _note(conn, sid: str, lane: str, now: float) -> None:
@@ -862,7 +857,7 @@ def _herdr(conn, sid: str, pane_id: str, state: str, name: str, now: float, move
     wait_ws = waittab.wait_workspace(conn)
     if label == wait_ws and _last(conn, sid) != WAIT:
         return
-    if label not in (lanes[RUNNING], lanes[IDLE], LEGACY, wait_ws) and not _first(conn, sid):
+    if label != wait_ws and label not in lanes.values():
         return
     target = wait_ws if state == WAIT else lanes[state]
     if label != target:

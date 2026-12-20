@@ -499,3 +499,12 @@ def test_watchdog_restricts_cmux_but_explicit_close_still_works(env, said, monke
     assert calls == [{"stoner-running", "stoner-idle", "stoner-wait"}]
     assert tabs.close(conn, WORK, T0 + WAIT, live)[0]
     assert calls[-1] is None
+
+
+def test_herdr_private_watchdog(env, said, monkeypatch):
+    conn = env["conn"]
+    _, live = work(conn)
+    monkeypatch.setattr(adapters, "terminal_of", lambda *a: adapters.Term("herdr", "p"))
+    monkeypatch.setattr(remote, "close", lambda term, *, workspaces=None: workspaces is None)
+    assert not tabs.close_done(conn, T0 + WAIT, WAIT, live)
+    assert tabs.close(conn, WORK, T0 + WAIT, live)[0]

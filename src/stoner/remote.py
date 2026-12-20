@@ -1555,6 +1555,10 @@ def close(term: adapters.Term, *, workspaces: set[str] | None = None) -> bool:
     """그 터미널(cmux 탭·herdr pane·Orca 터미널)을 닫음. 거기서 도는 에이전트 프로세스도 같이 끝남 (cmux 는 그래서 --force 필요)
     → 닫아도 되는 세션인지는 부르는 쪽이 확인 (failover.close_old)."""
     if term.kind == "herdr":
+        if workspaces is not None:
+            from stoner import worktree_tabs
+            if not worktree_tabs.herdr_managed(term.id, workspaces):
+                return False
         return _herdr("pane", "close", term.id)
     if term.kind == "orca":
         return run(["orca", "terminal", "close", "--terminal", term.id, *_orca_tab_flag(term.id)], timeout=10) is not None
