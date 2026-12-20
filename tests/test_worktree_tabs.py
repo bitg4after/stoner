@@ -45,7 +45,7 @@ class Fake:
         if "read-screen" in args:
             return self.screens.get(args[args.index("--surface") + 1], "")
         if args[:3] == ["herdr", "pane", "close"] or "close-surface" in args:
-            self.closed.append(args[-1])
+            self.closed.append(args[args.index("--surface") + 1] if "close-surface" in args else args[-1])
             return ""
         if "close-workspace" in args:
             assert "--force" in args  # 프로세스가 돌면 cmux 가 확인을 요구함
@@ -256,6 +256,7 @@ def test_cmux_close_last_surface_closes_its_workspace(fake, cmux):
     assert worktree_tabs.close(worktree_tabs.Tab("cmux", "S1", "", WT, None))[0]
     assert worktree_tabs.close(worktree_tabs.Tab("cmux", "S2", "", WT, None))[0]
     assert fake.closed == ["WS-one", "S2"]
+    assert worktree_tabs._cmux_close_args("cmux", "S2") == ["close-surface", "--surface", "S2", "--force"]
 
 
 def test_nothing_without_herdr_or_cmux(fake):

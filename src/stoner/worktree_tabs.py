@@ -336,7 +336,7 @@ def _cmux_close_args(exe: str, surface: str) -> list[str]:
             ids = [x.get("id") for pane in ws.get("panes") or [] for x in pane.get("surfaces") or []]
             if ids == [surface] and ws.get("id") and win.get("id"):
                 return ["close-workspace", "--workspace", ws["id"], "--window", win["id"], "--force"]
-    return ["close-surface", "--surface", surface]
+    return ["close-surface", "--surface", surface, "--force"]
 
 
 def close(tab: Tab) -> tuple[bool, str]:
