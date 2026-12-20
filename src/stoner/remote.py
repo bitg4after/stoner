@@ -208,6 +208,23 @@ DANGER = [
 ]
 DIALOG_MARKS = ("Do you want", "Would you like", "proceed?")  # Claude 확인 창 문구
 DIALOG_TYPES = ("permission_prompt", "elicitation_dialog")  # 창이 떠 있다는 Notification (idle_prompt 는 쉬는 중이라 아님)
+# 새 Claude 권한 창은 '하고 싶나요' 문구 없이 맨 아래 단축키 줄만 보임 (12-20 실측: ctrl+x y this session · ctrl+x o once ·
+# ctrl+x d deny). Codex 확인 창 문구는 watchdog.CODEX_DIALOG_MARKS 와 같음
+_DIALOG_FOOTER = re.compile(r"ctrl\+x\s+o\s+once.*ctrl\+x\s+d\s+deny", re.I)
+DIALOG_BOTTOM_LINES = 15
+_SCREEN_DIALOG_MARKS = (*DIALOG_MARKS, "Press enter to confirm")
+
+
+def dialog_shown(screen: str | None) -> bool:
+    """화면 맨 아래(빈 줄 빼고 DIALOG_BOTTOM_LINES 줄)에 확인 창이 떠 있는지 — 예전·새 Claude 형식, Codex 형식.
+    위쪽 대화 기록에 인용된 문구로 오탐하지 않게 맨 아래만 봄. hook 기록 없이 화면만으로 보는 감시(promptwatch·failover)용."""
+    if not screen:
+        return False
+    lines = [line for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_LINES:]
+    bottom = "\n".join(lines)
+    return bool(_DIALOG_FOOTER.search(bottom)) or any(m in bottom for m in _SCREEN_DIALOG_MARKS)
+
+
 # 자리 비움 중 원격 허용이 가능한 것 (safe). 위험 패턴(DANGER)이 차단 목록이라 못 잡는 것(python -c, 스크립트 실행, 2단계)을 허용 목록으로 막음
 DANGER_LONG, DANGER_UNSAFE = "긴 명령", "허용 목록 밖"
 SAFE_READ_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead", "ExitPlanMode")
@@ -622,9 +639,11 @@ def on_notification(conn, sid: str, payload: dict, now: float) -> str | None:
         return None
     ntype = str(payload.get("notification_type") or "")
     message = str(payload.get("message") or "")
-    if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND mode IS NOT NULL AND created_at > ?",
-                    (sid, now - ttl(conn) - AWAY_MARGIN)).fetchone():
-        return None  # 자리 비움으로 이미 보냈거나 결정함
+    # 자리 비움으로 이미 보냈거나 결정함. PreToolUse hook 기다림(mode=hook)은 빼고 봄: 시간이 지나 결정 없이 끝나면 그 뒤에
+    # 평소 확인 창이 뜨는데, 그 행 때문에 이 Notification 까지 버리면 창이 채널에 다시 안 올라감 (작업 세션이 몇 시간 멈춤)
+    if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND mode IS NOT NULL AND mode != ? AND created_at > ?",
+                    (sid, HOOK, now - ttl(conn) - AWAY_MARGIN)).fetchone():
+        return None
     if ntype == "permission_prompt" or (not ntype and "permission" in message.lower()):
         row = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND state = 'recorded' AND kind != 'question' "
                            "AND created_at > ? ORDER BY created_at DESC LIMIT 1", (sid, now - ttl(conn))).fetchone()

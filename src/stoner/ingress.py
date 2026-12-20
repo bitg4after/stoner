@@ -1854,7 +1854,7 @@ def nudge(conn, sid: str, count: int) -> str:
             screen = watchdog.screen(viewer) if viewer else None
             # 확인 창이 떠 있는 화면에 입력하면 턴이 아니라 창의 보기로 들어감 → 닿음(cmux-input)이 아님
             if screen and not any(mark in screen.lower() for mark in watchdog.BUSY_MARKS) \
-                    and not any(mark in screen for mark in remote.DIALOG_MARKS) \
+                    and not any(mark in screen for mark in remote.DIALOG_MARKS) and not remote.dialog_shown(screen) \
                     and watchdog.cmux_paste(viewer, notice):
                 return "cmux-input"
     info = adapters.herdr_agents().get(sid)
@@ -2080,6 +2080,17 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
     if alerts:
         notice(conn, ch, next((a.message_id for a in alerts if a.message_id), None),
                "\n\n".join(a.text for a in alerts), now, log, live)
+    try:  # 확인 창에 오래 멈춘 세션 (promptwatch.py): dispatcher 가 바로 그 창에 멈췄을 수 있어 채널로 바로
+        from stoner import promptwatch
+        prompts = promptwatch.check(conn, now, live, log)
+    except Exception:  # 실패해도 감시 회차는 계속
+        from stoner import incident
+        incident.record_exc("promptwatch")
+        prompts = []
+    for text in prompts:
+        log(text.splitlines()[0])
+    if prompts:
+        notify(conn, ch, None, "\n\n".join(prompts), log)
 
 
 def account_watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log, status=None) -> None:

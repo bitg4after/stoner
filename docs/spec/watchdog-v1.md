@@ -116,3 +116,15 @@ listen 이 재시작해도 이어서 본다. 48시간 지난 기록은 지운다
 
 - 알림에 화면 마지막 줄 첨부 (화면이 외부로 나가는 문제로 보류)
 - Telegram 에서 바로 재시작·재배정 명령 (지금은 dispatcher 에게 말로 요청)
+
+## 확인 창 멈춤 알림 (promptwatch)
+
+코드: `src/stoner/promptwatch.py`. 같은 감시 회차(`ingress.watch`)에서 돈다.
+
+hook 길(`remote.py`: PermissionRequest·Notification → 채널 버튼)은 Notification 누락, 끝난 PreToolUse 기다림 기록에 묻힘, 터미널을 몰라 건너뜀, 버튼 만료 뒤 재알림 없음(위험 작업·dispatcher 자신의 창), 새 Claude 권한 창 형식 같은 이유로 빠질 수 있다. 그래서 따로 본다.
+
+- 대상: 살아 있는 dispatcher · stoner 가 띄운 작업 세션(`spawned_work`) · 채널 일을 받은 세션(`remote.from_channel`). 자리 비움(`remote_away`)이면 전부
+- 대기 시작: 열린 `session_wait`(reason `permission`·`question`)의 `since`. 대기 뒤 턴이 끝났으면 남은 기록으로 보고 무시. 기록이 없으면 턴이 열린 채 hook 활동이 60초 넘게 없는 세션의 화면 맨 아래 15줄에 확인 창(`remote.dialog_shown`: 예전 Claude 문구 · 새 Claude 단축키 줄 `ctrl+x o once · ctrl+x d deny` · Codex 문구)이 보이면 마지막 활동 시각. 화면은 세션마다 60초에 한 번만 읽음
+- `watchdog_prompt_sec`(기본 300초, 0 이면 끔) 넘으면 채널에 한 번 (`ingress.notify`, dispatcher 를 거치지 않음)
+- 대기 하나에 알림 하나: `watchdog` 표 `kind=prompt-wait`(ref=세션, since=대기 시작). 대기가 풀리거나 다른 대기로 바뀌면 지움
+- 그 대기를 이미 채널 글로 올렸으면(`remote_ask.sent_at`) 따로 안 보냄. dispatcher 자신의 창은 예외로 늘 알리되, stoner watchdog(failover)이 그 사건을 이미 알렸으면 안 보냄
