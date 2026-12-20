@@ -194,3 +194,15 @@ def test_dead_worker_shows_as_failed():
     top_clean.save({"state": "running", "pid": 999999, "started_at": 0})
     assert top_clean.status()["state"] == "failed" and not top_clean.busy()
     assert store.db_path().parent == top_clean.state_path().parent
+
+
+def test_retry_selection_preserves_confirmation(monkeypatch):
+    from types import SimpleNamespace
+    state = {"state": "done", "items": [{"id": k, "selectable": k != "blocked"} for k in ("ok", "bad", "blocked")],
+             "results": [{"id": k, "ok": k == "ok"} for k in ("ok", "bad", "blocked", "missing")]}
+    monkeypatch.setattr(top_clean, "status", lambda: state)
+    monkeypatch.setattr(top_clean, "save", lambda s: None)
+    app = SimpleNamespace(reload=lambda: None)
+    assert top_clean.tui_key(app, ord("F"), None)
+    assert state["selected"] == ["bad"] and not app.clean_confirm
+    assert top_clean.tui_key(app, ord("a"), None) and app.clean_confirm
