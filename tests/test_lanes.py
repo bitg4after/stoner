@@ -881,3 +881,19 @@ def test_wait_tab_title_says_what_it_waits_for(conn, monkeypatch):
     reconcile(conn, NOW)
     s1 = next(s for w in fake.ws.values() for s in w["surfaces"] if s["id"] == "S1")
     assert where(fake) == "stoner-wait" and s1["title"] == "🔐 push 승인 · 탭 제목 개선 · aaaaaaaa"
+
+
+def test_reconcile_rechecks_wait_after_unlocked_tree_read(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 60, None)
+    lock = waittab._locked
+
+    def interrupt(fn, wait=5):
+        assert fake.tree_reads
+        waittab.mark(conn, SID, "permission", NOW, move=False)
+        return lock(fn, wait)
+
+    monkeypatch.setattr(waittab, "_locked", interrupt)
+    assert reconcile(conn, NOW) == []
+    assert waittab.waiting(conn, SID) and where(fake) == "stoner-idle"

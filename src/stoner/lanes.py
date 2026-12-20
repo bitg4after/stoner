@@ -398,7 +398,7 @@ def reconcile(conn: sqlite3.Connection, now: float, live=None) -> list[tuple[str
             waittab._safe(lambda sid=sid: ask_text(conn, sid, now))
     moved: list[tuple[str, str]] = []
     done: set[str] = set()
-    waittab._safe(lambda: waittab._locked(lambda: _cmux(conn, now, ids, moved, done)))
+    waittab._safe(lambda: _cmux(conn, now, ids, moved, done))
     for sid, pid in workers.items():
         if sid not in done and _managed(conn, sid):
             waittab._safe(lambda sid=sid, pid=pid: _other(conn, sid, pid, now, moved))
@@ -622,6 +622,39 @@ def _wait_tab_screen_ok(surface: str, state: str) -> bool:
             and not any(mark.lower() in screen for mark in marks))
 
 
+def _change_tab(conn, sid: str, state: str, change) -> bool:
+    # Tree and screen reads can take seconds. Recheck after acquiring the lock,
+    # and leave a busy tab to the next sweep instead of queuing behind a hook.
+    def apply():
+        if ingress.is_active_dispatcher(conn, sid):
+            return False
+        if state == WAIT:
+            if not waittab.waiting(conn, sid):
+                return False
+        elif conn.execute(f"SELECT 1 FROM session_wait WHERE session_id = ? AND ({waittab.PENDING_SQL})",
+                          (sid,)).fetchone():
+            return False
+        return change()
+
+    return bool(waittab._locked(apply, wait=0))
+
+
+def _move_tab(conn, exe, sid, state, surface, source, target, guarded=False):
+    def move():
+        if guarded:
+            return waittab.cmux_background_move(exe, surface, source, target)
+        _cmux_run(exe, "move-surface", "--surface", surface, "--workspace", target, "--focus", "false")
+        return True
+
+    return _change_tab(conn, sid, state, move)
+
+
+def _rename_tab(conn, exe, sid, state, surface, name):
+    want = tab_title(conn, sid, state, name)
+    if want != name:
+        _change_tab(conn, sid, state, lambda: _cmux_run(exe, "rename-tab", "--surface", surface, "--", want))
+
+
 def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target: str, state: str,
                       now: float, ids: dict[str, int]) -> bool:
     sid_surface = surface["id"]
@@ -641,7 +674,8 @@ def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target:
         return False
     if ingress.is_active_dispatcher(conn, sid) or _wait_tab_state(conn, sid, sid_surface, now) != state:
         return False
-    _cmux_run(exe, "move-surface", "--surface", sid_surface, "--workspace", target, "--focus", "false")
+    if not _move_tab(conn, exe, sid, state, sid_surface, ws["id"], target):
+        return False
     after = waittab.locate(waittab._tree(exe), sid_surface)
     return bool(after and after[0]["id"] == target)
 
@@ -669,9 +703,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
             done.add(sid)
             if waittab.waiting(conn, sid):
                 if title == wait_ws and _managed(conn, sid):  # 옮기기·되돌리기는 waittab, 이름만 무엇을 기다리는지로
-                    name = s.get("title") or ""
-                    if (want := tab_title(conn, sid, WAIT, name)) != name:
-                        _cmux_run(exe, "rename-tab", "--surface", s["id"], "--", want)
+                    _rename_tab(conn, exe, sid, WAIT, s["id"], s.get("title") or "")
                 continue
             current = at_lane.get(title)
             recovering = title == wait_ws
@@ -711,19 +743,13 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                     source_selected = fresh[0].get("selected")
                     if ingress.is_active_dispatcher(conn, sid) or (source_selected and selected_moved):
                         continue
-                    if guarded_move:
-                        if not waittab.cmux_background_move(exe, s["id"], ws["id"], ws_id[target]):
-                            continue
-                    else:
-                        _cmux_run(exe, "move-surface", "--surface", s["id"], "--workspace", ws_id[target], "--focus", "false")
+                    if not _move_tab(conn, exe, sid, state, s["id"], ws["id"], ws_id[target], guarded_move):
+                        continue
                 budget -= 1
                 selected_moved |= bool(source_selected)
                 moved.append((sid, state))
                 waittab._log(f"lane {sid[:8]} surface={s['id']} {title} -> {target} ({state})")
-            name = s.get("title") or ""
-            want = tab_title(conn, sid, state, name)
-            if want != name:
-                _cmux_run(exe, "rename-tab", "--surface", s["id"], "--", want)
+            _rename_tab(conn, exe, sid, state, s["id"], s.get("title") or "")
             _note(conn, sid, state, now)
 
 

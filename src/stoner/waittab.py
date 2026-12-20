@@ -20,6 +20,7 @@
 어디서든 실패는 무시함 (hook 을 막거나 세션을 실패시키지 않음). cmux 가 없으면 다른 방법으로 넘어감.
 """
 import json
+import errno
 import os
 import re
 import hashlib
@@ -161,7 +162,8 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
     그 도구는 tool_use_id 또는 (Claude 처럼 확인 창 입력에 ID 가 없으면) 도구 이름·입력 키(input_key)로 맞춤."""
     now = time.time() if now is None else now
     # Read the restore record under the same lock as the asynchronous move.
-    result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key))
+    result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key),
+                     wait=0.3 if event else 5.0)
     if result is not None:
         return result
     # A move may still be in flight. Clear the approval without racing its terminal command.
@@ -634,5 +636,8 @@ def _write_title(tty: str, title: str) -> None:
     fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
     try:
         os.write(fd, f"\x1b]2;{clean}\x07".encode())
+    except BlockingIOError as exc:
+        if exc.errno != errno.EAGAIN:
+            raise
     finally:
         os.close(fd)
