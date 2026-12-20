@@ -1,5 +1,6 @@
 """완료 작업 정리. 기본 dry-run. 삭제는 git worktree remove(--force 없음)만 쓰고 브랜치는 남김."""
 import json
+import os
 import subprocess
 import time
 from collections import defaultdict
@@ -20,7 +21,6 @@ _EN = {
     "삭제 직전 확인: 미푸시 커밋 생김": "pre-delete check: unpushed commits appeared",
     "삭제 직전 확인: 에이전트 사용 중": "pre-delete check: agent in use",
     "삭제 직전 확인: submodule 안에 변경·미반영 커밋 생김": "pre-delete check: changes or unpushed commits inside submodules",
-    "prune (같은 레포에서 처리됨)": "prune (handled with the same repo)",
     "{n}건 {mode}": "{n} {mode}",
     "→ 삭제 실행": "→ removing",
     "(dry-run, --apply 로 실행)": "(dry-run, use --apply to run)",
@@ -79,17 +79,17 @@ def _still_safe(row: Row) -> str | None:
     """삭제 직전 재확인. 문제 있으면 사유 반환."""
     listed = git_scan.list_worktrees(row.wt.common_dir, row.wt.path) if row.wt.common_dir else []
     ref = git_scan.reference_checkout(listed)
-    wt = git_scan.inspect(git_scan.Worktree(row.wt.repo, row.wt.path, row.wt.branch, row.wt.head, row.wt.common_dir),
-                          ref)
+    current = next((w for w in listed if w.path == row.wt.path), None)
+    if not current or current.prunable or current.is_main or current.branch != row.wt.branch or current.head != row.wt.head:
+        return "worktree registration or HEAD changed"
+    wt = git_scan.inspect(current, ref)
     if wt.dirty or wt.kept_ignored:
         return t("삭제 직전 확인: 로컬 변경/ignored 파일 생김")
     if not classify._commits_safe(wt, row.prs):  # 브랜치 없는 커밋만 문제 (브랜치는 지우지 않음)
         return t("삭제 직전 확인: 미푸시 커밋 생김")
     if not classify.removable(wt):
         return t("삭제 직전 확인: submodule 안에 변경·미반영 커밋 생김")
-    _, live = store.worktree_usage()
-    in_use = [a.cwd for a in agents.running_agents() if a.cwd] + [Path(p) for p in live]
-    if any(classify.is_under(c, row.wt.path) for c in in_use):
+    if _in_use(wt.path):
         return t("삭제 직전 확인: 에이전트 사용 중")
     return None
 
@@ -104,15 +104,78 @@ def _record(path: Path, summary: str, now: float) -> None:
     conn.close()
 
 
+def _in_use(path: Path) -> bool:
+    _, live = store.worktree_usage()
+    cwds = [a.cwd for a in agents.running_agents() if a.cwd] + [Path(p) for p in live]
+    return any(classify.is_under(c, path) for c in cwds)
+
+
+def _repair_link(wt: git_scan.Worktree) -> str | None:
+    """Restore only an unambiguous missing gitfile. Never replace an existing entry."""
+    if not wt.common_dir or not wt.head:
+        return "missing worktree identity"
+    common = wt.common_dir.resolve()
+    link = wt.path / ".git"
+    if wt.is_main or wt.branch in classify.BASE_BRANCHES or wt.path.resolve() != wt.path or not wt.path.is_dir():
+        return "unsafe worktree path or protected branch"
+    matches = []
+    for entry in (common / "worktrees").glob("*/gitdir"):
+        admin = entry.parent
+        if entry.is_symlink() or admin.resolve() != admin or not entry.is_file():
+            continue
+        if entry.read_bytes().rstrip(b"\n") == os.fsencode(link):
+            matches.append(admin)
+    if len(matches) != 1:
+        return "missing or ambiguous Git worktree registration"
+    admin = matches[0]
+    if (admin / "locked").exists() or (admin / "commondir").read_text().strip() != "../..":
+        return "locked or invalid Git worktree registration"
+    ok, head = _git(admin, "rev-parse", "--verify", "HEAD")
+    if not ok or not head or head != wt.head:
+        return "worktree HEAD changed or unavailable"
+    # A surviving directory can contain ignored or untracked files even if Git marks it prunable.
+    ok, status = _git(admin, f"--work-tree={wt.path}", "status", "--porcelain", "--ignored", "-uall")
+    if not ok or status:
+        return status[:200] if not ok else t("삭제 직전 확인: 로컬 변경/ignored 파일 생김")
+    if wt.branch:
+        ok, ref = _git(admin, "symbolic-ref", "-q", "HEAD")
+        if not ok or ref != f"refs/heads/{wt.branch}":
+            return "worktree branch changed"
+    else:
+        ok, refs = _git(common, "for-each-ref", "--contains", head, "--format=%(refname)", "refs/heads", "refs/remotes")
+        if not ok or not refs:
+            return t("삭제 직전 확인: 미푸시 커밋 생김")
+    if _in_use(wt.path):
+        return t("삭제 직전 확인: 에이전트 사용 중")
+    with link.open("xb") as f:
+        f.write(b"gitdir: " + os.fsencode(admin) + b"\n")
+    return None
+
+
 def remove(row: Row) -> tuple[bool, str]:
     wt = row.wt
-    if wt.prunable:
-        ok, msg = _git(wt.common_dir, "worktree", "prune")
-        return ok, msg or "prune"
-    reason = _still_safe(row)
-    if reason:
-        return False, reason
-    return _git(wt.common_dir, *_remove_args(wt))
+    try:
+        present = os.path.lexists(wt.path)
+        if wt.prunable and present and os.path.lexists(wt.path / ".git"):
+            return False, "worktree path occupied or Git link changed"
+        if present and not os.path.lexists(wt.path / ".git"):
+            reason = _repair_link(wt)
+            if reason:
+                return False, reason
+        if present or not wt.prunable:
+            reason = _still_safe(row)
+            if reason:
+                return False, reason
+        # Target only this registration. Repository-wide prune could discard a sibling's repair data.
+        ok, msg = _git(wt.common_dir, *_remove_args(wt))
+        if not ok:
+            return False, msg
+        listed, rows = _git(wt.common_dir, "worktree", "list", "--porcelain", "-z")
+        if not listed or os.path.lexists(wt.path) or f"worktree {wt.path}" in rows.split("\0"):
+            return False, "could not verify removal of worktree and Git registration"
+        return True, msg
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
 
 
 def _remove_args(wt) -> list[str]:
@@ -254,7 +317,6 @@ def run(snap: Snapshot, apply: bool, interactive: bool, root: Path, ai: dict | N
         return str(p.relative_to(root)) if root in p.parents else str(p)
 
     mode = t("→ 삭제 실행") if apply else t("(dry-run, --apply 로 실행)")
-    pruned_repos = set()
     removed: list[Path] = []
 
     def process(rows: list[Row], title: str, why, summary: str) -> None:
@@ -265,12 +327,7 @@ def run(snap: Snapshot, apply: bool, interactive: bool, root: Path, ai: dict | N
             if not apply:
                 print(line)
                 continue
-            if r.wt.prunable and r.wt.common_dir in pruned_repos:
-                ok, msg = True, t("prune (같은 레포에서 처리됨)")
-            else:
-                ok, msg = remove(r)  # 삭제 직전에 로컬 변경·미반영 커밋·무시 파일·사용 중 여부를 다시 확인
-                if r.wt.prunable:
-                    pruned_repos.add(r.wt.common_dir)
+            ok, msg = remove(r)
             if ok:
                 done += 1
                 removed.append(r.wt.path)
@@ -329,7 +386,7 @@ def run(snap: Snapshot, apply: bool, interactive: bool, root: Path, ai: dict | N
                 if one != "y":
                     continue
             ok, msg = (_git(r.wt.common_dir, *_remove_args(r.wt)) if not r.wt.prunable
-                       else _git(r.wt.common_dir, "worktree", "prune"))
+                       else remove(r))
             if ok:
                 removed.append(r.wt.path)
                 _record(r.wt.path, f"확인 후 정리 {short(r.wt.path)}", time.time())

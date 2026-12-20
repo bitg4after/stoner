@@ -341,3 +341,48 @@ def test_inspect_checks_inside_submodules(tmp_path):
     assert w.has_submodules and w.submodules_clean
     (main / "lib" / "new.txt").write_text("x")  # submodule 안에 변경
     assert not git_scan.inspect(git_scan.Worktree("m", main, "main", None, None)).submodules_clean
+
+
+@pytest.mark.parametrize("dirty", [True, False])
+def test_missing_git_link(repo, dirty):
+    main, wt = repo
+    (wt / ".git").unlink()
+    if dirty:
+        (wt / "notes").write_text("keep")
+    ok, msg = gc.remove(row_for(main, wt))
+    assert ok is not dirty, msg
+    assert wt.exists() is dirty
+    if dirty:
+        assert (wt / "notes").read_text() == "keep"
+        assert str(wt) in git(main, "worktree", "list")
+
+
+def test_missing_git_link_preserves_ignored_and_sibling(repo):
+    main, wt = repo
+    sibling = wt.parent / "missing"
+    git(main, "worktree", "add", "-b", "other", str(sibling))
+    shutil.rmtree(sibling)
+    (wt / ".git").unlink()
+    (main / ".git/info/exclude").write_text("private\n")
+    (wt / "private").write_text("keep")
+    assert gc.remove(row_for(main, sibling))[0]
+    assert not gc.remove(row_for(main, wt))[0]
+    assert (wt / "private").read_text() == "keep"
+    assert str(wt) in git(main, "worktree", "list")
+
+
+def test_broken_link_with_live_agent_or_modified_tracked_file(repo, monkeypatch):
+    main, wt = repo
+    tracked = wt / "tracked"
+    tracked.write_text("original")
+    git(wt, "add", "tracked")
+    git(wt, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "file")
+    (wt / ".git").unlink()
+    row = row_for(main, wt)
+    monkeypatch.setattr(agents, "running_agents", lambda: [Namespace(cwd=wt)])
+    assert not gc.remove(row)[0] and not (wt / ".git").exists()
+    monkeypatch.setattr(agents, "running_agents", lambda: [])
+    tracked.write_text("edited")
+    assert not gc.remove(row)[0] and tracked.read_text() == "edited"
+    tracked.write_text("original")
+    assert gc.remove(row)[0] and not wt.exists()
