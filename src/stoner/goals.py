@@ -103,13 +103,19 @@ def orchestrator_goal(conn, sid: str) -> str | None:
 
 
 def register_orchestrator(conn, name: str, sid: str, now: float) -> str:
-    """새 기동 트랜잭션 안에서만 등록. 기존 담당자를 덮어쓰지 않는다."""
+    """같은 쓰기 트랜잭션에서 종료가 확인된 담당자만 교체한다."""
+    from stoner import assignment, ingress, lease_failover
     if not isinstance(name, str):
         raise ValueError("goal_orchestrator must be a goal name")
+    assignment.begin(conn)
     name = _require_open(conn, name)["name"]
-    if not conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES (?, ?, ?) "
-                        "ON CONFLICT(role) DO NOTHING", (f"goal:{name}", sid, now)).rowcount:
-        raise ValueError(f"goal:{name} already assigned")
+    role = f"goal:{name}"
+    old = ingress.get_role(conn, role)
+    if old and not lease_failover.confirmed_ended(conn, old.session_id, now):
+        raise ValueError(f"{role} already assigned")
+    conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES (?, ?, ?) "
+                 "ON CONFLICT(role) DO UPDATE SET session_id = excluded.session_id, assigned_at = excluded.assigned_at, "
+                 "spawned_at = NULL", (role, sid, now))
     return name
 
 

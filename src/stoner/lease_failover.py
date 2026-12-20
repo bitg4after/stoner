@@ -274,7 +274,25 @@ def _live_ids(conn, live) -> dict[str, int]:
     return ids
 
 
-def _default_alive(conn, live, rows: dict[str, Row]):
+@dataclass
+class _SessionState:
+    agent: str
+    pid: int | None
+    ended_at: float | None
+
+
+def confirmed_ended(conn, sid: str, now: float) -> bool:
+    """역할 재등록도 자동 승계와 같은 생존 판정을 사용한다. 불확실하면 기존 담당자를 유지한다."""
+    sid = store.resolve_session(conn, sid)
+    row = conn.execute("SELECT agent, pid, ended_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    if not row:
+        # SessionStart 전에는 기동 기록과 기동 기한이 있는 경우에만 실패를 확정할 수 있다.
+        work = conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
+        return bool(work) and not assignment._launching(conn, sid, now)
+    return _default_alive(conn, None, {sid: _SessionState(*row)})(sid) is False
+
+
+def _default_alive(conn, live, rows: dict[str, Row | _SessionState]):
     """세션 ID → True 살아 있음 · False 확정 종료 · None 알 수 없음."""
     if live is None:
         from stoner import agents

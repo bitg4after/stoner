@@ -9,7 +9,7 @@
 ### Added
 
 - 목표 오케스트레이터 탭은 `stoner-goal`에 모으고 목표 이름을 표시합니다. 승인이나 답변을 기다릴 때는 `stoner-wait`로 이동합니다.
-- 확인된 dispatcher가 `send --kind handoff --to new --goal-orchestrator NAME` 또는 MCP의 `goal_orchestrator`로 목표 담당자를 등록할 수 있습니다. 최초 배정의 자동 승계가 확인되면 역할도 옮겨갑니다.
+- 확인된 dispatcher가 `send --kind handoff --to new --goal-orchestrator NAME` 또는 MCP의 `goal_orchestrator`로 목표 담당자를 등록할 수 있습니다. 최초 배정의 자동 승계가 확인되면 역할도 옮겨갑니다. 종료가 확인된 담당자는 교체할 수 있습니다. 터미널이나 현재 dispatcher에서 `role unset goal:NAME`으로 등록을 해제할 수 있습니다.
 
 ### 수정
 

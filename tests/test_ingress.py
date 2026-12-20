@@ -2720,3 +2720,82 @@ def test_goal_launch_requires_verification_and_rolls_back_on_spawn_error(conn, d
     with pytest.raises(ValueError, match="spawn failed"):
         ingress.handoff_new(conn, "disp", "", "일", 51, goal_orchestrator="demo", sender_verified=True)
     assert ingress.get_role(conn, "goal:demo") is None
+
+
+@pytest.mark.parametrize("state", ["ended", "dead", "live", "partial", "unknown", "launching", "expired"])
+def test_goal_owner_replacement(conn, monkeypatch, state):
+    from stoner import agents, goals, tabs
+
+    now = 2000
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+        goals.register_orchestrator(conn, "demo", "old", 20)
+        if state in ("launching", "expired"):
+            tabs.record_work(conn, "old", 20, launch_expires_at=now + (1 if state == "launching" else -1))
+        else:
+            store.insert_session(conn, "old", "claude", "1", "", "/tmp", None, 20)
+            if state == "ended":
+                conn.execute("UPDATE agent_session SET ended_at = 30 WHERE session_id = 'old'")
+    live = agents.LiveSessions({"old": 123} if state == "live" else {},
+                               set() if state in ("unknown", "ended") else {"claude"},
+                               {"claude"} if state == "partial" else set())
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    if state in ("ended", "dead", "expired"):
+        with conn:
+            goals.register_orchestrator(conn, "demo", "new", now)
+        assert ingress.get_role(conn, "goal:demo").session_id == "new"
+    else:
+        with pytest.raises(ValueError, match="already assigned"), conn:
+            goals.register_orchestrator(conn, "demo", "new", now)
+        assert ingress.get_role(conn, "goal:demo").session_id == "old"
+
+
+@pytest.mark.parametrize("caller", ["terminal", "dispatcher", "worker", "codex", "spoof"])
+def test_goal_role_unset(conn, monkeypatch, caller):
+    from stoner import goals
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+        goals.register_orchestrator(conn, "demo", "worker", 20)
+        ingress.assign(conn, "disp", 20)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    if caller == "codex":
+        monkeypatch.setenv("CODEX_THREAD_ID", "worker")
+    elif caller != "terminal":
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "worker" if caller == "worker" else "disp")
+    monkeypatch.setattr(mailbox, "sender_verified", lambda *a, **kw: caller != "spoof")
+    monkeypatch.setattr(sys, "argv", ["stoner", "role", "unset", "goal:demo"])
+    if caller in ("terminal", "dispatcher"):
+        cli.main()
+        assert ingress.get_role(conn, "goal:demo") is None
+    else:
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert ingress.get_role(conn, "goal:demo").session_id == "worker"
+    assert ingress.get_role(conn).session_id == "disp"
+
+
+def test_goal_replacement_spawn_failure_preserves_prior_role(conn, disp, monkeypatch):
+    from stoner import goals
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+        goals.register_orchestrator(conn, "demo", "old", 20)
+        store.insert_session(conn, "old", "claude", "1", "", "/tmp", None, 20)
+        conn.execute("UPDATE agent_session SET ended_at = 30 WHERE session_id = 'old'")
+
+    def fail(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(ingress, "spawn", fail)
+    with pytest.raises(ValueError, match="spawn failed"):
+        ingress.handoff_new(conn, "disp", "", "일", 50, goal_orchestrator="demo", sender_verified=True)
+    assert ingress.get_role(conn, "goal:demo").session_id == "old"
+
+
+@pytest.mark.parametrize("action,role", [("set", "goal:demo"), ("unset", "goal:"), ("unset", "other")])
+def test_goal_unset_does_not_enable_arbitrary_roles(conn, monkeypatch, action, role):
+    monkeypatch.setattr(sys, "argv", ["stoner", "role", action, role, "--session", "worker"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert not ingress.get_role(conn, role)

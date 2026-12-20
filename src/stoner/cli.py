@@ -1747,7 +1747,7 @@ def _main() -> None:
     listen_p.add_argument("--restart", action="store_true", help=t("상시 실행 중인 listen 을 다시 띄움 (업데이트 반영)"))
     role_p = sub.add_parser("role", help=t("세션 역할 보기·맡기·내려놓기 (dispatcher)"))
     role_p.add_argument("action", nargs="?", choices=["show", "set", "unset"], default="show")
-    role_p.add_argument("role", nargs="?", choices=["dispatcher"], default="dispatcher")
+    role_p.add_argument("role", nargs="?", metavar="dispatcher|goal:NAME", default="dispatcher")
     role_p.add_argument("--session")
     role_p.add_argument("--force", action="store_true", help=t("살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)"))
     role_p.add_argument("--principles", action="store_true", help=t("stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)"))

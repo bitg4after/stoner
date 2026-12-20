@@ -2612,6 +2612,8 @@ def token_conflict_alert(conn: sqlite3.Connection, ch: Channel, now: float) -> b
 def role_main(action: str, role: str, session: str | None, force: bool = False) -> None:
     conn = store.connect()
     now = time.time()
+    if role != ROLE and (action != "unset" or not role.startswith("goal:") or not role[5:].strip()):
+        raise SystemExit("expected dispatcher or role unset goal:NAME")
     if action == "show":
         rows = conn.execute("SELECT role, session_id FROM session_role ORDER BY role").fetchall()
         if not rows:
@@ -2623,6 +2625,19 @@ def role_main(action: str, role: str, session: str | None, force: bool = False) 
         return
     if action == "unset":
         with conn:
+            if role != ROLE:
+                from stoner import assignment, goals, journal
+                assignment.begin(conn)
+                caller = mailbox.caller_session(conn)
+                if journal.caller(None) and not (
+                    caller and is_active_dispatcher(conn, caller)
+                    and (mailbox.sender_verified(conn, caller) or mailbox.codex_cli_sender_verified(conn, caller))
+                ):
+                    raise SystemExit("role unset goal:NAME requires a terminal or the current dispatcher")
+                try:
+                    role = "goal:" + goals._resolve(conn, role[5:])
+                except ValueError as exc:
+                    raise SystemExit(str(exc)) from exc
             unassign(conn, role)
         print(t("{role} 내려놓음", role=role))
         return
