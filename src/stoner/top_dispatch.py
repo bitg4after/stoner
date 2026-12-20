@@ -267,6 +267,24 @@ def history(conn, now, filters):
     """Page by the original question, independent of the dashboard's rolling window."""
     from stoner import top_web_data as web
 
+    if isinstance(filters, dict) and filters.keys() == {"replyIds"}:
+        # Resolve the tab's bookmarks in one bounded read. IDs alone confer no visibility.
+        ids = filters["replyIds"]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 25 or not all(
+            isinstance(mid, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", mid) for mid in ids
+        ):
+            raise ValueError
+        rows = conn.execute(
+            "SELECT r.id,r.text,r.unverified,m.created_at,q.text,q.context,top_web_reply_text(s.title),top_web_reply_text(t.title) "
+            f"FROM temp.{web.TOP_REPLIES_VIEW} r JOIN temp.{web.TOP_OPERATOR_VIEW} q ON q.id=r.reply_to "
+            "JOIN message m ON m.id=r.id "
+            "LEFT JOIN agent_session s ON s.session_id=json_extract(q.context,'$.focus.owner') "
+            "LEFT JOIN task t ON t.id=json_extract(q.context,'$.focus.task') "
+            f"WHERE q.context IS NOT NULL AND r.id IN ({','.join('?' for _ in ids)})", ids)
+        return {"rows": [{"id": mid, "text": text, "unverified": bool(unverified), "time": stamp, "question": question,
+                          "focus": json.loads(raw).get("focus"), "workerName": name, "taskTitle": title}
+                         for mid, text, unverified, stamp, question, raw, name, title in rows]}
+
     if not isinstance(filters, dict) or filters.keys() - {"query", "status", "owner", "task", "topic", "id", "before", "beforeAnswer"}:
         raise ValueError
     query, status = filters.get("query", ""), filters.get("status", "all")

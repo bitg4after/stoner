@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/dashboard.css">
   <link rel="stylesheet" href="/clean.css">
   <link rel="stylesheet" href="/dispatcher.css">
+  <script src="/dispatch-inbox.js" defer></script>
   <script src="/dispatcher.js" defer></script>
   <script src="/dispatch-history.js" defer></script>
   <script src="/conversation.js" defer></script>
@@ -60,10 +61,19 @@
                 <span id="desk-overview-label"></span>
                 <small id="desk-open-count" hidden></small>
               </button>
+              <button id="desk-inbox" type="button" aria-controls="desk-archive" aria-haspopup="dialog" hidden>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h7M3 7l8.5 6 4-3"/><circle cx="19" cy="5" r="3" fill="currentColor"/></svg>
+                <span id="desk-inbox-label"></span>
+              </button>
               <button id="desk-pending" type="button" aria-controls="desk-archive" aria-haspopup="dialog" hidden>
                 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
                 <span id="desk-pending-label"></span>
                 <small id="desk-wait-count"></small>
+              </button>
+              <button id="desk-later" type="button" aria-controls="desk-archive" aria-haspopup="dialog" hidden>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17l-6-4-6 4Z"/></svg>
+                <span id="desk-later-label"></span>
+                <small id="desk-later-count"></small>
               </button>
             </nav>
             <button id="desk-hide" type="button">×</button>
@@ -94,11 +104,16 @@
           <div id="desk-context" hidden></div>
           <div id="desk-feed" role="log" aria-live="polite" tabindex="0"></div>
           <div id="desk-foot">
-            <button type="button" id="desk-latest" hidden></button>
-            <div id="desk-prompts"></div>
+            <div id="desk-shortcuts">
+              <div id="desk-prompts"></div>
+              <div id="desk-jumps">
+                <button type="button" id="desk-first" aria-controls="desk-feed" hidden></button>
+                <button type="button" id="desk-latest" aria-controls="desk-feed" hidden></button>
+              </div>
+            </div>
             <form id="desk-form">
               <div id="desk-quote" hidden></div>
-              <textarea id="desk-input" rows="2" maxlength="4000" required></textarea>
+              <textarea id="desk-input" rows="2" maxlength="4000" autocomplete="off" required></textarea>
               <div class="desk-sendline">
                 <span id="desk-recipient"></span>
                 <button type="submit" id="desk-send"></button>

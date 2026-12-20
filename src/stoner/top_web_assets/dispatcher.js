@@ -6,9 +6,8 @@ const dispatcher = (() => {
   const get = id => document.getElementById("desk-" + id);
   const panel = document.getElementById("desk");
   const field = get("input"), feed = get("feed"), quickButton = get("quick");
-  const drafts = new Map(), unread = new Map();
-  const seen = new Set();
-  let observed;
+  const drafts = new Map();
+  const {unread, pinned, later} = dispatchInbox;
   const tr = (ko, en) => language === "ko" ? ko : en;
   const label = () => words().dispatcherRole;
   const data = () => states.dispatcher?.data;
@@ -18,9 +17,22 @@ const dispatcher = (() => {
   const globalThread = () => ({id:null, focus:null});
   let selection = globalThread(), general = selection, drawer, before, source, pulling;
   let current, lastFeed, pending, lost = false, composing = false, awaitingFocus = true;
+  let draftSaved = true;
   const quick = () => Boolean(drawer);
   const open = () => personal && (quick() || active === "dispatcher");
-  const worker = focus => focus?.task && workers().find(w => w.task === focus.task && w.owner === focus.owner);
+  // One index per snapshot. A long conversation can contain many replies for one task.
+  let indexedTopics, byTask = new Map();
+  function assignments() {
+    if (indexedTopics !== data()?.topics) {
+      indexedTopics = data()?.topics;
+      byTask = new Map(workers().map(w => [w.task, w]));
+    }
+    return byTask;
+  }
+  function worker(focus) {
+    const w = focus?.task && assignments().get(focus.task);
+    if (w && w.owner === focus.owner) return w;
+  }
   const keyFor = item => item.quote ? "quote:" + item.quote.id : item.focus?.task ? "task:" + item.focus.task : item.isNew ? "new" : item.id;
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const clock = ts => new Date(ts * 1000).toLocaleTimeString(language, {hour:"2-digit", minute:"2-digit"});
@@ -106,6 +118,7 @@ const dispatcher = (() => {
     showList(false);
     awaitingFocus = true;
     render();
+    saveDrafts();
   }
   function follow(q) {
     if (active !== "dispatcher") openView("dispatcher");
@@ -122,45 +135,56 @@ const dispatcher = (() => {
     if (value) (get("list").querySelector('[aria-current="true"]') || get("all")).focus();
     else if (inList && get("menu").getClientRects().length) get("menu").focus();
   }
-  // Only track replies that arrive after this tab first loaded. No read receipts or extra polling.
-  function observeReplies() {
-    if (!data() || observed === data()) return;
-    const first = !observed;
-    observed = data();
-    const ids = new Set();
-    for (const m of observed.messages) {
-      if (m.mine) continue;
-      ids.add(m.id);
-      if (!first && !seen.has(m.id)) {
-        unread.set(m.id, m);
-        dispatchHistory.arrived(m);
-      }
-      seen.add(m.id);
-    }
-    for (const id of unread.keys()) if (!ids.has(id)) unread.delete(id);
-    // Retain a bounded set of previous IDs so a late reply doesn't mark its whole thread new.
-    if (seen.size > 5000) for (const id of seen) if (!ids.has(id)) seen.delete(id);
+  function refreshMarks() {
+    if (!open()) return;
+    if (!drawer) listTopics();
+    badges();
+  }
+  function jump(id) {
+    const article = feed.querySelector('[data-reply="' + CSS.escape(id) + '"]');
+    if (!article) return;
+    const body = article.querySelector("p");
+    const top = article.getBoundingClientRect().top;
+    const offset = body.getBoundingClientRect().top - top;
+    feed.scrollTop += top - feed.getBoundingClientRect().top + Math.max(-12, offset - feed.clientHeight * .35);
+    article.focus({preventScroll:true});
+    get("latest").hidden = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 32;
+    dispatchInbox.watch();
+  }
+  function reveal(message) {
+    select(message.topic, message.focus);
+    jump(message.id);
   }
   function badges() {
     if (!open()) return;
-    if (!pending && !selection.isNew && !panel.classList.contains("show-list") && !get("archive").open &&
-        feed.scrollHeight - feed.scrollTop < feed.clientHeight + 32) {
-      for (const [id, message] of unread) if (matchesSelection(message)) unread.delete(id);
+    for (const article of feed.querySelectorAll("[data-unread]")) {
+      if (!unread.has(article.dataset.reply)) article.removeAttribute("data-unread");
     }
+    const n = feed.querySelectorAll("[data-unread]").length;
+    get("first").hidden = !n;
+    get("first").textContent = tr("첫 미확인 답변 · " + n, "First unread · " + n);
+    dispatchInbox.watch();
     if (drawer) return;
+    get("inbox").hidden = !unread.size;
+    const menu = tr("요청 목록", "Request list");
+    get("menu").setAttribute("aria-label", unread.size ? menu + tr(" · 미확인 답변 " + unread.size + "건", " · " + unread.size + " unread replies") : menu);
+    get("later").hidden = !later.size;
+    get("later-count").textContent = later.size;
     const byWorker = get("group").value === "worker";
-    const count = new Map();
-    for (const m of unread.values()) {
-      const key = byWorker && worker(m.focus)?.topic === m.topic ? "task:" + m.focus.task : m.topic;
+    const count = new Map(), assigned = assignments();
+    for (const m of data()?.messages || []) {
+      if (!unread.has(m.id)) continue;
+      const w = assigned.get(m.focus?.task);
+      const key = byWorker && w && w.owner === m.focus.owner && w.topic === m.topic ? "task:" + m.focus.task : m.topic;
       count.set(key, (count.get(key) || 0) + 1);
     }
-    for (const b of [get("all"), get("menu"), ...get("topics").querySelectorAll(".desk-topic")]) {
+    for (const b of [get("inbox"), get("menu"), ...get("topics").querySelectorAll(".desk-topic")]) {
       b.querySelector(".desk-unread")?.remove();
       const n = b.dataset.topic ? count.get(b.dataset.task ? "task:" + b.dataset.task : b.dataset.topic) : unread.size;
       if (!n) continue;
       const badge = node("small", n);
       badge.className = "desk-unread";
-      badge.setAttribute("aria-label", tr("새 회신 " + n + "건", n + " new replies"));
+      badge.setAttribute("aria-label", tr("미확인 답변 " + n + "건", n + " unread replies"));
       (b.querySelector(".desk-topic-title") || b).append(badge);
     }
   }
@@ -183,8 +207,11 @@ const dispatcher = (() => {
       if (term && !match(topic.title) && !history.some(m => match(m.text)) &&
           !(w ? [w] : topic.workers).some(t => match(t.title) || match(t.name) || match("#" + t.task))) return;
       const latest = history.at(-1);
+      const key = w ? "task:" + w.task : topic.id;
+      const fixed = pinned.has(key) || (!byWorker && topic.workers.some(w => pinned.has("task:" + w.task)));
       const b = button("", () => {
         if (!w || w.focus) select(topic.id, w?.focus);
+        else if (fixed) select(topic.id, latest?.focus || {task:w.task, owner:w.owner});
         else if (history.length) dispatchHistory.open({context:w});
         else openView("tasks", String(w.task));
       }, "desk-topic");
@@ -193,8 +220,8 @@ const dispatcher = (() => {
         b.dataset.task = w.task;
         b.dataset.owner = w.owner || "";
       }
-      b.dataset.key = w ? "task:" + w.task : topic.id;
-      const current = topic.id === selection.id && (!byWorker || (w ? same(w.focus, selection.focus) && !!w.focus : !selection.focus));
+      b.dataset.key = key;
+      const current = topic.id === selection.id && (!byWorker || (w ? w.task === selection.focus?.task : !selection.focus));
       b.setAttribute("aria-current", String(current));
       const extra = !w && topic.workers.length > 1 ? "  +" + (topic.workers.length - 1) : "";
       const owner = task?.name && task.name !== task.title ? task.name + "  ·  " : "";
@@ -207,6 +234,7 @@ const dispatcher = (() => {
       info.append(status);
       const title = node("span");
       title.className = "desk-topic-title";
+      if (fixed) title.append(node("small", pinned.has(key) ? tr("고정", "Pinned") : tr("고정된 할 일", "Pinned task")));
       title.append(node("strong", w ? w.title : topic.title));
       b.append(title, info);
       if (latest) {
@@ -218,7 +246,7 @@ const dispatcher = (() => {
       }
       const fresh = history.some(m => unread.has(m.id));
       const inactive = w && !w.focus && !waiting && !fresh;
-      entries.push({button:b, worker:w, rank:inactive ? 3 : task?.state === "waiting-user" ? 0 : waiting || fresh ? 1 : 2});
+      entries.push({button:b, worker:w, fixed, rank:inactive ? 3 : task?.state === "waiting-user" ? 0 : waiting || fresh ? 1 : 2});
     }
     for (const topic of topics()) {
       const history = group.get(topic.id) || [];
@@ -228,7 +256,7 @@ const dispatcher = (() => {
       }
       // A reply about the whole request must remain reachable without crediting it to any one worker.
       const common = history.filter(m => !topic.workers.some(w => m.focus?.task === w.task && m.focus.owner === w.owner));
-      if (common.some(m => unread.has(m.id) || (term && match(m.text)) || (m.mine && !["answered","expired"].includes(m.stage))) ||
+      if (pinned.has(topic.id) || common.some(m => unread.has(m.id) || (term && match(m.text)) || (m.mine && !["answered","expired"].includes(m.stage))) ||
           (selection.id === topic.id && !selection.focus)) add(topic, null, common);
       for (const w of topic.workers) {
         add(topic, w, history.filter(m => m.focus?.task === w.task && m.focus.owner === w.owner));
@@ -236,8 +264,12 @@ const dispatcher = (() => {
     }
     // Keep assignments distinct even when one session handles more than one request.
     if (byWorker) entries.sort((a,b) => a.rank - b.rank);
-    const groups = new Map(), closed = [];
+    const groups = new Map(), closed = [], children = [];
     for (const entry of entries) {
+      if (entry.fixed) {
+        children.push(entry.button);
+        continue;
+      }
       if (!term && entry.rank === 3) {
         closed.push(entry.button);
         continue;
@@ -246,7 +278,6 @@ const dispatcher = (() => {
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(entry);
     }
-    const children = [];
     for (const group of groups.values()) {
       if (group.length === 1) children.push(group[0].button);
       else {
@@ -277,7 +308,12 @@ const dispatcher = (() => {
     const article = node("article");
     article.dataset.mine = String(m.mine);
     const head = node("div");
-    if (!m.mine) head.append(stone());
+    if (!m.mine) {
+      article.dataset.reply = m.id;
+      article.tabIndex = -1;
+      if (unread.has(m.id)) article.dataset.unread = "";
+      head.append(stone());
+    }
     const former = data()?.target && m.to !== data().target.to;
     const author = m.mine ? tr("나", "You") : former ? tr("이전 디스패처", "Previous dispatcher") : label();
     head.append(node("strong", author));
@@ -319,6 +355,7 @@ const dispatcher = (() => {
       actions.className = "desk-answer-actions";
       actions.append(button(tr("이어서 묻기", "Follow up"), () => follow(question), "desk-ref"));
       if (!m.unverified) actions.append(dispatchHistory.noteButton(question, m));
+      actions.append(dispatchHistory.laterButton(m.id));
       article.append(actions);
     } else if (m.mine && (m.moreAnswers || !["answered","expired"].includes(m.stage))) {
       head.append(button(tr("문답 보기", "Open Q&A"), () => dispatchHistory.open({id:m.id}), "desk-ref"));
@@ -330,17 +367,15 @@ const dispatcher = (() => {
     get("latest").hidden = true;
   }
   feed.onscroll = () => {
-    if (feed.scrollHeight - feed.scrollTop < feed.clientHeight + 32) {
-      get("latest").hidden = true;
-      if (unread.size) badges();
-    }
+    if (feed.scrollHeight - feed.scrollTop < feed.clientHeight + 32) get("latest").hidden = true;
   };
+  get("first").onclick = () => jump(feed.querySelector("[data-unread]")?.dataset.reply);
   get("latest").onclick = latest;
   function log(thread) {
     const all = data()?.messages || [];
     const questions = new Map(all.filter(m => m.mine).map(m => [m.id,m]));
     let items = all.filter(matchesSelection);
-    if (selection.quote && !questions.has(selection.quote.id)) {
+    if (selection.quote?.time && !questions.has(selection.quote.id)) {
       const {answers, ...q} = selection.quote;
       questions.set(q.id, q);
       items = [q, ...(answers || []), ...items];
@@ -398,9 +433,10 @@ const dispatcher = (() => {
         (waiting ? tr("  ·  내 응답 " + waiting, "  ·  Needs you " + waiting) : "")), workerList(other));
       content.append(summary);
     }
+    const dayFormat = new Intl.DateTimeFormat(language, {month:"short", day:"numeric", weekday:"short"});
     let date = "";
     for (const message of items) {
-      const day = new Date(message.time * 1000).toLocaleDateString(language, {month:"short",day:"numeric",weekday:"short"});
+      const day = dayFormat.format(message.time * 1000);
       if (day !== date) {
         const divider = node("div", day);
         divider.className = "desk-date";
@@ -424,6 +460,47 @@ const dispatcher = (() => {
   }
   function address(item) {
     return {target:data()?.target || null, topic:item.id, focus:item.focus, ...(item.quote ? {quote:item.quote.id} : {})};
+  }
+  function saveDrafts() {
+    if (!data()) return;
+    // Save only user-entered text and routing fields. Never copy chat history, credentials or search text.
+    const {id, focus, isNew, quote, overview} = general;
+    const items = [];
+    for (const [key, draft] of drafts) {
+      if (!draft.body) continue;
+      const {address, body, rejected} = draft;
+      const request = draft.signature === JSON.stringify({...address, body:body.trim()}) ? draft.request : null;
+      items.push({key, address, body, rejected, request});
+    }
+    draftSaved = dispatchInbox.compose({group:get("group").value, items, thread:{id, focus, isNew, overview,
+      quote:quote && {id:quote.id, to:quote.to, assignedAt:quote.assignedAt}}});
+  }
+  function restore(saved) {
+    if (!saved || !Array.isArray(saved.items)) return;
+    if (saved.group === "request") get("group").value = saved.group;
+    for (const item of saved.items) {
+      if (typeof item?.address?.target?.to !== "string" || typeof item.body !== "string" || !item.body || item.body.length > field.maxLength) continue;
+      const {key, address, body, request, rejected} = item;
+      const draft = {address, body, rejected:Boolean(rejected)};
+      if (typeof request === "string") {
+        draft.request = request;
+        draft.signature = JSON.stringify({...address, body:body.trim()});
+        draft.feedback = tr("저장 여부 미확인 · 같은 글로 다시 시도하세요.", "Save not confirmed. Retry the same text.");
+        draft.error = true;
+      }
+      drafts.set(key, draft);
+    }
+    if (general.id || general.isNew || general.overview || !saved.thread) return;
+    const {id, focus, isNew, overview, quote} = saved.thread;
+    if (id !== null && (typeof id !== "string" || !/^[drts]:[\w-]{1,128}$/.test(id))) return;
+    if (focus && (typeof focus.owner !== "string" || (focus.task != null && !Number.isSafeInteger(focus.task)))) return;
+    general = {id, focus:focus || null, isNew:Boolean(isNew), overview:Boolean(overview)};
+    if (typeof quote?.id === "string") {
+      general.quote = data().messages.find(m => m.mine && m.id === quote.id) ||
+        {id:quote.id, to:quote.to, assignedAt:quote.assignedAt, topic:id, focus, mine:true,
+          text:tr("인용한 질문 보기", "View quoted question")};
+    }
+    if (!drawer) selection = general;
   }
   function valid() {
     if (selection.quote && (selection.quote.to !== data()?.target?.to ||
@@ -452,7 +529,8 @@ const dispatcher = (() => {
       if (["answered","expired"].includes(sent.stage)) current.until = 0;
     }
     const notice = get("notice");
-    notice.dataset.warn = String(Boolean(lost || stale || current.error));
+    const temporary = current.body && !draftSaved;
+    notice.dataset.warn = String(Boolean(lost || stale || current.error || temporary));
     notice.textContent = lost ? tr("연결이 끊겼습니다. 초안은 자동으로 전송되지 않습니다.", "Disconnected. Drafts are never sent automatically.") :
       !data() || pending && !pending.choices ? words().loading :
       !target ? tr("현재 디스패처를 찾을 수 없습니다. 연결되면 다시 입력할 수 있어요.", "No active dispatcher. Check the assigned session.") :
@@ -461,6 +539,7 @@ const dispatcher = (() => {
         tr("디스패처 변경", "Dispatcher changed") + "  " + shortSessionId(current.address.target.to) + " → " + shortSessionId(target.to) :
       stale && !current.body ? tr("이전 배정에는 보낼 수 없습니다. 새 요청을 열어 주세요.", "This assignment is no longer available. Start a new request.") :
       stale ? tr("담당자나 요청이 바뀌었습니다. 초안은 보관했습니다.", "The recipient or task changed. Your draft is safe.") :
+      temporary && !current.error ? tr("탭 저장소를 쓸 수 없어 새로고침하면 초안이 사라집니다.", "Tab storage is unavailable. Reloading will discard this draft.") :
       current.feedback || tr("Enter 전송   ·   Shift+Enter 줄바꿈   ·   권한은 내 응답에서 결정", "Enter to send   ·   Shift+Enter for a new line   ·   Permissions in Needs you");
     get("connection").dataset.online = String(!offline);
     get("connection").textContent = lost ? tr("연결 끊김", "Offline") : !data() ? words().loading :
@@ -471,11 +550,11 @@ const dispatcher = (() => {
   function render() {
     panel.hidden = !open();
     if (panel.hidden) return;
+    restore(dispatchInbox.observe(data()));
     panel.classList.toggle("is-quick", quick());
     get("close").hidden = get("expand").hidden = !quick();
     get("expand").disabled = Boolean(pending);
     get("menu").hidden = get("responses").hidden = quick();
-    get("menu").setAttribute("aria-label", tr("요청 목록", "Request list"));
     get("hide").setAttribute("aria-label", words().close);
     get("close").setAttribute("aria-label", words().close);
     get("expand").setAttribute("aria-label", tr("디스패처 탭에서 열기", "Open dispatcher tab"));
@@ -483,6 +562,8 @@ const dispatcher = (() => {
     get("nav").setAttribute("aria-label", label());
     get("all-label").textContent = tr("전체 대화", "All conversations");
     get("overview-label").textContent = tr("진행 현황", "Overview");
+    get("inbox-label").textContent = tr("미확인 답변", "Unread replies");
+    get("later-label").textContent = tr("나중에 보기", "Read later");
     const live = workers().filter(w => w.focus).length;
     get("open-count").hidden = !live;
     get("open-count").textContent = live;
@@ -500,7 +581,7 @@ const dispatcher = (() => {
     get("find").setAttribute("aria-label", tr("대화, 워커, 할 일 검색", "Search chats, workers, tasks"));
     get("new").textContent = tr("＋ 새 요청 쓰기", "＋ New request");
     get("responses").textContent = tr("내 응답", "Needs you") + (responseCount ? "  " + responseCount : "");
-    get("latest").textContent = tr("새 소식 ↓", "New activity ↓");
+    get("latest").textContent = tr("최신으로 ↓", "Latest ↓");
     const thread = topicBy(selection.id);
     const area = get("context");
     area.hidden = !(selection.id || selection.isNew || pending?.choices);
@@ -515,11 +596,21 @@ const dispatcher = (() => {
         w ? "#" + w.task + "  " + w.title + "  ·  " + w.name : thread?.title || drawer?.name || selection.id;
       area.append(node("strong", title));
       if (!drawer) {
+        if (thread) {
+          const key = keyFor({id:selection.id, focus:selection.focus});
+          const pin = button(pinned.has(key) ? tr("고정 해제", "Unpin") : tr("고정", "Pin"), () => {
+            dispatchInbox.toggle(pinned, key);
+            render();
+            get("pin")?.focus({preventScroll:true});
+          });
+          pin.id = "desk-pin";
+          pin.setAttribute("aria-pressed", String(pinned.has(key)));
+          area.append(pin);
+        }
         if (selection.focus?.task) area.append(button(tr("요청 전체", "Whole request"), () => select(selection.id)));
         else area.append(button(tr("전체 대화", "All conversations"), () => select(null)));
       }
     }
-    observeReplies();
     if (!drawer) listTopics();
     const quote = get("quote");
     quote.hidden = !selection.quote;
@@ -572,6 +663,7 @@ const dispatcher = (() => {
     current.feedback = "";
     current.error = false;
     get("prompts").hidden = Boolean(current.body && current.body !== current.prompt);
+    saveDrafts();
     update();
   }
   field.oninput = change;
@@ -598,10 +690,12 @@ const dispatcher = (() => {
     drafts.set(keyFor(selection), {address:address(selection), body:draft.body});
     awaitingFocus = true;
     render();
+    saveDrafts();
   };
   get("form").onsubmit = async event => {
     event.preventDefault();
     if (field.readOnly || get("send").disabled || composing || current.sending) return;
+    if (!valid() || current.rejected || !same(current.address, address(selection))) return update();
     const draft = current;
     const payload = {...draft.address, body:field.value.trim()};
     const signature = JSON.stringify(payload);
@@ -610,6 +704,7 @@ const dispatcher = (() => {
       draft.request = crypto.randomUUID();
     }
     draft.sending = true;
+    saveDrafts();
     update();
     try {
       const {ok, result} = await postWrite("/api/dispatcher", payload, draft.request);
@@ -648,8 +743,10 @@ const dispatcher = (() => {
       draft.feedback = tr("저장 여부 미확인 · 같은 글로 다시 시도하세요.", "Save not confirmed. Retry the same text.");
     } finally {
       draft.sending = false;
+      saveDrafts();
+      // The same textarea is reused when returning from Tasks, even if the POST finished there.
+      if (current === draft) field.value = draft.body;
       if (current === draft && open()) {
-        field.value = draft.body;
         awaitingFocus = true;
         lastFeed = null;
         render();
@@ -774,7 +871,9 @@ const dispatcher = (() => {
   get("all").onclick = () => select(null);
   get("overview").onclick = () => select(null, null, false, null, true);
   get("pending").onclick = () => dispatchHistory.open({filter:"waiting"});
-  get("group").onchange = () => {listTopics(); badges();};
+  get("inbox").onclick = () => dispatchHistory.open({filter:"unread"});
+  get("later").onclick = () => dispatchHistory.open({filter:"later"});
+  get("group").onchange = () => {listTopics(); badges(); saveDrafts();};
   get("history").onclick = () => {
     const topic = topicBy(selection.id);
     const context = topic ? {...selection.focus, topic:topic.id} : selection.focus;
@@ -787,10 +886,11 @@ const dispatcher = (() => {
   get("close").onclick = () => close();
   get("expand").onclick = () => {
     general = selection;
+    saveDrafts();
     openView("dispatcher");
   };
   function offline() { lost = true; render(); }
   function online() { if (lost) { lost = false; render(); } }
   const catchingUp = () => open() && current?.until > Date.now();
-  return {bind, render, leave, key, online, offline, quick, pull, catchingUp, follow, worker, statusText};
+  return {bind, render, leave, key, online, offline, quick, pull, catchingUp, follow, worker, statusText, refreshMarks, reveal};
 })();

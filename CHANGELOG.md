@@ -6,6 +6,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Top’s Dispatcher now lists unread replies, pins conversations and lets you mark a reply to read later. Reloading the same tab restores your selected conversation, grouping and unsent drafts.
+
+### Fixed
+
+- Opening **All conversations** no longer marks offscreen replies as read.
+
 ## [0.2.16] - 2026-12-21
 
 ### Added

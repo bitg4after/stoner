@@ -11,6 +11,8 @@ const dispatchHistory = (() => {
     month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"
   });
   let context, filter, selected, next, pending, delay, results;
+  const local = () => filter === "unread" || filter === "later";
+  const previews = new Map();
   function button(label, action, cls) {
     const b = node("button", label);
     b.type = "button";
@@ -39,9 +41,7 @@ const dispatchHistory = (() => {
     filter = options.filter || "all";
     query.value = options.query || "";
     chooseScope(options.context);
-    el("title").textContent = tr("디스패처 문답 기록", "Dispatcher Q&A");
     el("close").setAttribute("aria-label", words().close);
-    el("next").textContent = tr("이전 질문 더 보기", "Load earlier questions");
     el("back").textContent = tr("문답 목록으로", "Back to questions");
     query.placeholder = tr("질문, 답변, 워커 이름, 할 일 제목 또는 #번호 검색", "Search questions, answers, workers, tasks or #ID");
     query.setAttribute("aria-label", query.placeholder);
@@ -74,13 +74,28 @@ const dispatchHistory = (() => {
     if (a.memo) return button(tr("메모 #", "Memo #") + a.memo, () => openNote(a.memo), "qa-saved");
     return button(tr("메모로 저장", "Save to memo"), () => note(q, a), "qa-memo");
   }
-  function answer(q, a) {
+  function toggleLater(id) {
+    dispatchInbox.toggle(dispatchInbox.later, id);
+    for (const other of document.querySelectorAll('[data-later="' + CSS.escape(id) + '"]')) {
+      other.setAttribute("aria-pressed", String(dispatchInbox.later.has(id)));
+    }
+    dispatcher.refreshMarks();
+  }
+  function laterButton(id) {
+    const b = button(tr("나중에 보기", "Read later"), () => toggleLater(id), "qa-later");
+    b.dataset.later = id;
+    b.setAttribute("aria-pressed", String(dispatchInbox.later.has(id)));
+    return b;
+  }
+  function answer(q, a, expanded) {
     const row = node("section");
     row.className = "qa-answer";
+    if (expanded) row.dataset.reply = a.id;
     const head = node("div");
     head.append(node("strong", words().dispatcherRole), node("time", date(a.time)));
     if (a.unverified) head.append(node("span", tr("발신 세션 미검증", "Unverified sender")));
     else head.append(noteButton(q, a));
+    head.append(laterButton(a.id));
     row.append(head, node("p", a.text));
     return row;
   }
@@ -102,14 +117,16 @@ const dispatchHistory = (() => {
     const answers = q.answers;
     const current = q.hit || answers.at(-1);
     if (expand && q.hit && !answers.some(a => a.id === q.hit.id)) {
-      item.append(answer(q, q.hit));
+      const hit = answer(q, q.hit, true);
+      hit.classList.add("qa-hit");
+      item.append(hit);
     }
     if (expand && q.moreAnswers) {
       item.append(button(tr("이전 답변 더 보기", "Earlier replies"), () => load({earlier:q}), "qa-earlier"));
     }
     if (current && !expand) item.append(answer(q, current));
     if (expand) for (const a of answers) {
-      const row = answer(q, a);
+      const row = answer(q, a, true);
       if (q.hit?.id === a.id) row.classList.add("qa-hit");
       item.append(row);
     }
@@ -127,7 +144,7 @@ const dispatchHistory = (() => {
     if (answers.length > 1 || q.moreAnswers) {
       footer.append(button(expand ? tr("답변 접기", "Collapse replies") :
         tr("답변 펼치기 ", "Show replies ") + answers.length + (q.moreAnswers ? "+" : ""),
-        () => item.replaceWith(card(q, !expand)), "qa-expand"));
+        () => {item.replaceWith(card(q, !expand)); dispatchInbox.watch();}, "qa-expand"));
     }
     const follow = button(tr("이어서 묻기", "Follow up"), () => {
       dialog.close();
@@ -141,10 +158,72 @@ const dispatchHistory = (() => {
     selected = id;
     load();
   }
+  // These are previews only. Open the exact answer before starting the reading timer.
+  function showReplies(messages, ids, position) {
+    const later = filter === "later";
+    const term = query.value.trim().toLocaleLowerCase(language);
+    // Search every loaded answer, but keep the initial DOM small even for a full chat.
+    const limit = list.childElementCount + 100;
+    let remaining = 0;
+    list.replaceChildren();
+    for (const id of [...ids].reverse()) {
+      if (!messages.has(id) && !previews.has(id)) continue;
+      const m = messages.get(id) || previews.get(id);
+      const question = messages.get(m?.parent)?.text || m?.question;
+      const w = dispatcher.worker(m?.focus);
+      const name = [w?.name || m?.workerName || shortSessionId(m?.focus?.owner), m?.focus?.task && "#" + m.focus.task, w?.title || m?.taskTitle]
+        .filter(Boolean).join(" · ") || words().dispatcherRole;
+      if (term && ![name, m?.text, question, id].some(value => value?.toLocaleLowerCase(language).includes(term))) continue;
+      if (list.childElementCount >= limit) {
+        remaining++;
+        continue;
+      }
+      const row = node("div");
+      row.className = "qa-preview";
+      const open = button("", () => {
+        const current = states.dispatcher.data.messages.find(item => !item.mine && item.id === id);
+        if (!current) return openOne(id);
+        dialog.close();
+        dispatcher.reveal(current);
+      }, "qa-reveal");
+      open.dataset.answer = id;
+      const details = node("small", name);
+      if (m) details.append(node("time", "  ·  " + date(m.time)));
+      open.append(details);
+      if (m?.unverified) open.append(node("b", tr("발신 세션 미검증", "Unverified sender")));
+      open.append(node("strong", question || tr("이전 답변 보기", "Open earlier reply") + " · #" + id));
+      if (m) open.append(node("span", m.text));
+      const remove = button(later ? tr("해제", "Remove") : tr("읽음 표시", "Mark read"), () => {
+        if (later) toggleLater(id);
+        else dispatchInbox.markRead([id]);
+        const next = row.nextElementSibling || row.previousElementSibling;
+        row.remove();
+        (next?.querySelector("button") || el("close")).focus({preventScroll:true});
+        count();
+      });
+      row.append(open, remove);
+      list.append(row);
+    }
+    function count() {
+      const n = list.childElementCount;
+      el("status").textContent = remaining ? tr((n + remaining) + "건 중 " + n + "건 표시", "Showing " + n + " of " + (n + remaining)) :
+        n ? tr(n + "건 · 답변을 선택하면 원문으로 이동합니다.", n + " replies · Select one to open the original.") :
+        next ? tr("이전 답변을 더 불러올 수 있습니다.", "Load earlier replies to see more.") :
+        term ? tr("검색 결과가 없습니다.", "No matches.") : later ? tr("보관한 답변이 없습니다.", "No replies saved for later.") :
+          tr("모든 답변을 확인했습니다.", "All caught up.");
+    }
+    if (remaining) next = true;
+    el("next").hidden = !next;
+    count();
+    list.scrollTop = position;
+    list.setAttribute("aria-busy", "false");
+  }
   async function load({more = false, earlier = null} = {}) {
     stop();
-    const controller = new AbortController();
-    pending = controller;
+    const position = more ? list.scrollTop : 0;
+    el("title").textContent = selected || !local() ? tr("디스패처 문답 기록", "Dispatcher Q&A") :
+      filter === "later" ? tr("나중에 보기", "Read later") : tr("미확인 답변", "Unread replies");
+    el("filters").hidden = local();
     el("controls").hidden = Boolean(selected);
     el("back").hidden = !selected;
     el("next").hidden = true;
@@ -159,7 +238,19 @@ const dispatchHistory = (() => {
       next = null;
       list.scrollTop = 0;
     }
-    const params = earlier ? {id:earlier.id, beforeAnswer:earlier.answers[0].id} : selected ? {id:selected} :
+    let replyIds, messages, ids;
+    if (!selected && local()) {
+      ids = filter === "later" ? dispatchInbox.later : dispatchInbox.unread;
+      messages = new Map(states.dispatcher.data.messages.map(m => [m.id, m]));
+      const missing = [...ids].reverse().filter(id => !messages.has(id) && !previews.has(id));
+      replyIds = more || !previews.size ? missing.slice(0, 25) : [];
+      el("next").textContent = tr("이전 답변 더 보기", "Load earlier replies");
+      next = missing.length > replyIds.length;
+      if (!replyIds.length) return showReplies(messages, ids, position);
+    } else el("next").textContent = tr("이전 질문 더 보기", "Load earlier questions");
+    const controller = new AbortController();
+    pending = controller;
+    const params = replyIds ? {replyIds} : earlier ? {id:earlier.id, beforeAnswer:earlier.answers[0].id} : selected ? {id:selected} :
       {query:query.value.trim(), status:filter, ...(scope.value ? {[scope.value]:context[scope.value]} : {}), ...(more ? {before:next} : {})};
     try {
       const response = await fetch("/api/dispatcher/history", {
@@ -169,7 +260,11 @@ const dispatchHistory = (() => {
       if (!response.ok) throw new Error();
       const page = await response.json();
       if (pending !== controller) return;
-      if (earlier) {
+      if (replyIds) {
+        for (const id of replyIds) previews.set(id, null);
+        for (const reply of page.rows) previews.set(reply.id, reply);
+        return showReplies(messages, ids, position);
+      } else if (earlier) {
         const row = page.rows[0];
         if (!row || !row.answers.length) return load();
         earlier.answers.unshift(...row.answers);
@@ -178,11 +273,17 @@ const dispatchHistory = (() => {
         item?.replaceWith(card(earlier, true));
       } else {
         results.push(...page.rows);
-        list.append(...page.rows.map(q => card(q, selected === q.id)));
+        list.append(...page.rows.map(q => card(q, Boolean(selected))));
+        if (selected) list.querySelector(".qa-hit")?.scrollIntoView({block:"nearest"});
         next = page.next;
       }
+      dispatchInbox.watch();
       el("status").textContent = results.length ? "" : tr("조건에 맞는 문답이 없습니다.", "No matching questions.");
     } catch {
+      if (pending === controller && replyIds) {
+        for (const id of replyIds) previews.set(id, null);
+        showReplies(messages, ids, position);
+      }
       if (pending === controller) el("status").textContent = words().unavailable;
     } finally {
       if (pending === controller) {
@@ -215,15 +316,16 @@ const dispatchHistory = (() => {
     el("refresh").classList.add("qa-new");
   }
   el("refresh").onclick = () => {
-    if (selected && results?.length) selected = results[0].id;
+    previews.clear();
     load();
   };
   el("close").onclick = () => dialog.close();
   dialog.addEventListener("close", () => {
     stop();
+    previews.clear();
     list.replaceChildren();
     results = [];
     query.value = "";
   });
-  return {open, noteButton, saved, arrived};
+  return {open, noteButton, laterButton, saved, arrived};
 })();

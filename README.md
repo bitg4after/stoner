@@ -170,6 +170,8 @@ The server listens on `127.0.0.1` and uses an access token in its local URL. Kee
 
 Run `stoner top` in your own terminal. In the browser, open **Dispatcher → Overview** to see each worker's tasks, recent replies and unanswered questions. Next to the search box, choose **By worker** or **By request** to group the list. Your open conversation and draft stay in place.
 
+Open **Unread replies** to jump to an answer, or choose **First unread** within a conversation. Use **Pin** for conversations you check often and **Read later** for individual replies. Reloading the same browser tab restores these markers, the selected conversation, grouping and dispatcher drafts. If the assignment changes, sending stays locked until you review the recipient.
+
 Search **Q&A history** and choose **Follow up** to ask the dispatcher about the original question and task. **Save to memo** lets you edit an excerpt before it appears in ordinary memos. Open the memo to return to the conversation.
 
 Choose **Worker chat** to read and reply in **Sessions**. From **Sessions** or **Tasks**, press `⌘ J` / `Ctrl J` to ask the dispatcher about that work. Press `Esc` to return to your worker draft. [See which records appear](docs/web-ui.md#디스패처와-대화하기).
