@@ -103,7 +103,7 @@ def test_hook_records_turn_end_on_stop(conn):
 
 # ---------- 오늘 문제: 답한 뒤 원래 자리(stoner-work)로 돌아가 섞임 ----------
 
-@pytest.mark.parametrize("origin", ["stoner-work", "stoner-idle"])
+@pytest.mark.parametrize("origin", ["stoner-idle"])
 def test_answered_tab_goes_to_running_lane_not_back_to_origin(conn, monkeypatch, origin):
     fake = FakeCmux({"W": (origin, [{"id": "S0"}, {"id": "S1", "title": "레인 작업"}, {"id": "S2"}])})
     use_cmux(monkeypatch, fake)
@@ -168,13 +168,13 @@ def test_resumed_herdr_worker_is_not_owned_by_old_cmux_tty(conn, monkeypatch):
     assert lanes.surface_sessions(conn, tree, {SID: 7}) == {}
 
 
-def test_reconcile_renames_legacy_pins_and_moves(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1", "title": "레인 작업"}])})
+def test_reconcile_pins_and_moves(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1", "title": "레인 작업"}])})
     use_cmux(monkeypatch, fake)
     turn(conn, NOW - 60, None)
     assert reconcile(conn, NOW) == [(SID, lanes.RUNNING)]
     titles = {w["title"]: w for w in fake.ws.values()}
-    assert set(titles) == {"stoner-idle", "stoner-running", "stoner-wait"}  # stoner-work → stoner-idle
+    assert set(titles) == {"stoner-idle", "stoner-running", "stoner-wait"}
     assert all(w["pinned"] for w in titles.values())
     assert [s["id"] for s in titles["stoner-idle"]["surfaces"]][0] == "S0"  # 남은 탭 + 빈 셸
     assert len(titles["stoner-idle"]["surfaces"]) == 2
@@ -236,17 +236,15 @@ def test_reconcile_rechecks_selection_before_moving_unselected_tab(conn, monkeyp
     assert fake.selected == "W" and fake.ws["W"]["surfaces"][0]["selected_in_pane"]
 
 
-def test_reconcile_places_new_spawned_work_once(conn, monkeypatch):
+@pytest.mark.parametrize("workspace", ["어딘가", "stoner-work"])
+def test_reconcile_leaves_new_spawned_work_in_personal_workspace(conn, monkeypatch, workspace):
     from stoner import tabs
     with conn:
         tabs.record_work(conn, SID, NOW - 100, "레인 작업")
-    fake = FakeCmux({"M": ("어딘가", [{"id": "S1"}, {"id": "S0"}])})
+    fake = FakeCmux({"M": (workspace, [{"id": "S1"}, {"id": "S0"}])})
     use_cmux(monkeypatch, fake)
     turn(conn, NOW - 60, None)
-    assert reconcile(conn, NOW) == [(SID, lanes.RUNNING)]
-    # 사용자가 다른 데로 옮기면 그 뒤로는 안 건드림
-    fake.run(["cmux", "move-surface", "--surface", "S1", "--workspace", "M"])
-    assert reconcile(conn, NOW + 1) == [] and where(fake) == "어딘가"
+    assert reconcile(conn, NOW + 1) == [] and where(fake) == workspace
 
 
 def test_reconcile_respects_move_max(conn, monkeypatch):

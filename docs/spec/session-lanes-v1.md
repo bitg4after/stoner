@@ -67,7 +67,7 @@
 
 | 언제 | 누가 | 무엇 |
 |---|---|---|
-| 권한·질문 창이 뜸 | hook (`waittab.mark`, async Notification) | 바로 `stoner-wait` 로 |
+| 권한·질문 창이 뜸 | hook (`waittab.mark`, async Notification) | 진행 중·유휴 workspace 에서만 `stoner-wait` 로 |
 | 답함 | hook (`waittab.clear`) | 원래 자리가 레인 workspace(`stoner-running`·`stoner-idle`·옛 `stoner-work`)면 **원래 자리 대신 그때 상태의 레인으로** (턴이 열려 있으면 진행 중, 아니면 유휴·완료). 사용자 workspace 에서 온 탭은 예전처럼 원래 자리·순서로 |
 | 진행 중 ↔ 유휴·완료, ✓ 표시, 질문 글 | 감시기 회차 (`lanes.reconcile`, launchd 60초, `failover.run` 의 `close_done` 앞) | 아래 타이머 |
 
@@ -78,8 +78,8 @@
 
 ### 대상
 
-- 레인 workspace(`stoner-running`·`stoner-idle`·옛 `stoner-work`) 안 탭의 세션 (사용자가 그 안에서 직접 연 탭 포함)
-- 처음 자리 잡는 `--to new` 작업 세션 (`spawned_work`, `session_lane` 기록 없음). 한 번 자리 잡은 뒤 사용자가 다른 데로 옮기면 그 뒤로는 안 건드림
+- cmux 자동 이동은 설정된 진행 중·유휴·대기 workspace 안에서만 시작한다. 기본 이름은 `stoner-running`, `stoner-idle`, `stoner-wait`이다.
+- 그 밖의 workspace 에서는 새 작업도 옮기지 않는다. 승인·질문 대기는 기록만 한다.
 - `stoner-wait` 안 탭: 기다리는 동안은 waittab 이 맡음. 기다리는 게 아닌 탭(손으로 넣음·기다림이 풀렸는데 남음·되돌리기 포기)은 누가 옮겼든 상태 레인으로 꺼냄. 단 아래면 그대로 (다음 회차에 다시)
   - 대기가 열려 있거나 waittab 이 되돌리는 중 (`session_wait` 가 `waittab.PENDING_SQL` — 풀림 뒤 `restore_failures` 1~2). 되돌리기가 끝났거나(0) 포기한(3) 기록은 막지 않음
   - 화면에 확인 창·선택지가 있거나 비어 있음 (hook 이 놓친 대기), 원격 승인(`remote_ask`)이 남음
@@ -92,7 +92,7 @@
 ### workspace 고정
 
 - 회차마다 `stoner-running`·`stoner-wait`·`stoner-idle` 이 없으면 `new-workspace --focus false` 로 만들고 `workspace-action pin` 으로 고정 (사이드바 순서가 안 바뀌게)
-- 옛 `stoner-work` 가 있고 `stoner-idle` 이 없으면 이름만 `stoner-idle` 로 바꿈 → 안의 탭은 그 자리에서 유휴로 시작하고 진행 중인 것만 빠져나감
+- 옛 `stoner-work` 이름은 그대로 둔다.
 - 직접 만든 게 아닌 workspace(이름을 바꾼 것·작업 세션 틀이 만든 것)는 처음 고정할 때 빈 셸 탭을 하나 더함 → 마지막 작업 탭이 나가도 workspace 가 안 사라짐
 - 레인을 켜면 빈 `stoner-wait` 도 닫지 않음 (cmux·herdr)
 - 새 작업 세션은 `stoner-running` 에 열림 (`ingress.WORK_TEMPLATES["cmux"]` 의 `{workspace}` = `lanes.spawn_workspace`, 레인을 끄면 예전처럼 `stoner-work`)

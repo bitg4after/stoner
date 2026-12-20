@@ -14,7 +14,7 @@
 stoner-wait 안인데 기다리는 게 아닌 탭(손으로 넣음·되돌리기 실패)은 감시기 회차가 상태 레인으로 꺼냄.
 running ↔ idle 는 감시기 회차(failover.run, 60초)에서 맞춤: 턴이 끝나고 lane_idle_after_sec 동안 새 턴이 없으면 유휴로,
 유휴 탭의 턴이 lane_running_after_sec 넘게 이어지면 진행 중으로 (짧은 턴마다 출렁이지 않게).
-대상: 레인 workspace(옛 stoner-work 포함) 안 탭 + 처음 자리 잡는 --to new 작업 세션. 사용자가 다른 데로 옮긴 탭은 안 건드림.
+cmux 대상은 진행 중·유휴·대기 workspace 안 탭만 해당한다. 새 작업도 개인 workspace 에서는 옮기지 않는다.
 레인 workspace 는 미리 만들어 고정(pin)하고 빈 셸 탭을 하나 두어 비어도 없어지지 않게 함.
 보고 있는 탭은 옮기지 않음, 이동은 모두 포커스 없이. 실패는 무시 (다음 회차에 다시).
 
@@ -73,7 +73,7 @@ SETTINGS = {
     "lane_ask_text": ("on", "off 면 질문으로 끝난 글을 선택 대기로 보지 않음 (기본 on)"),
     "lane_move_max": ("8", "한 회차에 옮기는 탭 최대 수 (기본 8)"),
 }
-LEGACY = "stoner-work"  # 예전 작업 세션 workspace → 처음 회차에 유휴 workspace 이름으로 바꿈
+LEGACY = "stoner-work"  # 예전 작업 세션 workspace
 DONE_MARK, FAILED_MARK, RUNNING_MARK, HANDED_MARK, IDLE_MARK = "✓ ", "✗ ", "▶ ", "↪ ", "⏸ "
 PERMISSION_MARK, QUESTION_MARK = "🔐 ", "❓ "
 MARKS = (DONE_MARK, FAILED_MARK, RUNNING_MARK, HANDED_MARK, IDLE_MARK, PERMISSION_MARK, QUESTION_MARK, waittab.PREFIX)
@@ -520,19 +520,15 @@ def _cmux_run(exe: str, *args: str) -> str | None:
 
 
 def ensure(conn, exe: str, tree: list[dict]) -> list[dict]:
-    """레인·대기 workspace 를 미리 만들고 고정(pin). 옛 stoner-work 는 유휴 workspace 이름으로 바꿈.
+    """레인·대기 workspace 를 미리 만들고 고정(pin).
     직접 만든 게 아닌 workspace 는 처음 고정할 때 빈 셸 탭을 하나 더함 (마지막 탭이 나가도 workspace 가 남게)."""
     lanes = names(conn)
     wanted = list(dict.fromkeys([lanes[RUNNING], waittab.wait_workspace(conn), lanes[IDLE]]))
     titles = {w.get("title") for w in tree}
     created = set()
-    legacy = next((w for w in tree if w.get("title") == LEGACY), None)
-    renamed = bool(lanes[IDLE] not in titles and legacy and LEGACY not in wanted)
-    if renamed:
-        _cmux_run(exe, "rename-workspace", "--workspace", legacy["id"], lanes[IDLE])
-    changed = renamed
+    changed = False
     for name in wanted:
-        if name not in titles and not (renamed and name == lanes[IDLE]):
+        if name not in titles:
             _cmux_run(exe, "new-workspace", "--name", name, "--focus", "false")
             created.add(name)
             changed = True
@@ -654,7 +650,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
     tree = ensure(conn, exe, tree)
     owner = surface_sessions(conn, tree, ids)
     lanes = names(conn)
-    at_lane = {lanes[RUNNING]: RUNNING, lanes[IDLE]: IDLE, LEGACY: IDLE}
+    at_lane = {lanes[RUNNING]: RUNNING, lanes[IDLE]: IDLE}
     ws_id = {w.get("title"): w["id"] for w in reversed(tree)}  # 같은 이름이 여럿이면 첫 것
     wait_ws = waittab.wait_workspace(conn)
     budget = int(_num(conn, "lane_move_max"))
@@ -678,7 +674,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
             if recovering:
                 if title == lanes[DONE] or not (state := _wait_tab_state(conn, sid, s["id"], now)):
                     continue
-            elif current is None and not _first(conn, sid):
+            elif current is None:
                 continue  # 사용자가 다른 데로 옮긴 탭·사용자 workspace 의 탭
             else:
                 last = _last(conn, sid)
