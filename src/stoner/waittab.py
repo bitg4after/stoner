@@ -5,7 +5,7 @@
 할 일표(tasks.py)는 session_wait 를 보고 그 세션의 할 일을 '사용자 응답 대기' 로 보임.
 
 탭 옮기기 (wait_tab=on, 기본):
-  - cmux: 그 탭(surface)을 'stoner-wait' workspace(wait_workspace)로 옮기고 원래 workspace·순서를 기억해 두었다가 되돌림.
+  - cmux: 진행 중·유휴 workspace 안의 탭만 'stoner-wait' workspace(wait_workspace)로 옮기고 원래 workspace·순서를 기억해 두었다가 되돌림.
     관리 워커의 마지막 탭은 고정된 레인 workspace 에 빈 셸을 남기고 옮김. 나머지는 탭 제목 앞에 ⏳.
     보고 있는 탭은 대기 workspace 로 보내지 않음. 답한 탭은 되돌리되 cmux 에 포커스 전환을 요청하지 않음.
   - herdr: cmux 와 같이 그 pane(탭)을 'stoner-wait' workspace 로 옮기고 원래 workspace·탭 이름을 기억해 되돌림
@@ -407,9 +407,11 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
         _record(conn, session_id, "none", None)  # 이미 모아 둔 곳이거나 사용자가 보고 있는 탭
         return
     from stoner import lanes
+    if ws.get("title") not in lanes.names(conn).values():
+        _record(conn, session_id, "none", None)
+        return
     if (
         len(_surfaces(ws)) == 1 and ws.get("pinned") and lanes.enabled(conn)
-        and ws.get("title") in (*lanes.names(conn).values(), lanes.LEGACY)
         and not ingress.is_active_dispatcher(conn, session_id)
         and conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL", (session_id,)).fetchone()
     ):
