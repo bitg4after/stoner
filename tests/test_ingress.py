@@ -1169,6 +1169,53 @@ def test_herdr_template_runs_script_in_new_tab_pane(tmp_path, monkeypatch):
                                             f"pane run w1:p7 {ingress.launcher_path('abc')}"]
 
 
+def _fake_herdr(tmp_path, workspaces):
+    """workspace list 는 주어진 목록, tab·workspace create 는 새 탭·pane JSON. 받은 인자는 $OUT 에 한 줄씩."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    listed = json.dumps({"result": {"workspaces": workspaces}})
+    (fake_bin / "herdr").write_text(
+        '#!/bin/sh\necho "$@" >> "$OUT"\n'
+        f"case \"$1 $2\" in \"workspace list\") echo '{listed}';; "
+        '"tab create") echo \'{"result":{"tab":{"tab_id":"w2:t5"},"root_pane":{"pane_id":"w2:p9"}}}\';; '
+        '"workspace create") echo \'{"result":{"workspace":{"workspace_id":"w3"},"tab":{"tab_id":"w3:t1"},'
+        '"root_pane":{"pane_id":"w3:p1"}}}\';; esac\n')
+    (fake_bin / "herdr").chmod(0o755)
+    return fake_bin
+
+
+@pytest.mark.parametrize("lanes_on, workspace", [("on", "stoner-running"), ("off", "stoner-work")])
+def test_new_herdr_worker_opens_in_lane_workspace(conn, tmp_path, lanes_on, workspace):
+    """회귀(#342 뒤): 새 herdr 작업 탭이 보고 있는 workspace 가 아니라 레인(stoner-running) workspace 에 생김.
+    레인을 끄면 예전 stoner-work."""
+    from stoner import lanes
+    with conn:
+        store.set_setting(conn, "lane_tabs", lanes_on)
+    fake_bin = _fake_herdr(tmp_path, [{"workspace_id": "w1", "label": "개인", "focused": True},
+                                      {"workspace_id": "w2", "label": workspace}])
+    out = tmp_path / "calls"
+    cmd = ingress.spawn_command(ingress.WORK_TEMPLATES["herdr"], "abc", "/w", name="일 제목",
+                                workspace=lanes.spawn_workspace(conn))
+    subprocess.run(cmd, shell=True, check=True, env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                                                      "OUT": str(out)})
+    assert out.read_text().splitlines() == ["workspace list",
+                                            "tab create --workspace w2 --cwd /w --label 일 제목 --no-focus",
+                                            f"pane run w2:p9 {ingress.launcher_path('abc')}"]
+
+
+def test_new_herdr_worker_creates_missing_lane_workspace(tmp_path):
+    """레인 workspace 가 없으면 그 이름으로 새로 만들고 첫 탭에 일 제목을 붙임."""
+    fake_bin = _fake_herdr(tmp_path, [{"workspace_id": "w1", "label": "개인", "focused": True}])
+    out = tmp_path / "calls"
+    cmd = ingress.spawn_command(ingress.WORK_TEMPLATES["herdr"], "abc", "/w", name="일 제목", workspace="stoner-running")
+    subprocess.run(cmd, shell=True, check=True, env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                                                      "OUT": str(out)})
+    assert out.read_text().splitlines() == ["workspace list",
+                                            "workspace create --cwd /w --label stoner-running --no-focus",
+                                            "tab rename w3:t1 일 제목",
+                                            f"pane run w3:p1 {ingress.launcher_path('abc')}"]
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="osacompile 은 macOS 만")
 def test_terminal_template_applescript_compiles(tmp_path):
     """Terminal.app 틀의 AppleScript 가 문법상 맞는지 (실행하지 않고 컴파일만)."""
