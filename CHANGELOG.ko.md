@@ -10,6 +10,10 @@
 
 - 확인 창에 오래 멈춘 세션 알림(`watchdog_prompt_sec`, 기본 300초, 0 이면 끔): dispatcher·작업 세션·채널 일을 받은 세션의 권한·질문 창이 hook 기록이나 화면으로 5분 넘게 열려 있으면 채널에 한 번 바로 알림. 이미 채널 글로 올라간 창은 다시 알리지 않고, dispatcher 자신의 창은 늘 알림 (dispatcher 를 거치지 않음). 화면 감지는 새 Claude 권한 창(`ctrl+x y … · ctrl+x d deny`)과 Codex 창도 봄.
 
+### 변경
+
+- Top 디스패처의 **전체 대화**와 **진행 현황**을 왼쪽 메뉴로 정리했습니다. 검색창 옆에서 대화 목록을 워커별 또는 요청별로 묶을 수 있습니다.
+
 ### 수정
 
 - 대기 hook 기록이 없어도 Claude Code Ctrl+X 권한 창이 뜨거나 소유한 할 일이 `waiting-user`인 탭을 `stoner-wait`로 옮김.

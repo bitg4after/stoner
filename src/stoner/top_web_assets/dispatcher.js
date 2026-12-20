@@ -20,7 +20,6 @@ const dispatcher = (() => {
   let current, lastFeed, pending, lost = false, composing = false, awaitingFocus = true;
   const quick = () => Boolean(drawer);
   const open = () => personal && (quick() || active === "dispatcher");
-  let byWorker = true;
   const worker = focus => focus?.task && workers().find(w => w.task === focus.task && w.owner === focus.owner);
   const keyFor = item => item.quote ? "quote:" + item.quote.id : item.focus?.task ? "task:" + item.focus.task : item.isNew ? "new" : item.id;
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -117,9 +116,11 @@ const dispatcher = (() => {
     return !selection.focus || same(m.focus, selection.focus);
   }
   function showList(value) {
+    const inList = get("list").contains(document.activeElement);
     panel.classList.toggle("show-list", value);
     get("menu").setAttribute("aria-expanded", String(value));
-    if (value) get("all").focus();
+    if (value) (get("list").querySelector('[aria-current="true"]') || get("all")).focus();
+    else if (inList && get("menu").getClientRects().length) get("menu").focus();
   }
   // Only track replies that arrive after this tab first loaded. No read receipts or extra polling.
   function observeReplies() {
@@ -147,6 +148,7 @@ const dispatcher = (() => {
       for (const [id, message] of unread) if (matchesSelection(message)) unread.delete(id);
     }
     if (drawer) return;
+    const byWorker = get("group").value === "worker";
     const count = new Map();
     for (const m of unread.values()) {
       const key = byWorker && worker(m.focus)?.topic === m.topic ? "task:" + m.focus.task : m.topic;
@@ -159,7 +161,7 @@ const dispatcher = (() => {
       const badge = node("small", n);
       badge.className = "desk-unread";
       badge.setAttribute("aria-label", tr("새 회신 " + n + "건", n + " new replies"));
-      (b.querySelector("strong") || b).append(badge);
+      (b.querySelector(".desk-topic-title") || b).append(badge);
     }
   }
   function listTopics() {
@@ -168,9 +170,7 @@ const dispatcher = (() => {
     const term = get("find").value.trim().toLocaleLowerCase(language);
     const match = s => s?.toLocaleLowerCase(language).includes(term);
     const messages = data()?.messages || [];
-    for (const mode of ["worker","request"]) {
-      get("by-" + mode).setAttribute("aria-pressed", String(byWorker === (mode === "worker")));
-    }
+    const byWorker = get("group").value === "worker";
     const entries = [];
     const group = new Map();
     for (const message of messages) {
@@ -205,7 +205,10 @@ const dispatcher = (() => {
       const status = node("small", state ? statusText(state) : clock(topic.updated));
       status.dataset.wait = String(task?.state === "waiting-user");
       info.append(status);
-      b.append(info, node("strong", w ? w.title : topic.title));
+      const title = node("span");
+      title.className = "desk-topic-title";
+      title.append(node("strong", w ? w.title : topic.title));
+      b.append(title, info);
       if (latest) {
         const preview = node("span");
         preview.className = "desk-snippet";
@@ -263,6 +266,7 @@ const dispatcher = (() => {
       children.push(fold);
     }
     box.replaceChildren(...children);
+    if (!term && data() && !entries.length) box.append(node("p", tr("새 요청을 보내면 여기에 대화가 표시됩니다.", "Send a new request to start a conversation.")));
     if (term && !entries.length) box.append(node("p", tr("최근 결과가 없습니다.", "No recent matches.")));
     if (term) box.append(button(tr("과거 문답도 검색", "Search older Q&A"), () => dispatchHistory.open({query:get("find").value}), "desk-ref"));
     if (previous) entries.find(e => e.button.dataset.key === previous)?.button.focus({preventScroll:true});
@@ -476,17 +480,24 @@ const dispatcher = (() => {
     get("close").setAttribute("aria-label", words().close);
     get("expand").setAttribute("aria-label", tr("디스패처 탭에서 열기", "Open dispatcher tab"));
     get("name").textContent = label();
-    get("all").textContent = tr("전체 대화", "All conversations");
-    get("overview").textContent = tr("진행 현황", "Overview");
+    get("nav").setAttribute("aria-label", label());
+    get("all-label").textContent = tr("전체 대화", "All conversations");
+    get("overview-label").textContent = tr("진행 현황", "Overview");
+    const live = workers().filter(w => w.focus).length;
+    get("open-count").hidden = !live;
+    get("open-count").textContent = live;
+    get("open-count").title = tr("진행 중인 할 일 " + live + "건", live + " open tasks");
     get("history").textContent = tr("문답 기록", "Q&A history");
     const waiting = data()?.awaitingCount;
     get("pending").hidden = !waiting;
-    get("pending").textContent = tr("답변 대기 ", "Waiting ") + (waiting || 0);
-    get("group").setAttribute("aria-label", tr("대화 분류", "Group conversations"));
+    get("pending-label").textContent = tr("답변 대기", "Awaiting reply");
+    get("wait-count").textContent = waiting || 0;
+    get("group").title = tr("대화 목록 묶기", "Group conversations");
+    get("group").setAttribute("aria-label", get("group").title);
     get("by-worker").textContent = tr("워커별", "By worker");
     get("by-request").textContent = tr("요청별", "By request");
-    get("find").placeholder = tr("대화, 워커, 할 일 검색", "Search chats, workers, tasks");
-    get("find").setAttribute("aria-label", get("find").placeholder);
+    get("find").placeholder = tr("대화 검색", "Search chats");
+    get("find").setAttribute("aria-label", tr("대화, 워커, 할 일 검색", "Search chats, workers, tasks"));
     get("new").textContent = tr("＋ 새 요청 쓰기", "＋ New request");
     get("responses").textContent = tr("내 응답", "Needs you") + (responseCount ? "  " + responseCount : "");
     get("latest").textContent = tr("새 소식 ↓", "New activity ↓");
@@ -748,7 +759,7 @@ const dispatcher = (() => {
   }
   get("find").oninput = () => {listTopics(); badges();};
   panel.addEventListener("keydown", event => {
-    if (event.isComposing || event.keyCode === 229 || !get("list").contains(event.target)) return;
+    if (event.isComposing || event.keyCode === 229 || event.target === get("group") || !get("list").contains(event.target)) return;
     const entries = [...get("topics").querySelectorAll("button")].filter(el => el.getClientRects().length);
     if (event.key === "Enter" && event.target === get("find")) {
       event.preventDefault();
@@ -763,8 +774,7 @@ const dispatcher = (() => {
   get("all").onclick = () => select(null);
   get("overview").onclick = () => select(null, null, false, null, true);
   get("pending").onclick = () => dispatchHistory.open({filter:"waiting"});
-  get("by-worker").onclick = () => {byWorker = true; listTopics(); badges();};
-  get("by-request").onclick = () => {byWorker = false; listTopics(); badges();};
+  get("group").onchange = () => {listTopics(); badges();};
   get("history").onclick = () => {
     const topic = topicBy(selection.id);
     const context = topic ? {...selection.focus, topic:topic.id} : selection.focus;

@@ -10,6 +10,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Stuck-prompt alert (`watchdog_prompt_sec`, default 300 s, 0 = off): when a permission or question prompt of the dispatcher, a worker or a session working on a channel request stays open for 5 minutes, seen from hook records or the screen, the channel gets one direct alert. Prompts already posted to the channel are not repeated; the dispatcher's own prompt always alerts and does not go through the dispatcher. Screen detection covers the new Claude permission prompt (`ctrl+x y … · ctrl+x d deny`) and Codex prompts.
 
+### Changed
+
+- Top’s Dispatcher sidebar now separates **All conversations** and **Overview** from the list grouping control next to search. Conversation titles come first.
+
 ### Fixed
 
 - Tabs with a Claude Code Ctrl+X permission prompt or a task marked `waiting-user` now move to `stoner-wait` even when the wait hook was missed.
