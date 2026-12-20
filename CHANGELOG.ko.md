@@ -17,6 +17,7 @@
 
 ### 수정
 
+- 새 단축키 줄 확인 창(auto mode 거부 카드): 자동 거부(자리 비움 만료·failover)가 Esc 대신 화면에 적힌 `ctrl+x d` 를 보내고, 화면을 다시 읽어 창이 사라졌을 때만 '거부함' 으로 알림 (herdr·Orca 는 보내지 않음). 턴이 끝난 뒤에도 떠 있는 카드를 lanes 대기 탭·확인 창 멈춤 알림이 화면으로 잡음. 여러 줄 입력 중인 카드도 창으로 봄.
 - 화면 확인 창 감지(`remote.dialog_shown`): Claude Code v2.1.353 의 auto mode 거부 카드(`ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more`, 아래에 입력창·상태줄)를 창으로 봄 (실제 화면 확인). 질문과 번호 목록으로 끝난 답변 아래에 입력창이 보이면 창이 아님.
 - 화면 확인 창 감지: 병렬 도구 스피너가 창 위에 보여도 창으로 봄 (창보다 아래의 작업 중 표시만 작업 중). 끝난 답변 속 'Would you like …?' 는 보기 줄이 없으면 창이 아님. 새 Claude 단축키 줄은 화면 맨 끝일 때만. lanes 의 대기 탭 판정도 같은 판정(`remote.dialog_shown`)을 써서 예전 Claude·Codex 창도 대기로 봄.
 - 대기 hook 기록이 없어도 Claude Code Ctrl+X 권한 창이 뜨거나 소유한 할 일이 `waiting-user`인 탭을 `stoner-wait`로 옮김.

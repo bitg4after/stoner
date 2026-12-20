@@ -230,13 +230,15 @@ def _input_line(line: str) -> bool:
 
 
 def _input_box(lines: list[str]) -> bool:
-    """lines 가 입력창 아래쪽 화면: 입력 줄 (위 가로줄은 있어도 없어도), '? for shortcuts' · 아래 가로줄 뒤 상태줄."""
+    """lines 가 입력창 아래쪽 화면: 입력 줄(위 가로줄은 있어도 없어도, 여러 줄 입력이면 아래 가로줄까지) 뒤 상태줄 STATUS_LINES 줄 이하."""
     i = next((k for k, line in enumerate(lines) if _input_line(line)), None)
     if i is None or any(not _INPUT_RULE.match(x) for x in lines[:i]):
         return False
     rest = lines[i + 1:]
-    if rest and _INPUT_RULE.match(rest[0]):
-        rest = rest[1:]
+    # 여러 줄 입력: 입력 줄 아래 가로줄까지는 쓰는 중인 글. 가로줄 뒤만 상태줄
+    rule = next((k for k, line in enumerate(rest) if _INPUT_RULE.match(line)), None)
+    if rule is not None:
+        rest = rest[rule + 1:]
     return len(rest) <= STATUS_LINES
 
 
@@ -254,6 +256,18 @@ def _footer_live(lines: list[str]) -> bool:
     return False
 
 
+def _bottom(screen: str | None) -> list[str]:
+    """화면 맨 아래 DIALOG_BOTTOM_LINES 줄 (빈 줄·상자 테두리 글자 뺌)."""
+    lines = [line.strip().strip(_BOX).strip() for line in (screen or "").splitlines() if line.strip()]
+    return [line for line in lines[-DIALOG_BOTTOM_LINES:] if line]
+
+
+def card_shown(screen: str | None) -> bool:
+    """새 Claude 단축키 줄 창(auto mode 거부 카드 등)이 살아 있음. 이 창은 턴이 끝난 뒤(Stop)에도 떠 있고(12-20 실측),
+    입력창이 살아 있어 Esc 가 창을 닫는다는 보장이 없음 → 거부는 화면에 적힌 ctrl+x d 로 (deny_card)."""
+    return _footer_live(_bottom(screen))
+
+
 def dialog_shown(screen: str | None) -> bool:
     """화면 맨 아래(빈 줄 빼고 DIALOG_BOTTOM_LINES 줄)에 확인 창이 떠 있는지 — 예전·새 Claude 형식, Codex 형식.
     hook 기록 없이 화면만으로 보는 감시(promptwatch·failover 자동 거부·lanes 대기 탭)용. 대소문자는 가리지 않음 (lanes 는 소문자 화면).
@@ -261,11 +275,8 @@ def dialog_shown(screen: str | None) -> bool:
     - 예전 Claude·Codex: 창 문구 줄 아래에 보기 줄(1. …)이 있어야 창. 그 아래에 입력창이 보이면 끝난 답변 속 질문·번호 목록
     - 작업 중 표시(watchdog.BUSY_MARKS): 창보다 아래에 있을 때만 작업 중 (창 위의 병렬 도구 스피너는 창을 가리지 않음,
       12-10 처럼 병렬 도구가 도는 동안 뜬 창을 놓치지 않게)"""
-    if not screen:
-        return False
     from stoner import watchdog
-    lines = [line.strip().strip(_BOX).strip() for line in screen.splitlines() if line.strip()][-DIALOG_BOTTOM_LINES:]
-    lines = [line for line in lines if line]
+    lines = _bottom(screen)
     if not lines:
         return False
     if _footer_live(lines):
@@ -1685,13 +1696,33 @@ def type_in(term: adapters.Term, text: str) -> bool:
     return _cmux("paste", "--surface", term.id, "--submit", "--", text)
 
 
-def _deny_on_screen(conn, row: dict) -> bool:
-    """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 Esc(거부). 했으면 True."""
-    surface = _surface(conn, row["session_id"], row)
-    # 거부(Esc)는 새 Claude 형식 창에서도 같음 → 창 문구는 dialog_shown 으로 (허용 키 '1' 은 새 형식에서 확인 전이라 그대로)
-    if not surface or _moved_on(conn, row) or not _shows(row, _screen(surface), any_format=True):
+DENY_SETTLE = 1.0  # 단축키 거부 뒤 화면이 바뀔 때까지 기다리는 초
+
+
+def deny_card(term: adapters.Term) -> bool:
+    """새 Claude 단축키 줄 창을 화면에 적힌 거부 키(ctrl+x d)로 거부. cmux 만 — herdr·Orca 는 키 조합을 확인 못 해서 안 보냄
+    (보냈다고 '거부함' 으로 잘못 알리지 않게)."""
+    if term.kind != "cmux":
         return False
-    return press(surface, "permission", "n")
+    return _cmux("send-key", "--force", "--surface", term.id, "ctrl+x") and _cmux("send-key", "--force", "--surface", term.id, "d")
+
+
+def _deny_on_screen(conn, row: dict) -> bool:
+    """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 거부. 했으면 True.
+    예전 형식은 Esc. 새 단축키 줄 창(card_shown)은 ctrl+x d 를 보내고 화면을 다시 읽어 창이 사라졌을 때만 True
+    (입력창이 살아 있는 카드라 Esc 는 창을 닫지 못할 수 있음 — 안 닫혔는데 '거부함' 으로 알리지 않게)."""
+    surface = _surface(conn, row["session_id"], row)
+    if not surface or _moved_on(conn, row):
+        return False
+    screen = _screen(surface)
+    if not _shows(row, screen, any_format=True):
+        return False
+    if not card_shown(screen):
+        return press(surface, "permission", "n")
+    if not deny_card(surface):
+        return False
+    time.sleep(DENY_SETTLE)
+    return not card_shown(_screen(surface))
 
 
 def _norm_screen(text: str) -> str:

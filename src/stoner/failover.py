@@ -452,8 +452,8 @@ def replace(conn: sqlite3.Connection, d: Diagnosis, now: float, root: str, profi
 
 
 def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
-    """디스패처의 권한 확인 창이 deny_sec 넘게 열려 있으면 Esc(거부). 기록한 그 창이 화면에 떠 있고 그 뒤 활동이 없을 때만
-    (remote._deny_on_screen). 거부하면 채널과 디스패처에 알림. 했으면 True."""
+    """디스패처의 권한 확인 창이 deny_sec 넘게 열려 있으면 거부(Esc, 새 단축키 줄 카드는 ctrl+x d 후 창이 사라졌는지 확인).
+    기록한 그 창이 화면에 떠 있고 그 뒤 활동이 없을 때만 (remote._deny_on_screen). 거부하면 채널과 디스패처에 알림. 했으면 True."""
     from stoner import ingress, remote
     deny_sec = setting(conn, "failover_deny_sec")
     role = ingress.get_role(conn)

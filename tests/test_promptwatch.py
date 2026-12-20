@@ -111,13 +111,26 @@ def test_screen_only_prompt_new_claude_format(conn):
     assert len(out) == 1 and "화면에서 감지" in out[0]
 
 
-def test_screen_not_read_for_idle_or_busy_sessions(conn):
+def test_old_prompt_ignored_after_turn_end_and_busy_sessions(conn):
     session(conn, "w1")
-    with conn:  # 턴이 끝남 (Stop) → 쉬는 중
+    with conn:  # 턴이 끝남 (Stop) → 예전 형식 창은 남은 글
         store.touch_session(conn, "w1", T0 + MIN, turn_end=True)
-    assert check(conn, T0 + 20 * MIN, "w1", screens={"w1": FOOTER}) == []
+    assert check(conn, T0 + 20 * MIN, "w1", screens={"w1": "Do you want to proceed?\n❯ 1. Yes\n  2. No"}) == []
     session(conn, "w2", now=T0 + 19.5 * MIN)  # 방금 활동 → 작업 중
     assert check(conn, T0 + 20 * MIN, "w2", screens={"w2": FOOTER}) == []
+
+
+def test_card_after_turn_end_alerts(conn):
+    """auto mode 거부 카드는 턴이 끝난 뒤(Stop) 뜸 (12-20 실측) — hook 기록 없이 화면만으로 알림."""
+    session(conn, "w1")
+    with conn:
+        store.touch_session(conn, "w1", T0 + MIN, turn_end=True)
+    screens = {"w1": REAL_AUTO_CARD}
+    assert check(conn, T0 + 5 * MIN, "w1", screens=screens) == []
+    out = check(conn, T0 + 6 * MIN + 1, "w1", screens=screens)
+    assert len(out) == 1 and "화면에서 감지" in out[0]
+    promptwatch._screens.clear()
+    assert check(conn, T0 + 8 * MIN, "w1", screens=screens) == []  # 같은 창은 한 번만
 
 
 def test_screen_prompt_gone_clears_record(conn):
@@ -330,3 +343,52 @@ def test_numbered_answer_above_input_box_is_not_a_prompt(box):
     answer = "⏺ 두 가지 길이 있습니다. Would you like me to:\n  1. Open a PR\n  2. Keep testing"
     assert not remote.dialog_shown(answer + box)
     assert remote.dialog_shown(answer)  # 입력창 없이 보기만 있으면 창
+
+
+def test_footer_at_end_of_answer_then_input_box_is_live_card():
+    """nit: 답변 끝에 단축키 줄 + 바로 아래 입력창·상태줄 → 그 카드 (답변 글과 카드 사이 빈 줄 없음도)."""
+    assert remote.dialog_shown("⏺ 막혔습니다.\nctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more" + INPUT_BOX)
+
+
+def test_multiline_input_below_footer():
+    """nit: 입력창에 여러 줄을 쓰는 중 — 입력 줄부터 아래 가로줄까지는 쓰는 중인 글이라 줄 수와 상관없이 카드."""
+    assert remote.dialog_shown(REAL_AUTO_CARD.replace("❯ \n", "❯ 첫 줄\n  둘째 줄\n"))
+    assert remote.dialog_shown(REAL_AUTO_CARD.replace("❯ \n", "❯ 1\n  2\n  3\n  4\n"))
+    # 아래 가로줄 뒤 상태줄이 STATUS_LINES 넘으면 지난 창
+    assert not remote.dialog_shown(REAL_AUTO_CARD.replace("❯ \n", "❯ 첫 줄\n  둘째 줄\n") + "\nA\nB")
+
+
+class _Deny:
+    def __init__(self, monkeypatch, screens, ok=True, kind="cmux"):
+        self.calls, self.screens = [], list(screens)
+        monkeypatch.setattr(remote, "_surface", lambda conn, sid, row=None: adapters.Term(kind, "S1"))
+        monkeypatch.setattr(remote, "_moved_on", lambda conn, row: False)
+        monkeypatch.setattr(remote, "_screen", lambda term: self.screens.pop(0) if len(self.screens) > 1 else self.screens[0])
+        monkeypatch.setattr(remote, "_cmux", lambda *a: self.calls.append(a) or ok)
+        monkeypatch.setattr(remote.time, "sleep", lambda s: None)
+
+
+ROW = {"session_id": "w1", "tool_name": "Bash", "summary": "git push --force origin main"}
+
+
+def test_card_denied_with_ctrl_x_d_and_verified(monkeypatch):
+    d = _Deny(monkeypatch, [REAL_AUTO_CARD, "⏺ 거부됨\n" + INPUT_BOX])
+    assert remote._deny_on_screen(None, ROW)
+    assert d.calls == [("send-key", "--force", "--surface", "S1", "ctrl+x"), ("send-key", "--force", "--surface", "S1", "d")]
+
+
+def test_card_still_shown_after_deny_is_not_reported_denied(monkeypatch):
+    d = _Deny(monkeypatch, [REAL_AUTO_CARD])
+    assert not remote._deny_on_screen(None, ROW)
+    assert len(d.calls) == 2
+
+
+def test_card_on_herdr_is_not_pressed(monkeypatch):
+    d = _Deny(monkeypatch, [REAL_AUTO_CARD], kind="herdr")
+    assert not remote._deny_on_screen(None, ROW) and d.calls == []
+
+
+def test_old_prompt_still_denied_with_escape(monkeypatch):
+    d = _Deny(monkeypatch, ["Bash(git push --force origin main)\nDo you want to proceed?\n❯ 1. Yes\n  2. No"])
+    assert remote._deny_on_screen(None, ROW)
+    assert d.calls == [("send-key", "--force", "--surface", "S1", "escape")]
