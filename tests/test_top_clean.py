@@ -206,3 +206,11 @@ def test_retry_selection_preserves_confirmation(monkeypatch):
     assert top_clean.tui_key(app, ord("F"), None)
     assert state["selected"] == ["bad"] and not app.clean_confirm
     assert top_clean.tui_key(app, ord("a"), None) and app.clean_confirm
+
+
+def test_herdr_pane_outside_cleanup_is_not_reported_closed(monkeypatch):
+    monkeypatch.setattr(worktree_tabs, "find_all", lambda: [])
+    item = {"id": "tab:herdr:w1:p1", "kind": "tab", "selectable": True}
+    result, = top_clean.apply_selected("/r", [item["id"]], [item])
+    assert not result["ok"] and not result["retryable"]
+    assert result["message"] == "herdr 관리 대상 탭을 확인할 수 없음"

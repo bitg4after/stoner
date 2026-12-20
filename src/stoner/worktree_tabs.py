@@ -14,6 +14,7 @@ from stoner import adapters, classify, i18n, store
 from stoner.proc import run
 
 _EN = {
+    "herdr 관리 대상 탭을 확인할 수 없음": "cannot verify managed herdr pane",
     "실행 중: {name}": "running: {name}",
     "에이전트 작업 중": "agent working",
     "권한 요청·입력 대기 중": "waiting on a permission prompt or input",
@@ -105,8 +106,21 @@ def _herdr_json(*args: str) -> dict:
         return {}
 
 
-def _herdr_tabs(paths: list[Path], sessions: dict[str, Path], asking: set[str], live: set[str]) -> list[Tab]:
+def managed_herdr_panes(workspaces: set[str]) -> list[dict]:
     panes = _herdr_json("pane", "list").get("panes") or []
+    if not panes:
+        return []
+    rows = _herdr_json("workspace", "list").get("workspaces") or []
+    allowed = {ws["workspace_id"] for ws in rows if ws.get("workspace_id") and ws.get("label") in workspaces}
+    return [p for p in panes if p.get("pane_id") and p.get("workspace_id") in allowed]
+
+
+def herdr_managed(pane_id: str, workspaces: set[str]) -> bool:
+    return any(p["pane_id"] == pane_id for p in managed_herdr_panes(workspaces))
+
+
+def _herdr_tabs(paths: list[Path], sessions: dict[str, Path], asking: set[str], live: set[str]) -> list[Tab]:
+    panes = managed_herdr_panes(_managed_workspaces())
     if not panes:
         return []
     me = (_herdr_json("pane", "current").get("pane") or {}).get("pane_id") if os.environ.get("HERDR_ENV") == "1" else None
@@ -346,6 +360,8 @@ def _cmux_close_args(exe: str, surface: str) -> list[str] | None:
 
 def close(tab: Tab) -> tuple[bool, str]:
     if tab.kind == "herdr":
+        if not herdr_managed(tab.id, _managed_workspaces()):
+            return False, t("herdr 관리 대상 탭을 확인할 수 없음")
         ok = run(["herdr", "pane", "close", tab.id], timeout=10) is not None
     elif tab.kind == "orca":
         from stoner import remote

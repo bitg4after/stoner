@@ -167,7 +167,7 @@ def test_lane_move_rechecks_role_after_live_session_snapshot(conn, monkeypatch, 
 
 
 def test_dispatcher_herdr_wait_and_restore_stay_in_current_workspace(conn, monkeypatch):
-    fake = FakeHerdr({"W": ("work", [("shell", ["T0"]), ("worker", ["T1"])]),
+    fake = FakeHerdr({"W": ("stoner-running", [("shell", ["T0"]), ("worker", ["T1"])]),
                       "WAIT": ("stoner-wait", [("other", ["T2"])])})
     use_herdr(monkeypatch, fake)
     with conn:
