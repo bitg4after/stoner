@@ -21,6 +21,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- New footer prompt (auto-mode denial card): auto-deny (away expiry and failover) sends the on-screen `ctrl+x d` instead of Esc, and reports "denied" only after a fresh screen read shows the card gone (an unreadable screen counts as unconfirmed, a stray `d` typed into the input box is removed, and nothing is sent on herdr or Orca). Cards that stay up after the turn ends are now caught by lane wait tabs and the stuck-prompt alert. A card with multi-line input in the box still counts.
 - Screen prompt detection (`remote.dialog_shown`): the Claude Code v2.1.353 auto-mode denial card (`ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more`, with the input box and status lines below it) now counts as a prompt, checked against a real screen. An answer ending in a question and a numbered list is not a prompt when the input box shows below it.
 - Screen prompt detection: a prompt counts even when a parallel tool spinner shows above it (only a busy line below the prompt means busy). A finished answer ending in "Would you like …?" is not a prompt without option lines. The new Claude footer counts only at the very end of the screen. Lane wait-tab detection now uses the same check (`remote.dialog_shown`), so old Claude and Codex prompts also count as waiting.
 - Tabs with a Claude Code Ctrl+X permission prompt or a task marked `waiting-user` now move to `stoner-wait` even when the wait hook was missed.

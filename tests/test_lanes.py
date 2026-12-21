@@ -12,6 +12,7 @@ NOW = 1_800_000_000.0
 
 @pytest.fixture
 def conn():
+    lanes._cards.clear()
     c = store.connect()
     with c:
         store.insert_session(c, SID, "claude", "1", "", "/tmp", os.getpid(), NOW - 1000)
@@ -1106,6 +1107,44 @@ def test_signals_numbered_answer_above_input_is_not_permission(conn, monkeypatch
     turn(conn, NOW - 5)
     monkeypatch.setattr(remote, "_screen", lambda term: screen)
     assert lanes.signals(conn, SID, NOW, term=adapters.Term("cmux", "S1")).wait_reason is None
+
+
+CARD = ("╭ Run anyway? Auto mode blocked it\n╰ ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more\n"
+        + "─" * 40 + "\n❯ \n" + "─" * 40 + "\n  Opus 5.5 · 5h 10%")
+
+
+def test_card_after_turn_end_is_permission_and_read_once_a_minute(conn, monkeypatch):
+    """auto mode 거부 카드는 턴이 끝난 뒤(Stop)에도 떠 있음 (12-20 실측)."""
+    turn(conn, NOW - 300, NOW - 200)
+    reads = []
+    monkeypatch.setattr(remote, "_screen", lambda term: reads.append(term.id) or CARD)
+    term = adapters.Term("cmux", "S1")
+    assert lanes.signals(conn, SID, NOW, term=term).wait_reason == "permission"
+    assert lanes.lane_for(conn, SID, NOW + 10, term=term) == lanes.WAIT
+    assert reads == ["S1"]
+    lanes.lane_for(conn, SID, NOW + lanes.CARD_EVERY, term=term)
+    assert reads == ["S1", "S1"]
+
+
+@pytest.mark.parametrize("screen", [
+    "⏺ Bash(ls)\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n esc to cancel",  # 턴 끝 뒤 예전 창 글은 남은 글
+    "⏺ 끝났습니다.\n" + "─" * 40 + "\n❯ \n" + "─" * 40 + "\n  Opus 5.5",
+])
+def test_no_card_after_turn_end_is_not_permission(conn, monkeypatch, screen):
+    turn(conn, NOW - 300, NOW - 200)
+    monkeypatch.setattr(remote, "_screen", lambda term: screen)
+    assert lanes.signals(conn, SID, NOW, term=adapters.Term("cmux", "S1")).wait_reason is None
+
+
+def test_change_tab_moves_card_tab_after_turn_end(conn, monkeypatch):
+    turn(conn, NOW - 300, NOW - 200)
+    monkeypatch.setattr(remote, "_screen", lambda term: CARD)
+    monkeypatch.setattr(lanes.waittab, "_locked", lambda fn, wait=0: fn())
+    moved = []
+    assert lanes._change_tab(conn, SID, lanes.WAIT, lambda: moved.append(1) or True, "S1")
+    assert moved == [1]
+    monkeypatch.setattr(remote, "_screen", lambda term: "⏺ 끝났습니다.\n❯ ")
+    assert not lanes._change_tab(conn, SID, lanes.WAIT, lambda: moved.append(2) or True, "S1")
 
 
 @pytest.mark.parametrize("screen", [

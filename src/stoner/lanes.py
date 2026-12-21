@@ -238,6 +238,22 @@ def _claude_screen(conn, sid, term):
     return remote._screen(term).lower()
 
 
+CARD_EVERY = 60.0  # 턴이 끝난 세션 화면(카드 확인)은 세션마다 이만큼에 한 번만 읽음
+_cards: dict[str, tuple[float, float, bool]] = {}  # sid → (턴 끝 시각, 읽은 시각, 카드 보임)
+
+
+def _card_after_turn(conn, sid: str, term, end: float, now: float) -> bool:
+    """턴이 끝난 뒤에도 떠 있는 새 Claude 단축키 줄 창(auto mode 거부 카드, 12-20 실측)이 화면에 보임."""
+    cached = _cards.get(sid)
+    if cached and cached[0] == end and now - cached[1] < CARD_EVERY:
+        return cached[2]
+    from stoner import remote
+    text = _claude_screen(conn, sid, term)
+    shown = bool(text) and remote.card_shown(text)
+    _cards[sid] = (end, now, shown)
+    return shown
+
+
 def signals(conn, sid: str, now: float, current: str | None = None, busy=None, term=None) -> Signals:
     """term 이 있으면 Claude 턴 중 권한 창을 확인. busy: 화면이 작업 중인지 보는 함수 — 턴이 열린 채 stuck_sec 넘게 조용할 때만 부름."""
     row = conn.execute("SELECT reason FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
@@ -256,6 +272,8 @@ def signals(conn, sid: str, now: float, current: str | None = None, busy=None, t
                 screen = any(mark in text for mark in watchdog.BUSY_MARKS)
         elif busy is not None and now - seen >= stuck:
             screen = bool(busy())
+    elif term and not reason and end and _card_after_turn(conn, sid, term, end, now):
+        reason = "permission"
     return Signals(v=SIGNALS_VERSION, now=now, wait_reason=reason,
                    turn_started_at=start, turn_ended_at=end, last_seen_at=seen, handoff=_handoff(conn, sid),
                    current=current, screen_busy=screen, idle_after_sec=_num(conn, "lane_idle_after_sec"),
@@ -665,10 +683,14 @@ def _change_tab(conn, sid: str, state: str, change, surface=None) -> bool:
     if state == WAIT and surface and not waittab.waiting(conn, sid) and not _waiting_task(conn, sid):
         turn = _turn(conn, sid)
         start, end, _ = turn
+        from stoner import remote
         if start and start > (end or 0):
-            from stoner import remote
             text = _claude_screen(conn, sid, adapters.Term("cmux", surface))
             if text and remote.dialog_shown(text):
+                dialog_turn = turn
+        elif end:  # 턴이 끝난 뒤 뜬 카드
+            text = _claude_screen(conn, sid, adapters.Term("cmux", surface))
+            if text and remote.card_shown(text):
                 dialog_turn = turn
 
     # Tree and screen reads can take seconds. Recheck after acquiring the lock,
