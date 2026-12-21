@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -3111,3 +3112,18 @@ def test_pair_codes_are_capped(browser_api):
 def test_pair_needs_writable_dashboard(browser_api):
     assert _post(browser_api, "/api/operator/claim", {"code": "x"})[0] == 405
     assert _post(browser_api, "/api/operator/pair", {})[0] == 405
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_focus_moves_to_the_session_tab_like_tui_g(browser_api, seeded, monkeypatch):
+    from stoner import adapters, top
+    ran = []
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {"web-sid": {"pane_id": "w1:p2"}})
+    monkeypatch.setattr(top.subprocess, "run",
+                        lambda cmd, **kw: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    status, _, raw = browser_api("/api/sessions/web-sid/focus", method="POST", same_origin=True, payload={})
+    assert status == 200 and "w1:p2" in json.loads(raw)["message"]
+    assert ran == [["herdr", "agent", "focus", "w1:p2"]]
+    assert browser_api("/api/sessions/nobody/focus", method="POST", same_origin=True, payload={})[0] == 404
+    assert browser_api("/api/sessions/web-sid/focus", method="POST", same_origin=True, payload={"x": 1})[0] == 400
+    assert len(ran) == 1
