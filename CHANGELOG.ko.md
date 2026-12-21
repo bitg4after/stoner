@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.2.16] - 2026-12-21
+
 ### 추가
 
 - 확인 창에 오래 멈춘 세션 알림(`watchdog_prompt_sec`, 기본 300초, 0 이면 끔): dispatcher·작업 세션·채널 일을 받은 세션의 권한·질문 창이 hook 기록이나 화면으로 5분 넘게 열려 있으면 채널에 한 번 바로 알림. 이미 채널 글로 올라간 창은 다시 알리지 않고, dispatcher 자신의 창은 늘 알림 (dispatcher 를 거치지 않음). 화면 감지는 새 Claude 권한 창(`ctrl+x y … · ctrl+x d deny`)과 Codex 창도 봄.
