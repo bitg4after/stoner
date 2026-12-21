@@ -11,10 +11,11 @@
 
 탭 자리 (lane_tabs=on): 진행 중 → stoner-running, 유휴·완료 → stoner-idle,
 선택 대기 → stoner-wait (waittab 이 hook 에서 바로 옮기고, 풀면 그때 상태 레인으로 되돌림).
+목표 오케스트레이터는 선택 대기 중일 때만 stoner-goal 을 벗어나며 탭에 목표 이름을 표시함.
 stoner-wait 안인데 기다리는 게 아닌 탭(손으로 넣음·되돌리기 실패)은 감시기 회차가 상태 레인으로 꺼냄.
 running ↔ idle 는 감시기 회차(failover.run, 60초)에서 맞춤: 턴이 끝나고 lane_idle_after_sec 동안 새 턴이 없으면 유휴로,
 유휴 탭의 턴이 lane_running_after_sec 넘게 이어지면 진행 중으로 (짧은 턴마다 출렁이지 않게).
-cmux·herdr 대상은 진행 중·유휴·대기 workspace 안 탭만 해당한다. 새 작업도 개인 workspace 에서는 옮기지 않는다.
+cmux·herdr 대상은 진행 중·유휴·목표·대기 workspace 안 탭만 해당한다. 새 작업도 개인 workspace 에서는 옮기지 않는다.
 레인 workspace 는 미리 만들어 고정(pin)하고 빈 셸 탭을 하나 두어 비어도 없어지지 않게 함.
 보고 있는 탭은 옮기지 않음, 이동은 모두 포커스 없이. 실패는 무시 (다음 회차에 다시).
 
@@ -27,12 +28,13 @@ cmux·herdr 대상은 진행 중·유휴·대기 workspace 안 탭만 해당한�
   판단 judge(Signals) → 상태 이름 — DB·터미널·시계를 안 보는 순수 함수. 쓰는 쪽은 모두 JUDGE 를 거침
   질문 글 판단 asks_question(글) → bool — 같은 이유로 ASKS 를 거침
 """
+import json
 import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 
-from stoner import adapters, i18n, ingress, store, waittab
+from stoner import adapters, goals, i18n, ingress, store, waittab
 from stoner.proc import run
 
 CLOSED_QUESTION = ("⚠️ {name} 가 #{id} 를 {state} 로 닫았는데 터미널 마지막 글이 질문으로 끝남 — 회신에 없는 질문이면 "
@@ -60,6 +62,7 @@ _EN[CLOSED_QUESTION] = ("⚠️ {name} closed #{id} as {state}, but its last ter
 t = i18n.translator(_EN)
 
 WAIT, RUNNING, IDLE, DONE = "wait", "running", "idle", "done"
+GOAL = "goal"
 LABELS = {WAIT: "선택 대기", RUNNING: "진행 중", IDLE: "유휴", DONE: "완료"}
 ENABLED = "lane_tabs"
 RUNNING_WS, IDLE_WS = "lane_running_workspace", "lane_idle_workspace"
@@ -108,7 +111,7 @@ def names(conn) -> dict[str, str]:
     """레인 → workspace 이름 (유휴·완료는 같은 곳)."""
     run_ws = store.get_setting(conn, RUNNING_WS, "").strip() or SETTINGS[RUNNING_WS][0]
     idle_ws = store.get_setting(conn, IDLE_WS, "").strip() or SETTINGS[IDLE_WS][0]
-    return {RUNNING: run_ws, IDLE: idle_ws, DONE: idle_ws}
+    return {RUNNING: run_ws, IDLE: idle_ws, DONE: idle_ws, GOAL: "stoner-goal"}
 
 
 def managed_workspaces(conn) -> set[str]:
@@ -285,7 +288,7 @@ def restore_workspace(conn, sid: str, origin_title: str | None, now: float) -> s
     if origin_title not in (*lanes.values(), LEGACY):
         return None
     state = lane_for(conn, sid, now)
-    return lanes[state if state in lanes else IDLE]
+    return lanes[GOAL] if goals.orchestrator_goal(conn, sid) else lanes.get(state, lanes[IDLE])
 
 
 # ---------- 탭 이름 표시 ----------
@@ -386,7 +389,8 @@ def tab_title(conn, sid: str, state: str, current: str = "") -> str:
         mark = handoff_end(conn, sid) or DONE_MARK
     else:
         mark = IDLE_MARK
-    base = summary(conn, sid) or strip_mark(current)
+    goal = goals.orchestrator_goal(conn, sid)
+    base = f"#{goal}" if goal else summary(conn, sid) or strip_mark(current)
     if base == sid[:8]:
         base = ""  # 할 일을 모르는 탭의 이름이 세션 8자리뿐이면 두 번 쓰지 않음
     return f"{mark}{base}{TITLE_SEP}{sid[:8]}" if base else f"{mark}{sid[:8]}"
@@ -559,7 +563,7 @@ def ensure(conn, exe: str, tree: list[dict]) -> list[dict]:
     """레인·대기 workspace 를 미리 만들고 고정(pin).
     직접 만든 게 아닌 workspace 는 처음 고정할 때 빈 셸 탭을 하나 더함 (마지막 탭이 나가도 workspace 가 남게)."""
     lanes = names(conn)
-    wanted = list(dict.fromkeys([lanes[RUNNING], waittab.wait_workspace(conn), lanes[IDLE]]))
+    wanted = list(dict.fromkeys([lanes[RUNNING], waittab.wait_workspace(conn), lanes[IDLE], lanes[GOAL]]))
     titles = {w.get("title") for w in tree}
     created = set()
     changed = False
@@ -736,7 +740,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
     # A hook can create a missing workspace between the scan and lock acquisition.
     # Re-read only when setup could mutate the workspace list.
     def prepare():
-        wanted = {lanes[RUNNING], lanes[IDLE], waittab.wait_workspace(conn)}
+        wanted = {*lanes.values(), waittab.wait_workspace(conn)}
         if wanted <= {w.get("title") for w in tree if w.get("pinned")}:
             return tree
         fresh = waittab._tree(exe)
@@ -746,7 +750,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
     if not tree:
         return
     owner = surface_sessions(conn, tree, ids)
-    at_lane = {lanes[RUNNING]: RUNNING, lanes[IDLE]: IDLE}
+    at_lane = {lanes[GOAL]: GOAL, lanes[RUNNING]: RUNNING, lanes[IDLE]: IDLE}
     ws_id = {w.get("title"): w["id"] for w in reversed(tree)}  # 같은 이름이 여럿이면 첫 것
     wait_ws = waittab.wait_workspace(conn)
     budget = int(_num(conn, "lane_move_max"))
@@ -776,7 +780,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                                  busy=_busy(s["id"]), term=adapters.Term("cmux", s["id"]))
             if state == WAIT and not waittab.enabled(conn):
                 continue
-            target = wait_ws if state == WAIT else lanes[state]
+            target = wait_ws if state == WAIT else lanes[GOAL if goals.orchestrator_goal(conn, sid) else state]
             if title != target:
                 viewing = bool(ws.get("selected") and s.get("selected_in_pane"))
                 if viewing or budget <= 0 or (ws.get("selected") and selected_moved) or target not in ws_id:
@@ -855,7 +859,7 @@ def _herdr(conn, sid: str, pane_id: str, state: str, name: str, now: float, move
         return
     if label != wait_ws and label not in lanes.values():
         return
-    target = wait_ws if state == WAIT else lanes[state]
+    target = wait_ws if state == WAIT else lanes[GOAL if goals.orchestrator_goal(conn, sid) else state]
     if label != target:
         if tab.get("pane_count", 1) > 1 or waittab._herdr_viewing(ws, pane):
             return
@@ -898,7 +902,6 @@ def rows(conn, now: float, live=None) -> list[tuple[str, str, str]]:
 
 def signals_json(conn, now: float, live=None) -> str:
     """stoner lanes --json: 관리하는 세션마다 판단층 입력(Signals)과 판단 결과 — 다른 판단기를 만들거나 견줄 때 씀."""
-    import json
     out = []
     for sid, title, state, sig in _signal_rows(conn, now, live):
         out.append({"session_id": sid, "title": title, "state": state, "signals": asdict(sig)})

@@ -9,6 +9,19 @@
 게다가 `stoner-wait` 로 옮긴 탭은 답한 뒤 **원래 자리(stoner-work)** 로 돌아가서 다시 섞였다 (`waittab._cmux_back` 이 옮기기 전 workspace 로만 되돌림).
 탭 위치로는 지금 일하는 중인지, 끝났는지, 다음 지시를 기다리는지 알 수 없었다.
 
+## 목표 오케스트레이터
+
+열린 목표의 `role:goal:<name>` 담당자는 진행·유휴·완료 상태가 바뀌어도 `stoner-goal`에 두고 탭에 상태 표시와 `#목표명`, 세션 ID 앞 8자리를 표시한다.
+
+확인된 dispatcher는 작업 루트 안에서 `send --kind handoff --to new --goal-orchestrator demo` (MCP send의 `goal_orchestrator`)로 담당자를 기동한다.
+기동과 같은 트랜잭션에서 목표 태그를 붙이고 `session_role`에 `goal:demo`를 등록한다. 기존 담당자의 종료 또는 기동 실패가 확인되면 재등록할 수 있다.
+기동 중이거나 생존 여부가 불확실하면 기존 담당자를 유지한다. 터미널이나 확인된 현재 dispatcher는 `stoner role unset goal:demo`로 등록을 해제할 수 있다. 세션 자체는 종료하지 않는다.
+목표 이름을 바꾸면 역할 이름도 바꾸고 목표를 닫으면 역할을 해제한다. 자동 failover는 최초 인계를 넘겨받은 세션이 기동을 확인한 시점에 역할을 옮긴다.
+`goals.orchestrator_goal(conn, sid)`는 열린 목표 이름 또는 `None`을 반환한다.
+역할 등록 전의 세션은 최초 handoff 제목 또는 첫 줄(예: `goal demo 오케스트레이터`)과 태그가 가리키는 열린 목표가 하나일 때만 같은 방식으로 배치한다.
+같은 태그를 받은 하위 워커는 평소대로 이동한다. 이 판정으로 권한을 부여하지 않는다.
+선택 대기가 우선이며 답한 뒤에도 담당자면 목표 레인으로 돌아간다. 개인 workspace와 dispatcher는 그대로 둔다.
+
 ## 상태
 
 | 상태 | 코드 | 판단 근거 | cmux workspace |
@@ -69,8 +82,8 @@
 
 | 언제 | 누가 | 무엇 |
 |---|---|---|
-| 권한·질문 창이 뜸 | hook (`waittab.mark`, async Notification) | 진행 중·유휴 workspace 에서만 `stoner-wait` 로 |
-| 답함 | hook (`waittab.clear`) | 원래 자리가 레인 workspace(`stoner-running`·`stoner-idle`·옛 `stoner-work`)면 **원래 자리 대신 그때 상태의 레인으로** (턴이 열려 있으면 진행 중, 아니면 유휴·완료). 사용자 workspace 에서 온 탭은 예전처럼 원래 자리·순서로 |
+| 권한·질문 창이 뜸 | hook (`waittab.mark`, async Notification) | 진행 중·유휴·목표 workspace 에서만 `stoner-wait` 로 |
+| 답함 | hook (`waittab.clear`) | 원래 자리가 레인 workspace(`stoner-running`·`stoner-idle`·`stoner-goal`·옛 `stoner-work`)면 **원래 자리 대신 그때 상태의 레인으로** (턴이 열려 있으면 진행 중, 아니면 유휴·완료). 사용자 workspace 에서 온 탭은 예전처럼 원래 자리·순서로 |
 | 진행 중 ↔ 유휴·완료, ✓ 표시, 질문 글 | 감시기 회차 (`lanes.reconcile`, launchd 60초, `failover.run` 의 `close_done` 앞) | 아래 타이머 |
 
 출렁임 막기:
@@ -80,8 +93,8 @@
 
 ### 대상
 
-- cmux와 herdr의 자동 이동은 설정된 진행 중·유휴·대기 workspace 안에서만 시작한다. 기본 이름은 `stoner-running`, `stoner-idle`, `stoner-wait`이다.
-- 감시기 자동 종료와 AI 정리도 이 세 workspace 안의 탭만 대상으로 삼는다. 종료 직전에 소속을 다시 확인하고 확인할 수 없으면 건너뛴다.
+- cmux와 herdr의 자동 이동은 설정된 진행 중·유휴·목표·대기 workspace 안에서만 시작한다. 기본 이름은 `stoner-running`, `stoner-idle`, `stoner-goal`, `stoner-wait`이다.
+- 감시기 자동 종료와 AI 정리도 이 네 workspace 안의 탭만 대상으로 삼는다. 종료 직전에 소속을 다시 확인하고 확인할 수 없으면 건너뛴다.
 - 그 밖의 workspace 에서는 새 작업도 옮기지 않는다. 승인·질문 대기는 기록만 한다.
 - `stoner-wait` 안 탭: 기다리는 동안은 waittab 이 맡음. 기다리는 게 아닌 탭(손으로 넣음·기다림이 풀렸는데 남음·되돌리기 포기)은 누가 옮겼든 상태 레인으로 꺼냄. 단 아래면 그대로 (다음 회차에 다시)
   - 대기가 열려 있거나 waittab 이 되돌리는 중 (`session_wait` 가 `waittab.PENDING_SQL` — 풀림 뒤 `restore_failures` 1~2). 되돌리기가 끝났거나(0) 포기한(3) 기록은 막지 않음
@@ -94,7 +107,7 @@
 
 ### workspace 고정
 
-- 회차마다 `stoner-running`·`stoner-wait`·`stoner-idle` 이 없으면 `new-workspace --focus false` 로 만들고 `workspace-action pin` 으로 고정 (사이드바 순서가 안 바뀌게)
+- 회차마다 `stoner-running`·`stoner-wait`·`stoner-idle`·`stoner-goal` 이 없으면 `new-workspace --focus false` 로 만들고 `workspace-action pin` 으로 고정 (사이드바 순서가 안 바뀌게)
 - 옛 `stoner-work` 이름은 그대로 둔다.
 - 직접 만든 게 아닌 workspace(이름을 바꾼 것·작업 세션 틀이 만든 것)는 처음 고정할 때 빈 셸 탭을 하나 더함 → 마지막 작업 탭이 나가도 workspace 가 안 사라짐
 - 레인을 켜면 빈 `stoner-wait` 도 닫지 않음 (cmux·herdr)
