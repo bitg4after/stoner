@@ -1,0 +1,2 @@
+en = "An idle Claude dispatcher groups routine worker progress reports for up to 30 seconds or five messages. Questions, handoffs and explicit wake requests still interrupt the wait."
+ko = "쉬는 Claude 디스패처가 워커의 단순 경과 보고를 최대 30초 또는 5건까지 모아 받습니다. 질문, 작업 인계, 명시적으로 깨우는 요청은 기다리지 않고 전달합니다."
