@@ -1699,6 +1699,12 @@ def type_in(term: adapters.Term, text: str) -> bool:
 DENY_SETTLE = 1.0  # 단축키 거부 뒤 화면이 바뀔 때까지 기다리는 초
 
 
+def _typed(screen: str) -> str:
+    """화면 맨 아래 입력창에 쓰여 있는 글 (입력 줄이 없으면 빈 문자열)."""
+    line = next((x for x in reversed(_bottom(screen)) if _input_line(x)), "")
+    return line[1:].strip()
+
+
 def deny_card(term: adapters.Term) -> bool:
     """새 Claude 단축키 줄 창을 화면에 적힌 거부 키(ctrl+x d)로 거부. cmux 만 — herdr·Orca 는 키 조합을 확인 못 해서 안 보냄
     (보냈다고 '거부함' 으로 잘못 알리지 않게)."""
@@ -1722,7 +1728,15 @@ def _deny_on_screen(conn, row: dict) -> bool:
     if not deny_card(surface):
         return False
     time.sleep(DENY_SETTLE)
-    return not card_shown(_screen(surface))
+    after = _screen(surface)
+    if not after.strip():
+        return False  # 다시 읽기 실패 — 닫혔는지 모름 ('거부함' 으로 알리지 않음)
+    if card_shown(after):
+        # ctrl+x 가 안 먹으면 'd' 가 입력창에 들어감 → 그 한 글자만 지움 (거부를 다시 시도할 때 쌓이지 않게)
+        if _typed(after) == _typed(screen) + "d":
+            _cmux("send-key", "--force", "--surface", surface.id, "backspace")
+        return False
+    return True
 
 
 def _norm_screen(text: str) -> str:

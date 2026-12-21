@@ -392,3 +392,19 @@ def test_old_prompt_still_denied_with_escape(monkeypatch):
     d = _Deny(monkeypatch, ["Bash(git push --force origin main)\nDo you want to proceed?\n❯ 1. Yes\n  2. No"])
     assert remote._deny_on_screen(None, ROW)
     assert d.calls == [("send-key", "--force", "--surface", "S1", "escape")]
+
+
+def test_card_deny_unreadable_screen_after_is_not_denied(monkeypatch):
+    """다시 읽은 화면이 빈 문자열(읽기 실패)이면 닫혔는지 모름 → 거부함으로 알리지 않음."""
+    d = _Deny(monkeypatch, [REAL_AUTO_CARD, ""])
+    assert not remote._deny_on_screen(None, ROW)
+    assert len(d.calls) == 2
+
+
+def test_card_deny_removes_stray_d_when_ctrl_x_missed(monkeypatch):
+    d = _Deny(monkeypatch, [REAL_AUTO_CARD, REAL_AUTO_CARD.replace("❯ \n", "❯ d\n")])
+    assert not remote._deny_on_screen(None, ROW)
+    assert d.calls[-1] == ("send-key", "--force", "--surface", "S1", "backspace")
+    d = _Deny(monkeypatch, [REAL_AUTO_CARD])  # 입력창이 그대로면 지우지 않음
+    assert not remote._deny_on_screen(None, ROW)
+    assert len(d.calls) == 2
