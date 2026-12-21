@@ -211,6 +211,7 @@ html[data-personal]:has(body:not(.worker-open)) { scroll-padding-bottom: var(--d
   .worker-open #detail > header { min-height: 3.6rem; padding: .6rem .85rem; gap: .35rem; }
   .worker-open #detail-title { font-size: 1.07rem; }
   .worker-open #results #detail #conversation { padding: .6rem .85rem max(.85rem, env(safe-area-inset-bottom)); gap: .38rem; }
+  .worker-open #reply-requests .task-ask-actions input { flex: 1 1 6rem; max-width: 9rem; }
   .worker-open #conversation #reply-filters button, .worker-open #conversation #reply-preview button { font-size: .78rem; padding: .32rem .5rem; }
   .worker-open #reply-help { font-size: .71rem; }
 }
@@ -405,6 +406,8 @@ html[data-personal]:has(body:not(.worker-open)) { scroll-padding-bottom: var(--d
 }
 @media (max-height: 740px) {
   .worker-open #detail > header { min-height: 3rem; padding-block: .48rem; }
+  .worker-open[data-page="tasks"] #reply-requests:has(.task-ask-danger) { max-height: 36dvh; }
+  .worker-open #conversation .task-ask:has(> .task-ask-danger) { padding-block: .4rem; gap: .22rem; line-height: 1.35; }
   .worker-open #reply-requests:has(.codex-request) { max-height: max(6rem,calc(100dvh - 17.5rem)); }
   #conversation .codex-request { padding-block: .64rem; }
   #conversation .approval-summary p { margin-block: .32rem .6rem; }

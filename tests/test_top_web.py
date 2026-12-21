@@ -2910,6 +2910,32 @@ def test_task_mobile_keeps_one_recipient_and_restores_the_list(browser_api, seed
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_mobile_keeps_both_permission_actions_in_view(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,danger,state,created_at) "
+                     "VALUES ('mobile', 'web-sid', 'permission', 'Bash', 'Review this command', '위험한 변경', 'sent', ?)",
+                     (time.time() - 5,))
+    page.set_viewport_size({"width": 320, "height": 569})
+    page.reload()
+    find(f'#rows [data-id="{tid}"] .row-title').click()
+    allow = find(".task-ask-allow")
+    deny = find(".task-ask-actions button").last
+    expect(allow).to_be_disabled()
+    expect(deny).to_be_enabled()
+    expect(allow).to_be_in_viewport(ratio=1)
+    expect(deny).to_be_in_viewport(ratio=1)
+    expect(find("#reply-requests .tab-screen button").first).to_be_in_viewport(ratio=1)
+    expect(find("#reply-send")).to_be_in_viewport(ratio=1)
+    find(".task-ask-actions input").fill("허용")
+    expect(allow).to_be_enabled()
+    expect(deny).to_be_in_viewport(ratio=1)
+    assert conn.execute("SELECT answered_at FROM remote_ask WHERE token='mobile'").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_history_filters_restore_without_pushing_each_keystroke(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
     find = page.locator
