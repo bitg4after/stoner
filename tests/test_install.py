@@ -783,6 +783,7 @@ def _isolate_setup(monkeypatch, *, interactive=False):
     monkeypatch.setenv("STONER_LANG", "en")
     monkeypatch.setattr(install.shutil, "which", lambda name: "/bin/codex" if name == "codex" else None)
     monkeypatch.setattr(setup, "setup_ingress", lambda *args: [])
+    monkeypatch.setattr(setup, "setup_channel", lambda *args: [])
     for module, name in ((lifecycle, "ensure_layout"), (scanner, "install"), (hooks_install, "install"),
                          (hooks_install, "install_cmux_permissions"), (install, "install_skill")):
         monkeypatch.setattr(module, name, lambda *args, **kwargs: None)
@@ -1351,3 +1352,56 @@ def test_ai_commands_follow_dispatcher(monkeypatch, agent, launcher, installed, 
     if not custom:
         assert store.get_setting(conn, "summarizer", "") == store.get_setting(conn, "doctor_command", "") == ""
     conn.close()
+
+
+@pytest.fixture
+def channel_setup(monkeypatch):
+    """setup_channel: 연결된 채널은 state["channels"], 입력은 state["typed"], Slack 설정 호출은 state["slack"]."""
+    from stoner import setup
+    from stoner.channels.slack import cli as slack_cli
+    state = {"channels": [], "typed": [], "slack": []}
+    monkeypatch.setattr(setup, "linked_channels", lambda conn: state["channels"])
+    monkeypatch.setattr(slack_cli, "setup", lambda mode, server: state["slack"].append((mode, server)))
+    monkeypatch.setattr("builtins.input", lambda prompt="": state["typed"].pop(0))
+    return state
+
+
+@pytest.mark.parametrize("typed, slack, note", [
+    (["", ""], [], "stoner.telegram"),                                   # 개인 → Telegram (기본)
+    (["1", "2"], [("app", None)], None),                                  # 개인 → Slack 개인 앱
+    (["2", "", "https://relay.example.com"], [(None, "https://relay.example.com")], "/stoner-link"),  # 회사·팀 → relay
+    (["2", "1", ""], [], "/stoner-link"),                                # relay 주소는 나중에 (/stoner-link 응답의 --server)
+    (["2", "2"], [("app", None)], None),                                  # 회사·팀 → Slack 개인 앱
+    (["2", "3"], [], "stoner.telegram"),                                 # 회사·팀도 Telegram 가능
+    (["n"], [], None),                                                   # 건너뜀
+])
+def test_setup_channel_picks_usage_then_channel(channel_setup, typed, slack, note):
+    from stoner import setup
+    channel_setup["typed"] = typed
+    notes = setup.setup_channel(dry_run=False, interactive=True)
+    assert channel_setup["slack"] == slack and channel_setup["typed"] == []
+    assert (note in notes[0]) if note else notes == []
+
+
+def test_setup_channel_relay_flag_skips_questions(channel_setup):
+    from stoner import setup
+    notes = setup.setup_channel(dry_run=False, interactive=False, relay="https://relay.example.com")
+    assert channel_setup["slack"] == [(None, "https://relay.example.com")] and "/stoner-link" in notes[0]
+
+
+@pytest.mark.parametrize("channels, mode", [(["telegram"], ""), ([], "relay")])
+def test_setup_channel_leaves_existing_channel_alone(channel_setup, channels, mode):
+    from stoner import setup, store
+    channel_setup["channels"] = channels
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "slack_mode", mode)
+    assert setup.setup_channel(dry_run=False, interactive=True, relay="https://relay.example.com") == []
+    assert channel_setup["slack"] == []
+
+
+def test_setup_channel_dry_run_or_no_tty_asks_nothing(channel_setup):
+    from stoner import setup
+    assert setup.setup_channel(dry_run=True, interactive=True) == []
+    assert setup.setup_channel(dry_run=False, interactive=False) == []
+    assert channel_setup["slack"] == []

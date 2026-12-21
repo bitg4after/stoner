@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 추가
+
+- `stoner setup` 이 연결된 채널이 없을 때 어디서 쓰는지 물음: 개인(Telegram 봇 또는 Slack 개인 앱) / 회사·팀(Slack 공용 relay, Slack 개인 앱, Telegram). 기존 Slack 설정만 채움. `--relay <URL>` 이면 묻지 않고 Slack relay 로 설정.
+
 ## [0.2.16] - 2026-12-21
 
 ### 추가

@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `stoner setup` asks where you will use stoner when no channel is connected yet: personal (Telegram bot or Slack personal app) or company or team (Slack shared relay, Slack personal app or Telegram). It only fills the existing Slack settings. `--relay <URL>` sets the Slack relay without asking.
+
 ## [0.2.16] - 2026-12-21
 
 ### Added
