@@ -189,6 +189,8 @@ def call(name: str, args: dict) -> str:
             light = args.get("light", False)
             if not isinstance(light, bool):
                 raise ValueError("light must be a boolean")
+            if args.get("goal_orchestrator") is not None and to_type != "new":
+                raise ValueError("goal_orchestrator requires to=new")
             if to_type == "new":
                 from stoner import ingress
                 if args.get("asks"):
@@ -199,6 +201,7 @@ def call(name: str, args: dict) -> str:
                                                       refs=args.get("refs", []), engine=args.get("engine"), light=light,
                                                       model=args.get("model"), tags=args.get("tags") or [],
                                                       tag_new=args.get("tag_new"), sender_verified=verified,
+                                                      goal_orchestrator=args.get("goal_orchestrator"),
                                                       reassign=reassign, lineage=lineage, scope=scope)
                 except ingress.OutsideRoot as e:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게 (CLI 와 같음)
                     if reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절 (CLI 와 같음)
@@ -333,6 +336,9 @@ def call(name: str, args: dict) -> str:
                     lines.append(task_line)
                 if line := mailbox.scope_line(conn, m):  # Rust stoner-mcp inbox 도 같은 줄
                     lines.append(line)
+            from stoner import autonomy
+            if any(m.kind == "handoff" for m, *_ in items) and (policy := autonomy.context(conn, sid)):
+                lines.append(policy)
             lines.extend(mailbox.handoff_lines(conn, [m for m, *_ in items]))  # #244 (Rust stoner-mcp inbox 도 같은 줄)
             return "\n".join(lines) or t("mcp.inbox_empty")
         if name == "bug_draft":

@@ -168,7 +168,7 @@ The server listens on `127.0.0.1` and uses an access token in its local URL. Kee
 
 #### Talk to the dispatcher and workers
 
-Run `stoner top` in your own terminal. In the browser, open **Dispatcher → Overview** to see each worker's tasks, recent replies and unanswered questions. Use **By worker** to focus on one task or **By request** to see the workers handling the same request.
+Run `stoner top` in your own terminal. In the browser, open **Dispatcher → Overview** to see each worker's tasks, recent replies and unanswered questions. Next to the search box, choose **By worker** or **By request** to group the list. Your open conversation and draft stay in place.
 
 Search **Q&A history** and choose **Follow up** to ask the dispatcher about the original question and task. **Save to memo** lets you edit an excerpt before it appears in ordinary memos. Open the memo to return to the conversation.
 

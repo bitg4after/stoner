@@ -496,7 +496,7 @@ def test_watchdog_restricts_cmux_but_explicit_close_still_works(env, said, monke
 
     monkeypatch.setattr(remote, "close", close)
     assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == []
-    assert calls == [{"stoner-running", "stoner-idle", "stoner-wait"}]
+    assert calls == [{"stoner-running", "stoner-idle", "stoner-wait", "stoner-goal"}]
     assert tabs.close(conn, WORK, T0 + WAIT, live)[0]
     assert calls[-1] is None
 
@@ -571,3 +571,12 @@ def test_unfinished_user_tab_is_never_closed_explicitly(env, said):
     _handed(conn, "mine-0001", 9, live, state="accepted")
     ok, text = tabs.close_finished(conn, "mine-0001", T0 + WAIT, live)
     assert not ok and env["closed"] == []
+
+
+def test_herdr_private_watchdog(env, said, monkeypatch):
+    conn = env["conn"]
+    _, live = work(conn)
+    monkeypatch.setattr(adapters, "terminal_of", lambda *a: adapters.Term("herdr", "p"))
+    monkeypatch.setattr(remote, "close", lambda term, *, workspaces=None: workspaces is None)
+    assert not tabs.close_done(conn, T0 + WAIT, WAIT, live)
+    assert tabs.close(conn, WORK, T0 + WAIT, live)[0]

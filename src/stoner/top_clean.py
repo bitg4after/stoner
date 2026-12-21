@@ -252,7 +252,9 @@ def apply_selected(root: str, ids: list[str], items: list[dict], idle_days: int 
             for item in tabs:
                 tab = live.get(item["id"])
                 if not tab:
-                    results.append({"id": item["id"], "ok": False, "retryable": False, "message": t("이미 닫힘")})
+                    msg = (worktree_tabs.t("herdr 관리 대상 탭을 확인할 수 없음")
+                           if item["id"].startswith("tab:herdr:") else t("이미 닫힘"))
+                    results.append({"id": item["id"], "ok": False, "retryable": False, "message": msg})
                     continue
                 ok, msg = tabjudge.close_checked(conn, tab, item.get("info") or {})
                 results.append({"id": item["id"], "ok": ok, "message": msg})

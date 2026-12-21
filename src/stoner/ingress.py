@@ -378,6 +378,7 @@ WORK_PROMPT = {
 - 수락은 `stoner ack <id> --state accepted`, 끝나면 `stoner ack <id> --state completed`
 - 결과는 `stoner send --reply <id> "..."` 로 회신
 - 일이 끝나면 회신한 뒤 반드시 `stoner ack <id> --state completed` (못 하게 됐으면 failed, 안 맡으면 declined)
+- dispatcher에게 단순 경과만 알릴 때는 본문을 `[progress] `로 시작한다. 질문·결정·긴급 보고에는 붙이지 않는다.
 - 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
 - 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '선택 대기' 로 바뀌고, 답이 오면 다시 '진행 중'
 - 고를 보기가 여러 개면 `--choices` 에 question 과 순서대로 options 를 첨부. 각 보기의 label 필수, recommended·impact 선택
@@ -391,6 +392,7 @@ WORK_PROMPT = {
 - Accept with `stoner ack <id> --state accepted`, and when done `stoner ack <id> --state completed`
 - Reply with the result using `stoner send --reply <id> "..."`
 - When the work is done, reply and then always run `stoner ack <id> --state completed` (failed if you could not do it, declined if you do not take it)
+- Prefix routine progress to the dispatcher with `[progress] `. Never use it for questions, decisions or urgent reports.
 - If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
 - If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as waiting until the answer comes
 - If there are several options, attach `--choices` with a question and options in order. Each option takes a label and optional recommended and impact fields
@@ -412,6 +414,7 @@ WORK_PROMPT_CODEX = {
 - 내부 결과는 MCP `routine`(operation=send, arguments={reply_to, body}) 으로 회신. 기존 설치는 `send`(reply_to=<id>, body="...") 사용 가능. 외부 회신은 사용자 승인 범위를 확인한 뒤 `send` 사용
 - 일이 끝나면 회신한 뒤 반드시 `ack`(id, state=completed) (못 하게 됐으면 failed, 안 맡으면 declined)
 - 질문·확인 요청은 터미널에만 쓰고 멈추지 말고 반드시 `send` 회신으로 (터미널 글은 dispatcher 가 못 봄)
+- dispatcher에게 단순 경과만 알릴 때는 본문을 `[progress] `로 시작한다. 질문·결정·긴급 보고에는 붙이지 않는다.
 - 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
 - 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '선택 대기' 로 바뀌고, 답이 오면 다시 '진행 중'
 - 고를 보기가 여러 개면 send 인자(또는 routine 의 arguments)에 choices={question, options} 첨부. 보기 순서대로 label 필수, recommended·impact 선택
@@ -427,6 +430,7 @@ WORK_PROMPT_CODEX = {
 - Reply internally with MCP `routine` (operation=send, arguments={reply_to, body}). Existing installations can use `send` (reply_to=<id>, body="..."). For an external reply, use `send` after checking the user's authorization.
 - When the work is done, reply and then always `ack` (id, state=completed) (failed if you could not do it, declined if you do not take it)
 - Ask questions and confirmations with a `send` reply, never only in the terminal and then stop (the dispatcher cannot see terminal text)
+- Prefix routine progress to the dispatcher with `[progress] `. Never use it for questions, decisions or urgent reports.
 - If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
 - If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as waiting until the answer comes
 - If there are several options, include choices={question, options} in send or routine's arguments. Keep options in order, each with a label and optional recommended and impact fields
@@ -1631,6 +1635,19 @@ WORK_TEMPLATES["cmux"] = (
     "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
     "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")
 
+# herdr 도 cmux 처럼 {workspace}(레인) 안에 탭을 더함 (없을 때만 그 이름으로 새로). --workspace 를 안 주면
+# 지금 보고 있는 workspace 에 생겨서 레인 밖(개인 workspace)이라 레인 이동·자동 종료·AI 정리에서 빠짐.
+# 새 workspace 의 첫 탭은 이름이 없어서 tab rename 으로 {name} 을 붙임. pane run 은 셸에 입력하므로 짧은 {script}.
+WORK_TEMPLATES["herdr"] = (
+    "ws=$(herdr workspace list | python3 -c 'import json,sys\ntry: d=json.load(sys.stdin)[\"result\"][\"workspaces\"]\n"
+    "except Exception: d=[]\nprint(next((w[\"workspace_id\"] for w in d if w.get(\"label\") == sys.argv[1]), \"\"))' "
+    "{workspace}); "
+    "if [ -n \"$ws\" ]; then out=$(herdr tab create --workspace \"$ws\" --cwd {cwd} --label {name} --no-focus); "
+    "else out=$(herdr workspace create --cwd {cwd} --label {workspace} --no-focus); fi && "
+    "set -- $(printf '%s' \"$out\" | python3 -c 'import json,sys; r=json.load(sys.stdin)[\"result\"]; "
+    "print(r[\"tab\"][\"tab_id\"], r[\"root_pane\"][\"pane_id\"])') && [ -n \"$2\" ] && "
+    "{ [ -n \"$ws\" ] || herdr tab rename \"$1\" {name}; } && herdr pane run \"$2\" {script}")
+
 
 # dispatcher_command 가 cmux 기본 틀이면 실제로는 이것으로 띄움: 이름이 stoner-dispatcher 인 workspace 가 있으면
 # (여럿이면 고정(pinned)된 것 먼저) 그 안에 탭을 더하고, 없을 때만 그 이름으로 새로 만듦.
@@ -1671,7 +1688,7 @@ class OutsideRoot(ValueError):
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine=None,
                 model=None, light=False, bypass=False, tags=(), tag_new=None, approved_dir: str | None = None, approved_profile=False,
-                sender_verified: bool | None = None, reassign: bool = False, supersedes=(),
+                sender_verified: bool | None = None, reassign: bool = False, supersedes=(), goal_orchestrator=None,
                 lineage: dict[int, str | None] | None = None, scope=()) -> tuple[str, str]:
     """`send --to new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 일을 넘김. (메시지 ID, 기동 보고). 안 되면 ValueError.
     작업 폴더 밖이면 OutsideRoot. approved_dir: S9 일회 승인(oprequest)으로 사용자가 승인한 그 실제 폴더만 작업 폴더 밖이어도 띄움.
@@ -1704,6 +1721,8 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     inside = any(path.is_relative_to(r) for r in roots)
     if bypass and (not sender_verified or not path.is_dir() or not inside):
         raise ValueError(t("--bypass 는 확인된 dispatcher 가 작업 폴더 안에서 띄울 때만 쓸 수 있음"))
+    if goal_orchestrator is not None and (not sender_verified or not inside):
+        raise ValueError("goal_orchestrator requires a verified dispatcher and a trusted work root")
     if not path.is_dir() or not (inside or str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=" · ".join(map(str, roots)), cwd=path),
                           path, profile)
@@ -1715,6 +1734,10 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
         with conn:
             if bypass and not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
+            if goal_orchestrator is not None:
+                from stoner import goals
+                goal = goals.register_orchestrator(conn, goal_orchestrator, sid, now)
+                tags = [*(tags or ()), goal]
             skip_prompts = worker_bypass(conn, path, requested=bypass)
             if bypass and (not skip_prompts or mailbox._guarded_send(conn, sender, now, refs)):
                 raise ValueError(t("--bypass 는 승인된 권한 생략 폴더의 보호 표시 없는 요청에만 쓸 수 있음"))
@@ -1854,7 +1877,7 @@ def nudge(conn, sid: str, count: int) -> str:
             screen = watchdog.screen(viewer) if viewer else None
             # 확인 창이 떠 있는 화면에 입력하면 턴이 아니라 창의 보기로 들어감 → 닿음(cmux-input)이 아님
             if screen and not any(mark in screen.lower() for mark in watchdog.BUSY_MARKS) \
-                    and not any(mark in screen for mark in remote.DIALOG_MARKS) \
+                    and not any(mark in screen for mark in remote.DIALOG_MARKS) and not remote.dialog_shown(screen) \
                     and watchdog.cmux_paste(viewer, notice):
                 return "cmux-input"
     info = adapters.herdr_agents().get(sid)
@@ -2080,6 +2103,17 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
     if alerts:
         notice(conn, ch, next((a.message_id for a in alerts if a.message_id), None),
                "\n\n".join(a.text for a in alerts), now, log, live)
+    try:  # 확인 창에 오래 멈춘 세션 (promptwatch.py): dispatcher 가 바로 그 창에 멈췄을 수 있어 채널로 바로
+        from stoner import promptwatch
+        prompts = promptwatch.check(conn, now, live, log)
+    except Exception:  # 실패해도 감시 회차는 계속
+        from stoner import incident
+        incident.record_exc("promptwatch")
+        prompts = []
+    for text in prompts:
+        log(text.splitlines()[0])
+    if prompts:
+        notify(conn, ch, None, "\n\n".join(prompts), log)
 
 
 def account_watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log, status=None) -> None:
@@ -2606,6 +2640,8 @@ def token_conflict_alert(conn: sqlite3.Connection, ch: Channel, now: float) -> b
 def role_main(action: str, role: str, session: str | None, force: bool = False) -> None:
     conn = store.connect()
     now = time.time()
+    if role != ROLE and (action != "unset" or not role.startswith("goal:") or not role[5:].strip()):
+        raise SystemExit("expected dispatcher or role unset goal:NAME")
     if action == "show":
         rows = conn.execute("SELECT role, session_id FROM session_role ORDER BY role").fetchall()
         if not rows:
@@ -2617,6 +2653,19 @@ def role_main(action: str, role: str, session: str | None, force: bool = False) 
         return
     if action == "unset":
         with conn:
+            if role != ROLE:
+                from stoner import assignment, goals, journal
+                assignment.begin(conn)
+                caller = mailbox.caller_session(conn)
+                if journal.caller(None) and not (
+                    caller and is_active_dispatcher(conn, caller)
+                    and (mailbox.sender_verified(conn, caller) or mailbox.codex_cli_sender_verified(conn, caller))
+                ):
+                    raise SystemExit("role unset goal:NAME requires a terminal or the current dispatcher")
+                try:
+                    role = "goal:" + goals._resolve(conn, role[5:])
+                except ValueError as exc:
+                    raise SystemExit(str(exc)) from exc
             unassign(conn, role)
         print(t("{role} 내려놓음", role=role))
         return

@@ -1169,6 +1169,53 @@ def test_herdr_template_runs_script_in_new_tab_pane(tmp_path, monkeypatch):
                                             f"pane run w1:p7 {ingress.launcher_path('abc')}"]
 
 
+def _fake_herdr(tmp_path, workspaces):
+    """workspace list 는 주어진 목록, tab·workspace create 는 새 탭·pane JSON. 받은 인자는 $OUT 에 한 줄씩."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    listed = json.dumps({"result": {"workspaces": workspaces}})
+    (fake_bin / "herdr").write_text(
+        '#!/bin/sh\necho "$@" >> "$OUT"\n'
+        f"case \"$1 $2\" in \"workspace list\") echo '{listed}';; "
+        '"tab create") echo \'{"result":{"tab":{"tab_id":"w2:t5"},"root_pane":{"pane_id":"w2:p9"}}}\';; '
+        '"workspace create") echo \'{"result":{"workspace":{"workspace_id":"w3"},"tab":{"tab_id":"w3:t1"},'
+        '"root_pane":{"pane_id":"w3:p1"}}}\';; esac\n')
+    (fake_bin / "herdr").chmod(0o755)
+    return fake_bin
+
+
+@pytest.mark.parametrize("lanes_on, workspace", [("on", "stoner-running"), ("off", "stoner-work")])
+def test_new_herdr_worker_opens_in_lane_workspace(conn, tmp_path, lanes_on, workspace):
+    """회귀(#342 뒤): 새 herdr 작업 탭이 보고 있는 workspace 가 아니라 레인(stoner-running) workspace 에 생김.
+    레인을 끄면 예전 stoner-work."""
+    from stoner import lanes
+    with conn:
+        store.set_setting(conn, "lane_tabs", lanes_on)
+    fake_bin = _fake_herdr(tmp_path, [{"workspace_id": "w1", "label": "개인", "focused": True},
+                                      {"workspace_id": "w2", "label": workspace}])
+    out = tmp_path / "calls"
+    cmd = ingress.spawn_command(ingress.WORK_TEMPLATES["herdr"], "abc", "/w", name="일 제목",
+                                workspace=lanes.spawn_workspace(conn))
+    subprocess.run(cmd, shell=True, check=True, env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                                                      "OUT": str(out)})
+    assert out.read_text().splitlines() == ["workspace list",
+                                            "tab create --workspace w2 --cwd /w --label 일 제목 --no-focus",
+                                            f"pane run w2:p9 {ingress.launcher_path('abc')}"]
+
+
+def test_new_herdr_worker_creates_missing_lane_workspace(tmp_path):
+    """레인 workspace 가 없으면 그 이름으로 새로 만들고 첫 탭에 일 제목을 붙임."""
+    fake_bin = _fake_herdr(tmp_path, [{"workspace_id": "w1", "label": "개인", "focused": True}])
+    out = tmp_path / "calls"
+    cmd = ingress.spawn_command(ingress.WORK_TEMPLATES["herdr"], "abc", "/w", name="일 제목", workspace="stoner-running")
+    subprocess.run(cmd, shell=True, check=True, env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                                                      "OUT": str(out)})
+    assert out.read_text().splitlines() == ["workspace list",
+                                            "workspace create --cwd /w --label stoner-running --no-focus",
+                                            "tab rename w3:t1 일 제목",
+                                            f"pane run w3:p1 {ingress.launcher_path('abc')}"]
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="osacompile 은 macOS 만")
 def test_terminal_template_applescript_compiles(tmp_path):
     """Terminal.app 틀의 AppleScript 가 문법상 맞는지 (실행하지 않고 컴파일만)."""
@@ -2679,3 +2726,123 @@ def test_ingest_retry_exits_when_manage_thread_dies(conn, monkeypatch):
     assert len(tries) == 3
     assert ingress.get_cursor(conn, "telegram") is None
     assert conn.execute("SELECT COUNT(*) FROM inbound").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("mcp", [True, False])
+def test_launch_goal_orchestrator(conn, disp, monkeypatch, capsys, mcp):
+    from stoner import goals
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+    monkeypatch.setattr(mailbox, "sender_verified", lambda *a, **kw: True)
+    if mcp:
+        res = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "send", "arguments": {"to": "new", "kind": "handoff", "session": "disp",
+                                         "body": "일", "goal_orchestrator": "demo"}}})["result"]
+        assert not res.get("isError"), res
+    else:
+        send_cli(monkeypatch, capsys, "일", "--kind", "handoff", "--to", "new", "--goal-orchestrator", "demo")
+    sid = disp[1][0][1]
+    assert ingress.get_role(conn, "goal:demo").session_id == sid
+    assert goals.orchestrator_goal(conn, sid) == "demo"
+    assert ingress.get_role(conn).session_id == "disp"
+    with pytest.raises(ValueError):
+        ingress.handoff_new(conn, "disp", "", "일", 50, goal_orchestrator="demo", sender_verified=True)
+    assert len(disp[1]) == 1
+
+
+def test_goal_launch_requires_verification_and_rolls_back_on_spawn_error(conn, disp, monkeypatch):
+    from stoner import goals
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+    with pytest.raises(ValueError, match="verified"):
+        ingress.handoff_new(conn, "disp", "", "일", 50, goal_orchestrator="demo", sender_verified=False)
+    assert not disp[1]
+
+    def fail(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(ingress, "spawn", fail)
+    with pytest.raises(ValueError, match="spawn failed"):
+        ingress.handoff_new(conn, "disp", "", "일", 51, goal_orchestrator="demo", sender_verified=True)
+    assert ingress.get_role(conn, "goal:demo") is None
+
+
+@pytest.mark.parametrize("state", ["ended", "dead", "live", "partial", "unknown", "launching", "expired"])
+def test_goal_owner_replacement(conn, monkeypatch, state):
+    from stoner import agents, goals, tabs
+
+    now = 2000
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+        goals.register_orchestrator(conn, "demo", "old", 20)
+        if state in ("launching", "expired"):
+            tabs.record_work(conn, "old", 20, launch_expires_at=now + (1 if state == "launching" else -1))
+        else:
+            store.insert_session(conn, "old", "claude", "1", "", "/tmp", None, 20)
+            if state == "ended":
+                conn.execute("UPDATE agent_session SET ended_at = 30 WHERE session_id = 'old'")
+    live = agents.LiveSessions({"old": 123} if state == "live" else {},
+                               set() if state in ("unknown", "ended") else {"claude"},
+                               {"claude"} if state == "partial" else set())
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    if state in ("ended", "dead", "expired"):
+        with conn:
+            goals.register_orchestrator(conn, "demo", "new", now)
+        assert ingress.get_role(conn, "goal:demo").session_id == "new"
+    else:
+        with pytest.raises(ValueError, match="already assigned"), conn:
+            goals.register_orchestrator(conn, "demo", "new", now)
+        assert ingress.get_role(conn, "goal:demo").session_id == "old"
+
+
+@pytest.mark.parametrize("caller", ["terminal", "dispatcher", "worker", "codex", "spoof"])
+def test_goal_role_unset(conn, monkeypatch, caller):
+    from stoner import goals
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+        goals.register_orchestrator(conn, "demo", "worker", 20)
+        ingress.assign(conn, "disp", 20)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    if caller == "codex":
+        monkeypatch.setenv("CODEX_THREAD_ID", "worker")
+    elif caller != "terminal":
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "worker" if caller == "worker" else "disp")
+    monkeypatch.setattr(mailbox, "sender_verified", lambda *a, **kw: caller != "spoof")
+    monkeypatch.setattr(sys, "argv", ["stoner", "role", "unset", "goal:demo"])
+    if caller in ("terminal", "dispatcher"):
+        cli.main()
+        assert ingress.get_role(conn, "goal:demo") is None
+    else:
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert ingress.get_role(conn, "goal:demo").session_id == "worker"
+    assert ingress.get_role(conn).session_id == "disp"
+
+
+def test_goal_replacement_spawn_failure_preserves_prior_role(conn, disp, monkeypatch):
+    from stoner import goals
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+        goals.register_orchestrator(conn, "demo", "old", 20)
+        store.insert_session(conn, "old", "claude", "1", "", "/tmp", None, 20)
+        conn.execute("UPDATE agent_session SET ended_at = 30 WHERE session_id = 'old'")
+
+    def fail(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(ingress, "spawn", fail)
+    with pytest.raises(ValueError, match="spawn failed"):
+        ingress.handoff_new(conn, "disp", "", "일", 50, goal_orchestrator="demo", sender_verified=True)
+    assert ingress.get_role(conn, "goal:demo").session_id == "old"
+
+
+@pytest.mark.parametrize("action,role", [("set", "goal:demo"), ("unset", "goal:"), ("unset", "other")])
+def test_goal_unset_does_not_enable_arbitrary_roles(conn, monkeypatch, action, role):
+    monkeypatch.setattr(sys, "argv", ["stoner", "role", action, role, "--session", "worker"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert not ingress.get_role(conn, role)

@@ -208,6 +208,91 @@ DANGER = [
 ]
 DIALOG_MARKS = ("Do you want", "Would you like", "proceed?")  # Claude 확인 창 문구
 DIALOG_TYPES = ("permission_prompt", "elicitation_dialog")  # 창이 떠 있다는 Notification (idle_prompt 는 쉬는 중이라 아님)
+# 새 Claude 권한 창은 '하고 싶나요' 문구 없이 단축키 줄만 보임. 12-20 실측 두 가지:
+#  - 'ctrl+x y this session · ctrl+x o once · ctrl+x d deny' 가 화면 맨 끝 (좁으면 줄바꿈)
+#  - v2.1.353 auto mode 거부 카드: '╰ ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more' 아래에
+#    입력창(─ 줄 · ❯ · ─ 줄)과 상태줄 1~2줄
+_DIALOG_FOOTER = re.compile(r"ctrl\+x y (?:this session|always) · ctrl\+x o once · ?ctrl\+x d deny(?: · learn more)?", re.I)
+DIALOG_BOTTOM_LINES = 15
+_BOX = "│┃|╭╰╮╯"
+# 예전 Claude·Codex 창 문구. 'Press enter to confirm' 은 Codex 창에만 나오는 줄이라 그것만으로 창
+_DIALOG_QUESTION_MARKS = DIALOG_MARKS
+_DIALOG_SELF_MARKS = ("Press enter to confirm",)
+# 창의 보기 줄 (❯ 1. Yes · › 1. Yes, proceed · 2. No) — 끝난 답변 속 'Would you like …?' 와 창을 가름
+_DIALOG_OPTION = re.compile(r"^(?:[❯›>]\s*)?[1-9][.)]\s+\S")
+_INPUT_RULE = re.compile(r"^[─━]{10,}")  # 입력창 위아래 가로줄 (오른쪽에 세션 제목이 붙기도 함)
+STATUS_LINES = 3  # 입력창 아래 상태줄 (statusLine · 모드 줄)
+
+
+def _input_line(line: str) -> bool:
+    """대화 입력창 줄 (❯ · > 뒤 빈칸이나 입력 중인 글). 창의 보기 줄(❯ 1. Yes)은 아님."""
+    return bool(re.match(r"^[❯>](?:\s|$)", line)) and not _DIALOG_OPTION.match(line)
+
+
+def _input_box(lines: list[str]) -> bool:
+    """lines 가 입력창 아래쪽 화면: 입력 줄(위 가로줄은 있어도 없어도, 여러 줄 입력이면 아래 가로줄까지) 뒤 상태줄 STATUS_LINES 줄 이하."""
+    i = next((k for k, line in enumerate(lines) if _input_line(line)), None)
+    if i is None or any(not _INPUT_RULE.match(x) for x in lines[:i]):
+        return False
+    rest = lines[i + 1:]
+    # 여러 줄 입력: 입력 줄 아래 가로줄까지는 쓰는 중인 글. 가로줄 뒤만 상태줄
+    rule = next((k for k, line in enumerate(rest) if _INPUT_RULE.match(line)), None)
+    if rule is not None:
+        rest = rest[rule + 1:]
+    return len(rest) <= STATUS_LINES
+
+
+def _footer_live(lines: list[str]) -> bool:
+    """단축키 줄(1~3줄로 줄바꿈돼도)이 화면 맨 끝이거나, 그 아래가 가로줄로 시작하는 입력창·상태줄뿐 (살아 있는 창).
+    대화 글 속 같은 글자·바로 뒤에 맨 입력 줄만 있는 지난 창은 아님."""
+    for end in range(len(lines) - 1, -1, -1):
+        for k in (1, 2, 3):
+            if end - k + 1 < 0:
+                break
+            joined = " ".join(" ".join(lines[end - k + 1:end + 1]).split())
+            if _DIALOG_FOOTER.fullmatch(joined):
+                after = lines[end + 1:]
+                return not after or (bool(_INPUT_RULE.match(after[0])) and _input_box(after))
+    return False
+
+
+def _bottom(screen: str | None) -> list[str]:
+    """화면 맨 아래 DIALOG_BOTTOM_LINES 줄 (빈 줄·상자 테두리 글자 뺌)."""
+    lines = [line.strip().strip(_BOX).strip() for line in (screen or "").splitlines() if line.strip()]
+    return [line for line in lines[-DIALOG_BOTTOM_LINES:] if line]
+
+
+def card_shown(screen: str | None) -> bool:
+    """새 Claude 단축키 줄 창(auto mode 거부 카드 등)이 살아 있음. 이 창은 턴이 끝난 뒤(Stop)에도 떠 있고(12-20 실측),
+    입력창이 살아 있어 Esc 가 창을 닫는다는 보장이 없음 → 거부는 화면에 적힌 ctrl+x d 로 (deny_card)."""
+    return _footer_live(_bottom(screen))
+
+
+def dialog_shown(screen: str | None) -> bool:
+    """화면 맨 아래(빈 줄 빼고 DIALOG_BOTTOM_LINES 줄)에 확인 창이 떠 있는지 — 예전·새 Claude 형식, Codex 형식.
+    hook 기록 없이 화면만으로 보는 감시(promptwatch·failover 자동 거부·lanes 대기 탭)용. 대소문자는 가리지 않음 (lanes 는 소문자 화면).
+    - 새 Claude 형식: 단축키 줄이 화면 맨 끝이거나 그 아래가 입력창·상태줄뿐 (_footer_live)
+    - 예전 Claude·Codex: 창 문구 줄 아래에 보기 줄(1. …)이 있어야 창. 그 아래에 입력창이 보이면 끝난 답변 속 질문·번호 목록
+    - 작업 중 표시(watchdog.BUSY_MARKS): 창보다 아래에 있을 때만 작업 중 (창 위의 병렬 도구 스피너는 창을 가리지 않음,
+      12-10 처럼 병렬 도구가 도는 동안 뜬 창을 놓치지 않게)"""
+    from stoner import watchdog
+    lines = _bottom(screen)
+    if not lines:
+        return False
+    if _footer_live(lines):
+        return True
+    busy = max((i for i, line in enumerate(lines) if any(m in line.lower() for m in watchdog.BUSY_MARKS)), default=-1)
+    for i in range(len(lines) - 1, busy, -1):
+        low = lines[i].lower()
+        if any(m.lower() in low for m in _DIALOG_SELF_MARKS):
+            return True
+        below = lines[i + 1:]
+        if (any(m.lower() in low for m in _DIALOG_QUESTION_MARKS) and any(_DIALOG_OPTION.match(x) for x in below)
+                and not any(_input_line(x) or "? for shortcuts" in x for x in below)):
+            return True
+    return False
+
+
 # 자리 비움 중 원격 허용이 가능한 것 (safe). 위험 패턴(DANGER)이 차단 목록이라 못 잡는 것(python -c, 스크립트 실행, 2단계)을 허용 목록으로 막음
 DANGER_LONG, DANGER_UNSAFE = "긴 명령", "허용 목록 밖"
 SAFE_READ_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead", "ExitPlanMode")
@@ -248,7 +333,7 @@ def _queue_worker_notice(conn, sid: str, now: float, wait_key: str | None) -> No
     if not conn.execute(
             "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL "
             "AND NOT EXISTS (SELECT 1 FROM session_guard WHERE session_id = ?1) "
-            "AND NOT EXISTS (SELECT 1 FROM session_role WHERE session_id = ?1)", (sid,)).fetchone():
+            "AND NOT EXISTS (SELECT 1 FROM session_role WHERE session_id = ?1 AND role NOT GLOB 'goal:?*')", (sid,)).fetchone():
         return
     if not any(_worker_channel(conn, channel, store.get_setting(conn, f"{channel}_chat", ""))
                for channel in ("telegram", "slack")):
@@ -600,12 +685,12 @@ def from_channel(conn, sid: str) -> bool:
     """채널(Slack·Telegram)에서 시작한 작업의 세션: dispatcher(지금·예전), 채널 메시지나 dispatcher 가 넘긴 일을 받은 세션.
     발신자 stoner 의 handoff(assignment: failover 재배정·수동 --reassign)도 원래 dispatcher·채널 일을 다시 넘긴 것이라 포함.
     컴퓨터 앞에서 직접 대화하는 세션의 확인 창까지 채널로 보내면 시끄러워서 거름 (자리 비움 중이면 전부 보냄)."""
-    from stoner import ingress
+    from stoner import ingress, mailbox
     ids = (sid, store.resolve_session(conn, sid))
     role = ingress.get_role(conn)
     if role and role.session_id in ids:
         return True
-    rows = [d for (d,) in conn.execute("SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role")]
+    rows = [d for (d,) in conn.execute(mailbox.DISPATCHERS)]
     dispatchers = set(rows) | {store.resolve_session(conn, d) for d in rows}  # 기록이 옛 ID 에 남은 이어진 세션까지
     if dispatchers & set(ids):
         return True
@@ -622,9 +707,11 @@ def on_notification(conn, sid: str, payload: dict, now: float) -> str | None:
         return None
     ntype = str(payload.get("notification_type") or "")
     message = str(payload.get("message") or "")
-    if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND mode IS NOT NULL AND created_at > ?",
-                    (sid, now - ttl(conn) - AWAY_MARGIN)).fetchone():
-        return None  # 자리 비움으로 이미 보냈거나 결정함
+    # 자리 비움으로 이미 보냈거나 결정함. PreToolUse hook 기다림(mode=hook)은 빼고 봄: 시간이 지나 결정 없이 끝나면 그 뒤에
+    # 평소 확인 창이 뜨는데, 그 행 때문에 이 Notification 까지 버리면 창이 채널에 다시 안 올라감 (작업 세션이 몇 시간 멈춤)
+    if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND mode IS NOT NULL AND mode != ? AND created_at > ?",
+                    (sid, HOOK, now - ttl(conn) - AWAY_MARGIN)).fetchone():
+        return None
     if ntype == "permission_prompt" or (not ntype and "permission" in message.lower()):
         row = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND state = 'recorded' AND kind != 'question' "
                            "AND created_at > ? ORDER BY created_at DESC LIMIT 1", (sid, now - ttl(conn))).fetchone()
@@ -1532,6 +1619,10 @@ def close(term: adapters.Term, *, workspaces: set[str] | None = None) -> bool:
     """그 터미널(cmux 탭·herdr pane·Orca 터미널)을 닫음. 거기서 도는 에이전트 프로세스도 같이 끝남 (cmux 는 그래서 --force 필요)
     → 닫아도 되는 세션인지는 부르는 쪽이 확인 (failover.close_old)."""
     if term.kind == "herdr":
+        if workspaces is not None:
+            from stoner import worktree_tabs
+            if not worktree_tabs.herdr_managed(term.id, workspaces):
+                return False
         return _herdr("pane", "close", term.id)
     if term.kind == "orca":
         return run(["orca", "terminal", "close", "--terminal", term.id, *_orca_tab_flag(term.id)], timeout=10) is not None
@@ -1605,23 +1696,58 @@ def type_in(term: adapters.Term, text: str) -> bool:
     return _cmux("paste", "--surface", term.id, "--submit", "--", text)
 
 
-def _deny_on_screen(conn, row: dict) -> bool:
-    """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 Esc(거부). 했으면 True."""
-    surface = _surface(conn, row["session_id"], row)
-    if not surface or _moved_on(conn, row) or not _shows(row, _screen(surface)):
+DENY_SETTLE = 1.0  # 단축키 거부 뒤 화면이 바뀔 때까지 기다리는 초
+
+
+def _typed(screen: str) -> str:
+    """화면 맨 아래 입력창에 쓰여 있는 글 (입력 줄이 없으면 빈 문자열)."""
+    line = next((x for x in reversed(_bottom(screen)) if _input_line(x)), "")
+    return line[1:].strip()
+
+
+def deny_card(term: adapters.Term) -> bool:
+    """새 Claude 단축키 줄 창을 화면에 적힌 거부 키(ctrl+x d)로 거부. cmux 만 — herdr·Orca 는 키 조합을 확인 못 해서 안 보냄
+    (보냈다고 '거부함' 으로 잘못 알리지 않게)."""
+    if term.kind != "cmux":
         return False
-    return press(surface, "permission", "n")
+    return _cmux("send-key", "--force", "--surface", term.id, "ctrl+x") and _cmux("send-key", "--force", "--surface", term.id, "d")
+
+
+def _deny_on_screen(conn, row: dict) -> bool:
+    """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 거부. 했으면 True.
+    예전 형식은 Esc. 새 단축키 줄 창(card_shown)은 ctrl+x d 를 보내고 화면을 다시 읽어 창이 사라졌을 때만 True
+    (입력창이 살아 있는 카드라 Esc 는 창을 닫지 못할 수 있음 — 안 닫혔는데 '거부함' 으로 알리지 않게)."""
+    surface = _surface(conn, row["session_id"], row)
+    if not surface or _moved_on(conn, row):
+        return False
+    screen = _screen(surface)
+    if not _shows(row, screen, any_format=True):
+        return False
+    if not card_shown(screen):
+        return press(surface, "permission", "n")
+    if not deny_card(surface):
+        return False
+    time.sleep(DENY_SETTLE)
+    after = _screen(surface)
+    if not after.strip():
+        return False  # 다시 읽기 실패 — 닫혔는지 모름 ('거부함' 으로 알리지 않음)
+    if card_shown(after):
+        # ctrl+x 가 안 먹으면 'd' 가 입력창에 들어감 → 그 한 글자만 지움 (거부를 다시 시도할 때 쌓이지 않게)
+        if _typed(after) == _typed(screen) + "d":
+            _cmux("send-key", "--force", "--surface", surface.id, "backspace")
+        return False
+    return True
 
 
 def _norm_screen(text: str) -> str:
     return _SCREEN_NOISE.sub("", text)
 
 
-def _shows(row: dict, screen: str) -> bool:
+def _shows(row: dict, screen: str, any_format: bool = False) -> bool:
     """화면에 기록한 그 확인 창이 떠 있는지. 확인 창 문구는 일반 문구라 다른 확인 창과 헷갈리지 않게 명령·파일 이름도 봄.
     Bash 는 명령 첫 줄 앞 60자(공백·테두리·줄바꿈 무시), 파일 도구는 파일 이름. 그 밖의 도구는 확인 창 문구만.
     (화면 글자라 그 창이 채널에 보낸 바로 그 요청이라는 보장은 없음 → '같은 종류 허용' 은 이 길로 주지 않음, _grantable)"""
-    if not any(m in screen for m in DIALOG_MARKS):
+    if not any(m in screen for m in DIALOG_MARKS) and not (any_format and dialog_shown(screen)):
         return False
     tool, summary = row.get("tool_name"), (row.get("summary") or "").strip()
     if tool == "Bash" and summary:

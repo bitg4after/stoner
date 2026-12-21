@@ -55,6 +55,12 @@ dispatcher 중계는 kind 를 빠뜨려도 묻히지 않게 보낼 때 보정 (`
 - dispatcher 세션으로 가는 `event` → `priority: wake`
 - dispatcher 가 `handoff` 메시지를 `refs` 로 달아 세션에 보내는 `event` → `handoff`
 
+Claude dispatcher의 Stop 대기자만 단순 경과를 묶는다. 현재 배정된 워커가 확인된 신원으로 dispatcher에게 보내는 일반 `reply`·`event`에
+`[progress] `를 앞에 붙인다. 발송 시 자동 wake 승격 전에 판정해 `message.batch_until`에 발송 시각 + 30초를 기록한다.
+기존 메시지·판정 불명·선택지·질문·명시적 wake·외부 요청·handoff는 묶음 대기 없이 다음 조회 때 함께 전달한다.
+가장 이른 기한 또는 5건에 깨우며 이미 모인 메시지를 쪼개지 않는다. 새 사용자 입력은 대기를 취소하고 기존 hook 경로로 받는다.
+전달 직전 쓰기 트랜잭션에서 대기자·턴 경계·미전달 목록·기한을 다시 검사한다. 다른 수신자와 전송 경로는 그대로다.
+
 | 어댑터 | 대상 | 깨우기 | 동작 |
 |---|---|---|---|
 | `hook-inject` | Claude · Codex | 불가 | hook 의 `hookSpecificOutput.additionalContext` 로 모든 대기 메시지 주입. Claude·Codex: `SessionStart`·`UserPromptSubmit`·`PostToolUse`. Codex: `PreToolUse` 에서도 다음 모델 응답에 전달할 메시지를 가져옴 (Claude Stop 은 async 라 출력이 대화에 안 들어가서 주입하지 않음 — 턴 끝에 온 메시지는 `claude-rewake` 가 깨워 전달 / Codex Stop은 쉬는 상태를 기록) |

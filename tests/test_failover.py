@@ -200,7 +200,7 @@ def test_rewake_only_for_unresponsive_not_prompt(env):
     """확인 창에 멈춘 경우는 다시 깨워도 못 받음 → 전달 기록을 건드리지 않음."""
     conn, ch = env["conn"], env["ch"]
     dispatcher(conn)
-    env["screen"]["text"] = "Do you want to proceed?"
+    env["screen"]["text"] = "Do you want to proceed?\n❯ 1. Yes\n  2. No"
     mid = request(conn, T0)
     deliver(conn, mid, now=T0)
     assert run(env, T0 + 5 * MIN) == "alert" and "확인 창" in ch.sent[0] and "다시 깨워" not in ch.sent[0]
@@ -298,6 +298,58 @@ def test_prompt_seen_on_terminal_screen(env):
     conn, ch = env["conn"], env["ch"]
     dispatcher(conn)
     env["screen"]["text"] = "Write(/x)\nDo you want to create x?\n❯ 1. Yes"
+    assert run(env, T0 + 6 * MIN) == "alert" and "터미널 화면" in ch.sent[0]
+
+
+def test_prompt_open_while_parallel_tool_bumps_activity(env):
+    """12-10: 창이 열린 동안 병렬 도구의 PostToolUse 가 활동 시각을 올려도 그 창의 대기가 안 풀렸으면 '확인 창 대기'."""
+    conn = env["conn"]
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0 + MIN)
+    with conn:
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES ('disp', ?, 'permission')", (T0 + MIN,))
+        store.touch_session(conn, "disp", T0 + 2 * MIN)
+    s = watchdog.load_session(conn, "disp")
+    assert failover.open_dialog(conn, s, T0 + 10 * MIN) == (T0 + MIN, "Bash", False)  # 알림만, 버튼 없는 교체 근거 아님
+    with conn:  # 대기가 풀림 (그 도구 실행) → 활동 시각 기준으로 돌아감
+        conn.execute("UPDATE session_wait SET cleared_at = ? WHERE session_id = 'disp'", (T0 + 3 * MIN,))
+    assert failover.open_dialog(conn, s, T0 + 10 * MIN) is None
+
+
+def test_wait_open_prompt_alerts_but_never_replaces_without_button(env):
+    """허용 뒤 도구가 오래 돌아도 대기는 PostToolUse 전까지 열림 → '확인 창' 알림은 하되 버튼 없는 교체는 안 함."""
+    conn, ch = env["conn"], env["ch"]
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0 + MIN)
+    with conn:
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES ('disp', ?, 'permission')", (T0 + MIN,))
+        store.touch_session(conn, "disp", T0 + 2 * MIN)
+    assert run(env, T0 + 7 * MIN) == "alert" and "확인 창" in ch.sent[0]
+    assert run(env, T0 + 30 * MIN) != "replaced" and env["spawned"] == []
+
+
+def test_auto_deny_sees_new_format_prompt(env):
+    from stoner import remote
+    row = {"tool_name": "Bash", "summary": "gh api repos/x"}
+    screen = "Bash(gh api repos/x)\nctrl+x y this session · ctrl+x o once · ctrl+x d deny"
+    assert not remote._shows(row, screen) and remote._shows(row, screen, any_format=True)
+
+
+def test_stale_older_wait_is_not_evidence_for_a_new_prompt_record(env):
+    conn = env["conn"]
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0 + 5 * MIN)
+    with conn:  # 정리 hook 이 빠져 남은 훨씬 오래된 대기
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES ('disp', ?, 'permission')", (T0,))
+        store.touch_session(conn, "disp", T0 + 6 * MIN)
+    assert failover.open_dialog(conn, watchdog.load_session(conn, "disp"), T0 + 10 * MIN) is None
+
+
+def test_new_claude_prompt_footer_seen_on_screen(env):
+    """새 Claude 권한 창은 '하고 싶나요' 문구 없이 맨 아래 단축키 줄만 보임."""
+    conn, ch = env["conn"], env["ch"]
+    dispatcher(conn)
+    env["screen"]["text"] = "Bash(gh api repos/x)\n\nctrl+x y this session · ctrl+x o once · ctrl+x d deny\n"
     assert run(env, T0 + 6 * MIN) == "alert" and "터미널 화면" in ch.sent[0]
 
 
@@ -834,7 +886,7 @@ def test_ping_off_replaces_without_checking(benv, nudged):
 def test_dispatcher_stuck_at_a_prompt_or_dead_is_replaced_without_a_wake(benv, nudged):
     conn, ch = benv["conn"], benv["ch"]
     dispatcher(conn)
-    benv["screen"]["text"] = "Do you want to proceed?"  # 확인 창에 멈춘 세션은 깨워도 못 받음
+    benv["screen"]["text"] = "Do you want to proceed?\n❯ 1. Yes\n  2. No"  # 확인 창에 멈춘 세션은 깨워도 못 받음
     request(conn, T0)
     assert run(benv, T0 + 5 * MIN) == "alert" and "확인 창" in ch.sent[0] and nudged == []
     assert "교체함" in press(conn, ch.posts[0], "교체", T0 + 5 * MIN + 5).edit

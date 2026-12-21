@@ -116,3 +116,20 @@ listen 이 재시작해도 이어서 본다. 48시간 지난 기록은 지운다
 
 - 알림에 화면 마지막 줄 첨부 (화면이 외부로 나가는 문제로 보류)
 - Telegram 에서 바로 재시작·재배정 명령 (지금은 dispatcher 에게 말로 요청)
+
+## 확인 창 멈춤 알림 (promptwatch)
+
+코드: `src/stoner/promptwatch.py`. 같은 감시 회차(`ingress.watch`)에서 돈다.
+
+hook 길(`remote.py`: PermissionRequest·Notification → 채널 버튼)은 Notification 누락, 끝난 PreToolUse 기다림 기록에 묻힘, 터미널을 몰라 건너뜀, 버튼 만료 뒤 재알림 없음(위험 작업·dispatcher 자신의 창), 새 Claude 권한 창 형식 같은 이유로 빠질 수 있다. 그래서 따로 본다.
+
+- 대상: 살아 있는 dispatcher · stoner 가 띄운 작업 세션(`spawned_work`) · 채널 일을 받은 세션(`remote.from_channel`). 자리 비움(`remote_away`)이면 전부
+- 대기 시작: 열린 `session_wait`(reason `permission`·`question`)의 `since`. 대기 뒤 턴이 끝났으면 남은 기록으로 보고 무시. 기록이 없으면 턴이 열린 채 hook 활동이 60초 넘게 없는 세션의 화면 맨 아래 15줄에 확인 창(`remote.dialog_shown`: 예전 Claude 문구 · 새 Claude 단축키 줄 `ctrl+x o once · ctrl+x d deny` · Codex 문구)이 보이면 마지막 활동 시각. 화면은 세션마다 60초에 한 번만 읽음
+- `watchdog_prompt_sec`(기본 300초, 0 이면 끔) 넘으면 채널에 한 번 (`ingress.notify`, dispatcher 를 거치지 않음)
+- 대기 하나에 알림 하나: `watchdog` 표 `kind=prompt-wait`(ref=세션, since=대기 시작). 대기가 풀리거나 다른 대기로 바뀌면 지움
+- 그 대기를 이미 채널 글로 올렸으면(`remote_ask.sent_at`) 따로 안 보냄. dispatcher 자신의 창은 예외로 늘 알리되, stoner watchdog(failover)이 그 사건을 이미 알렸으면 안 보냄. failover 가 돌고 있으면(마지막 회차가 `LEASE_SEC` 안) dispatcher 창은 `failover_dialog_sec` + 180초 뒤에만 봄 — 교체 버튼이 달린 failover 알림이 먼저 가고, 그걸 못 본 창만 여기서 알림
+- hook 기록은 PostToolUse 에만 풀려서 터미널에서 허용한 뒤 도구가 오래 돌면 계속 열려 있음 → 알릴 때가 됐는데 화면이 작업 중(`esc to interrupt`, 확인 창 없음)이면 대기로 보지 않음
+- 화면으로만 본 대기는 세션이 그대로 조용한 동안 새로 읽은 화면에서 3번 연달아 안 보여야 풀린 것으로 봄 (한 번 읽기 실패로 같은 창을 다시 알리지 않게)
+- `remote.dialog_shown`: 새 Claude 단축키 줄(`ctrl+x y this session|always · ctrl+x o once · ctrl+x d deny`, 끝에 `· Learn more` 가 붙기도)은 화면 맨 끝이거나(줄바꿈돼도), 그 아래가 가로줄로 시작하는 입력창(`─` 줄 · `❯` · `─` 줄)과 상태줄 3줄 이하뿐일 때만 창 (v2.1.353 auto mode 거부 카드 실측). 그 밖의 글·맨 입력 줄만 뒤에 있으면 지난 창. 예전 Claude·Codex 창 문구는 그 아래에 보기 줄(`1. …`)이 있고 입력창(`❯`·`>`·`? for shortcuts`)이 없어야 창 (끝난 답변 속 'Would you like …?'·번호 목록 오탐 방지). 작업 중 표시는 창보다 아래에 있을 때만 작업 중 — 창 위의 병렬 도구 스피너는 창을 가리지 않음. 대소문자는 가리지 않음. failover 자동 거부(Esc)와 lanes 대기 탭 판정(`stoner-wait`)도 이 판정을 씀 (허용 키 입력은 새 형식에서 확인 전이라 그대로)
+- 새 단축키 줄 카드(`remote.card_shown`)는 턴이 끝난 뒤(Stop)에도 떠 있음 (12-20 실측) → Stop 뒤 조용한 세션도 화면을 읽어 카드면 대기로 봄 (예전 형식 창은 Stop 뒤면 남은 글). 자동 거부는 카드면 `ctrl+x d`(cmux 만) 뒤 `DENY_SETTLE` 초 뒤 화면을 다시 읽어 카드가 사라졌을 때만 거부함으로 침 (빈 화면 = 읽기 실패는 미확인. 카드가 남았고 입력창에 'd' 만 늘었으면 backspace 로 지움)
+- failover: 창 기록 뒤 활동 시각이 올랐어도 그 창의 대기가 안 풀렸으면 '확인 창' 으로 알리지만, 버튼 없는 교체(`failover_dialog_replace_sec`)의 근거로는 쓰지 않음

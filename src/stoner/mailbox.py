@@ -296,9 +296,14 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         row = conn.execute("SELECT session_id FROM session_role WHERE role = ?", (to_value,)).fetchone()
         if row:
             to_type, to_value = "session", row[0]
+    batch_until = None
     if to_type == "session":
         # 앞부분(8자)으로 보내도 전체 ID 로 저장 (pending_for 는 전체 ID 로만 맞춤). 합쳐진 옛 세션 ID 면 지금 세션으로
         to_value = store.resolve_session(conn, store.expand_session(conn, to_value))
+        # Check before normal dispatcher events are promoted to wake. Explicit wake is always urgent.
+        if (sender_verified and priority == "normal" and choices is None and not refs and ttl > 30
+                and _worker_progress(conn, sender, to_value, kind, reply_to, subject, body)):
+            batch_until = now + 30
         kind, priority = _dispatcher_wake(conn, kind, sender, to_value, refs, priority)
     # 받는 세션 주소를 정한 뒤, 메시지를 기록하기 전: 거절이면 아무것도 안 씀
     follow_up = tasks.check_follow_up(conn, kind, sender, to_type, to_value, follow_up, lineage,
@@ -308,10 +313,10 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     if _unguardable(conn, to_type, to_value) and _guarded_send(conn, sender, now, refs, reply_to):
         raise ValueError(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음 (받는 쪽에 도구 제한 hook 이 없음)"))
     conn.execute(
-        f"INSERT INTO message ({COLUMNS}, expires_at, reply_choices) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        f"INSERT INTO message ({COLUMNS}, expires_at, reply_choices, batch_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (msg_id, kind, sender, to_type, to_value, ticket_key, subject, body[:body_limit], json.dumps(list(refs)),
          reply_to, priority, "submitted" if kind == "handoff" else "open", now, now + ttl,
-         json.dumps(choices, ensure_ascii=False) if choices is not None else None),
+         json.dumps(choices, ensure_ascii=False) if choices is not None else None, batch_until),
     )
     conn.executemany("INSERT INTO message_attachment (message_id, path) VALUES (?, ?)", [(msg_id, f) for f in files])
     if sender_verified is False:  # 메시지와 같은 트랜잭션: 다른 프로세스가 표시 붙은 채로 먼저 전달하지 않게
@@ -342,6 +347,24 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         for (tid,) in conn.execute("SELECT id FROM task WHERE handoff_id = ?", (msg_id,)).fetchall():
             tag_mod.add_task(conn, tid, manual, now, f"msg:{msg_id}")
     return msg_id
+
+
+def _worker_progress(conn, sender, recipient, kind, reply_to, subject, body):
+    """Only positively identified worker updates can wait. Never infer urgency from priority after routing."""
+    if kind not in ("reply", "event") or sender.startswith(EXTERNAL_PREFIX) or sender in ("stoner", "user"):
+        return False
+    text = f"{body} {subject or ''}".strip()
+    if not re.match(r"^(?:\[(?:progress|진행|완료)\]|진행 중|작업 완료|테스트 통과|tests passed)(?:\s|[.:]|$)", text, re.I):
+        return False
+    if re.search(r"[?？]|까요|승인|확인|요청|질문|선택|결정|긴급|차단|실패|오류|중단|대기|필요|허용|거부|답변|해주세요|해 주세요|위험|"
+                 r"approv|confirm|request|question|choice|decid|decision|urgent|block|fail|error|need|wait|please|"
+                 r"required|permission|critical|alert|emergency|stop|help", text, re.I):
+        return False
+    if recipient != _dispatcher(conn) or (kind == "reply" and not reply_to):
+        return False
+    return conn.execute(
+        "SELECT 1 FROM assignment WHERE session_id = ? AND ended_at IS NULL AND (? IS NULL OR handoff_id = ?) LIMIT 1",
+        (sender, reply_to, reply_to)).fetchone() is not None
 
 
 def _dispatcher_wake(conn, kind: str, sender: str, to_value: str, refs, priority: str) -> tuple[str, str]:
@@ -978,6 +1001,11 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
             lines.append(task_line)
         if conn is not None and (line := scope_line(conn, m)):
             lines.append(line)
+    if conn is not None:
+        from stoner import autonomy
+        for sid in dict.fromkeys(m.to_value for m in messages if m.kind == "handoff" and m.to_type == "session"):
+            if policy := autonomy.context(conn, sid):
+                lines.append(policy)
     lines.extend(handoff_lines(conn, messages))
     lines.append(shared.text("mailbox.footer"))
     return "\n".join(lines)

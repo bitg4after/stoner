@@ -222,7 +222,7 @@ def test_cmux_custom_wait_workspace_is_created_and_pinned_by_the_fake(conn, monk
         store.set_setting(conn, waittab.WORKSPACE, "답 기다림")
     waittab.mark(conn, SID, "permission", NOW)
     workspaces = {ws["title"]: ws for ws in fake.ws.values()}
-    assert set(workspaces) == {"stoner-running", "답 기다림", "stoner-idle"}
+    assert set(workspaces) == {"stoner-running", "답 기다림", "stoner-idle", "stoner-goal"}
     wait = workspaces["답 기다림"]
     assert wait["pinned"]
     assert len(wait["surfaces"]) == 2 and wait["surfaces"][-1]["id"] == "S1"
@@ -348,7 +348,7 @@ def use_herdr(monkeypatch, fake: FakeHerdr, term="T1"):
 def test_herdr_tab_moves_to_wait_workspace_and_back(conn, monkeypatch):
     with conn:
         store.set_setting(conn, "lane_tabs", "off")  # 레인을 켜면 빈 대기 workspace 를 안 닫음 (test_lanes)
-    fake = FakeHerdr({"w1": ("prod", [("schema", ["T0"]), ("my-work", ["T1"])])}, focused="w9")
+    fake = FakeHerdr({"w1": ("stoner-running", [("schema", ["T0"]), ("my-work", ["T1"])])}, focused="w9")
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert row(conn)[1:] == ("herdr-move", "T1", "w1", None, "my-work")
@@ -359,8 +359,8 @@ def test_herdr_tab_moves_to_wait_workspace_and_back(conn, monkeypatch):
     assert "new1" not in fake.ws and fake.focused == "w9"  # 빈 대기 workspace 는 닫고 화면은 그대로
 
 
-def test_herdr_auto_tab_label_is_not_pinned(conn, monkeypatch):
-    fake = FakeHerdr({"w1": ("prod", [("1 · prod › claude › 작업", ["T0"]), ("2 · prod › claude › 다른", ["T1"])])})
+def test_herdr_auto_tab_label_is_not_pinned(conn, origin_restore, monkeypatch):
+    fake = FakeHerdr({"w1": ("stoner-running", [("1 · prod › claude › 작업", ["T0"]), ("2 · prod › claude › 다른", ["T1"])])})
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     waittab.clear(conn, SID, NOW + 1, event="Stop")
@@ -369,27 +369,27 @@ def test_herdr_auto_tab_label_is_not_pinned(conn, monkeypatch):
 
 
 def test_herdr_split_or_lone_tab_gets_pane_label_instead(conn, monkeypatch):
-    fake = FakeHerdr({"w1": ("prod", [("split", ["T0", "T1"]), ("other", ["T2"])])})
+    fake = FakeHerdr({"w1": ("stoner-running", [("split", ["T0", "T1"]), ("other", ["T2"])])})
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     waittab.clear(conn, SID, NOW + 1, event="Stop")
     pane = fake.pane_of("T1")
     assert fake.calls == [["pane", "rename", pane, "⏳ 할 일표 작업"], ["pane", "rename", pane, "--clear"]]
-    fake2 = FakeHerdr({"w1": ("solo", [("only", ["T1"])])})
+    fake2 = FakeHerdr({"w1": ("stoner-idle", [("only", ["T1"])])})
     use_herdr(monkeypatch, fake2)
     waittab.mark(conn, SID, "permission", NOW + 100)
     assert fake2.calls == [["pane", "rename", fake2.pane_of("T1"), "⏳ 할 일표 작업"]]
 
 
 def test_herdr_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
-    fake = FakeHerdr({"w1": ("prod", [("a", ["T0"]), ("b", ["T1"])])}, focused="w1", active="w1:t1")
+    fake = FakeHerdr({"w1": ("stoner-running", [("a", ["T0"]), ("b", ["T1"])])}, focused="w1", active="w1:t1")
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert row(conn)[1] == "none" and fake.calls == []
 
 
-def test_herdr_answer_goes_to_next_waiting_tab(conn, monkeypatch):
-    fake = FakeHerdr({"w1": ("prod", [("a", ["T0"]), ("b", ["T1"])]), "WAIT": ("stoner-wait", [("⏳ x", ["X"])])})
+def test_herdr_answer_goes_to_next_waiting_tab(conn, origin_restore, monkeypatch):
+    fake = FakeHerdr({"w1": ("stoner-running", [("a", ["T0"]), ("b", ["T1"])]), "WAIT": ("stoner-wait", [("⏳ x", ["X"])])})
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert fake.tabs("WAIT") == [("⏳ x", ["X"]), ("⏳ b", ["T1"])]
@@ -799,8 +799,9 @@ def test_approval_clear_restores_last_tab_in_pinned_wait_workspace(conn, monkeyp
         "W": ("stoner-running", [{"id": "running-shell"}, {"id": "S1"}]),
         "WAIT": ("stoner-wait", [{"id": "shell"}]),
         "IDLE": ("stoner-idle", [{"id": "idle-shell"}]),
+        "GOAL": ("stoner-goal", [{"id": "goal-shell"}]),
     })
-    for key in ("W", "WAIT", "IDLE"):
+    for key in ("W", "WAIT", "IDLE", "GOAL"):
         fake.ws[key]["pinned"] = True
     use_cmux(monkeypatch, fake)
     assert waittab.mark(conn, SID, "permission", NOW, tool_use_id="toolu_A")
@@ -941,3 +942,11 @@ def test_personal_workspace_keeps_waiting_tab(conn, monkeypatch):
     assert titles(fake, "W") == ["S0", "S1"]
     assert waittab.clear(conn, SID)
     assert not fake.calls
+
+
+def test_herdr_private_wait(conn, monkeypatch):
+    fake = FakeHerdr({"w": ("personal", [("a", ["T0"]), ("b", ["T1"])])})
+    use_herdr(monkeypatch, fake)
+    assert waittab.mark(conn, SID, "permission", NOW)
+    assert waittab.waiting(conn, SID) and not fake.calls
+    assert waittab.clear(conn, SID) and not fake.calls

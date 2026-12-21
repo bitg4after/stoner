@@ -197,11 +197,15 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
         if tasks.has_open_for_session(conn, sid):
             return False, t("맡은 요청이 아직 열려 있음")
     workspaces = None
-    if automatic and term.kind == "cmux":
+    if automatic and term.kind in ("cmux", "herdr"):
         from stoner import lanes
         workspaces = lanes.managed_workspaces(conn)
-        if (preview or kind == "dispatcher") and not remote._cmux_close_args(term.id, workspaces):
-            return False, t("stoner 작업 공간 밖 탭 (개인 작업 공간은 닫지 않음)") if preview else sid
+        if preview or kind == "dispatcher":
+            from stoner import worktree_tabs
+            allowed = (worktree_tabs.herdr_managed(term.id, workspaces) if term.kind == "herdr"
+                       else remote._cmux_close_args(term.id, workspaces))
+            if not allowed:
+                return False, t("stoner 작업 공간 밖 탭 (개인 작업 공간은 닫지 않음)") if preview else sid
     if preview:
         return _background(term), sid
     if kind == "dispatcher" and role:
