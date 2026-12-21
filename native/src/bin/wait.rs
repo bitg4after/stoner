@@ -71,6 +71,47 @@ fn wait_and_wake(
     result
 }
 
+// adapters._batch_delay: one urgent message flushes the batch. Only the current role holder waits.
+fn batch_delay(
+    conn: &Connection,
+    session_id: &str,
+    pending: &[mailbox::Message],
+    now: f64,
+    deadline: f64,
+) -> Result<f64, Delegate> {
+    if pending.is_empty() || pending.len() >= 5 {
+        return Ok(0.0);
+    }
+    let mut until = deadline;
+    let mut query = conn.prepare_cached("SELECT batch_until FROM message WHERE id = ?")?;
+    for message in pending {
+        let Some(at) = query
+            .query_row([&message.id], |row| row.get::<_, Option<f64>>(0))
+            .optional()?
+            .flatten()
+        else {
+            return Ok(0.0);
+        };
+        if at <= now || at >= deadline {
+            return Ok(0.0);
+        }
+        until = until.min(at);
+    }
+    let role: Option<String> = conn
+        .query_row(
+            "SELECT session_id FROM session_role WHERE role = 'dispatcher'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(sid) = role {
+        if db::resolve_session(conn, &sid)? == session_id {
+            return Ok(until - now);
+        }
+    }
+    Ok(0.0)
+}
+
 fn poll_mail(
     conn: &Connection,
     session_id: &str,
@@ -101,6 +142,11 @@ fn poll_mail(
             .into_iter()
             .filter(mailbox::wake_eligible)
             .collect();
+        let delay = batch_delay(conn, session_id, &pending, now, deadline)?;
+        if delay > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(poll.min(delay)));
+            continue;
+        }
         if !pending.is_empty() {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let (current, stopped) = waiter(&tx)?.unwrap_or_default();
@@ -110,12 +156,23 @@ fn poll_mail(
             if !stopped {
                 continue;
             }
+            let now = stoner_native::now();
             let pending: Vec<_> = mailbox::pending_for(&tx, session_id, now)?
                 .into_iter()
                 .filter(mailbox::wake_eligible)
                 .collect();
-            if pending.is_empty() {
+            if pending.is_empty() || batch_delay(&tx, session_id, &pending, now, deadline)? > 0.0 {
                 continue;
+            }
+            // Python renders the current role/goal policy. Release the write lock first and
+            // keep the same token so a prompt or newer Stop wins during process startup.
+            if pending.iter().any(|m| m.kind == "handoff")
+                && mailbox::needs_policy(&tx, session_id)?
+            {
+                tx.rollback()?;
+                let input =
+                    serde_json::json!({"session_id": session_id, "_stoner_waiter_token": token});
+                return Ok(to_python(&["claude"], Some(input.to_string().as_bytes())));
             }
             let request = match pending.as_slice() {
                 [message] if message.kind == "handoff" => Some(&message.id),
