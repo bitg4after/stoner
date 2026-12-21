@@ -2602,6 +2602,11 @@ const topNav = (() => {
   const qaFilters = ["all", "waiting", "answered", "saved", "unread", "later"];
   let restoring = false, deferred = null;
 
+  // A completed follow-up drops its quote without creating another Back step.
+  function syncContext() {
+    history.replaceState({...history.state, context:dispatcher.contextKey()}, "");
+  }
+
   function save(edit = "") {
     if (restoring || pairing) return;
     const state = states[active];
@@ -2673,7 +2678,7 @@ const topNav = (() => {
     restoring = true;
     const params = new URLSearchParams(location.search);
     const get = key => params.get(key)?.slice(0, 1024) || "";
-    const find = history.state?.find === get("find") && searches.get(get("find"));
+    const find = history.state?.find === get("find") ? searches.get(get("find")) : null;
     active = views.includes(get("view")) ? get("view") : views[0];
     const state = states[active];
     state.selected = get("id") || null;
@@ -2714,7 +2719,7 @@ const topNav = (() => {
     }
     poll();
   });
-  return {save, restore, ready};
+  return {save, restore, ready, syncContext};
 })();
 
 

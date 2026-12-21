@@ -2846,6 +2846,23 @@ def test_task_history_scopes_mail_to_the_assignment_and_pin_survives_reload(brow
     expect(find("#desk-input")).to_have_value("문서 요약도 알려줘")
     expect(find("#reply-body")).to_have_value("문서에 관해")
     expect(find("#desk-quote")).to_contain_text("Review docs")
+    page.go_forward()
+    page.reload()
+    expect(find("#detail-title")).to_have_text("Review tasks")
+    expect(find("#desk-connection")).to_have_attribute("data-online", "true")
+    page.go_back()
+    expect(find("#desk-quote")).to_contain_text("Review docs")
+    expect(find("#desk-input")).to_have_value("문서 요약도 알려줘")
+    # An address without the original history entry must not select a recipient or draft.
+    address = page.url
+    page.goto(browser_api.server.origin)
+    page.goto(address)
+    expect(find("#detail-title")).to_have_text("Review docs")
+    expect(find("#desk-connection")).to_have_attribute("data-online", "true")
+    expect(find("#desk-quote")).to_be_hidden()
+    expect(find("#desk-input")).to_have_value("")
+    find("#desk-quick").click()
+    expect(find("#desk-input")).to_have_value("문서 요약도 알려줘")
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -3029,6 +3046,36 @@ def test_task_history_archive_back_deep_link_and_shared_browser(browser_api, see
         assert not private
     finally:
         shared.close()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_history_keeps_only_an_unsent_quote_on_reload(browser_api, seeded, dispatcher_page, _no_detached_deliver):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, _ = seeded
+    now = time.time() - 10
+    with conn:
+        question = _desk_question(conn, "Original inquiry", now)
+        _desk_answer(conn, question, "Original response", now + 1)
+    page.reload()
+    find("#desk-toggle").click()
+    find("#desk-feed button").last.click()
+    find(".qa-follow").click()
+    find("#desk-input").fill("Next step?")
+    stored = page.evaluate("JSON.stringify([history.state, sessionStorage])")
+    assert "Original inquiry" not in stored and "Original response" not in stored
+    page.reload()
+    expect(find("#desk-quote")).to_contain_text("Original inquiry")
+    expect(find("#desk-input")).to_have_value("Next step?")
+    with page.expect_response("**/api/dispatcher") as sent:
+        find("#desk-send").click()
+    assert sent.value.ok and sent.value.request.post_data_json["quote"] == question
+    expect(find("#desk-quote")).to_be_hidden()
+    page.reload()
+    expect(find("#desk-connection")).to_have_attribute("data-online", "true")
+    expect(find("#desk-quote")).to_be_hidden()
+    expect(find("#desk-input")).to_have_value("")
+    assert conn.execute("SELECT count(*) FROM message WHERE body='Next step?'").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

@@ -144,8 +144,11 @@ const dispatcher = (() => {
   }
   function saveDrafts() {
     if (!data()) return;
-    // Save only user-entered text and routing fields. Never copy chat history, credentials or search text.
-    const {id, focus, quote} = selection;
+    // Back after a reload needs each selected route, without message text or credentials.
+    if (selection.id) {
+      contexts.delete(contextKey());
+      contexts.set(contextKey(), selection);
+    }
     const items = [];
     for (const [key, draft] of drafts) {
       if (!draft.body) continue;
@@ -153,8 +156,10 @@ const dispatcher = (() => {
       const request = draft.signature === JSON.stringify({...address, body:body.trim()}) ? draft.request : null;
       items.push({key, address, body, rejected, request});
     }
-    draftSaved = dispatchInbox.compose({items, thread:{id, focus,
-      quote:quote && {id:quote.id, to:quote.to, assignedAt:quote.assignedAt}}});
+    const threads = [...contexts.values()].slice(-20).map(({id, focus, quote}) => ({
+      id, focus, quote:quote && {id:quote.id, to:quote.to, assignedAt:quote.assignedAt}
+    }));
+    draftSaved = dispatchInbox.compose({items, threads});
   }
   function restore(saved) {
     if (!saved || !Array.isArray(saved.items)) return;
@@ -170,16 +175,20 @@ const dispatcher = (() => {
       }
       drafts.set(key, draft);
     }
-    if (selection.id || !saved.thread) return;
-    const {id, focus, quote} = saved.thread;
-    if (id !== null && (typeof id !== "string" || !/^[drts]:[\w-]{1,128}$/.test(id))) return;
-    if (focus && (typeof focus.owner !== "string" || (focus.task != null && !Number.isSafeInteger(focus.task)))) return;
-    selection = {id, focus:focus || null};
-    if (typeof quote?.id === "string") {
-      selection.quote = data().messages.find(m => m.mine && m.id === quote.id) ||
-        {id:quote.id, to:quote.to, assignedAt:quote.assignedAt, topic:id, focus, mine:true,
-          text:tr("인용한 질문 보기", "View quoted question")};
+    if (!Array.isArray(saved.threads)) return;
+    for (const thread of saved.threads) {
+      const {id, focus, quote} = thread || {};
+      if (typeof id !== "string" || !/^[drts]:[\w-]{1,128}$/.test(id)) continue;
+      if (focus && (typeof focus.owner !== "string" || (focus.task != null && !Number.isSafeInteger(focus.task)))) continue;
+      const item = {id, focus:focus || null};
+      if (typeof quote?.id === "string") {
+        item.quote = data().messages.find(m => m.mine && m.id === quote.id) ||
+          {id:quote.id, to:quote.to, assignedAt:quote.assignedAt, topic:id, focus, mine:true,
+            text:tr("인용한 질문 보기", "View quoted question")};
+      }
+      contexts.set(keyFor(item), item);
     }
+    if (!selection.id) selection = contexts.get(history.state?.context) || globalThread();
   }
   function valid() {
     if (selection.quote && (selection.quote.to !== data()?.target?.to ||
@@ -230,7 +239,6 @@ const dispatcher = (() => {
     if (!personal) return;
     panel.hidden = false;
     restore(dispatchInbox.observe(data()));
-    if (selection.id) contexts.set(contextKey(), selection);
     if (!get("toggle").querySelector("svg")) get("toggle").prepend(stone());
     get("name").textContent = label();
     get("toggle").title = tr("최근 대화와 문답 기록", "Recent messages and Q&A");
@@ -297,6 +305,7 @@ const dispatcher = (() => {
       }
       drafts.delete(keyFor(selection));
       select(null);
+      topNav.syncContext();
     }
     drafts.set(keyFor(selection), {address:address(selection), body:draft.body});
     render();
@@ -333,6 +342,7 @@ const dispatcher = (() => {
         if (current === draft && selection.quote) {
           drafts.delete(keyFor(selection));
           select(selection.focus ? selection.id : null, selection.focus);
+          topNav.syncContext();
         }
       }
     } catch {
@@ -403,8 +413,10 @@ const dispatcher = (() => {
       if (snapshot) states.dispatcher.data = snapshot;
       const changed = lost || snapshot;
       lost = false;
-      if (pending) resolveContext();
-      else if (changed) render();
+      if (pending) {
+        resolveContext();
+        topNav.syncContext();
+      } else if (changed) render();
       if (first && data()) {
         if (active === "tasks" && pinned.size) {
           renderRows(states.tasks);
