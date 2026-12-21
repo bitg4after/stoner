@@ -2739,7 +2739,7 @@ def test_dispatcher_bar_and_archive_controls_have_distinct_targets(browser_api):
 
 
 @pytest.fixture
-def dispatcher_page(browser_api, seeded):
+def dispatcher_page(browser_api, seeded, request):
     """Opt in with Playwright and Chromium. A layout engine is needed to test offscreen replies."""
     playwright = pytest.importorskip("playwright.sync_api")
     server = browser_api.server
@@ -2748,7 +2748,7 @@ def dispatcher_page(browser_api, seeded):
         if not Path(driver.chromium.executable_path).exists():
             pytest.skip("Install Playwright Chromium and set PLAYWRIGHT_BROWSERS_PATH")
         browser = driver.chromium.launch()
-        page = browser.new_page(viewport={"width": 1080, "height": 680})
+        page = browser.new_page(viewport={"width": 1080, "height": 680}, **getattr(request, "param", {}))
         page.set_default_timeout(5000)
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -2778,6 +2778,7 @@ def test_task_home_worker_chat_and_browser_history(browser_api, seeded, dispatch
     assert "status=working" in page.url
     find(f'#rows [data-id="{tid}"] .row-title').click()
     expect(find("#reply-history")).to_contain_text("진행 중 web-sid")
+    expect(find("#reply-body")).to_be_focused()
     assert f"id={tid}" in page.url and "view=tasks" in page.url
     assert browser_api.server.operator not in page.url and browser_api.server.token not in page.url
     assert "PRIVATE_" not in find("#conversation").inner_text()
@@ -2866,6 +2867,7 @@ def test_task_history_scopes_mail_to_the_assignment_and_pin_survives_reload(brow
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("dispatcher_page", [{"has_touch": True}], indirect=True)
 def test_task_mobile_keeps_one_recipient_and_restores_the_list(browser_api, seeded, dispatcher_page, _no_detached_deliver):
     page, expect = dispatcher_page
     find = page.locator
@@ -2880,13 +2882,17 @@ def test_task_mobile_keeps_one_recipient_and_restores_the_list(browser_api, seed
     expect(find('body')).to_have_attribute("data-page", "sessions")
     expect(find('#rows [data-id="desk"]')).to_have_count(0)
     page.go_back()
-    task.click()
+    task.tap()
     expect(find("#list")).to_be_hidden()
     expect(find("#desk-input")).to_be_hidden()
+    expect(find("#reply-body")).not_to_be_focused()
+    find("#reply-body").tap()
+    expect(find("#reply-body")).to_be_focused()
     find("#reply-body").fill("워커 초안")
-    find("#desk-quick").click()
+    find("#desk-quick").tap()
     expect(find("#reply-body")).to_be_hidden()
     expect(find("#desk-input")).to_be_enabled()
+    expect(find("#desk-input")).to_be_focused()
     expect(find("#desk-quote")).to_contain_text(f"#{tid}")
     find("#desk-input").fill("이 할 일 진행 상황은?")
     assert "desk=1" in page.url

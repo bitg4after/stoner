@@ -229,6 +229,7 @@ const words = () => labels[language];
 const settingFeedback = new Map();
 let quickTaskDone, focusConversation;
 const compact = matchMedia("(max-width: 1000px)");
+const touchPointer = matchMedia("(pointer: coarse)");
 
 function placeDetail() {
   const selected = compact.matches && !document.body.classList.contains("worker-open") && !ui.detail.hidden
@@ -497,7 +498,8 @@ function renderRows(state, preserveSelect = true) {
           }
           chooseRow(row.id);
           ui.detail.scrollTop = 0;
-          if (!conversation.focus()) ui.close.focus();
+          // A tap opens the transcript without raising the on-screen keyboard.
+          if (touchPointer.matches || !conversation.focus()) ui.close.focus();
         });
         td.append(button);
         if (active === "responses" && (row.message?.to || row.sessionIdShort)) {
@@ -913,7 +915,7 @@ function renderDetail() {
   if (!row) return;
   if (focusConversation === row.id && ["sessions","tasks","responses"].includes(active)) {
     focusConversation = null;
-    if (!matchMedia("(pointer: coarse)").matches && !row.ask) conversation.focus();
+    if (!touchPointer.matches && !row.ask) conversation.focus();
   }
   const focusedLink = [...ui.links.children].indexOf(document.activeElement);
   const focusedReference = [...ui.references.children].indexOf(document.activeElement);
