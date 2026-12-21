@@ -36,11 +36,12 @@ const dispatchHistory = (() => {
     scope.add(new Option(tr("모든 문답", "All questions"), ""));
   }
   function open(options = {}) {
-    if (!personal || dialog.open) return;
+    if (!personal) return;
     selected = options.id || null;
     filter = options.filter || "all";
     query.value = options.query || "";
     chooseScope(options.context);
+    if (options.scope != null) scope.value = options.scope;
     el("close").setAttribute("aria-label", words().close);
     el("back").textContent = tr("문답 목록으로", "Back to questions");
     query.placeholder = tr("질문, 답변, 워커 이름, 할 일 제목 또는 #번호 검색", "Search questions, answers, workers, tasks or #ID");
@@ -49,11 +50,12 @@ const dispatchHistory = (() => {
     const tabs = {all:tr("전체", "All"), waiting:tr("답변 대기", "Awaiting reply"),
       answered:tr("답변 도착", "Answered"), saved:tr("메모한 답변", "Saved")};
     el("filters").replaceChildren(...Object.entries(tabs).map(([key, label]) => {
-      const tab = button(label, () => {filter = key; load();});
+      const tab = button(label, () => {filter = key; topNav.save(); load();});
       tab.dataset.filter = key;
       return tab;
     }));
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
+    topNav.save();
     load();
     (selected || matchMedia("(pointer: coarse)").matches ? el("close") : query).focus();
   }
@@ -156,6 +158,7 @@ const dispatchHistory = (() => {
   }
   function openOne(id) {
     selected = id;
+    topNav.save();
     load();
   }
   // These are previews only. Open the exact answer before starting the reading timer.
@@ -180,12 +183,7 @@ const dispatchHistory = (() => {
       }
       const row = node("div");
       row.className = "qa-preview";
-      const open = button("", () => {
-        const current = states.dispatcher.data.messages.find(item => !item.mine && item.id === id);
-        if (!current) return openOne(id);
-        dialog.close();
-        dispatcher.reveal(current);
-      }, "qa-reveal");
+      const open = button("", () => openOne(id), "qa-reveal");
       open.dataset.answer = id;
       const details = node("small", name);
       if (m) details.append(node("time", "  ·  " + date(m.time)));
@@ -304,9 +302,10 @@ const dispatchHistory = (() => {
   }
   query.oninput = () => {
     stop();
+    topNav.save("archive");
     delay = setTimeout(load, 180);
   };
-  scope.onchange = () => load();
+  scope.onchange = () => {topNav.save(); load();};
   el("back").onclick = () => openOne(null);
   el("next").onclick = () => load({more:true});
   function arrived(m) {
@@ -321,11 +320,16 @@ const dispatchHistory = (() => {
   };
   el("close").onclick = () => dialog.close();
   dialog.addEventListener("close", () => {
+    if (dialog.open) return;
     stop();
     previews.clear();
     list.replaceChildren();
     results = [];
     query.value = "";
+    if (new URLSearchParams(location.search).has("qa")) topNav.save();
   });
-  return {open, noteButton, laterButton, saved, arrived};
+  function route() {
+    return dialog.open ? {id:selected, filter, query:query.value, context, scope:scope.value} : null;
+  }
+  return {open, route, saved, arrived};
 })();

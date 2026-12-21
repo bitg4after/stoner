@@ -3,7 +3,7 @@
 // Private to the authenticated browser in this tab. Reading never writes a receipt to Stoner.
 const dispatchInbox = (() => {
   const seen = new Set(), unread = new Set(), pinned = new Set(), later = new Set();
-  const feed = document.getElementById("desk-feed"), archive = document.getElementById("desk-archive");
+  const archive = document.getElementById("desk-archive");
   const history = document.getElementById("qa-list");
   let prefix, observed, frame, timer;
 
@@ -24,6 +24,21 @@ const dispatchInbox = (() => {
   }
   function remember() {
     save("marks", {seen:[...seen], unread:[...unread], pinned:[...pinned], later:[...later]});
+  }
+  // Look up a history entry only after the server has identified this browser.
+  function searches() {
+    const items = load("searches");
+    return Array.isArray(items) ? items.slice(-20) : [];
+  }
+  function rememberSearch(key, terms) {
+    if (!prefix) return;
+    const recent = searches().filter(item => item?.key !== key);
+    if (terms.list.length <= 1024) recent.push({key, ...terms});
+    save("searches", recent.slice(-20));
+  }
+  function search(key) {
+    return searches().find(item => item?.key === key && typeof item.list === "string" &&
+      (item.qa == null || typeof item.qa === "string"));
   }
   function observe(snapshot) {
     if (!snapshot || snapshot === observed) return;
@@ -72,11 +87,11 @@ const dispatchInbox = (() => {
 
   // Count the answer text, never a timestamp, a preview or an obscured chat.
   function visible() {
-    if (document.hidden || !document.hasFocus()) return [];
-    const root = archive.open ? history : feed;
+    if (!archive.open || document.hidden || !document.hasFocus()) return [];
+    const root = history;
     if (!root.clientHeight || document.querySelector("dialog[open]:not(#desk-archive)")) return [];
     const bounds = root.getBoundingClientRect(), ids = [];
-    for (const article of root.querySelectorAll(root === feed ? "[data-unread]" : "[data-reply]")) {
+    for (const article of root.querySelectorAll("[data-reply]")) {
       const id = article.dataset.reply;
       if (!unread.has(id)) continue;
       const body = article.querySelector("p");
@@ -96,14 +111,14 @@ const dispatchInbox = (() => {
       if (start.size) timer = setTimeout(() => markRead(visible().filter(id => start.has(id))), 500);
     });
   }
-  for (const target of [feed, history, window]) target.addEventListener("scroll", watch, {passive:true});
+  for (const target of [history, window]) target.addEventListener("scroll", watch, {passive:true});
   for (const event of ["resize", "focus", "blur"]) window.addEventListener(event, watch);
   document.addEventListener("visibilitychange", watch);
   const resize = new ResizeObserver(watch);
-  resize.observe(feed);
   resize.observe(history);
   const overlays = new MutationObserver(watch);
   for (const modal of document.querySelectorAll("dialog")) overlays.observe(modal, {attributeFilter:["open"]});
 
-  return {unread, pinned, later, observe, watch, toggle, markRead, compose:value => save("compose", value)};
+  return {unread, pinned, later, observe, watch, toggle, markRead, rememberSearch, search,
+    compose:value => save("compose", value)};
 })();
