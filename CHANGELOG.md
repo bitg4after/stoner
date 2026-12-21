@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- **Go to session tab** button in the web Top session detail: like `g` in the TUI, it focuses that session's herdr pane, Orca terminal or cmux tab. Shown only in write mode; it moves the terminal on the computer running the web server.
+
 ## [0.2.16] - 2026-12-21
 
 ### Added
