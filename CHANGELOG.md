@@ -10,7 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- A verified dispatcher can hand a goal to a session that is already running: `send --kind handoff --to session:<id> --goal-orchestrator NAME` (MCP `goal_orchestrator`). It replaces the current lead, and undelivered report reminders addressed to other sessions expire. Before, only `--to new` was accepted, so reminders kept going to a dead lead and raised a not-responding alert every few hours.
+- A verified dispatcher can hand a goal to a session that is already running: `send --kind handoff --to session:<id> --goal-orchestrator NAME` (MCP `goal_orchestrator`). It replaces the current lead, and undelivered report reminders addressed to other sessions expire. Before, only `--to new` was accepted, so reminders kept going to a dead lead and raised a not-responding alert every few hours. The reminders also expire when automatic failover moves the lead. If the old lead's task is still open, add `--supersedes TASK`.
 - The watchdog can wake a Codex started with `codex resume <id>` in herdr. herdr does not know that pane's session ID, so stoner now matches it by the pane's foreground process (pid or command arguments).
 - A Claude session with a question or permission prompt open is no longer reported as not responding. The watchdog records it as waiting on a prompt and tells the sender the message arrives once the prompt is answered. If the screen or a finished turn shows the prompt is already gone, the session is handled as usual.
 - When a wake attempt reaches nothing, the listen log and wake record say why (`herdr_unmapped`, `herdr_status=<status>`) instead of a bare `-`.
