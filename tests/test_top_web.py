@@ -2720,7 +2720,7 @@ def test_dispatcher_long_thread_keeps_latest_twenty_replies(browser_api, seeded)
     assert [row["text"] for row in view["messages"]] == ["상태 확인", *(f"답장 {n}" for n in range(2, 22))]
 
 
-def test_dispatcher_navigation_and_list_controls_have_distinct_targets(browser_api):
+def test_dispatcher_bar_and_archive_controls_have_distinct_targets(browser_api):
     from html.parser import HTMLParser
 
     class Controls(HTMLParser):
@@ -2731,21 +2731,454 @@ def test_dispatcher_navigation_and_list_controls_have_distinct_targets(browser_a
 
     controls = {}
     Controls().feed(browser_api("/", token=False)[2].decode())
-    for key in ("desk-all", "desk-overview"):
-        assert controls[key][0] == "button"
-        assert controls[key][1]["aria-controls"] == "desk-feed"
-    assert controls["desk-pending"][1]["aria-haspopup"] == "dialog"
-    assert controls["desk-group"][0] == "select"
-    assert [controls[key][1]["value"] for key in ("desk-by-worker", "desk-by-request")] == ["worker", "request"]
-    for key in ("desk-find", "desk-group"):
-        assert controls[key][1]["aria-controls"] == "desk-topics"
+    assert not {"desk-all", "desk-overview", "desk-group", "desk-list"} & controls.keys()
+    assert controls["desk-toggle"][1]["aria-controls"] == "desk-recent"
+    assert controls["desk-input"][1]["rows"] == "1"
+    for key in ("desk-history", "desk-pending", "desk-inbox", "desk-later", "desk-first"):
+        assert controls[key][1]["aria-haspopup"] == "dialog"
+        assert controls[key][1]["aria-controls"] == "desk-archive"
+
+
+@pytest.fixture
+def dispatcher_page(browser_api, seeded, request):
+    """Opt in with Playwright and Chromium. A layout engine is needed to test offscreen replies."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    server = browser_api.server
+    _dispatcher(seeded[0])
+    with playwright.sync_playwright() as driver:
+        if not Path(driver.chromium.executable_path).exists():
+            pytest.skip("Install Playwright Chromium and set PLAYWRIGHT_BROWSERS_PATH")
+        browser = driver.chromium.launch()
+        page = browser.new_page(viewport={"width": 1080, "height": 680}, **getattr(request, "param", {}))
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(f"{server.origin}/#{server.token}.{server.operator}")
+        find, expect = page.locator, playwright.expect
+        find("#desk-connection[data-online=true]").wait_for(state="attached")
+        yield page, expect
+        browser.close()
+        assert not errors
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_home_worker_chat_and_browser_history(browser_api, seeded, dispatcher_page, monkeypatch):
+    from stoner import top_history
+
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    monkeypatch.setattr(top_history, "_terminal", lambda agent, sid: [
+        {"mine": False, "text": f"진행 중 {sid}", "time": time.time(), "source": "terminal", "kind": "message"}
+    ])
+    expect(find("body")).to_have_attribute("data-page", "tasks")
+    expect(find('#views [data-view="dispatcher"]')).to_have_count(0)
+    expect(find("#desk-recent")).to_be_hidden()
+    expect(find("#desk-input")).to_be_visible()
+    find('[data-task-state="working"]').click()
+    assert "status=working" in page.url
+    find(f'#rows [data-id="{tid}"] .row-title').click()
+    expect(find("#reply-history")).to_contain_text("진행 중 web-sid")
+    expect(find("#reply-body")).to_be_focused()
+    assert f"id={tid}" in page.url and "view=tasks" in page.url
+    assert browser_api.server.operator not in page.url and browser_api.server.token not in page.url
+    assert "PRIVATE_" not in find("#conversation").inner_text()
+    find("#reply-filters button").nth(2).click()
+    assert "source=terminal" in page.url
+    find("#session-info").click()
+    expect(find("#conversation")).to_be_hidden()
+    page.go_back()
+    expect(find("#conversation")).to_be_visible()
+    expect(find("#reply-filters button").nth(2)).to_have_attribute("aria-pressed", "true")
+    find("#close").click()
+    expect(find("#detail")).to_be_hidden()
+    page.go_back()
+    page.reload()
+    expect(find("#reply-history")).to_contain_text("진행 중 web-sid")
+    expect(find("#reply-filters button").nth(2)).to_have_attribute("aria-pressed", "true")
+    expect(find('[data-task-state="working"]')).to_have_attribute("aria-pressed", "true")
+    find("#reply-body").fill("이 작업에 이어서")
+    with page.expect_response("**/api/messages") as sent:
+        find("#reply-send").click()
+    assert sent.value.ok
+    assert sent.value.request.post_data_json["binding"]["task"] == tid
+    assert conn.execute("SELECT to_value FROM message WHERE body='이 작업에 이어서'").fetchall() == [("web-sid",)]
+    page.reload()
+    expect(find("#reply-body")).to_have_value("")
+    assert conn.execute("SELECT count(*) FROM message WHERE body='이 작업에 이어서'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_history_scopes_mail_to_the_assignment_and_pin_survives_reload(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, _ = seeded
+    now = time.time() - 90
+    with conn:
+        for offset, title in enumerate(("Review docs", "Review tasks")):
+            assignment = mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid",
+                                      subject=title, body="Assignment for " + title, sender_verified=True, now=now + offset)
+            mailbox.mark_delivered(conn, [assignment], "web-sid", "hook-inject", now + offset)
+            mailbox.ack(conn, assignment, "web-sid", now + offset, "accepted")
+            mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=assignment,
+                         body="Update for " + title, sender_verified=True, now=now + offset + .1)
+    page.reload()
+    find("#rows .row-title").filter(has_text="Review docs").click()
+    history = find("#reply-history")
+    expect(history).to_contain_text("Update for Review docs")
+    expect(history).not_to_contain_text("Review tasks")
+    expect(history).not_to_contain_text("Assignment for")
+    find("#reply-filters button").last.click()
+    expect(history).to_contain_text("Assignment for Review docs")
+    expect(history).not_to_contain_text("Review tasks")
+    find("#desk-pin").click()
+    page.reload()
+    expect(find("#rows .row-title").first).to_have_text("Review docs")
+    expect(find("#desk-pin")).to_have_attribute("aria-pressed", "true")
+    expect(history).to_contain_text("Assignment for Review docs")
+    find("#reply-body").fill("문서에 관해")
+    find("#desk-quick").click()
+    expect(find("#desk-quote")).to_contain_text("Review docs")
+    find("#desk-input").fill("문서 요약도 알려줘")
+    find("#rows .row-title").filter(has_text="Review tasks").click()
+    expect(find("#reply-body")).to_have_value("")
+    expect(find("#desk-input")).to_have_value("")
+    expect(find("#desk-quote")).to_be_hidden()
+    page.go_back()
+    expect(find("#desk-input")).to_have_value("문서 요약도 알려줘")
+    expect(find("#reply-body")).to_have_value("문서에 관해")
+    expect(find("#desk-quote")).to_contain_text("Review docs")
+    page.go_forward()
+    page.reload()
+    expect(find("#detail-title")).to_have_text("Review tasks")
+    expect(find("#desk-connection")).to_have_attribute("data-online", "true")
+    page.go_back()
+    expect(find("#desk-quote")).to_contain_text("Review docs")
+    expect(find("#desk-input")).to_have_value("문서 요약도 알려줘")
+    # An address without the original history entry must not select a recipient or draft.
+    address = page.url
+    page.goto(browser_api.server.origin)
+    page.goto(address)
+    expect(find("#detail-title")).to_have_text("Review docs")
+    expect(find("#desk-connection")).to_have_attribute("data-online", "true")
+    expect(find("#desk-quote")).to_be_hidden()
+    expect(find("#desk-input")).to_have_value("")
+    find("#desk-quick").click()
+    expect(find("#desk-input")).to_have_value("문서 요약도 알려줘")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("dispatcher_page", [{"has_touch": True}], indirect=True)
+def test_task_mobile_keeps_one_recipient_and_restores_the_list(browser_api, seeded, dispatcher_page, _no_detached_deliver):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    page.set_viewport_size({"width": 360, "height": 700})
+    task = find(f'#rows [data-id="{tid}"] .row-title')
+    expect(task).to_be_visible()
+    assert task.locator("..").bounding_box()["width"] >= 250
+    assert find("#views").evaluate("el => el.scrollWidth <= el.clientWidth")
+    find("#more-views summary").click()
+    find('#views [data-view="sessions"]').click()
+    expect(find('body')).to_have_attribute("data-page", "sessions")
+    expect(find('#rows [data-id="desk"]')).to_have_count(0)
+    page.go_back()
+    task.tap()
+    expect(find("#list")).to_be_hidden()
+    expect(find("#desk-input")).to_be_hidden()
+    expect(find("#reply-body")).not_to_be_focused()
+    find("#reply-body").tap()
+    expect(find("#reply-body")).to_be_focused()
+    find("#reply-body").fill("워커 초안")
+    find("#desk-quick").tap()
+    expect(find("#reply-body")).to_be_hidden()
+    expect(find("#desk-input")).to_be_enabled()
+    expect(find("#desk-input")).to_be_focused()
+    expect(find("#desk-quote")).to_contain_text(f"#{tid}")
+    find("#desk-input").fill("이 할 일 진행 상황은?")
+    assert "desk=1" in page.url
+    page.go_back()
+    expect(find("#reply-body")).to_have_value("워커 초안")
+    expect(find("#desk-input")).to_be_hidden()
+    page.go_forward()
+    expect(find("#desk-input")).to_have_value("이 할 일 진행 상황은?")
+    with page.expect_response("**/api/dispatcher") as sent:
+        find("#desk-input").press("Enter")
+    assert sent.value.ok
+    context = sent.value.request.post_data_json
+    assert context["focus"]["owner"] == "web-sid" and context["focus"]["task"] == tid
+    expect(find("#desk-input")).to_have_value("")
+    find("#desk-close").click()
+    expect(find("#reply-body")).to_have_value("워커 초안")
+    find("#close").click()
+    expect(find("#list")).to_be_visible()
+    assert "id=" not in page.url and "desk=" not in page.url
+    assert conn.execute("SELECT to_value FROM message WHERE sender='user'").fetchall() == [("desk",)]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_mobile_keeps_both_permission_actions_in_view(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,danger,state,created_at) "
+                     "VALUES ('mobile', 'web-sid', 'permission', 'Bash', 'Review this command', '위험한 변경', 'sent', ?)",
+                     (time.time() - 5,))
+    page.set_viewport_size({"width": 320, "height": 569})
+    page.reload()
+    find(f'#rows [data-id="{tid}"] .row-title').click()
+    allow = find(".task-ask-allow")
+    deny = find(".task-ask-actions button").last
+    expect(allow).to_be_disabled()
+    expect(deny).to_be_enabled()
+    expect(allow).to_be_in_viewport(ratio=1)
+    expect(deny).to_be_in_viewport(ratio=1)
+    expect(find("#reply-requests .tab-screen button").first).to_be_in_viewport(ratio=1)
+    expect(find("#reply-send")).to_be_in_viewport(ratio=1)
+    find(".task-ask-actions input").fill("허용")
+    expect(allow).to_be_enabled()
+    expect(deny).to_be_in_viewport(ratio=1)
+    assert conn.execute("SELECT answered_at FROM remote_ask WHERE token='mobile'").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_history_filters_restore_without_pushing_each_keystroke(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    with conn:
+        other = tasks.add(conn, "Another assignment", time.time(), owner="web-sid")
+        tags.add_task(conn, tid, ["first"], time.time(), "test")
+        tags.add_task(conn, other, ["second"], time.time(), "test")
+    page.reload()
+    find(f'#rows [data-id="{tid}"] .row-title').click()
+    find("#filter").select_option("#second")
+    expect(find("#detail")).to_be_hidden()
+    expect(find("#rows .row-title")).to_have_text("Another assignment")
+    assert "filter=%23second" in page.url
+    page.reload()
+    expect(find("#filter")).to_have_value("#second")
+    expect(find("#rows .row-title")).to_have_text("Another assignment")
+    page.go_back()
+    expect(find("#detail-title")).to_have_text("Visible task")
+    expect(find("#filter")).to_have_value("")
+    find("#close").click()
+    find("#search").press_sequentially("Another")
+    expect(find("#rows .row-title")).to_have_text("Another assignment")
+    assert "Another" not in page.url
+    page.go_back()
+    expect(find("#search")).to_have_value("")
+    expect(find("#rows .row-title")).to_have_count(2)
+    page.go_forward()
+    expect(find("#search")).to_have_value("Another")
+    page.reload()
+    expect(find("#search")).to_have_value("Another")
+    expect(find("#rows .row-title")).to_have_text("Another assignment")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_history_restores_private_searches_only_in_the_paired_tab(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, _ = seeded
+    with conn:
+        _desk_question(conn, "Private query", time.time() - 1)
+        _desk_question(conn, "Unrelated", time.time())
+    find("#search").fill("Visible")
+    find("#desk-toggle").click()
+    find("#desk-history").click()
+    find("#qa-search").fill("Private")
+    expect(find(".qa-question")).to_have_text(["Private query"])
+    assert "Visible" not in page.url and "Private" not in page.url
+    assert "Visible" not in page.evaluate("JSON.stringify(history.state)")
+    assert "Private" not in page.evaluate("JSON.stringify(history.state)")
+    page.reload()
+    expect(find("#qa-search")).to_have_value("Private")
+    expect(find(".qa-question")).to_have_text(["Private query"])
+    expect(find("#search")).to_have_value("Visible")
+    page.go_back()
+    expect(find("#qa-search")).to_have_value("")
+    expect(find(".qa-question")).to_have_count(2)
+    page.go_forward()
+    expect(find("#qa-search")).to_have_value("Private")
+    # A copied address, even with access to this browser's storage, carries no search terms.
+    address = page.url
+    page.goto(browser_api.server.origin)
+    page.goto(address)
+    expect(find("#desk-archive")).to_be_visible()
+    expect(find("#qa-search")).to_have_value("")
+    expect(find("#search")).to_have_value("")
+    expect(find(".qa-question")).to_have_count(2)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_history_keeps_a_distant_task_in_view(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        for index in range(30):
+            tasks.add(conn, f"Another task {index}", now + index, owner="web-sid")
+    page.reload()
+    task = find(f'#rows [data-id="{tid}"] .row-title')
+    find("#desk-toggle").click()
+    task.scroll_into_view_if_needed()
+    task.click()
+    expect(task).to_be_in_viewport()
+    find("#close").click()
+    expect(task).to_be_in_viewport()
+    assert task.bounding_box()["y"] < find("#desk").bounding_box()["y"]
+    page.go_back()
+    expect(find("#detail-title")).to_have_text("Visible task")
+    expect(task).to_be_in_viewport()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_history_archive_back_deep_link_and_shared_browser(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    now = time.time() - 10
+    with conn:
+        mid = _desk_question(conn, "Question from Top", now)
+        answer = _desk_answer(conn, mid, "Answer from dispatcher", now + 1)
+    server = browser_api.server
+    page.goto(f"{server.origin}/?view=dispatcher")
+    expect(find("body")).to_have_attribute("data-page", "tasks")
+    expect(find("#desk-recent")).to_be_visible()
+    find("#desk-feed button").last.click()
+    expect(find(".qa-hit p")).to_have_text("Answer from dispatcher")
+    assert f"question={answer}" in page.url
+    page.reload()
+    expect(find(".qa-hit p")).to_have_text("Answer from dispatcher")
+    find("#qa-back").click()
+    find('#qa-filters button[data-filter="answered"]').click()
+    expect(find(".qa-question")).to_have_text("Question from Top")
+    assert "qa=answered" in page.url
+    page.go_back()
+    expect(find('#qa-filters button[data-filter="all"]')).to_have_attribute("aria-pressed", "true")
+    page.go_back()
+    expect(find(".qa-hit p")).to_have_text("Answer from dispatcher")
+    find("#qa-close").click()
+    expect(find("#desk-archive")).to_be_hidden()
+    page.wait_for_url(lambda url: "qa=" not in url)
+    page.go_back()
+    expect(find(".qa-hit p")).to_have_text("Answer from dispatcher")
+    # Pasting a URL into a browser without the operator key never enables private views.
+    shared = page.context.browser.new_page()
+    try:
+        private = []
+        shared.on("request", lambda r: private.append(r.url) if "/api/dispatcher" in r.url or "/timeline" in r.url else None)
+        shared.goto(f"{server.origin}/?view=tasks&id={tid}&desk=1&qa=all&question={answer}#{server.token}")
+        expect(shared.locator("#detail")).to_be_visible()
+        expect(shared.locator("#desk")).to_be_hidden()
+        expect(shared.locator("#desk-archive")).to_be_hidden()
+        expect(shared.locator("#reply-filters")).to_be_hidden()
+        assert not private
+    finally:
+        shared.close()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_history_keeps_only_an_unsent_quote_on_reload(browser_api, seeded, dispatcher_page, _no_detached_deliver):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, _ = seeded
+    now = time.time() - 10
+    with conn:
+        question = _desk_question(conn, "Original inquiry", now)
+        _desk_answer(conn, question, "Original response", now + 1)
+    page.reload()
+    find("#desk-toggle").click()
+    find("#desk-feed button").last.click()
+    find(".qa-follow").click()
+    find("#desk-input").fill("Next step?")
+    stored = page.evaluate("JSON.stringify([history.state, sessionStorage])")
+    assert "Original inquiry" not in stored and "Original response" not in stored
+    page.reload()
+    expect(find("#desk-quote")).to_contain_text("Original inquiry")
+    expect(find("#desk-input")).to_have_value("Next step?")
+    with page.expect_response("**/api/dispatcher") as sent:
+        find("#desk-send").click()
+    assert sent.value.ok and sent.value.request.post_data_json["quote"] == question
+    expect(find("#desk-quote")).to_be_hidden()
+    page.reload()
+    expect(find("#desk-connection")).to_have_attribute("data-online", "true")
+    expect(find("#desk-quote")).to_be_hidden()
+    expect(find("#desk-input")).to_have_value("")
+    assert conn.execute("SELECT count(*) FROM message WHERE body='Next step?'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_visible_replies_and_tab_drafts(browser_api, seeded, dispatcher_page, _no_detached_deliver):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, _ = seeded
+    draft = {"target": _personal(browser_api)[1]["target"], "topic": None, "focus": None, "body": "어디까지 됐어?"}
+    status, question = _personal(browser_api, data=draft)
+    assert status == 200
+    mid = question["id"]
+    now = time.time()
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "desk", "hook-inject", now)
+        ids = [mailbox.send(conn, kind="reply", sender="desk", to_type="top", to_value=mid, reply_to=mid,
+                            sender_verified=True, body=f"답변 {n}\n" + "긴 본문\n" * 24, now=now + n) for n in range(12)]
+    page.reload()
+    badge = find("#desk-inbox .desk-unread")
+    expect(badge).to_have_text("12")
+    find("#desk-toggle").click()
+    expect(find("#desk-feed button")).to_have_count(3)
+    expect(badge).to_have_text("12")
+    find("#desk-first").click()
+    expect(find(f'[data-reply="{ids[0]}"] p')).to_be_in_viewport()
+    expect(badge).to_have_text("11")
+    find("#qa-close").click()
+    find("#desk-inbox").click()
+    find(f'[data-answer="{ids[4]}"]').click()
+    answer = find(f'[data-reply="{ids[4]}"]')
+    expect(answer).to_be_in_viewport()
+    answer.locator(".qa-later").click()
+    find("#qa-close").click()
+    find("#desk-input").fill("나중에 보낼 초안")
+    page.reload()
+    expect(find("#desk-later-count")).to_have_text("1")
+    expect(find("#desk-input")).to_have_value("나중에 보낼 초안")
+    expect(find("#desk-send")).to_be_enabled()
+    _dispatcher(conn, "successor")
+    page.reload()
+    expect(find("#desk-move")).to_be_visible()
+    expect(find("#desk-input")).to_have_value("나중에 보낼 초안")
+    expect(find("#desk-send")).to_be_disabled()
+    assert conn.execute("SELECT count(*) FROM message WHERE sender='user'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_post_completes_in_another_view(browser_api, seeded, dispatcher_page, _no_detached_deliver):
+    page, expect = dispatcher_page
+    held = []
+    page.route("**/api/dispatcher", lambda route: held.append(route))
+    field = page.locator("#desk-input")
+    field.fill("이 글은 한 번만 전송")
+    with page.expect_request("**/api/dispatcher"):
+        page.locator("#desk-send").click()
+    page.locator('#views [data-view="messages"]').click()
+    route, = held
+    route.fulfill(response=route.fetch())
+    expect(field).to_have_value("")
+    page.locator('#views [data-view="tasks"]').click()
+    expect(field).to_have_value("")
+    expect(page.locator("#desk-send")).to_be_disabled()
+    assert seeded[0].execute("SELECT count(*) FROM message WHERE sender='user'").fetchone()[0] == 1
 
 
 def test_browser_can_queue_dashboard_assets_for_two_tabs():
     """Two tabs can each open a pool of connections before the serial HTTP handler finishes the previous request."""
     from contextlib import ExitStack
 
-    paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-history.js", "/conversation.js", "/clean.js"]
+    paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-inbox.js",
+             "/dispatch-history.js", "/conversation.js", "/clean.js"]
     with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
         clients = []
         for path in paths * 2:
@@ -2776,6 +3209,39 @@ def _desk_question(conn, body, now, focus=None, topic=None):
 def _desk_answer(conn, mid, body, now, verified=True):
     return mailbox.send(conn, kind="reply", sender="desk", to_type="top", to_value=mid, reply_to=mid,
                         body=body, now=now, sender_verified=verified)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_searches_unread_replies_beyond_first_page(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, _ = seeded
+    start = time.time() - 200
+    with conn:
+        for n in range(6):
+            stamp = start + 20 * n
+            mid = _desk_question(conn, f"질문 {n}", stamp)
+            for i in range(18):
+                _desk_answer(conn, mid, f"회신 {n}-{i:02}", stamp + i + 1)
+    page.reload()
+    find("#desk-toggle").click()
+    find("#desk-inbox").click()
+    rows = find(".qa-preview")
+    expect(rows).to_have_count(100)
+    find("#qa-next").click()
+    expect(rows).to_have_count(108)
+    expect(find("#qa-next")).to_be_hidden()
+    find("#qa-close").click()
+    find("#desk-inbox").click()
+    expect(rows).to_have_count(100)
+    find("#qa-search").fill("회신 0-00")
+    expect(rows).to_have_count(1)
+    expect(find("#desk-inbox .desk-unread")).to_have_text("108")
+    find(".qa-reveal").click()
+    expect(find(".qa-answer.qa-hit p")).to_have_text("회신 0-00")
+    page.go_back()
+    expect(find("#qa-search")).to_have_value("회신 0-00")
+    expect(rows).to_have_count(1)
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -2860,6 +3326,11 @@ def test_dispatcher_history_finds_old_receipts_and_early_answers_without_public_
     row = found["rows"][0]
     assert row["id"] == old and row["hit"]["id"] == first and "abc_credential" not in str(found)
     assert _desk_history(browser_api, query="abc_credential")[1]["rows"] == []
+    status, previews = _desk_history(browser_api, replyIds=[first, old, "msg", first])
+    assert status == 200 and [m["id"] for m in previews["rows"]] == [first]
+    assert previews["rows"][0]["question"] == "the first question"
+    assert previews["rows"][0]["text"] == row["hit"]["text"] and "abc_credential" not in str(previews)
+    assert browser_api("/api/dispatcher/history", method="POST", same_origin=True, payload={"replyIds": [first]})[0] == 403
     assert not browser_api.server.saved_writes
     assert row["moreAnswers"] and row["answers"][-1]["text"] == "next23"
     older = _desk_history(browser_api, id=old, beforeAnswer=row["answers"][0]["id"])[1]["rows"][0]
@@ -2882,7 +3353,8 @@ def test_dispatcher_history_finds_old_receipts_and_early_answers_without_public_
     assert _desk_history(browser_api, status="saved")[1]["rows"][0]["hit"]["id"] == first
     assert _desk_history(browser_api, status="saved", query="next23")[1]["rows"] == []
     for invalid in ({"bogus": True}, {"query": "x" * 201}, {"task": True}, {"beforeAnswer": first},
-                    {"before": -1}, {"status": "invalid"}):
+                    {"before": -1}, {"status": "invalid"}, {"replyIds": []}, {"replyIds": [first] * 26},
+                    {"replyIds": first}, {"replyIds": [None]}, {"replyIds": ["?"]}, {"replyIds": [first], "query": "a"}):
         assert _desk_history(browser_api, **invalid)[0] == 400
 
 
@@ -3072,10 +3544,17 @@ def test_pair_browser_only_operator_can_issue_and_code_is_single_use(browser_api
     assert _post(browser_api, "/api/operator/claim", {"code": issued["code"]})[0] == 403  # 재사용 불가
 
     # 두 브라우저 모두 운영자 API 를 씀
-    for key in (launch, second):
-        status, _, _ = browser_api("/api/dispatcher", **{"X-Stoner-Operator": key})
+    scopes = []
+    for key in (launch, second, launch):
+        status, _, raw = browser_api("/api/dispatcher", **{"X-Stoner-Operator": key})
         assert status == 200
+        scopes.append(json.loads(raw)["browserId"])
+        assert key.encode() not in raw
+    assert scopes[0] == scopes[2] != scopes[1]
+    assert browser_api("/api/dispatcher", **{"X-Stoner-Operator": scopes[0]})[0] == 403
+    assert "browserId" not in browser_api.server.dashboard.cache["dispatcher"][1]
     status, listed = _post(browser_api, "/api/operator/browsers", {}, operator=second)
+    assert scopes[:2] == [b["id"] for b in listed["browsers"]]
     assert [(b["label"], b["current"]) for b in listed["browsers"]] == [("launch", False), ("cmux", True)]
     assert second not in json.dumps(listed) and launch not in json.dumps(listed)
 

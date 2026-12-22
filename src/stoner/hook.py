@@ -390,9 +390,10 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             with timing.measure("mailbox"):
                 if _may_have_mail(conn, session_id, now) and (mail := _deliver_mail(conn, session_id, now)):
                     context.append(mail)
-            if event in RETRY_PID_EVENTS:
+            if event == "SessionStart":
                 from stoner import autonomy
-                if (policy := autonomy.context(conn, session_id)) and not any(policy in part for part in context):
+                policy = autonomy.start_context(conn, session_id, now, source=payload.get("source"))
+                if policy and not any(policy in part for part in context):
                     context.append(policy)
     _clear_wait_after_record(conn, session_id, event, payload, now)
     if agent == "codex" and event == "Stop":

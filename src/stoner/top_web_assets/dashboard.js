@@ -198,9 +198,6 @@ function apiHeaders(privateView = false) {
 }
 if (personal) {
   document.documentElement.dataset.personal = "true";
-  views.splice(0, 2, "dispatcher", "sessions", "tasks");
-  labels.ko.views.splice(0, 2, "디스패처", "세션", "할 일");
-  labels.en.views.splice(0, 2, "Dispatcher", "Sessions", "Tasks");
   ui.stone.closest(".brand").after(ui.views);
 }
 let tokenSaved = false;
@@ -213,7 +210,7 @@ function rememberToken() {
       else window[storage].removeItem(operatorKey);
       window[storage].setItem(tokenKey, token);
       tokenSaved = true;
-      if (fragment) history.replaceState(null, "", "/");
+      if (fragment) history.replaceState(history.state, "", location.pathname + location.search);
       return;
     } catch {
       // If both stores are unavailable, leave the URL intact for reload.
@@ -221,8 +218,8 @@ function rememberToken() {
   }
 }
 const states = Object.fromEntries(views.map(view => [view, {search: "", filter: "", audience: "", status: "", selected: null, data: null}]));
-const initialView = new URLSearchParams(location.search).get("view");
-let active = views.includes(initialView) ? initialView : views[0];
+if (personal) states.dispatcher = {data:null};
+let active = views[0];
 let responseCount = 0;
 let language = document.documentElement.lang;
 let timer;
@@ -232,6 +229,7 @@ const words = () => labels[language];
 const settingFeedback = new Map();
 let quickTaskDone, focusConversation;
 const compact = matchMedia("(max-width: 1000px)");
+const touchPointer = matchMedia("(pointer: coarse)");
 
 function placeDetail() {
   const selected = compact.matches && !document.body.classList.contains("worker-open") && !ui.detail.hidden
@@ -290,9 +288,13 @@ function taskMatches(row, key) {
   return !key || (key === "quiet" ? row.quiet : taskState(row) === key);
 }
 
+function isDispatcher(row) {
+  return personal && active === "sessions" && row.session?.role === "dispatcher";
+}
+
 function visibleRows(state) {
   const query = state.search.trim().toLocaleLowerCase(language);
-  return (state.data?.rows || []).filter(row =>
+  return (state.data?.rows || []).filter(row => !isDispatcher(row) &&
     (active !== "tasks" || taskMatches(row, state.status)) &&
     (!state.audience || row.audience === state.audience) &&
     (!state.filter || row.filters.includes(state.filter)) &&
@@ -307,11 +309,8 @@ function visibleRows(state) {
 }
 
 function chooseRow(id) {
-  if (personal && id && active === "sessions" && states.sessions.data?.rows.find(r => r.id === id)?.session?.role === "dispatcher") {
-    openView("dispatcher");
-    return;
-  }
-  states[active].selected = id;
+  Object.assign(states[active], {selected:id, info:false, source:"all"});
+  dispatcher.leave();
   if (active === "docs") ui.detail.scrollTop = 0;  // 문서를 바꾸면 본문 맨 위부터
   for (const row of ui.rows.children) {
     if (!row.dataset.id) continue;
@@ -319,6 +318,7 @@ function chooseRow(id) {
     row.querySelector(".row-title")?.setAttribute("aria-expanded", row.dataset.selected);
   }
   renderDetail();
+  topNav.save();
 }
 
 async function postWrite(path, payload, requestId) {
@@ -405,10 +405,11 @@ function settingControl(row) {
 const taskSections = new Set();
 function groupTaskRows(state, rows, built) {
   const groups = {"owner-ended": [], done: []};
-  const items = [];
+  const items = [], pinned = [];
   for (const [i, row] of rows.entries()) {
     const group = groups[row.state];
-    if (group && !row.ask) group.push(built[i]);
+    if (dispatchInbox.pinned.has("task:" + row.id)) pinned.push(built[i]);
+    else if (group && !row.ask) group.push(built[i]);
     else items.push(built[i]);
   }
   for (const [key, entries] of Object.entries(groups)) {
@@ -430,6 +431,7 @@ function groupTaskRows(state, rows, built) {
         if (entries.some(tr => tr.dataset.id === state.selected)) chooseRow(null);
       } else taskSections.add(key);
       renderRows(state);
+      topNav.save();
       ui.rows.querySelector('[data-section="' + key + '"]')?.focus({preventScroll:true});
     };
     cell.append(toggle);
@@ -437,7 +439,7 @@ function groupTaskRows(state, rows, built) {
     items.push(section);
     if (expanded) items.push(...entries);
   }
-  return items;
+  return [...pinned, ...items];
 }
 
 function renderRows(state, preserveSelect = true) {
@@ -460,7 +462,7 @@ function renderRows(state, preserveSelect = true) {
     const tr = node("tr");
     tr.dataset.id = row.id;
     tr.dataset.selected = row.id === state.selected;
-    if (personal && active === "sessions" && row.session?.role === "dispatcher") tr.classList.add("dispatcher-link");
+    if (personal && active === "tasks" && dispatchInbox.pinned.has("task:" + row.id)) tr.classList.add("pinned-task");
     row.cells.forEach((text, index) => {
       const settingName = active === "settings" && index === 0;
       const td = node(settingName ? "th" : "td");
@@ -495,9 +497,9 @@ function renderRows(state, preserveSelect = true) {
             return;
           }
           chooseRow(row.id);
-          if (active === "dispatcher") return;
           ui.detail.scrollTop = 0;
-          if (!conversation.focus()) ui.close.focus();
+          // A tap opens the transcript without raising the on-screen keyboard.
+          if (touchPointer.matches || !conversation.focus()) ui.close.focus();
         });
         td.append(button);
         if (active === "responses" && (row.message?.to || row.sessionIdShort)) {
@@ -570,8 +572,9 @@ function renderRows(state, preserveSelect = true) {
   }
   renderSectionToggle();
   ui.empty.hidden = !state.data || rows.length > 0;
-  ui.count.hidden = !state.data || rows.length === state.data.rows.length;
-  if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, state.data.rows.length);
+  const total = state.data?.rows.filter(row => !isDispatcher(row)).length;
+  ui.count.hidden = !state.data || rows.length === total;
+  if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, total);
   placeDetail();
   if (detailFocused) control.focus({preventScroll: true});
   else if (focused) focusRow(focused);
@@ -603,6 +606,7 @@ function toggleSection(state, section, open) {
   openedSection = open ? section : null;
   saveSections();
   renderRows(state, false);
+  topNav.save();
   ui.rows.querySelector(`.section-head[data-section="${CSS.escape(section)}"]`)?.focus({preventScroll: true});
 }
 
@@ -671,6 +675,7 @@ ui["toggle-sections"].addEventListener("click", () => {
   sections.forEach(section => openAll ? openSections.add(section) : openSections.delete(section));
   saveSections();
   renderRows(state, false);
+  topNav.save();
   renderSectionToggle();
 });
 
@@ -746,6 +751,7 @@ function docView(row) {
       const section = states.docs.data.rows.find(item => item.id === target).section;
       if (section) openSections.add(section);
       states.docs.selected = target;
+      topNav.save();
       renderRows(states.docs, false);
       renderDetail();
       requestAnimationFrame(() => {
@@ -765,6 +771,16 @@ function docView(row) {
 function focusRow(id) {
   const row = [...ui.rows.children].find(el => el.dataset.id === id);
   (row?.querySelector("button, select") || ui.search).focus({preventScroll: true});
+}
+
+// The full page and the split list have independent scroll positions. Reveal the
+// selected task once after switching layouts, without moving the list on polls.
+function revealTask(id) {
+  requestAnimationFrame(() => {
+    if (active !== "tasks") return;
+    const row = [...ui.rows.children].find(el => el.dataset.id === id);
+    row?.scrollIntoView({block:"nearest"});
+  });
 }
 
 function sessionDetails(row) {
@@ -885,28 +901,31 @@ function sessionFocusButton(id) {
 }
 
 function renderDetail() {
-  const row = chosen(states[active]);
+  let row = chosen(states[active]);
   const chat = element("response-chat");
   chat.hidden = active !== "responses" || !row?.message?.to;
   chat.textContent = words().openChat;
   chat.onclick = () => {
     if (personal && row.dispatcher) openView("dispatcher");
+    else if (personal && row.binding?.task) openView("tasks", String(row.binding.task));
     else openView("sessions", (row.managed ? "codex:" : "") + row.message.to);
   };
-  if (personal && active === "sessions" && row?.session?.role === "dispatcher") {
+  if (row && isDispatcher(row)) {
     states.sessions.selected = null;
-    return openView("dispatcher");
+    row = null;
+    dispatcher.resume(true);
   }
   ui.detail.hidden = !row;
   const worker = Boolean(personal && row && (active === "sessions" ||
     (["tasks","responses"].includes(active) && (row.ask || row.message?.to))));
   document.body.classList.toggle("worker-open", worker);
+  const previous = ui.detail.dataset.workerTask;
+  const taskId = worker && active === "tasks" ? row.id : "";
+  ui.detail.dataset.workerTask = taskId;
+  if (active === "tasks" && previous !== taskId && (taskId || previous)) revealTask(taskId || previous);
   const more = element("session-info");
   more.hidden = !worker;
-  if (!worker || more.dataset.session !== active + row.id) {
-    more.dataset.session = worker ? active + row.id : "";
-    more.setAttribute("aria-expanded","false");
-  }
+  more.setAttribute("aria-expanded", String(worker && Boolean(states[active].info)));
   more.textContent = language === "ko" ? "정보" : "Info";
   placeDetail();
   conversation.render(personal && row?.dispatchQuestion ? null : row);
@@ -914,7 +933,7 @@ function renderDetail() {
   if (!row) return;
   if (focusConversation === row.id && ["sessions","tasks","responses"].includes(active)) {
     focusConversation = null;
-    if (!matchMedia("(pointer: coarse)").matches && !row.ask) conversation.focus();
+    if (!touchPointer.matches && !row.ask) conversation.focus();
   }
   const focusedLink = [...ui.links.children].indexOf(document.activeElement);
   const focusedReference = [...ui.references.children].indexOf(document.activeElement);
@@ -927,6 +946,7 @@ function renderDetail() {
     return link;
   });
   const internalLinks = row.links.flatMap(([view, id, label]) => {
+    if (worker && active === "tasks" && view === "sessions" && id === row.message?.to) return [];
     const button = node("button", "↗ " + label);
     button.type = "button";
     button.addEventListener("click", () => openView(view, id));
@@ -1012,6 +1032,7 @@ function renderTaskStates(state) {
     const button = node("button", title);
     button.type = "button";
     button.dataset.taskState = key;
+    button.hidden = Boolean(personal && key && state.data && !counts.get(key) && state.status !== key);
     button.dataset.attention = String(["waiting-user", "quiet"].includes(key) && counts.get(key) > 0);
     button.setAttribute("aria-pressed", String(key === state.status));
     if (state.data) {
@@ -1019,15 +1040,11 @@ function renderTaskStates(state) {
     }
     button.addEventListener("click", () => {
       state.status = key;
-      const selected = chosen(state);
-      if (key && selected && !taskMatches(selected, key)) {
-        state.selected = null;
-        renderDetail();
-      }
       for (const option of buttons) {
         option.setAttribute("aria-pressed", String(option === button));
+        if (personal && option.dataset.taskState && !counts.get(option.dataset.taskState)) option.hidden = option !== button;
       }
-      renderRows(state);
+      applyFilter(state);
     });
     return button;
   });
@@ -1071,14 +1088,15 @@ function render() {
   ui.references.setAttribute("aria-label", words().references);
   ui.close.setAttribute("aria-label", words().close);
   ui.empty.textContent = words().empty;
-  [...ui.views.children].forEach((button, index) => {
-    button.textContent = words().views[index];
-    if (views[index] === "responses" && responseCount) {
+  for (const button of ui.views.querySelectorAll("button[data-view]")) {
+    const view = button.dataset.view;
+    button.textContent = words().views[views.indexOf(view)];
+    if (view === "responses" && responseCount) {
       button.append(node("small", String(responseCount)));
     }
-    button.setAttribute("aria-current", String(views[index] === active));
-    if (views[index] === "report") button.classList.add("report-nav");
-  });
+    button.setAttribute("aria-current", String(view === active));
+  }
+  if (personal) labelTools();
 
   const archive = element("dispatcher-archive");
   archive.hidden = !personal || !["messages", "memos"].includes(active);
@@ -1091,14 +1109,13 @@ function render() {
   renderWeekly();
   renderReceipt();
   ui.results.dataset.view = active;
-  const desk = active === "dispatcher";
-  ui.results.hidden = isReport || desk;
-  ui.controls.hidden = isReport || desk;
+  ui.results.hidden = isReport;
+  ui.controls.hidden = isReport;
   ui.report.hidden = !isReport;
-  ui.heading.parentElement.hidden = desk;
   document.body.dataset.page = active;
   dispatcher.render();
-  if (desk || isReport) {
+  if (isReport) {
+    dispatcher.bind(null);
     document.body.classList.remove("worker-open");
     ui.detail.hidden = true;
     conversation.render();
@@ -1141,9 +1158,9 @@ async function poll() {
   inFlight = request;
   let reachedServer = false;
   try {
-    if (dispatcher.quick()) dispatcher.pull();
+    if (personal) dispatcher.pull();
     const response = await fetch(`/api/${view}?since=${state.data?.revision || ""}`, {
-      headers: apiHeaders(view === "dispatcher"), cache: "no-store", signal: request.signal
+      headers: apiHeaders(), cache: "no-store", signal: request.signal
     });
     reachedServer = true;
     if (request.signal.aborted) return;
@@ -1153,15 +1170,13 @@ async function poll() {
       return;
     }
     if (!response.ok) {
-      if (view === "dispatcher") dispatcher.offline();
       const {error} = await response.json().catch(() => ({}));
       if (!request.signal.aborted) {
         status(["missing", "schema"].includes(error) ? error : state.data ? "unavailable" : "noData", true);
       }
       return;
     }
-    if (view === "dispatcher") dispatcher.online();
-    if (response.status === 204 && personal && view === "sessions") conversation.refresh();
+    if (response.status === 204 && personal && ["sessions","tasks"].includes(view)) conversation.refresh();
     if (response.status !== 204) {
       const data = await response.json();
       if (request.signal.aborted) return;
@@ -1201,7 +1216,6 @@ async function poll() {
     ui.updated.dateTime = checked.toISOString();
     ui.updated.textContent = checked.toLocaleTimeString(language);
   } catch {
-    if (view === "dispatcher" && !request.signal.aborted) dispatcher.offline();
     if (!request.signal.aborted) status(!reachedServer ? "offline" : state.data ? "unavailable" : "noData", true);
   } finally {
     if (inFlight === request) {
@@ -1229,19 +1243,24 @@ function stopPolling() {
 }
 
 function openView(view, id) {
-  if (!states[view]) return;
+  if (view === "dispatcher") return dispatcher.show();
+  if (!views.includes(view)) return;
   stopPolling();
-  dispatcher.leave(view);
+  dispatcher.leave();
   active = view;
   const state = states[view];
   if (id != null) {
-    state.selected = id;
+    Object.assign(state, {selected:id, info:false, source:"all"});
     state.linked = null;
     state.linkedRef = null;
+    if (view === "tasks" && !visibleRows(state).some(row => row.id === id)) {
+      Object.assign(state, {search:"", filter:"", status:""});
+    }
   }
   ui.search.value = state.search;
   focusConversation = personal && ["sessions","tasks","responses"].includes(view) ? id : null;
   render();
+  topNav.save();
   if (active === "report") {
     refreshWeekly();
     refreshReceipt();
@@ -1251,20 +1270,65 @@ function openView(view, id) {
   poll();
 }
 
+// Keep infrequent tools and unassigned sessions accessible without a second row of tabs.
+const moreViews = node("details"), moreLabel = node("summary"), moreTools = node("div");
+moreViews.id = "more-views";
+moreViews.append(moreLabel, moreTools);
+function labelTools() {
+  const current = moreViews.querySelector('[aria-current="true"]');
+  moreLabel.textContent = current?.textContent || (language === "ko" ? "더보기" : "More");
+  moreLabel.classList.toggle("current", Boolean(current));
+}
 views.forEach(view => {
   const button = node("button");
   button.type = "button";
   button.dataset.view = view;
-  button.addEventListener("click", () => openView(view));
-  ui.views.append(button);
+  if (view === "report") button.classList.add("report-nav");
+  button.addEventListener("click", () => {
+    moreViews.open = false;
+    openView(view);
+    if (moreTools.contains(button)) moreLabel.focus({preventScroll:true});
+  });
+  const secondary = personal && !["tasks","responses","messages","memos"].includes(view);
+  (secondary ? moreTools : ui.views).append(button);
 });
+if (personal) {
+  moreTools.append(element("pair-browser"));
+  ui.views.append(moreViews);
+  const narrow = matchMedia("(max-width: 430px)");
+  const memos = ui.views.querySelector('[data-view="memos"]');
+  function fitViews() {
+    if (narrow.matches) moreTools.prepend(memos);
+    else moreViews.before(memos);
+    labelTools();
+  }
+  narrow.addEventListener("change", fitViews);
+  fitViews();
+  document.addEventListener("click", event => {
+    if (!moreViews.contains(event.target) || event.target === element("pair-browser")) moreViews.open = false;
+  });
+  moreViews.addEventListener("focusout", event => {
+    if (event.relatedTarget && !moreViews.contains(event.relatedTarget)) moreViews.open = false;
+  });
+}
 ui.search.addEventListener("input", () => {
-  states[active].search = ui.search.value;
-  renderRows(states[active]);
+  const state = states[active];
+  state.search = ui.search.value;
+  renderRows(state);
+  topNav.save("list");
 });
+function applyFilter(state) {
+  if (state.selected && !visibleRows(state).some(row => row.id === state.selected)) {
+    Object.assign(state, {selected:null, info:false, source:"all"});
+    dispatcher.leave();
+    renderDetail();
+  }
+  renderRows(state);
+  topNav.save();
+}
 ui.audience.addEventListener("change", () => {
   states[active].audience = ui.audience.value;
-  renderRows(states[active]);
+  applyFilter(states[active]);
 });
 let burst;
 let burstTimer;
@@ -1279,7 +1343,7 @@ ui.stone.addEventListener("click", () => {
 });
 ui.filter.addEventListener("change", () => {
   states[active].filter = ui.filter.value;
-  renderRows(states[active]);
+  applyFilter(states[active]);
 });
 let editContext;
 let saving = false;
@@ -2075,6 +2139,7 @@ ui["task-quick-done"].addEventListener("click", async () => {
     quickTaskDone = null;
     if (active === "tasks") {
       if (state.selected === row.id && state.status && state.status !== "done") state.status = "done";
+      topNav.save();
       stopPolling();
       poll();
     }
@@ -2153,6 +2218,7 @@ ui["edit-form"].addEventListener("submit", async event => {
     } else if (active === view) {
       states[active].selected = view === "messages" ? null : result.id;
       if (editingState && states.tasks.status && taskState(payload) !== states.tasks.status) states.tasks.status = "";
+      topNav.save();
       stopPolling();
       poll();
     }
@@ -2507,12 +2573,20 @@ function closeDetail() {
 }
 element("session-info").onclick = event => {
   const b = event.currentTarget;
-  b.setAttribute("aria-expanded", String(b.getAttribute("aria-expanded") !== "true"));
+  states[active].info = b.getAttribute("aria-expanded") !== "true";
+  b.setAttribute("aria-expanded", String(states[active].info));
+  topNav.save();
   ui.detail.scrollTop = 0;
 };
 ui.close.addEventListener("click", closeDetail);
 document.addEventListener("keydown", event => {
   if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Escape" && moreViews.open) {
+    event.preventDefault();
+    moreViews.open = false;
+    moreLabel.focus({preventScroll:true});
+    return;
+  }
   if (element("desk-archive").open || element("approval-review").open) return;
   if (personal && !ui.editor.open && dispatcher.key(event)) return;
   if (event.target.matches?.(".conversation-row .row-title") && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -2540,6 +2614,137 @@ document.addEventListener("visibilitychange", () => {
     refreshReceipt();
   }
 });
+
+// Only navigation goes into the address. Never replay a send, an answer or an approval.
+// Free text never enters the URL or history.state. A copied URL cannot replay a search.
+const topNav = (() => {
+  const searches = new Map();
+  const scopes = ["task", "owner", "topic"];
+  const qaFilters = ["all", "waiting", "answered", "saved", "unread", "later"];
+  let restoring = false, deferred = null;
+
+  // A completed follow-up drops its quote without creating another Back step.
+  function syncContext() {
+    history.replaceState({...history.state, context:dispatcher.contextKey()}, "");
+  }
+
+  function save(edit = "") {
+    if (restoring || pairing) return;
+    const state = states[active];
+    const params = new URLSearchParams({view:active});
+    if (state.selected) params.set("id", state.selected);
+    if (state.filter) params.set("filter", state.filter);
+    if (state.audience) params.set("audience", state.audience);
+    if (active === "tasks") {
+      if (state.status) params.set("status", state.status);
+      for (const section of taskSections) params.append("open", section);
+    }
+    if (["settings", "docs"].includes(active)) {
+      params.set("sections", "1");
+      for (const section of openSections) params.append("open", section);
+    }
+    if (state.info && state.selected) params.set("info", "1");
+    if (state.selected && state.source && state.source !== "all") params.set("source", state.source);
+    if (dispatcher.expanded()) params.set("desk", "1");
+    const qa = dispatchHistory.route() || deferred;
+    if (qa) {
+      params.set("qa", qa.filter);
+      if (qa.id) params.set("question", qa.id);
+      if (qa.scope) params.set("scope", qa.scope);
+      for (const key of scopes) if (qa.context?.[key]) params.set(key, qa.context[key]);
+    }
+    const previous = history.state;
+    const replace = Boolean(edit && previous?.edit === edit);
+    if (state.search || qa?.query) {
+      const last = searches.get(previous?.find);
+      const unchanged = last && last.list === state.search && last.qa === qa?.query;
+      const key = (replace || unchanged) && previous?.find || crypto.randomUUID();
+      if (!unchanged) {
+        const terms = {list:state.search, qa:qa?.query};
+        searches.set(key, terms);
+        dispatchInbox.rememberSearch(key, terms);
+      }
+      params.set("find", key);
+    }
+    const url = location.pathname + "?" + params;
+    const entry = {edit, find:params.get("find"), context:dispatcher.contextKey()};
+    if (location.pathname + location.search === url && entry.context === previous?.context) return;
+    if (replace || (fragment && !tokenSaved)) history.replaceState(entry, "", url + location.hash);
+    else history.pushState(entry, "", url);
+  }
+
+  function ready() {
+    if (!states.dispatcher?.data) return;
+    const key = history.state?.find;
+    if (key && !searches.has(key) && key === new URLSearchParams(location.search).get("find")) {
+      const saved = dispatchInbox.search(key);
+      if (saved) {
+        searches.set(key, saved);
+        states[active].search = ui.search.value = saved.list;
+        if (states[active].data) renderRows(states[active]);
+        if (deferred) deferred.query = saved.qa;
+      }
+    }
+    if (!deferred) return;
+    restoring = true;
+    try {
+      dispatchHistory.open(deferred);
+      deferred = null;
+    } finally {
+      restoring = false;
+    }
+  }
+
+  function restore() {
+    restoring = true;
+    const params = new URLSearchParams(location.search);
+    const get = key => params.get(key)?.slice(0, 1024) || "";
+    const find = history.state?.find === get("find") ? searches.get(get("find")) : null;
+    active = views.includes(get("view")) ? get("view") : views[0];
+    const state = states[active];
+    state.selected = get("id") || null;
+    state.linked = state.linkedRef = null;
+    state.status = active === "tasks" && primaryTaskStates.includes(get("status")) ? get("status") : "";
+    state.audience = active === "messages" && ["agent", "user"].includes(get("audience")) ? get("audience") : "";
+    state.filter = get("filter");
+    state.search = ui.search.value = find?.list || "";
+    state.info = get("info") === "1";
+    state.source = ["top", "mail", "terminal"].includes(get("source")) ? get("source") : "all";
+    focusConversation = null;
+    if (active === "tasks") {
+      taskSections.clear();
+      for (const key of params.getAll("open")) if (["owner-ended", "done"].includes(key)) taskSections.add(key);
+    }
+    if (["settings", "docs"].includes(active) && get("sections")) {
+      openSections.clear();
+      for (const key of params.getAll("open")) openSections.add(key);
+    }
+    dispatcher.resume(get("desk") === "1" || get("view") === "dispatcher", history.state?.context);
+    deferred = null;
+    if (personal && qaFilters.includes(get("qa"))) {
+      const context = {};
+      for (const key of scopes) if (get(key)) context[key] = key === "task" ? Number(get(key)) : get(key);
+      deferred = {id:get("question"), filter:get("qa"), query:find?.qa, scope:get("scope"),
+        context:Object.keys(context).length ? context : null};
+    } else if (element("desk-archive").open) element("desk-archive").close();
+    restoring = false;
+    ready();
+  }
+  window.addEventListener("popstate", () => {
+    stopPolling();
+    restore();
+    render();
+    if (active === "report") {
+      refreshWeekly();
+      refreshReceipt();
+    }
+    poll();
+  });
+  return {save, restore, ready, syncContext};
+})();
+
+
+topNav.restore();
 render();
 status("loading");
 if (authFailed) status("auth", true);
@@ -2641,7 +2846,7 @@ async function operatorPost(path, payload = {}) {
 }
 
 async function claimPairing() {
-  history.replaceState(null, "", "/");
+  history.replaceState(history.state, "", location.pathname + location.search);
   try {
     const {ok, result} = await operatorPost("/api/operator/claim", {code: pairCode});
     if (ok && result.operator && storeOperator(result.operator)) {
@@ -2719,8 +2924,8 @@ async function pairList() {
 function pairOpen() {
   pairUi["pair-title"].textContent = pairText("다른 브라우저 연결", "Connect another browser");
   pairUi["pair-help"].textContent = pairText(
-    "이 링크를 연 브라우저도 디스패처 탭을 씁니다. 링크는 이 컴퓨터(127.0.0.1)에서만 열리고, 대시보드를 끄면 연결이 모두 끊깁니다.",
-    "The browser that opens this link gets the Dispatcher tab too. It only works on this computer (127.0.0.1), and every connection ends when the dashboard stops.");
+    "이 링크를 연 브라우저에서도 디스패처와 대화할 수 있습니다. 링크는 이 컴퓨터(127.0.0.1)에서만 열리고, 대시보드를 끄면 연결이 모두 끊깁니다.",
+    "The browser that opens this link can also message the dispatcher. It only works on this computer (127.0.0.1), and every connection ends when the dashboard stops.");
   pairUi["pair-copy"].textContent = pairText("복사", "Copy");
   pairUi["pair-list-title"].textContent = pairText("연결된 브라우저", "Connected browsers");
   pairUi["pair-new"].textContent = pairText("새 링크", "New link");

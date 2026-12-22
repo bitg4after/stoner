@@ -428,3 +428,133 @@ def test_handoff_notice_says_start_work_after_accepting(monkeypatch):
     en = adapters.herdr_notice("x1", 1, 1, start_ids=["abc12345"])
     assert "start the work in this same turn" in en and "#abc12345" in en
     assert "start the work in this same turn" not in adapters.herdr_notice("x1", 1, 1)
+
+
+def _dispatcher_worker(conn):
+    with conn:
+        conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES ('dispatcher','c1',1)")
+        conn.execute("INSERT INTO assignment(task_id,epoch,session_id,handoff_id,assigned_at) VALUES (1,1,'x1','req',1)")
+        conn.execute("UPDATE agent_session SET claude_stop_pending=1 WHERE session_id='c1'")
+
+
+def _progress(**overrides):
+    return send(**dict(dict(kind="event", sender="x1", sender_verified=True, to_type="session", to_value="c1",
+                            body="[progress] tests running"), **overrides))
+
+
+def test_dispatcher_burst(db, monkeypatch, capsys):
+    conn = store.connect()
+    _dispatcher_worker(conn)
+    seen = []
+
+    def next_message(_):
+        assert not conn.execute("SELECT 1 FROM delivery WHERE session_id='c1' AND message_id=?", (seen[-1],)).fetchone()
+        seen.append(_progress(kind="reply", reply_to="req"))
+
+    monkeypatch.setattr(adapters.time, "sleep", next_message)
+    for _ in range(2):
+        with conn:
+            conn.execute("UPDATE agent_session SET claude_stop_pending=1 WHERE session_id='c1'")
+        seen.append(_progress())
+        assert adapters.wait_and_wake("c1", timeout_sec=65) == 2
+        err = capsys.readouterr().err
+        assert all(err.count(f"#{mid}") == 1 for mid in seen[-5:])
+    assert len(seen) == 10
+    assert sorted(seen) == sorted(r[0] for r in conn.execute("SELECT message_id FROM delivery WHERE adapter='claude-rewake'"))
+
+
+@pytest.mark.parametrize("extra", [
+    {"priority": "wake"}, {"subject": "URGENT"}, {"body": "[progress] 승인 필요"}, {"body": "unknown"}, {"kind": "handoff"},
+    {"sender": "external:telegram", "external_ok": True}, {"sender_verified": False},
+    {"kind": "reply", "reply_to": "req", "body": "[progress] proceed?"},
+    {"kind": "reply", "reply_to": "req", "choices": {"question": "Pick", "options": [{"label": "A"}, {"label": "B"}]}},
+])
+def test_dispatcher_urgent_interrupts_batch(db, monkeypatch, capsys, extra):
+    conn = store.connect()
+    _dispatcher_worker(conn)
+    ids = [_progress()]
+
+    def interrupt(_):
+        assert len(ids) == 1
+        ids.append(_progress(**extra))
+
+    monkeypatch.setattr(adapters.time, "sleep", interrupt)
+    assert adapters.wait_and_wake("c1", timeout_sec=65) == 2
+    assert len(ids) == 2
+    output = capsys.readouterr().err
+    assert all(output.count(f"#{mid}") == 1 for mid in ids)
+
+
+def test_dispatcher_prompt_cancels_batch(db, monkeypatch):
+    conn = store.connect()
+    _dispatcher_worker(conn)
+    mid = _progress()
+    monkeypatch.setattr(adapters.time, "sleep", lambda _: hook.handle(
+        "claude", {"session_id": "c1", "hook_event_name": "UserPromptSubmit", "cwd": str(db)}, time.time()))
+    assert adapters.wait_and_wake("c1", timeout_sec=65) == 0
+    assert conn.execute("SELECT adapter FROM delivery WHERE message_id=?", (mid,)).fetchall() == [("hook-inject",)]
+
+
+def test_dispatcher_deadline(db, monkeypatch):
+    conn = store.connect()
+    _dispatcher_worker(conn)
+    clock = [time.time()]
+    monkeypatch.setattr(adapters.time, "time", lambda: clock[0])
+    monkeypatch.setattr(adapters.time, "sleep", lambda sec: clock.__setitem__(0, clock[0] + sec))
+    _progress(now=clock[0] - 28)
+    start = clock[0]
+    assert adapters.wait_and_wake("c1", timeout_sec=65) == 2
+    assert clock[0] - start == 2
+
+
+def test_native_fallback_does_not_replace_newer_waiter(db):
+    conn = store.connect()
+    _dispatcher_worker(conn)
+    _progress(priority="wake")
+    with conn:
+        conn.execute("UPDATE agent_session SET waiter_token='other', waiter_until=? WHERE session_id='c1'", (time.time() + 60,))
+    assert adapters.wait_and_wake("c1", timeout_sec=65, token="old") == 0
+    assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id='c1'").fetchone() == ("other",)
+    assert not conn.execute("SELECT 1 FROM delivery WHERE session_id='c1'").fetchone()
+
+
+def test_progress_requires_active_assignment_and_dispatcher(db):
+    conn = store.connect()
+    _dispatcher_worker(conn)
+    with conn:
+        conn.execute("UPDATE assignment SET ended_at=2")
+    unassigned = _progress()
+    with conn:
+        conn.execute("UPDATE assignment SET ended_at=NULL")
+        conn.execute("DELETE FROM session_role")
+    ordinary = _progress()
+    assert conn.execute("SELECT id, priority, batch_until FROM message WHERE id IN (?,?) ORDER BY rowid",
+                        (unassigned, ordinary)).fetchall() == [(unassigned, "wake", None), (ordinary, "normal", None)]
+
+
+def test_recheck_batch_after_urgent_item_consumed(db, monkeypatch):
+    conn = store.connect()
+    _dispatcher_worker(conn)
+    progress = _progress()
+    urgent = _progress(priority="wake")
+    original = mailbox.pending_for
+    reads = []
+
+    def pending(c, sid, now):
+        messages = original(c, sid, now)
+        reads.append(len(messages))
+        if len(reads) == 1:
+            with conn:
+                mailbox.mark_delivered(conn, [urgent], sid, "hook-inject", now)
+        return messages
+
+    monkeypatch.setattr(mailbox, "pending_for", pending)
+    monkeypatch.setattr(adapters.time, "sleep", lambda _: _cancel(conn))
+    assert adapters.wait_and_wake("c1", timeout_sec=65) == 0
+    assert reads == [2, 1, 1]
+    assert not conn.execute("SELECT 1 FROM delivery WHERE message_id=?", (progress,)).fetchone()
+
+
+def _cancel(conn):
+    with conn:
+        adapters.stop_waiter(conn, "c1")

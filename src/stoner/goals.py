@@ -6,6 +6,7 @@
 
 진척: 목표는 핵심 결과 체크 n/m (체크할 때 근거 필수), 작업량은 보조. 목표 없는 태그는 작업량만 (비율 없음).
 만들기·고치기·닫기는 터미널이나 dispatcher 만 (사용자 확인 후), 체크는 어느 세션이나. LLM 판단 없음 — 기록만으로 셈."""
+import json
 import re
 from datetime import datetime
 
@@ -70,6 +71,68 @@ def _resolve(conn, name: str) -> str:
     """합친 옛 이름이면 지금 이름으로"""
     name = tags.clean(name)
     return tags.aliases(conn).get(name, name)
+
+
+def orchestrator_goal(conn, sid: str) -> str | None:
+    """열린 목표 담당 세션을 찾는다. 권한 확인에는 쓰지 않는다. 역할이 없던 세션은 최초 인계의 목표 태그와 오케스트레이터 지시를 함께 확인."""
+    from stoner import ingress
+    role = conn.execute("SELECT role FROM session_role WHERE session_id = ? AND role GLOB 'goal:?*' LIMIT 1",
+                        (sid,)).fetchone()
+    if role:
+        name = role[0].removeprefix("goal:")
+    else:
+        row = conn.execute(
+            "SELECT subject, body, tags FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ? "
+            "ORDER BY created_at, rowid LIMIT 1", (sid,)).fetchone()
+        if not row or not row[2]:
+            return None
+        # 하위 워커도 같은 목표 태그를 받는다. 역할을 지시한 첫 줄만 이전 형식으로 인정한다.
+        labels = (row[0] or "", ingress.work_title(None, row[1]) or "")
+        candidates = {match[1].lower() for label in labels if (match := re.match(
+            r"^(?:당신은\s+)?(?:goal|목표)\s+#?([^\s,]+)\s+(?:전용\s+)?(?:오케스트레이터|orchestrator)\b",
+            label.strip(), re.I))}
+        if len(candidates) != 1:
+            return None
+        name = candidates.pop()
+        if name not in json.loads(row[2]):
+            return None
+    name = tags.aliases(conn).get(name, name)
+    if not role and ingress.get_role(conn, f"goal:{name}"):
+        return None
+    return name if conn.execute("SELECT 1 FROM goal WHERE name = ? AND state = 'open'", (name,)).fetchone() else None
+
+
+def register_orchestrator(conn, name: str, sid: str, now: float) -> str:
+    """같은 쓰기 트랜잭션에서 종료가 확인된 담당자만 교체한다."""
+    from stoner import assignment, ingress, lease_failover
+    if not isinstance(name, str):
+        raise ValueError("goal_orchestrator must be a goal name")
+    assignment.begin(conn)
+    name = _require_open(conn, name)["name"]
+    role = f"goal:{name}"
+    old = ingress.get_role(conn, role)
+    if old and not lease_failover.confirmed_ended(conn, old.session_id, now):
+        raise ValueError(f"{role} already assigned")
+    conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES (?, ?, ?) "
+                 "ON CONFLICT(role) DO UPDATE SET session_id = excluded.session_id, assigned_at = excluded.assigned_at, "
+                 "spawned_at = NULL", (role, sid, now))
+    return name
+
+
+def inherit_orchestrator(conn, owner: str, new: str, handoff: str | None, now: float) -> None:
+    """기동 인계가 승계됐을 때만 역할도 이동. 같은 세션의 다른 일은 제외."""
+    from stoner import mailbox
+    first = conn.execute("SELECT id, sender FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ? "
+                         "ORDER BY created_at, rowid LIMIT 1", (owner,)).fetchone()
+    if not first or first[0] != handoff or not (name := orchestrator_goal(conn, owner)):
+        return
+    role = f"goal:{name}"
+    moved = conn.execute("UPDATE session_role SET session_id = ?, assigned_at = ? WHERE role = ? AND session_id = ?",
+                         (new, now, role, owner))
+    if not moved.rowcount and mailbox.assignment_mark(conn, "handoff", first[1], first[0]):
+        # 기존 형식도 확인된 dispatcher 배정만 영구 역할로 승계한다.
+        conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES (?, ?, ?) "
+                     "ON CONFLICT(role) DO NOTHING", (role, new, now))
 
 
 def get(conn, name: str) -> dict | None:
@@ -377,6 +440,7 @@ def close(conn, name: str, state: str, now: float) -> str:
     """done·dropped. 태그·작업은 그대로 남음. commit 은 부르는 쪽."""
     goal = _require_open(conn, name)
     conn.execute("UPDATE goal SET state = ?, closed_at = ?, updated_at = ? WHERE name = ?", (state, now, now, goal["name"]))
+    conn.execute("DELETE FROM session_role WHERE role = ?", (f"goal:{goal['name']}",))
     return (t("목표 #{name} 달성", name=goal["name"]) if state == "done"
             else t("목표 #{name} 내림 (태그 #{name} 는 남음)", name=goal["name"]))
 
@@ -392,6 +456,7 @@ def before_merge(conn, old: str, new: str) -> None:
 
 def after_merge(conn, old: str, new: str) -> None:
     """old 만 목표였으면 목표가 새 이름을 따라감 (rename)"""
+    conn.execute("UPDATE session_role SET role = ? WHERE role = ?", (f"goal:{new}", f"goal:{old}"))
     conn.execute("UPDATE goal SET name = ? WHERE name = ?", (new, old))
     conn.execute("UPDATE goal_key_result SET goal = ? WHERE goal = ?", (new, old))
 

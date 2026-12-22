@@ -171,3 +171,15 @@ def test_status_settles_work_tags_once(conn, monkeypatch):
     monkeypatch.setattr(tags, "settle", record_settlement)
     report.status(conn, time.time(), "/w")
     assert calls == [conn]
+
+
+def test_registered_orchestrator_follows_rename_and_is_released_when_goal_closes(conn):
+    add(conn)
+    with conn:
+        goals.register_orchestrator(conn, "rds", "owner", 11)
+        tags.rename_tag(conn, "rds", "upgrade", 12)
+    assert goals.orchestrator_goal(conn, "owner") == "upgrade"
+    with conn:
+        goals.close(conn, "upgrade", "done", 13)
+    assert goals.orchestrator_goal(conn, "owner") is None
+    assert not conn.execute("SELECT role FROM session_role WHERE session_id = 'owner'").fetchone()
