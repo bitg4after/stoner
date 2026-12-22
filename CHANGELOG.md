@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Top web opens on **Tasks**. Chat with the assigned worker in place and send short dispatcher instructions from the bottom bar. Back and Forward restore the list, filters and Q&A.
+- Pin tasks, find unread replies and save replies for later. Reloading the same tab restores dispatcher drafts and markers.
+
+### Fixed
+
+- Dispatcher reply previews now stay unread until you open the answer or mark it read.
+
 ## [0.2.16] - 2026-12-21
 
 ### Added

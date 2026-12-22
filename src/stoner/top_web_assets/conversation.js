@@ -170,11 +170,26 @@ const conversation = (() => {
     form.scrollIntoView({block:"nearest"});
   }
   const filters = get("reply-filters"), latest = get("reply-latest");
-  const worker = row => personal && active === "sessions" && !row?.managed && row?.session && row.session.role !== "dispatcher";
-  latest.onclick = () => {history.scrollTop = history.scrollHeight; latest.hidden = true;};
+  const worker = row => personal && !row?.managed && (
+    (active === "sessions" && row?.session && row.session.role !== "dispatcher") ||
+    (active === "tasks" && row?.message?.to && row.canNote)
+  );
+  let atEnd = true;
+  function jumpToEnd() {
+    atEnd = true;
+    latest.hidden = true;
+    history.scrollTop = history.scrollHeight;
+  }
+  latest.onclick = jumpToEnd;
   history.onscroll = () => {
-    if (history.scrollHeight - history.clientHeight - history.scrollTop < 24) latest.hidden = true;
+    if (!history.clientHeight) return;
+    atEnd = history.scrollHeight - history.clientHeight - history.scrollTop < 24;
+    if (atEnd) latest.hidden = true;
   };
+  // Keep the last answer visible when opening the keyboard or resizing a split view.
+  new ResizeObserver(() => {
+    if (atEnd && history.clientHeight) history.scrollTop = history.scrollHeight;
+  }).observe(history);
   function showUpdates(rows) {
     const updates = requests.querySelector(".response-updates");
     if (!updates) return;
@@ -203,9 +218,17 @@ const conversation = (() => {
     current.rows = rows;
     const root = row.message?.replyTo;
     const source = current.source || "all";
-    const recent = rows.filter(m => timeline ? (source === "all" || source === m.source) :
-      !root || m.id === root || m.parent === root || m.root === root || originals.get(m.id)?.key === current.key);
-    const saved = recent.find(m => m.id === draft.savedId);
+    // Terminal turns belong to the session. Stoner mail has explicit task links, so a
+    // worker handling two assignments must not offer a reply to the other assignment.
+    const related = m => !root || m.id === root || m.parent === root || m.root === root ||
+      originals.get(m.id)?.key === current.key;
+    const recent = rows.filter(m => {
+      if (!timeline) return related(m);
+      if (active === "tasks" && m.source !== "terminal" && !related(m)) return false;
+      if (source !== "all") return source === m.source;
+      return active !== "tasks" || !["tool","handoff"].includes(m.kind);
+    });
+    const saved = rows.find(m => m.id === draft.savedId);
     if (saved && !draft.error && !draft.sending) {
       if (["answered","expired"].includes(saved.stage)) draft.until = 0;
       draft.feedback = `#${saved.id} · ${text()[saved.stage] || text().saved}`;
@@ -216,7 +239,7 @@ const conversation = (() => {
     const initial = !current.historyKey;
     current.historyKey = signature;
     const position = history.scrollTop;
-    const bottom = initial || history.scrollHeight - position <= history.clientHeight + 20;
+    const bottom = initial || atEnd;
     filters.hidden = !timeline;
     if (timeline) {
       history.setAttribute("aria-label", text().recent);
@@ -225,7 +248,8 @@ const conversation = (() => {
         b.type = "button";
         b.setAttribute("aria-pressed", String(source === id));
         b.onclick = () => {
-          current.source = id;
+          states[active].source = current.source = id;
+          topNav.save();
           current.historyKey = null;
           viewHistory(current.rows, true);
         };
@@ -270,7 +294,8 @@ const conversation = (() => {
     if (timeline && !children.length) children.push(node("small", source === "terminal" ? text().noLog : text().noHistory));
     history.replaceChildren(...children);
     history.hidden = !children.length;
-    history.scrollTop = bottom ? history.scrollHeight : position;
+    if (bottom) jumpToEnd();
+    else history.scrollTop = position;
     latest.hidden = !timeline || bottom;
     if ((initial || bottom) && !composing && document.activeElement === field) revealInput();
   }
@@ -285,7 +310,7 @@ const conversation = (() => {
     const request = new AbortController();
     loading = request;
     try {
-      const sid = timeline ? selected.row.id : selected.row.message.to;
+      const sid = timeline && selected.view === "sessions" ? selected.row.id : selected.row.message.to;
       const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/${timeline ? "timeline" : "conversation"}`, {
         headers: apiHeaders(timeline), cache: "no-store", signal: request.signal
       });
@@ -361,7 +386,7 @@ const conversation = (() => {
       draft = fresh(row);
       drafts.set(key, draft);
     }
-    current = {key, row, draft, name, view:active, source:changed ? "all" : current.source,
+    current = {key, row, draft, name, view:active, source:states[active].source || "all",
       rows: changed ? [] : current.rows, historyKey: changed ? null : current.historyKey};
     const ask = row.ask && askPanel(row);
     if ((ask || null) !== requests.firstElementChild) {

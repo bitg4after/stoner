@@ -160,6 +160,7 @@ def _assets(interval: int, lang: str, writable: bool):
         "/weekly-viewer.js": ("application/javascript; charset=utf-8", (ASSETS / "weekly-viewer.js").read_bytes()),
         "/conversation.js": ("application/javascript; charset=utf-8", (ASSETS / "conversation.js").read_bytes()),
         "/dispatcher.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatcher.js").read_bytes()),
+        "/dispatch-inbox.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-inbox.js").read_bytes()),
         "/dispatch-history.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-history.js").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
         "/dashboard.js": ("application/javascript; charset=utf-8", (ASSETS / "dashboard.js").read_bytes()),
@@ -547,6 +548,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             if snapshot is None:
                 self._send(204)
+            elif view == "dispatcher":
+                # Scope this tab's drafts to its paired browser, outside the shared dashboard cache.
+                self._json(200, {**snapshot, "browserId": server.operators[self._operator_key()]["id"]})
             else:
                 self._json(200, snapshot)
 
