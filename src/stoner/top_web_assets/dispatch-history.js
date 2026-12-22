@@ -216,6 +216,14 @@ const dispatchHistory = (() => {
     list.scrollTop = position;
     list.setAttribute("aria-busy", "false");
   }
+  async function read(params, signal) {
+    const response = await fetch("/api/dispatcher/history", {
+      method:"POST", headers:{...apiHeaders(true), "Content-Type":"application/json"}, body:JSON.stringify(params),
+      signal, cache:"no-store"
+    });
+    if (!response.ok) throw new Error();
+    return response.json();
+  }
   async function load({more = false, earlier = null} = {}) {
     stop();
     const position = more ? list.scrollTop : 0;
@@ -251,12 +259,7 @@ const dispatchHistory = (() => {
     const params = replyIds ? {replyIds} : earlier ? {id:earlier.id, beforeAnswer:earlier.answers[0].id} : selected ? {id:selected} :
       {query:query.value.trim(), status:filter, ...(scope.value ? {[scope.value]:context[scope.value]} : {}), ...(more ? {before:next} : {})};
     try {
-      const response = await fetch("/api/dispatcher/history", {
-        method:"POST", headers:{...apiHeaders(true), "Content-Type":"application/json"}, body:JSON.stringify(params),
-        signal:controller.signal, cache:"no-store"
-      });
-      if (!response.ok) throw new Error();
-      const page = await response.json();
+      const page = await read(params, controller.signal);
       if (pending !== controller) return;
       if (replyIds) {
         for (const id of replyIds) previews.set(id, null);
@@ -331,5 +334,5 @@ const dispatchHistory = (() => {
   function route() {
     return dialog.open ? {id:selected, filter, query:query.value, context, scope:scope.value} : null;
   }
-  return {open, route, saved, arrived};
+  return {open, route, saved, arrived, read};
 })();

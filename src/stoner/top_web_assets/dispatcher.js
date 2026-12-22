@@ -98,15 +98,49 @@ const dispatcher = (() => {
       entry.classList.toggle("unread", unread.has(entry.dataset.id));
     }
   }
-  let feedKey;
+  const taskDepth = 10;
+  let feedKey, earlier;
+  // Only the open conversation can fetch an older page. Keep it separate from
+  // the live snapshot so past answers never generate new arrival notifications.
+  async function recall(task) {
+    const page = {task, controller:new AbortController()};
+    earlier = page;
+    try {
+      const {rows} = await dispatchHistory.read({task}, page.controller.signal);
+      page.messages = rows.reverse().flatMap(({answers, ...q}) => [q, ...answers])
+        .filter(m => m.focus?.task === task).sort((a, b) => a.time - b.time).slice(-taskDepth);
+    } catch {
+      page.failed = true;
+    }
+    if (earlier !== page) return;
+    recent();
+    if (field === document.activeElement) get("form").scrollIntoView({block:"nearest"});
+  }
   function recent() {
     const messages = (data()?.messages || []).filter(m => {
       if (selection.focus?.task) return m.focus?.task === selection.focus.task;
       if (selection.focus?.owner) return m.focus?.owner === selection.focus.owner;
       return !selection.id || m.topic === selection.id;
     });
-    const visible = messages.slice(inline() ? -10 : -3);
-    const key = JSON.stringify([language, inline(), contextKey(), visible]);
+    const task = inline() && data()?.hasEarlier && valid() ? selection.focus?.task : null;
+    if (earlier && earlier.task !== task) {
+      earlier.controller.abort();
+      earlier = null;
+    }
+    if (task && expanded() && !earlier && messages.length < taskDepth) recall(task);
+    if (earlier?.messages?.length && messages.length < taskDepth) {
+      const live = new Set(messages.map(m => m.id));
+      messages.unshift(...earlier.messages.filter(m => !live.has(m.id)));
+      messages.sort((a, b) => a.time - b.time);
+    }
+    const visible = messages.slice(inline() ? -taskDepth : -3);
+    const loading = Boolean(earlier && !earlier.messages && !earlier.failed);
+    feed.setAttribute("aria-busy", String(loading));
+    const empty = visible.length ? "" : loading ? words().loading :
+      earlier?.failed ? tr("이전 대화를 불러오지 못했습니다. 이 일 문답에서 다시 확인하세요.", "Could not load earlier messages. Try Task Q&A.") :
+      selection.id ? tr("이 일에 관해 물어보세요.", "Ask about this task.") :
+      tr("짧은 지시와 답변이 여기에 표시됩니다.", "Your recent messages will appear here.");
+    const key = JSON.stringify([language, inline(), contextKey(), visible, empty]);
     if (feedKey === key) return refreshMarks();
     feedKey = key;
     const bottom = !feed.clientHeight || feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
@@ -124,8 +158,7 @@ const dispatcher = (() => {
       row.append(view);
       return row;
     });
-    if (!rows.length) rows.push(node("small", selection.id ? tr("이 일에 관한 첫 질문을 보내세요.", "Ask about this task.") :
-      tr("짧은 지시와 답변이 여기에 표시됩니다.", "Your recent messages will appear here.")));
+    if (!rows.length) rows.push(node("small", empty));
     feed.replaceChildren(...rows);
     feed.scrollTop = bottom ? feed.scrollHeight : position;
     if (inline()) dispatchInbox.watch();
@@ -149,7 +182,10 @@ const dispatcher = (() => {
     get("toggle").setAttribute("aria-expanded", String(value));
     document.body.classList.toggle("desk-open", value);
     syncRecipient();
-    if (opening) feed.scrollTop = feed.scrollHeight;
+    if (opening) {
+      if (inline() && data()?.hasEarlier) recent();
+      feed.scrollTop = feed.scrollHeight;
+    }
     if (inline()) dispatchInbox.watch();
     if (autoFocus && value) focus();
   }

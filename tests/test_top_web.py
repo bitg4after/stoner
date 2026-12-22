@@ -2915,6 +2915,50 @@ def test_task_dispatcher_snippet_opens_its_own_thread(browser_api, seeded, dispa
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_inline_dispatcher_recovers_task_after_other_questions_push_it_out(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    now = time.time() - 400
+    topic = next(t for t in _personal(browser_api)[1]["topics"] if any(w["task"] == tid for w in t["workers"]))
+    focus = next(w["focus"] for w in topic["workers"] if w["task"] == tid)
+    with conn:
+        for n in range(6):
+            mid = _desk_question(conn, f"Task question {n}", now + 2 * n, focus, topic["id"])
+            _desk_answer(conn, mid, f"Task answer {n}", now + 2 * n + 1)
+        for n in range(125):
+            _desk_question(conn, f"Unrelated {n}", now + 20 + n)
+    reads = []
+    page.on("request", lambda req: reads.append(req.post_data_json) if req.url.endswith("/api/dispatcher/history") else None)
+    page.reload()
+    find("#desk-connection[data-online=true]").wait_for(state="attached")
+    find(f'#rows [data-id="{tid}"] .row-title').click()
+    find("#reply-body").fill("Worker draft")
+    assert not reads
+    find("#desk-quick").click()
+    feed = find("#desk-feed")
+    expect(feed).to_contain_text("Task answer 5")
+    expect(feed.locator("button")).to_have_count(10)
+    expect(feed).not_to_contain_text("Unrelated")
+    expect(feed).not_to_contain_text("Task answer 0")
+    find("#desk-input").fill("Dispatcher draft")
+    with conn:
+        _desk_answer(conn, mid, "Late answer", now + 300)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(feed).to_contain_text("Late answer")
+    expect(feed).to_contain_text("Task answer 4")
+    expect(feed.get_by_text("Task answer 5", exact=True)).to_have_count(1)
+    expect(find("#desk-input")).to_have_value("Dispatcher draft")
+    expect(find("#desk-input")).to_be_focused()
+    assert reads == [{"task": tid}]
+    feed.get_by_text("Task answer 4", exact=True).click()
+    find("#desk-archive .qa-follow").click()
+    expect(find("#desk-quote")).to_contain_text("Task question 4")
+    find("#task-direct").click()
+    expect(find("#reply-body")).to_have_value("Worker draft")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_table_uses_the_full_width_with_a_completed_group(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
     find = page.locator

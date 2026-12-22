@@ -172,7 +172,9 @@ The server listens on `127.0.0.1` and uses an access token in its local URL. Kee
 
 Run `stoner top` in your own terminal. The web dashboard opens **Tasks**. Select a title to see the worker’s conversation and reply box directly below the row. Select it again to collapse the conversation. The list keeps your filters and shows a preview when a message can be linked to that task. Select a dispatcher preview to open the matching Q&A.
 
-Choose **Dispatcher** or press `⌘ J` / `Ctrl J` to ask about the open task. Check the task number above the input. Select the worker or press `Esc` to return to your direct reply. Each recipient keeps a separate draft. The **•••** menu includes **Pin** and task details.
+Choose **Dispatcher** or press `⌘ J` / `Ctrl J` to ask about the open task. You’ll see up to ten recent messages for that task. Open **Task Q&A** to find and follow up on an earlier question. Check the task number above the input.
+
+Select the worker or press `Esc` to return to your direct reply. Each recipient keeps a separate draft. The **•••** menu includes **Pin** and task details.
 
 Close the task to use the bottom bar for general questions. Select **Dispatcher** to see the last three messages and **Q&A history**.
 
