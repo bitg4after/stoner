@@ -549,9 +549,15 @@ def test_goal_shortcut_groups_and_filters_sessions_without_changing_recipient(br
     expect(find("#count")).to_be_hidden()
     find("#search").fill("#handbook")
     expect(find("#rows .row-title")).to_have_count(2)
-    for width in (320, 390, 1080):
+    for width in (320, 390, 1000, 1001, 1080):
         page.set_viewport_size({"width": width, "height": 760})
         expect(groups.first).to_be_visible()
+        summary = find('#rows [data-id="guide"] .session-subtitle')
+        expect(summary).to_contain_text(f"#{lead_task} Plan handbook")
+        if width <= 1000:
+            expect(summary).to_be_visible()
+        else:
+            expect(summary).to_be_hidden()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert find("#rows .row-title").first.evaluate("n => n.clientWidth >= 60 && n.scrollWidth <= n.clientWidth + 1")
         page.wait_for_function("""() => {

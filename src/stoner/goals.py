@@ -227,15 +227,17 @@ def session_groups(conn, live, now: float) -> list[dict]:
         f"WHERE g.state='open' AND t.removed_at IS NULL AND k.state IN ({marks})", tasks.OPEN_STATES))
     # A lead can delegate directly without creating a dispatcher task. Use the
     # current role and a matching handoff tag together, never the message title.
+    # Match idx_message_addr for live recipients without scanning the full mailbox.
     aliases = tags.aliases(conn)
     for name, sid, tag in conn.execute(
         "SELECT g.name, m.to_value, j.value FROM goal g JOIN session_role r ON r.role='goal:' || g.name "
         "JOIN message m ON m.sender=r.session_id JOIN json_each(CASE WHEN json_valid(m.tags) THEN m.tags END) j "
         "WHERE g.state='open' AND m.kind='handoff' AND m.to_type='session' AND m.tags IS NOT NULL "
+        "AND m.to_type || ':' || m.to_value IN (SELECT 'session:' || value FROM json_each(?)) "
         "AND m.state IN ('submitted','accepted','working') "
         "AND (m.state!='submitted' OR m.expires_at IS NULL OR m.expires_at>?) "
         "AND NOT EXISTS (SELECT 1 FROM task WHERE handoff_id=m.id) "
-        "AND NOT EXISTS (SELECT 1 FROM message_unverified_sender WHERE message_id=m.id)", (now,)
+        "AND NOT EXISTS (SELECT 1 FROM message_unverified_sender WHERE message_id=m.id)", (json.dumps(list(live)), now)
     ):
         if aliases.get(tag, tag) == name:
             linked.add((name, sid))

@@ -2192,7 +2192,7 @@ class App:
             self.sections[0].meta["today"] = self.today_line(conn)
             self.stream = stream_section(conn, self.root, self.audience)
             for index, before in enumerate(previous):
-                if not (before.priority_columns or before.meta.get("sessions")) or (reset_cursor and index == self.active):
+                if not (before.priority_columns or before.meta.get("sessions") is True) or (reset_cursor and index == self.active):
                     continue
                 old_index = min(self.cursor[index], len(before.items) - 1)
                 selected = before.items[old_index]

@@ -289,6 +289,10 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   main { padding: .85rem 1rem; }
   .section-head { margin-bottom: .7rem; }
   th, td { padding: .5rem .65rem; }
+  body:not(.worker-open)[data-page="sessions"] .session-subtitle {
+    display: block; margin-top: .18rem; font-size: .82rem; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   [data-view="sessions"] tr:not(.inline-detail) > :is(:nth-child(1), :nth-child(2), :nth-child(4)),
   [data-view="tasks"] tr:not(.inline-detail) > :is(:nth-child(2), :nth-child(4)),
   [data-view="work"] tr:not(.inline-detail) > :is(:nth-child(4), :nth-child(6), :nth-child(7)),
