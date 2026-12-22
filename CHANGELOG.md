@@ -6,6 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Cap inherited worker autonomy at normal, restrict dispatcher policy changes to the user terminal and check decision ownership.
 ### Added
 
 - Top web opens on **Tasks**. Chat with the assigned worker in place and send short dispatcher instructions from the bottom bar. Back and Forward restore the list, filters and Q&A.

@@ -364,7 +364,7 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     let prs = created_prs(payload, event)?;
 
     let mut conn = db::open()?;
-    if RETRY_PID_EVENTS.contains(&event) && mailbox::needs_policy(&conn, session_id)? {
+    if event == "SessionStart" && mailbox::needs_policy(&conn, session_id)? {
         return Err(Fail::Delegate);
     }
     let state: Option<(Option<f64>, Option<i64>, Option<String>, bool)> = conn

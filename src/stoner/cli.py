@@ -1443,7 +1443,15 @@ def _approve(conn, key: str) -> None:
     print(t("{key} 승인", key=key))
 
 
+def _config_key(key: str) -> str:
+    if key.startswith(("autonomy.", "report_hours.")):
+        raise SystemExit("use role set ROLE --autonomy LEVEL or goal set NAME --autonomy LEVEL (--report-hours N)")
+    return key
+
+
 def cmd_config(args: argparse.Namespace) -> None:
+    if args.action in ("set", "unset") and args.key:
+        _config_key(args.key)
     conn = store.connect()
     with conn:
         if args.action == "set":
@@ -2111,7 +2119,7 @@ def _main() -> None:
     codex_telegram_p.add_argument("prompt", help="Prompt for this Codex turn")
     config_p = sub.add_parser("config", help=t("설정 보기·바꾸기"))
     config_p.add_argument("action", nargs="?", choices=["get", "set", "unset", "approve"], default="get")
-    config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
+    config_p.add_argument("key", nargs="?", type=_config_key, choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
     if args.command == "top" and args.responses:
@@ -2315,10 +2323,16 @@ def _main() -> None:
         conn = store.connect()
         try:
             role = "goal:" + goals._require(conn, args.goal)["name"] if args.goal else args.role
+            caller = mailbox.caller_session(conn)
+            if caller is not None and not (mailbox.sender_verified(conn, caller) or
+                                           mailbox.codex_cli_sender_verified(conn, caller)):
+                raise ValueError("결정 기록·조회 세션을 확인할 수 없음")
+            if caller is None and not exception_mod.person_at_terminal():
+                raise ValueError("결정 기록·조회는 사용자 터미널 또는 담당 세션에서만 가능")
             if args.action == "list":
-                print(autonomy.decisions(conn, role))
+                print(autonomy.decisions(conn, role, caller))
             else:
-                print(autonomy.record(conn, role, args.text, args.why, args.undo, mailbox.caller_session(conn), time.time()))
+                print(autonomy.record(conn, role, args.text, args.why, args.undo, caller, time.time()))
         except ValueError as e:
             raise SystemExit(str(e))
     elif args.command == "role":

@@ -17,7 +17,7 @@ def test_goal_policy_and_inheritance(conn):
     # Explicit dispatcher role wins over inherited policy.
     assert "normal" in autonomy.context(conn, "disp")
     conn.execute("DELETE FROM session_role WHERE role='dispatcher'")
-    assert "high" in autonomy.context(conn, "disp")
+    assert "goal:rds = normal" in autonomy.context(conn, "disp")
     autonomy.configure(conn, "goal:rds", "low", None, None)
     rendered = mailbox.render(mailbox.pending_for(conn, "disp", 11), conn)
     assert "low" in rendered and "accept-exposure" in rendered
@@ -27,19 +27,21 @@ def test_goal_policy_and_inheritance(conn):
         assert autonomy.rule(level, "unknown") == "ask"
 
 
-def test_report_once_and_decision_count(conn):
+def test_report_once_and_decision_count(conn, monkeypatch):
+    monkeypatch.setattr(autonomy.guard_exception, "person_at_terminal", lambda: True)
     dispatcher(conn)
-    autonomy.configure(conn, "dispatcher", "high", 3, None)
+    store.set_setting(conn, "autonomy.dispatcher", "high")
     autonomy.remind(conn, 10)
     autonomy.record(conn, "dispatcher", "choose A", "cost", "restore B", "disp", 12)
     assert "restore B" in autonomy.decisions(conn, "dispatcher")
+    autonomy.memo.add(conn, "[decision dispatcher] unrelated", now=13, author="s1", kind="note", notify=False)
     autonomy.remind(conn, 10809)
     assert not mailbox.pending_for(conn, "disp", 10809)
     autonomy.remind(conn, 10810)
     autonomy.remind(conn, 10811)
     messages = mailbox.pending_for(conn, "disp", 10811)
-    assert len(messages) == 1 and "결정 1건" in messages[0].body
-    autonomy.configure(conn, "dispatcher", "normal", None, None)
+    assert len(messages) == 1 and "결정 2건" in messages[0].body
+    store.set_setting(conn, "autonomy.dispatcher", "normal")
     autonomy.remind(conn, 21611)
     assert len(mailbox.pending_for(conn, "disp", 21611)) == 1
 
@@ -51,7 +53,8 @@ def test_config_guard(conn):
 
 
 def test_cli(conn, monkeypatch, capsys):
-    from stoner import cli
+    from stoner import cli, guard_exception
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: True)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.delenv("STONER_LAUNCH_ID", raising=False)
     add(conn)
@@ -105,3 +108,104 @@ def test_legacy_lane_requires_dispatcher(conn, monkeypatch):
     assert autonomy.owner(conn, "s1") == "goal:rds"
     conn.execute("INSERT INTO message_unverified_sender(message_id) SELECT id FROM message")
     assert autonomy.owner(conn, "s1") is None
+
+
+def test_policy_boundaries_and_digest(conn):
+    dispatcher(conn)
+    first = autonomy.start_context(conn, "disp", 1)
+    for action in ("Jira 변경", "기본 브랜치 push", "승인 범위 없는 작업 브랜치 push·PR"):
+        assert action in first and action in autonomy.PROTECTED
+    assert "비용 드는 경우 제외" in first
+    assert "실제 도구 사용은 기존 승인 절차를 따른다" in first
+    assert not autonomy.start_context(conn, "disp", 2)
+    store.set_setting(conn, "autonomy.dispatcher", "low")
+    assert "dispatcher = low" in autonomy.start_context(conn, "disp", 3)
+
+
+def test_dispatcher_cannot_raise_own_level(conn, monkeypatch):
+    from stoner import guard_exception
+    dispatcher(conn)
+    for caller in ("disp", None):
+        monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: False)
+        with pytest.raises(ValueError):
+            autonomy.configure(conn, "dispatcher", "high", None, caller)
+
+
+def test_decision_guard_and_watchdog_cleanup(conn):
+    dispatcher(conn)
+    with pytest.raises(ValueError):
+        autonomy.record(conn, "dispatcher", "A", "B", "C", "s1", 2)
+    with pytest.raises(ValueError):
+        autonomy.decisions(conn, "dispatcher", "s1")
+    store.set_setting(conn, "autonomy.dispatcher", "high")
+    autonomy.remind(conn, 10)
+    autonomy.start_context(conn, "disp", 10)
+    conn.execute("UPDATE agent_session SET ended_at=11 WHERE session_id='disp'")
+    autonomy.remind(conn, 12)
+    assert not conn.execute("SELECT 1 FROM watchdog WHERE kind LIKE 'autonomy%'").fetchone()
+
+
+def test_start_only_hook(conn, tmp_path):
+    from stoner import hook
+    dispatcher(conn)
+    payload = {"session_id": "disp", "cwd": str(tmp_path), "hook_event_name": "SessionStart"}
+    assert "dispatcher = normal" in hook.handle("claude", payload, 10)
+    assert "dispatcher = normal" not in (hook.handle("claude", payload, 11) or "")
+    payload["hook_event_name"] = "UserPromptSubmit"
+    assert "dispatcher = normal" not in (hook.handle("claude", payload, 12) or "")
+
+
+def test_decision_list_is_bounded_and_follows_role(conn):
+    from stoner import memo
+    dispatcher(conn)
+    for i in range(51):
+        autonomy.record(conn, "dispatcher", f"choice-{i:03d}", "reason", "rollback", "disp", 10 + i)
+    memo.add(conn, "[decision dispatcher] unrelated", now=70, author="s1", kind="note", notify=False)
+    conn.execute("UPDATE session_role SET session_id='s1' WHERE role='dispatcher'")
+    with pytest.raises(ValueError):
+        autonomy.decisions(conn, "dispatcher", "disp")
+    listing = autonomy.decisions(conn, "dispatcher", "s1")
+    assert "author=disp" in listing and "author=s1" in listing
+    assert listing == autonomy.decisions(conn, "dispatcher")
+    assert "choice-000" not in listing and "choice-050" in listing
+    assert "unrelated" in listing and listing.count("choice-") == 49
+
+
+@pytest.mark.parametrize("key", ["autonomy.dispatcher", "report_hours.goal:rds"])
+def test_config_cannot_bypass_policy(conn, monkeypatch, key):
+    from stoner import cli
+    monkeypatch.setattr("sys.argv", ["stoner", "config", "set", key, "3"])
+    with pytest.raises(SystemExit, match="role set"):
+        cli.main()
+    from argparse import Namespace
+    with pytest.raises(SystemExit, match="role set"):
+        cli.cmd_config(Namespace(action="set", key=key, value="3"))
+    assert not store.get_setting(conn, key, "")
+
+
+@pytest.mark.parametrize("source", ["compact", "clear", "resume"])
+def test_restored_hook_gets_policy_again(conn, tmp_path, source):
+    from stoner import hook
+    dispatcher(conn)
+    payload = {"session_id": "disp", "cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": source}
+    for now in (10, 11):
+        assert "dispatcher = normal" in hook.handle("claude", payload, now)
+
+
+def test_notify_policy_change_only(conn, monkeypatch):
+    monkeypatch.setattr(autonomy.guard_exception, "person_at_terminal", lambda: True)
+    dispatcher(conn)
+    autonomy.configure(conn, "dispatcher", "low", None, None)
+    autonomy.configure(conn, "dispatcher", "low", None, None)
+    assert len(conn.execute("SELECT id FROM message WHERE kind='event' AND to_value='disp' AND body LIKE '%low%'").fetchall()) == 1
+
+
+def test_role_change_respects_goal_override(conn):
+    add(conn)
+    conn.execute("INSERT INTO session_role VALUES ('goal:rds','s1',1,NULL)")
+    autonomy.configure(conn, "goal-orchestrator", "low", None, None)
+    autonomy.configure(conn, "goal:rds", "high", None, None)
+    autonomy.configure(conn, "goal-orchestrator", "normal", None, None)
+    events = [body for (body,) in conn.execute("SELECT body FROM message WHERE kind='event' AND to_value='s1' ORDER BY rowid")]
+    assert len(events) == 2
+    assert "goal:rds = low" in events[0] and "goal:rds = high" in events[1]
