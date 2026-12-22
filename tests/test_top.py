@@ -2310,3 +2310,72 @@ def test_usage_chips_shown_in_banner(db, monkeypatch):
     screen = FakeScreen(24, 260)
     app.draw(screen)
     assert "Codex " + usage.t("주") in screen.line(1) and "20%" in screen.line(1)
+
+
+def test_report_navigation_and_snapshot(db, monkeypatch):
+    from stoner import digest
+    app = top.App("/r", 5)
+    app.reload()
+    calls = []
+    build = digest.build
+
+    def track(conn, kind, start, end, label, now):
+        calls.append((kind, start, end))
+        return build(conn, kind, start, end, label, now)
+
+    monkeypatch.setattr(digest, "build", track)
+    active, cursor = app.active, app.cursor[app.active]
+    app.handle(ord("R"), 20)
+    assert app.detail[2:] == ("report", "daily")
+    assert "일간 report" in app.detail[0]
+    assert any("handoff 1" in str(line) for line in app.detail[1])
+    app.handle(curses.KEY_NPAGE, 20)
+    assert app.dcursor > 0
+    app.draw(FakeScreen(20, 80))
+    app.reload()
+    app.draw(FakeScreen(20, 52))
+    assert len(calls) == 1
+    app.handle(9, 20)
+    assert calls[-1][0] == "weekly" and app.dcursor == 0
+    app.handle(ord("["), 20)
+    assert calls[-1][2] == calls[-2][1]
+    app.handle(ord("]"), 20)
+    assert calls[-1] == calls[1]
+    app.handle(ord("r"), 20)
+    assert len(calls) == 5
+    app.handle(ord("R"), 20)
+    assert app.detail is None and (app.active, app.cursor[active]) == (active, cursor)
+
+
+def test_report_disabled_and_back(db, monkeypatch):
+    from stoner import digest, features
+    conn, mid = db
+    with conn:
+        store.set_setting(conn, features.FEATURES_KEY, "")
+    monkeypatch.setattr(digest, "build", lambda *a: pytest.fail("disabled report"))
+    app = top.App("/r", 5)
+    app.reload()
+    app.open_detail("message", mid)
+    app.handle(ord("R"), 20)
+    assert "feature enable report" in str(app.detail[1])
+    app.handle(27, 20)
+    assert app.detail[2:] == ("message", mid)
+
+
+@pytest.mark.parametrize("lang, title", [("ko", "주간 report"), ("en", "Weekly report")])
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_report_keys_and_width(db, monkeypatch, lang, title, cols):
+    monkeypatch.setenv("STONER_LANG", lang)
+    app = top.App("/r", 5)
+    app.reload()
+    screen = FakeScreen(22, cols)
+    app.draw(screen)
+    assert top.t("R 리포트") in screen.line(21)
+    app.handle(top.normalize_key("ㄲ"), 22)
+    app.handle(9, 22)
+    app.draw(screen)
+    body = "\n".join(screen.line(y) for y in range(22))
+    assert title in body and top.t("Tab 일간·주간") in body
+    assert all(top.width(line.text if isinstance(line, top.Item) else line) <= app.detail_w for line in app.detail[1])
+    app.handle(27, 22)
+    assert app.detail is None

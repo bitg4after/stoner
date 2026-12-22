@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Press **R** in the terminal dashboard to read daily and weekly status reports without leaving the current task.
+
 ## [0.2.16] - 2026-12-21
 
 ### Added

@@ -15,6 +15,9 @@ from pathlib import Path
 from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, model_policy, updates, usage
 
 _EN = {
+    "R 리포트": "R Report", "R/Esc 닫기": "R/Esc Close", "Tab 일간·주간": "Tab Day/Week",
+    "[ 이전": "[ Previous", "] 현재": "] Current", "리포트": "Report",
+    "리포트를 읽을 수 없음": "Could not read the report",
     "작업 세션 권한 생략 폴더": "Worker folders without permission prompts",
     " (승인 안 됨 → 쓰지 않음)": " (not approved → unused)",
     " (형식 오류 → 쓰지 않음)": " (invalid value → unused)",
@@ -247,6 +250,7 @@ t = i18n.translator(_EN)
 
 # 한글 입력 상태에서 눌린 키(두벌식)를 영문 키로 바꿔서 단축키가 그대로 동작하게 함
 KO_KEYS = dict(zip("ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡ", "qwertyuiopasdfghjklzxcvbnm"))
+KO_KEYS["ㄲ"] = "R"
 # 세션 상세의 보내기 입력창 방식. stoner: 우편함(받는 쪽은 참고 정보로 받음), herdr: 그 herdr pane·Orca 터미널에 사용자 프롬프트로 직접 입력
 COMPOSE_MODES = {"stoner": "stoner 메시지", "herdr": "직접 입력", "memo": "메모"}
 # 입력창에서 줄바꿈으로 받는 키 시퀀스. 터미널은 기본적으로 Shift+Enter 를 Enter 와 똑같이 보내서,
@@ -2019,6 +2023,8 @@ class App:
         self.active = 1  # 0 은 요약(선택 불가)
         self.on_tabs = False  # True 면 커서가 왼쪽 탭에 있음
         self.cursor = defaultdict(int)
+        self.report_lines: list[str] = []
+        self.report_prev = False
         self.detail: tuple[str, list, str, str] | None = None  # (제목, 줄, kind, ref)
         self.history: list[tuple[tuple, int, int]] = []  # 상세 → 상세로 들어갈 때 이전 화면 (detail, dcursor, scroll)
         self.scroll = 0  # 상세 화면의 첫 표시 줄
@@ -2148,7 +2154,7 @@ class App:
             self.pending = conn.execute(
                 "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
                 "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (time.time(),)).fetchone()[0]
-            if self.detail:
+            if self.detail and self.detail[2] != "report":
                 _, _, kind, ref = self.detail
                 title, lines = detail(conn, kind, ref, time.time(), self.root, self.herdr, frozenset(self.expanded),
                                      self.cmux, self.detail_w, self.orca)
@@ -2179,6 +2185,43 @@ class App:
         if kind in LINEAGE_OF.values():  # 계보는 처음 연 노드(▶) 줄에 커서 (맨 위 범례 줄이 아니라)
             self.dcursor = next((i for i, line in enumerate(lines)
                                  if isinstance(line, Item) and line.kind and "▶" in line.text), 0)
+
+    def show_report(self, kind: str, prev: bool = False) -> None:
+        """Build the status report on request, without running exports, reminders or a summarizer."""
+        from datetime import date
+        from stoner import digest, features
+        now = time.time()
+        conn = store.connect()
+        title = t("리포트")
+        try:
+            if not features.is_enabled(conn, "report"):
+                lines = [features.hint("report")]
+            else:
+                start, end, label = digest.period(kind, date.fromtimestamp(now), prev)
+                data = digest.build(conn, kind, start, end, label, now)
+                if kind == "daily" and not prev:
+                    data["overdue_decisions"] = tasks.overdue_decisions(conn, now)
+                title, *lines = digest.render_text(data).splitlines()
+                title += time.strftime("  ·  %H:%M", time.localtime(now))
+        except (sqlite3.Error, ValueError):
+            lines = [t("리포트를 읽을 수 없음")]
+        finally:
+            conn.close()
+        if self.detail and self.detail[2] != "report":
+            self.history.append((self.detail, self.dcursor, self.scroll))
+        self.report_prev = prev
+        self.report_lines = lines
+        self.detail = (title, self.report_rows(), "report", kind)
+        self.scroll = self.dcursor = 0
+
+    def report_rows(self) -> list:
+        rows = []
+        for raw in self.report_lines:
+            if not rows and not raw:
+                continue
+            for line in memo.wrap(raw, self.detail_w):
+                rows.append(heading(line) if line and not raw.startswith((" ", "-")) else line)
+        return rows
 
     def back(self) -> None:
         if self.history:
@@ -2704,6 +2747,20 @@ class App:
                 self.typing += chr(key)
             return True
         key = KEY_ALIASES.get(key, key)
+        reporting = self.detail and self.detail[2] == "report"
+        if key == ord("R") and not self.editing:
+            if reporting:
+                self.back()
+            else:
+                self.show_report("daily")
+            return True
+        if reporting and key in (9, ord("["), ord("]"), ord("r")):
+            period = self.detail[3]
+            if key == 9:
+                period = "weekly" if period == "daily" else "daily"
+            prev = self.report_prev if key in (9, ord("r")) else key == ord("[")
+            self.show_report(period, prev)
+            return True
         if self.detail:
             if key in (27, curses.KEY_LEFT, curses.KEY_BACKSPACE, 127, ord("h")):
                 self.back()
@@ -3007,6 +3064,9 @@ class App:
         if self.compose:
             return [t("Enter 보내기"), t("Shift+Enter 줄바꿈"), t("⌥⌫ 단어"), t("⌘⌫ 줄 삭제"),
                     t("Tab 방식 전환(stoner 메시지 ↔ 직접 입력)"), t("Esc 초안 보관")]
+        if self.detail and self.detail[2] == "report":
+            return [t("R/Esc 닫기"), t("Tab 일간·주간"), t("] 현재") if self.report_prev else t("[ 이전"),
+                    t("r 갱신"), t("↑↓ 이동"), t("PgUp/PgDn 구역 이동"), t("q 종료")]
         if self.detail:
             line = self.detail_line()
             extra = {"pr": [t("Enter/g PR 열기"), t("c PR 링크 복사")],
@@ -3120,7 +3180,9 @@ class App:
         if self.detail:
             if w != self.detail_w:  # 폭이 정해지거나 바뀌면 메모 본문을 그 폭으로 다시 접음
                 self.detail_w = w
-                if self.detail[2] in {"memo", "message", "event", "doc", "tool"}:
+                if self.detail[2] == "report":
+                    self.detail = (title, self.report_rows(), "report", self.detail[3])
+                elif self.detail[2] in {"memo", "message", "event", "doc", "tool"}:
                     self.rewrap_detail()
             self.draw_detail(stdscr, y0, x0, h, w)
         else:
@@ -3356,7 +3418,12 @@ class App:
             message = ""
         else:
             message = self.message
-        for hint in self.keys_hint():
+        hints = self.keys_hint()
+        if not self.detail and not self.compose and not self.editing and self.typing is None:
+            hints.insert(1, t("R 리포트"))
+        for hint in hints:
+            if self.detail and self.detail[2] == "report" and x + width(hint) >= cols:
+                break
             key, _, desc = hint.partition(" ")
             x = put(stdscr, y, x, key, role_attr("key"), cols - 1 - x)
             x = put(stdscr, y, x, f" {desc}  ", role_attr("muted"), cols - 1 - x)
@@ -3426,7 +3493,7 @@ class App:
                 if key == ord("s") and self.typing is None and (self.syncing is None or self.syncing.poll() is not None):
                     self.syncing = subprocess.Popen(["stoner", "sync", "--quiet"], stdout=subprocess.DEVNULL,
                                                     stderr=subprocess.DEVNULL)
-                elif key == ord("r") and self.typing is None:
+                elif key == ord("r") and self.typing is None and not (self.detail and self.detail[2] == "report"):
                     self.reload()
                 elif not self.handle(key, stdscr.getmaxyx()[0], text=raw if isinstance(raw, str) else None):
                     return
