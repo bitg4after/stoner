@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.2.19] - 2026-12-22
+
 ### 수정
 
 - 확인된 dispatcher가 `send --kind handoff --to session:<id> --goal-orchestrator NAME`(MCP `goal_orchestrator`)으로 이미 떠 있는 세션에 목표 담당을 넘길 수 있음. 기존 담당을 대체하고 다른 세션 앞으로 남은 미배달 정기 보고 요청은 만료됨. 전에는 `--to new` 만 받아서, 꺼진 담당 세션으로 보고 요청이 계속 가고 몇 시간마다 무응답 경보가 떴음.

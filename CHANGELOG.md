@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.19] - 2026-12-22
+
 ### Fixed
 
 - A verified dispatcher can hand a goal to a session that is already running: `send --kind handoff --to session:<id> --goal-orchestrator NAME` (MCP `goal_orchestrator`). It replaces the current lead, and undelivered report reminders addressed to other sessions expire. Before, only `--to new` was accepted, so reminders kept going to a dead lead and raised a not-responding alert every few hours.
