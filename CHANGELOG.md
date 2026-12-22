@@ -6,17 +6,22 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
-## [0.2.17] - 2026-12-22
+## [0.2.18] - 2026-12-22
 
 ### Added
 
 - `stoner close --stale` lists the finished tabs that can close and, for every other done (✓·✗·↪) tab, why it stays open (open PR, uncommitted changes, ends with a question, in view, in a personal workspace, and so on).
 - `stoner top --web`: a **Finished tabs** button on the tasks, work and sessions views (operator browser only). It shows whether each done tab can close and why, and closes every eligible tab at once. A tab of a session stoner did not spawn can be closed one at a time, only when it passes the same checks. Closing takes two clicks.
 - `stoner log --file waittab` shows the wait-tab move and restore log.
+- The terminal dashboard shows a one-line summary of today at the top. Press **R** to open daily and weekly status reports without leaving the current task.
 
 ### Fixed
 
 - A message whose last paragraph asks for approval ("허용해 주면 진행", "push 승인 필요", "waiting for your approval") now counts as waiting, like a question. A tab waiting for approval without a question mark was moved from `stoner-wait` back to `stoner-idle`, or closed automatically.
+- `stoner setup` asks for the Slack relay URL again when it is invalid and checks `--relay` before changing anything. The `/stoner-link` step is printed once.
+- Workers that inherit a goal's autonomy are told when a change affects them. The regular report counts only decisions written by the role's owner.
+
+## [0.2.17] - 2026-12-22
 
 ### Added
 

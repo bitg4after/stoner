@@ -1,2 +1,0 @@
-en = "`stoner setup` asks for the Slack relay URL again when it is invalid and checks `--relay` before changing anything. The `/stoner-link` step is printed once."
-ko = "`stoner setup` 에서 Slack relay 주소가 잘못되면 다시 묻고, `--relay` 주소는 설정을 바꾸기 전에 먼저 확인합니다. `/stoner-link` 안내는 한 번만 나옵니다."
