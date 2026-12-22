@@ -53,11 +53,16 @@ def _watched(conn: sqlite3.Connection, sid: str) -> bool:
     return remote.from_channel(conn, sid)
 
 
+DIALOG_STATES = ("dialog", "card")
+
+
 def screen_state(screen: str | None) -> str:
-    """dialog(확인 창) · busy(작업 중 표시) · other(그 밖) · unknown(못 읽음)."""
+    """card(새 단축키 줄 창) · dialog(그 밖의 확인 창) · busy(작업 중 표시) · other(그 밖) · unknown(못 읽음)."""
     from stoner import remote, watchdog
     if not screen or not screen.strip():
         return "unknown"
+    if remote.card_shown(screen):
+        return "card"  # 새 단축키 줄 창 — 턴이 끝난 뒤에도 떠 있음
     if remote.dialog_shown(screen):
         return "dialog"
     if any(m in screen.lower() for m in watchdog.BUSY_MARKS):
@@ -94,11 +99,12 @@ def waiting(conn: sqlite3.Connection, sid: str, now: float, wait_sec: float, scr
         if now - wait[0] >= wait_sec and _screen(conn, sid, seen, now, screen) == "busy":
             return None
         return wait[0], False
-    if ended and ended >= seen:  # 마지막 hook 이 Stop: 쉬는 중이라 확인 창이 아님
-        return None
     if now - seen < SCREEN_QUIET:
         return None
-    return (seen, True) if _screen(conn, sid, seen, now, screen) == "dialog" else None
+    state = _screen(conn, sid, seen, now, screen)
+    if ended and ended >= seen:  # 마지막 hook 이 Stop: 예전 형식 창은 없음. auto mode 거부 카드는 턴이 끝난 뒤에 뜸 (12-20 실측)
+        return (seen, True) if state == "card" else None
+    return (seen, True) if state in DIALOG_STATES else None
 
 
 def _posted(conn: sqlite3.Connection, sid: str, since: float) -> bool:
@@ -146,7 +152,7 @@ def _forget(conn: sqlite3.Connection, prior: dict, gone: list[str], ids: dict) -
         cached = _screens.get(ref)
         seen = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (ref,)).fetchone()
         quiet = ref in ids and seen and abs((seen[0] or 0) - since) < 1
-        if screen_only and quiet and cached and cached[2] != "dialog":
+        if screen_only and quiet and cached and cached[2] not in DIALOG_STATES:
             if cached[0] > (counted or 0):
                 misses += 1
                 with conn:

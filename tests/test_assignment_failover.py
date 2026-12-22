@@ -1743,3 +1743,40 @@ def test_live_session_that_never_takes_the_wake_is_flagged_not_relaunched(conn):
     assert fake.launched == [] and len(epochs(conn, tid)) == 1
     notes = [b for b in events_to(conn, DISP) if "never reached" in b and f"#{tid}" in b]
     assert len(notes) == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_goal_orchestrator_follows_confirmed_replacement(conn, legacy):
+    from stoner import goals
+
+    tid, _ = assigned(conn)
+    with conn:
+        goals.add(conn, "demo", "goal", "2099-12-31", ["test"], NOW - 700)
+        if legacy:
+            conn.execute("UPDATE message SET subject = 'goal demo orchestrator', tags = ? WHERE id = ?",
+                         (json.dumps(["demo"]), assignment.latest(conn, tid)[2]))
+        else:
+            ingress.assign(conn, WORK, NOW - 500, role="goal:demo")
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall)
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    new, = fake.launched
+    assert assignment.latest(conn, tid)[1] == new
+    assert ingress.get_role(conn, "goal:demo").session_id == new
+    assert goals.orchestrator_goal(conn, new) == "demo"
+    assert goals.orchestrator_goal(conn, WORK) is None
+
+
+def test_goal_role_stays_with_owner_when_another_task_moves(conn):
+    from stoner import goals
+
+    assigned(conn)
+    with conn:
+        goals.add(conn, "demo", "goal", "2099-12-31", ["test"], NOW - 700)
+        ingress.assign(conn, WORK, NOW - 500, role="goal:demo")
+        other = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK,
+                             body="another task", now=NOW - 200, sender_verified=True)
+        goals.inherit_orchestrator(conn, WORK, "new", other, NOW)
+    assert ingress.get_role(conn, "goal:demo").session_id == WORK

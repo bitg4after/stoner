@@ -897,7 +897,22 @@ def w_user(conn, ext_id, text, forwarded=0, author="U1", to_value="x1"):
                  "received_at) VALUES ('slack', ?, 'D1', ?, ?, ?, 'routed', ?, 1.0)", (f"D1:{ext_id}", author, text, forwarded, ext_id))
 
 
+def w_progress(conn, count=1, age=0):
+    w_base(conn)
+    conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES ('dispatcher','c1',1)")
+    for n in range(count):
+        w_msg(conn, f"note{n}", kind="event", priority="wake", created=time.time() - age)
+    conn.execute("UPDATE message SET batch_until=created_at+30")
+
+
 WAIT = {
+    "batch: urgent interrupts": dict(setup=w_progress, timeout="95", during=lambda c: w_msg(c, "urgent"), expected=2),
+    "batch: prompt cancels": dict(setup=w_progress, timeout="95", expected=0, during=lambda c: c.execute(
+        "UPDATE agent_session SET waiter_token=NULL, claude_stop_pending=0 WHERE session_id='c1'")),
+    "batch: five": dict(setup=lambda c: w_progress(c, 5), timeout="95", expected=5),
+    "batch: deadline": dict(setup=lambda c: w_progress(c, age=29), timeout="95", expected=1),
+    "batch: dispatcher changed": dict(setup=lambda c: (w_progress(c), c.execute("DELETE FROM session_role")),
+                                      timeout="95", expected=1),
     "메시지 없음 → 0": dict(),
     "handoff → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa11"))),
     "health write failure → 2": dict(setup=lambda c: (
@@ -1004,6 +1019,9 @@ def test_hook_wait_same_as_python(name, native_dir, tmp_path):
     py = run_wait(py_cmd, tmp_path / "py", scen)
     rs = run_wait([str(native_dir / "stoner-wait")], tmp_path / "rs", scen)
     assert py == rs
+    if "expected" in scen:
+        assert len(py["db"]["delivery"]) == scen["expected"]
+        assert py["rc"] == (2 if scen["expected"] else 0)
     if py["db"]["delivery"] and py["rc"] == 2 and not scen.get("health_unavailable"):
         event, = py["wake"]
         assert event == {
@@ -1416,4 +1434,4 @@ def test_goal_autonomy_native_hook_and_inbox(native_dir, tmp_path):
     cli = subprocess.run([str(native_dir / "stoner-cli"), "inbox", "--session", "worker"],
                          env=base_env(tmp_path), cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
     for output in (context, inbox, cli.stdout):
-        assert "goal:demo = high" in output and "accept-exposure" in output
+        assert "goal:demo = normal" in output and "accept-exposure" in output

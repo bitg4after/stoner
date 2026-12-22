@@ -9,11 +9,25 @@
 ### 추가
 
 - `stoner setup` 이 연결된 채널이 없을 때 어디서 쓰는지 물음: 개인(Telegram 봇 또는 Slack 개인 앱) / 회사·팀(Slack 공용 relay, Slack 개인 앱, Telegram). 기존 Slack 설정만 채움. `--relay <URL>` 이면 묻지 않고 Slack relay 로 설정.
+- 웹 Top 세션 상세에 **세션 탭으로 이동** 버튼 추가: TUI 의 `g` 처럼 그 세션의 herdr pane·Orca 터미널·cmux 탭으로 포커스를 옮김. 쓰기 모드에서만 보이고, 웹 서버가 도는 컴퓨터의 터미널이 움직임.
+### 변경
+
+- 워커가 상속하는 적극도를 보통으로 제한하고 dispatcher 설정 변경은 사용자 터미널에서만 허용합니다. 결정 기록·조회 시 담당자를 확인합니다.
+### 추가
+
+- Top 웹의 첫 화면이 **할 일**입니다. 선택한 일에서 담당자와 바로 대화하고, 하단 입력창에서 디스패처에게 짧게 지시할 수 있습니다. 뒤로 가기와 앞으로 가기로 목록, 필터와 문답을 다시 엽니다.
+- 자주 보는 할 일을 고정하고 미확인 답변이나 나중에 볼 답변을 모아 볼 수 있습니다. 같은 탭을 새로 고쳐도 디스패처 초안과 표시가 남습니다.
+
+### 수정
+
+- 목록의 미리보기만 보고 지나친 디스패처 답변이 읽음으로 바뀌던 문제를 고쳤습니다.
 
 ## [0.2.16] - 2026-12-21
 
 ### 추가
 
+- 목표 오케스트레이터 탭은 `stoner-goal`에 모으고 목표 이름을 표시합니다. 승인이나 답변을 기다릴 때는 `stoner-wait`로 이동합니다.
+- 확인된 dispatcher가 `send --kind handoff --to new --goal-orchestrator NAME` 또는 MCP의 `goal_orchestrator`로 목표 담당자를 등록할 수 있습니다. 최초 배정의 자동 승계가 확인되면 역할도 옮겨갑니다. 종료가 확인된 담당자는 교체할 수 있습니다. 터미널이나 현재 dispatcher에서 `role unset goal:NAME`으로 등록을 해제할 수 있습니다.
 - 확인 창에 오래 멈춘 세션 알림(`watchdog_prompt_sec`, 기본 300초, 0 이면 끔): dispatcher·작업 세션·채널 일을 받은 세션의 권한·질문 창이 hook 기록이나 화면으로 5분 넘게 열려 있으면 채널에 한 번 바로 알림. 이미 채널 글로 올라간 창은 다시 알리지 않고, dispatcher 자신의 창은 늘 알림 (dispatcher 를 거치지 않음). 화면 감지는 새 Claude 권한 창(`ctrl+x y … · ctrl+x d deny`)과 Codex 창도 봄.
 - [역할·목표별 적극도](docs/spec/autonomy.md)에 따라 인계 지침과 결정 기록, 정기 보고 알림을 지원합니다. 목표 오케스트레이터 기본값은 높음입니다.
 
@@ -23,6 +37,7 @@
 
 ### 수정
 
+- 새 단축키 줄 확인 창(auto mode 거부 카드): 자동 거부(자리 비움 만료·failover)가 Esc 대신 화면에 적힌 `ctrl+x d` 를 보내고, 화면을 다시 읽어 창이 사라졌을 때만 '거부함' 으로 알림 (다시 읽기 실패면 미확인, ctrl+x 가 안 먹어 입력창에 들어간 'd' 는 지움, herdr·Orca 는 보내지 않음). 턴이 끝난 뒤에도 떠 있는 카드를 lanes 대기 탭·확인 창 멈춤 알림이 화면으로 잡음. 여러 줄 입력 중인 카드도 창으로 봄.
 - 화면 확인 창 감지(`remote.dialog_shown`): Claude Code v2.1.353 의 auto mode 거부 카드(`ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more`, 아래에 입력창·상태줄)를 창으로 봄 (실제 화면 확인). 질문과 번호 목록으로 끝난 답변 아래에 입력창이 보이면 창이 아님.
 - 화면 확인 창 감지: 병렬 도구 스피너가 창 위에 보여도 창으로 봄 (창보다 아래의 작업 중 표시만 작업 중). 끝난 답변 속 'Would you like …?' 는 보기 줄이 없으면 창이 아님. 새 Claude 단축키 줄은 화면 맨 끝일 때만. lanes 의 대기 탭 판정도 같은 판정(`remote.dialog_shown`)을 써서 예전 Claude·Codex 창도 대기로 봄.
 - 대기 hook 기록이 없어도 Claude Code Ctrl+X 권한 창이 뜨거나 소유한 할 일이 `waiting-user`인 탭을 `stoner-wait`로 옮김.

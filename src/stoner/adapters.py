@@ -73,15 +73,36 @@ WAIT_MARGIN_SEC = 60
 
 # ---------- claude-rewake ----------
 
-def wait_and_wake(session_id: str, timeout_sec: int, poll: float = POLL_SEC) -> int:
+def _batch_delay(conn, session_id, pending, now, deadline):
+    """Only the idle Claude dispatcher waits. One immediate item flushes the entire batch."""
+    if not 0 < len(pending) < 5:
+        return 0
+    until = deadline
+    for m in pending:
+        row = conn.execute("SELECT batch_until FROM message WHERE id = ?", (m.id,)).fetchone()
+        if not row or not row[0] or row[0] <= now or row[0] >= deadline:
+            return 0
+        until = min(until, row[0])
+    return until - now if mailbox._dispatcher(conn) == session_id else 0
+
+
+def wait_and_wake(session_id: str, timeout_sec: int, poll: float = POLL_SEC, *, token: str | None = None) -> int:
     """깨울 메시지가 오면 stderr 에 내용 출력 후 2 반환, 아니면 0. 새 대기자가 생기거나 세션이 다시 움직이면 종료."""
-    token = secrets.token_hex(4)
     conn = store.connect()
     deadline = time.time() + max(0, timeout_sec - WAIT_MARGIN_SEC)
-    with conn:  # waiter_until: 대기자가 끝나는 시각. 프로세스가 강제로 죽어 정리를 못 해도 만료를 알 수 있게
-        conn.execute("UPDATE agent_session SET waiter_token = ?, waiter_until = ? WHERE session_id = ?",
-                     (token, deadline, session_id))
     try:
+        if token is None:
+            token = secrets.token_hex(4)
+            with conn:
+                conn.execute("UPDATE agent_session SET waiter_token = ?, waiter_until = ? WHERE session_id = ?",
+                             (token, deadline, session_id))
+        else:
+            # Native policy fallback must not recreate a waiter cancelled by user input or a later Stop.
+            row = conn.execute("SELECT waiter_until FROM agent_session WHERE session_id = ? AND waiter_token = ?",
+                               (session_id, token)).fetchone()
+            if not row or not row[0]:
+                return 0
+            deadline = min(deadline, row[0])
         while time.time() < deadline:
             row = conn.execute("SELECT waiter_token, claude_stop_pending FROM agent_session WHERE session_id = ?",
                                (session_id,)).fetchone()
@@ -93,6 +114,9 @@ def wait_and_wake(session_id: str, timeout_sec: int, poll: float = POLL_SEC) -> 
                 continue
             now = time.time()
             pending = [m for m in mailbox.pending_for(conn, session_id, now) if mailbox.wake_eligible(m)]
+            if delay := _batch_delay(conn, session_id, pending, now, deadline):
+                time.sleep(min(poll, delay))
+                continue
             if pending:
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
@@ -102,8 +126,9 @@ def wait_and_wake(session_id: str, timeout_sec: int, poll: float = POLL_SEC) -> 
                         return 0
                     if not current[1]:
                         continue
+                    now = time.time()
                     pending = [m for m in mailbox.pending_for(conn, session_id, now) if mailbox.wake_eligible(m)]
-                    if not pending:
+                    if not pending or _batch_delay(conn, session_id, pending, now, deadline):
                         continue
                     request = pending[0].id if len(pending) == 1 and pending[0].kind == "handoff" else None
                     mailbox.mark_delivered(conn, [m.id for m in pending], session_id, "claude-rewake", now)
@@ -780,7 +805,7 @@ def hook_wait_main(agent: str, timeout_sec: int) -> None:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         session_id = payload.get("session_id")
-        code = wait_and_wake(session_id, timeout_sec) if session_id else 0
+        code = wait_and_wake(session_id, timeout_sec, token=payload.get("_stoner_waiter_token")) if session_id else 0
     except Exception:
         code = 0
     sys.exit(code)

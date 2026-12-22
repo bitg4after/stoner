@@ -29,6 +29,11 @@ Some guard tests require a path without `stoner` or a directory outside the inst
 
 Branch from `main` as `feat/`, `fix/`, `docs/` or `chore/` plus a short kebab-case name, e.g. `fix/watchdog-new-message`. Do not push to `main` directly.
 
+Before integrating parallel PRs, run `python3 scripts/pr_conflicts.py` with a signed-in GitHub CLI and Git supporting `merge-tree --write-tree --merge-base`.
+It checks up to 100 open PRs targeting main on GitHub origin against main and each other, fetching missing objects without checking out branches.
+Markdown, reStructuredText and changelog TOML conflicts count as docs. The suggested order excludes conflicts with main and ranks by fewest code/mixed conflicts, then docs conflicts, then PR number.
+It retries once if heads change. Rerun after each merge. Pairwise checks do not predict a whole sequence, review status or CI.
+
 ## Commit messages
 
 [Conventional Commits](https://www.conventionalcommits.org/) in English: `type(scope): summary` in the imperative, with a body that says why. Scope is the module, e.g. `mailbox`, `ingress`, `agentnet` — `fix(mailbox): expand session ID prefixes when sending`.

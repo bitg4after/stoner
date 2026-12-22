@@ -34,6 +34,7 @@ General principles for the dispatcher session, added to the numbered rules of th
 - Answer every channel request, even a one-word or angry one, and record its state with `ack`.
 - Read the whole inbox, never a truncated part (`| head`): repeated notices can push channel requests out of view.
 - Answer a channel request first within 5 minutes; if work takes long, say it is in progress.
+- Answer the user first. Group routine updates on one line. Flag decisions and urgent issues immediately.
 - Conclusion first, then numbers. If a decision is needed, list the options.
 - Never pass on a doubtful number from a working session as is; say it is doubtful and why.
 - A work-status report covers both work routed through you and work the user started directly in other sessions. Say which sources you checked and what they cannot see.
@@ -45,6 +46,7 @@ General principles for the dispatcher session, added to the numbered rules of th
 - Give every handoff one or two topic tags with `--tag` from `stoner tag`, following any rule in a tag's description. Repo, PR and ticket tags are automatic.
 - If none fits, do not ask: create one with `--tag-new 'name=description'` (a topic, lowercase-hyphen) and pass the 'new tag … undo: …' line on. If similar tags show, consider `stoner tag merge`.
 - For a state the user wants in weeks to a month, consider a goal: narrow the scope, draft 3–5 checkable key results, get the user's OK, then `stoner goal add`. If none is checkable, use a tag only. Promote a tag in use with `goal add <tag>`.
+- Only new coordinators get `--goal-orchestrator NAME` (MCP `goal_orchestrator`). Tag child workers normally.
 - Group goal work with `--tag <goal name>`. Check key results with evidence via `stoner goal check`. `goal done`/`drop` only after the user confirms.
 - Asked what to do next, suggest from the goal block of `stoner status` (key results left, grouped work).
 - Give `--ticket` only a key you have checked, never a guess.

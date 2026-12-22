@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS message (
     created_at      REAL NOT NULL,
     expires_at      REAL,
     state_ack_at    REAL,
-    reply_choices   TEXT
+    reply_choices   TEXT,
+    batch_until     REAL
 );
 CREATE INDEX IF NOT EXISTS idx_message_reply_at ON message(reply_to, created_at) WHERE kind = 'reply';
 -- top 메시지 목록(최근 순)·계보 근거·경유 창(created_at 범위)·계보 답장 가지(reply_to, 종류 무관)
@@ -747,7 +748,8 @@ CREATE TABLE IF NOT EXISTS engine_event (
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
-MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_base", "INTEGER NOT NULL DEFAULT 0"),
+MIGRATIONS = [("message", "batch_until", "REAL"),
+              ("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_base", "INTEGER NOT NULL DEFAULT 0"),
               ("agent_session", "waiter_token", "TEXT"), ("pull_request", "title", "TEXT"),
               ("agent_session", "title", "TEXT"), ("agent_session", "continued_in", "TEXT"),
               ("agent_session", "pid_start_id", "TEXT"),

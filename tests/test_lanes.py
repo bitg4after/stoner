@@ -12,6 +12,7 @@ NOW = 1_800_000_000.0
 
 @pytest.fixture
 def conn():
+    lanes._cards.clear()
     c = store.connect()
     with c:
         store.insert_session(c, SID, "claude", "1", "", "/tmp", os.getpid(), NOW - 1000)
@@ -174,7 +175,7 @@ def test_reconcile_pins_and_moves(conn, monkeypatch):
     turn(conn, NOW - 60, None)
     assert reconcile(conn, NOW) == [(SID, lanes.RUNNING)]
     titles = {w["title"]: w for w in fake.ws.values()}
-    assert set(titles) == {"stoner-idle", "stoner-running", "stoner-wait"}
+    assert set(titles) == {"stoner-idle", "stoner-running", "stoner-wait", "stoner-goal"}
     assert all(w["pinned"] for w in titles.values())
     assert [s["id"] for s in titles["stoner-idle"]["surfaces"]][0] == "S0"  # 남은 탭 + 빈 셸
     assert len(titles["stoner-idle"]["surfaces"]) == 2
@@ -887,8 +888,79 @@ def test_wait_tab_title_says_what_it_waits_for(conn, monkeypatch):
     assert where(fake) == "stoner-wait" and s1["title"] == "🔐 push 승인 · 탭 제목 개선 · aaaaaaaa"
 
 
+@pytest.mark.parametrize("role,body,expected", [
+    (True, "일", "stoner-goal"),
+    (False, "goal demo 오케스트레이터", "stoner-goal"),
+    (False, "goal #demo 전용 오케스트레이터 (stoner goal show demo)", "stoner-goal"),
+    (False, "당신은 goal #demo 전용 오케스트레이터 세션입니다", "stoner-goal"),
+    (False, "#demo 오케스트레이터 레인 구현", "stoner-running"),
+    (False, "오케스트레이터 레인 구현", "stoner-running"),
+])
+def test_goal_workspace(conn, monkeypatch, role, body, expected):
+    from stoner import goals, ingress
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], NOW - 1000)
+        if role:
+            ingress.assign(conn, SID, NOW, role="goal:demo")
+        mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=SID,
+                     body=body, tags=[] if role else ["demo"], now=NOW - 900)
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 60)
+    reconcile(conn, NOW)
+    assert where(fake) == expected
+    if expected == "stoner-running":
+        return
+    turn(conn, NOW - 60, NOW)
+    assert reconcile(conn, NOW + 40) == []
+    assert where(fake) == "stoner-goal"
+    assert any(s.get("title", "").startswith("⏸ #demo") for w in fake.ws.values() for s in w["surfaces"])
+    waittab.mark(conn, SID, "permission", NOW + 41)
+    assert where(fake) == "stoner-wait"
+    waittab.clear(conn, SID, NOW + 42, event="PostToolUse")
+    assert where(fake) == "stoner-goal"
+    waittab.mark(conn, SID, "question", NOW + 43, tool_use_id="q")
+    assert where(fake) == "stoner-wait"
+    waittab.clear(conn, SID, NOW + 44, event="PostToolUse", tool_use_id="q")
+    assert where(fake) == "stoner-goal"
+    with conn:
+        goals.close(conn, "demo", "done", NOW + 50)
+    reconcile(conn, NOW + 100)
+    assert where(fake) == "stoner-idle"
+
+
+def test_goal_role_supersedes_legacy_handoff(conn):
+    from stoner import goals, ingress
+
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], NOW - 1000)
+        mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=SID,
+                     subject="goal demo 오케스트레이터", body="일", tags=["demo"], now=NOW - 900)
+    assert lanes.restore_workspace(conn, SID, "stoner-running", NOW) == "stoner-goal"
+    with conn:
+        ingress.assign(conn, "other", NOW, role="goal:demo")
+    assert lanes.restore_workspace(conn, SID, "stoner-goal", NOW) == "stoner-idle"
+
+
+def test_existing_pinned_lanes_still_create_goal_workspace(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}]),
+                     "R": ("stoner-running", [{"id": "R0"}]), "A": ("stoner-wait", [{"id": "A0"}])})
+    for ws in fake.ws.values():
+        ws["pinned"] = True
+    use_cmux(monkeypatch, fake)
+    reconcile(conn, NOW)
+    assert any(ws["title"] == "stoner-goal" and ws["pinned"] for ws in fake.ws.values())
+
+
 @pytest.mark.parametrize("source", ["task", "dialog"])
-def test_missing_wait_hook_routes_decision_and_releases(conn, monkeypatch, source):
+@pytest.mark.parametrize("goal_owner", [False, True])
+def test_missing_wait_hook_routes_decision_and_releases(conn, monkeypatch, source, goal_owner):
+    if goal_owner:
+        from stoner import goals
+        with conn:
+            goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], NOW - 1000)
+            goals.register_orchestrator(conn, "demo", SID, NOW - 900)
     import json
     fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
@@ -920,7 +992,7 @@ def test_missing_wait_hook_routes_decision_and_releases(conn, monkeypatch, sourc
         else:
             screen += "\n❯ ready"
     lanes.reconcile(conn, NOW + 60, live)
-    assert where(fake) == "stoner-idle"
+    assert where(fake) == ("stoner-goal" if goal_owner else "stoner-idle")
 
 
 def test_herdr_task_wait_returns_after_viewing(conn, monkeypatch):
@@ -1035,6 +1107,44 @@ def test_signals_numbered_answer_above_input_is_not_permission(conn, monkeypatch
     turn(conn, NOW - 5)
     monkeypatch.setattr(remote, "_screen", lambda term: screen)
     assert lanes.signals(conn, SID, NOW, term=adapters.Term("cmux", "S1")).wait_reason is None
+
+
+CARD = ("╭ Run anyway? Auto mode blocked it\n╰ ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more\n"
+        + "─" * 40 + "\n❯ \n" + "─" * 40 + "\n  Opus 5.5 · 5h 10%")
+
+
+def test_card_after_turn_end_is_permission_and_read_once_a_minute(conn, monkeypatch):
+    """auto mode 거부 카드는 턴이 끝난 뒤(Stop)에도 떠 있음 (12-20 실측)."""
+    turn(conn, NOW - 300, NOW - 200)
+    reads = []
+    monkeypatch.setattr(remote, "_screen", lambda term: reads.append(term.id) or CARD)
+    term = adapters.Term("cmux", "S1")
+    assert lanes.signals(conn, SID, NOW, term=term).wait_reason == "permission"
+    assert lanes.lane_for(conn, SID, NOW + 10, term=term) == lanes.WAIT
+    assert reads == ["S1"]
+    lanes.lane_for(conn, SID, NOW + lanes.CARD_EVERY, term=term)
+    assert reads == ["S1", "S1"]
+
+
+@pytest.mark.parametrize("screen", [
+    "⏺ Bash(ls)\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n esc to cancel",  # 턴 끝 뒤 예전 창 글은 남은 글
+    "⏺ 끝났습니다.\n" + "─" * 40 + "\n❯ \n" + "─" * 40 + "\n  Opus 5.5",
+])
+def test_no_card_after_turn_end_is_not_permission(conn, monkeypatch, screen):
+    turn(conn, NOW - 300, NOW - 200)
+    monkeypatch.setattr(remote, "_screen", lambda term: screen)
+    assert lanes.signals(conn, SID, NOW, term=adapters.Term("cmux", "S1")).wait_reason is None
+
+
+def test_change_tab_moves_card_tab_after_turn_end(conn, monkeypatch):
+    turn(conn, NOW - 300, NOW - 200)
+    monkeypatch.setattr(remote, "_screen", lambda term: CARD)
+    monkeypatch.setattr(lanes.waittab, "_locked", lambda fn, wait=0: fn())
+    moved = []
+    assert lanes._change_tab(conn, SID, lanes.WAIT, lambda: moved.append(1) or True, "S1")
+    assert moved == [1]
+    monkeypatch.setattr(remote, "_screen", lambda term: "⏺ 끝났습니다.\n❯ ")
+    assert not lanes._change_tab(conn, SID, lanes.WAIT, lambda: moved.append(2) or True, "S1")
 
 
 @pytest.mark.parametrize("screen", [
