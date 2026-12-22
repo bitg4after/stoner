@@ -32,6 +32,33 @@ t = i18n.translator({
 ASSETS = Path(__file__).with_name("top_web_assets")
 LOOPBACK = "127.0.0.1"
 CLEAN_POSTS = ("/api/clean/start", "/api/clean/apply")
+TABS_DONE, TABS_CLOSE = "/api/tabs/done", "/api/tabs/close"
+
+
+def finished_tabs() -> dict:
+    """GET /api/tabs/done: 완료 레인 탭마다 닫을 수 있는지·안 닫는 이유 (tabs.done_tabs, 닫지 않음)."""
+    with closing(store.connect()) as conn:
+        from stoner import tabs
+        return {"tabs": tabs.done_tabs(conn, time.time())}
+
+
+def finished_tabs_close(payload) -> dict:
+    """POST /api/tabs/close: {session} 그 탭 하나 (stoner 가 띄우지 않은 세션도) 또는 {all: true} 자동 닫기 후보 전부.
+    둘 다 confirm: true 필요. 결과마다 닫았는지·이유, 그리고 새 목록."""
+    from stoner import tabs
+    if not isinstance(payload, dict) or payload.get("confirm") is not True:
+        raise ValueError("invalid")
+    sid, every = payload.get("session"), payload.get("all")
+    if (every is True) == isinstance(sid, str) or (isinstance(sid, str) and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid)):
+        raise ValueError("invalid")
+    now = time.time()
+    with closing(store.connect()) as conn:
+        targets = [x["session"] for x in tabs.done_tabs(conn, now) if x["ok"] and not x["manual"]] if every else [sid]
+        results = []
+        for target in targets:
+            ok, text = tabs.close_finished(conn, target, now)
+            results.append({"session": target, "ok": ok, "text": text})
+        return {"results": results, "tabs": tabs.done_tabs(conn, time.time())}
 # 리포트 경로 → 서버의 발행 작업 (주간 리포트·작업 영수증)
 REPORT_PUBLISH = {"/api/report/weekly/publish": "weekly_report", "/api/report/receipt/publish": "receipt_report"}
 REPORT_LISTS = {"/api/report/weekly": "weekly_report", "/api/report/receipt": "receipt_report"}
@@ -284,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._json(401, {"error": "auth"})
             return
-        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest") and not self._operator():
+        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest", TABS_CLOSE) and not self._operator():
             return
         if self.path in OPERATOR_POSTS and self.path != "/api/operator/claim" and not self._operator():
             return
@@ -344,6 +371,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path in OPERATOR_POSTS:  # 키·코드는 saved_writes 에 남기지 않음
                 self._json(*self._operator_post(json.loads(body)))
+                return
+            if self.path == TABS_CLOSE:  # 끝난 탭 닫기 (운영자만): 닫기 직전에 기준을 다시 확인, saved_writes 에 안 남김
+                self._json(200, finished_tabs_close(json.loads(body)))
                 return
             fingerprint = (self.path, hashlib.sha256(body).digest()) if request_id else None
             previous = server.saved_writes.get(request_id)
@@ -465,16 +495,23 @@ class Handler(BaseHTTPRequestHandler):
         linked = re.fullmatch(r"/api/linked/(tasks|sessions|work|memos)/([^/]{1,1500})", url.path)
         reports = REPORT_LISTS.get(url.path)
         clean = url.path == "/api/clean"
+        finished = url.path == TABS_DONE
         document = (re.fullmatch(rf"/api/report/(weekly)/({top_web_report.REPORT_ID})\.html", url.path)
                     or re.fullmatch(rf"/api/report/(receipt)/({top_web_report.RECEIPT_ID})\.html", url.path))
-        if not (history or timeline or url.path == "/api/dispatcher" or linked or reports or clean or document or url.path == "/api/recipients"
+        if not (history or timeline or url.path == "/api/dispatcher" or linked or reports or clean or finished or document or url.path == "/api/recipients"
                 or (url.path.startswith("/api/") and view in top_web_data.VIEWS)):
             self._send(404)
             return
         if not self._has_token():
             self._send(401)
             return
-        if (url.path == "/api/dispatcher" or timeline or (linked and linked[1] == "memos")) and not self._operator():
+        if (url.path == "/api/dispatcher" or timeline or finished or (linked and linked[1] == "memos")) and not self._operator():
+            return
+        if finished:
+            try:
+                self._json(200, finished_tabs())
+            except (sqlite3.Error, OSError):
+                self._json(503, {"error": "unavailable"})
             return
         if history or timeline:
             if not server.dashboard.writable:

@@ -77,7 +77,7 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner
 
 setup 으로 넘길 수 있는 인자: `--root <폴더>`, `--schedule`(묻지 않고 주기 sync 등록), `--apply-codex-sandbox`(sandbox 설정·확인 규칙 적용에 동의), `--no-codex-sandbox`(sandbox 설정·확인 규칙 제안 건너뜀), `--no-codex-approve`(Codex MCP 최초 등록에서 일상 도구 기본 승인 생략), `--no-claude-approve`(Claude hook 등록 시 일상 도구 승인 생략), `--no-import`(처음 sync·기록 가져오기 건너뜀), `--days N`(가져올 기간, 기본 14일), `--relay <URL>`(회사가 운영하는 Slack relay 주소. 주면 채널을 묻지 않음).
 
-채널 선택: 아직 연결된 채널이 없으면 대화형 setup 이 어디서 쓰는지 물음. **개인**: Telegram 개인 봇(기본) 또는 Slack 개인 앱. **회사·팀**: Slack 공용 relay(기본), Slack 개인 앱, Telegram. 선택은 기존 설정(`slack_mode`, `slack_relay_url`)만 채우고 다음 단계를 안내하며, 별도 모드 값은 저장하지 않음. 이미 연결된 채널이나 정해 둔 `slack_mode` 는 그대로 둠. 회사는 `stoner setup --relay https://…` 를 나눠 주면 직원이 주소를 입력하지 않아도 됨.
+채널 선택: 아직 연결된 채널이 없으면 대화형 setup 이 어디서 쓰는지 물음. **개인**: Telegram 개인 봇(기본) 또는 Slack 개인 앱. **회사·팀**: Slack 공용 relay(기본), Slack 개인 앱, Telegram. 선택은 기존 설정(`slack_mode`, `slack_relay_url`)만 채우고 다음 단계를 안내하며, 별도 모드 값은 저장하지 않음. 이미 연결된 채널이나 정해 둔 `slack_mode` 는 그대로 둠. 회사는 `stoner setup --relay https://…` 를 나눠 주면 직원이 주소를 입력하지 않아도 됨. `--relay` 주소가 잘못되면 아무것도 바꾸기 전에 멈추고, 직접 입력한 주소가 잘못되면 다시 물음.
 `~/.local/bin` 이 PATH 에 없으면 점검에서 "stoner 명령 (PATH)" 가 ✗ 로 나옴 → 셸 설정에 추가 필요.
 에이전트 프로세스가 떠 있는 동안은 며칠 쉬어도 살아 있는 세션으로 봄 (가져온 세션 포함). Claude Code 는 `~/.claude/sessions/<pid>.json` 의 pid·시작 시각, Codex 는 실행 중인 `codex` 프로세스가 열어 둔 대화 파일(`~/.codex/sessions/**/rollout-*.jsonl`)로 판정. 이 파일들을 못 읽으면 hook 기록(종료 기록 없음 + 기록된 pid 생존)으로 판정. `stoner sync` 가 결과를 DB 에 반영.
 

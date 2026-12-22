@@ -26,18 +26,18 @@ stoner decision list --goal demo
 ```
 
 dispatcher 자신의 적극도와 보고 간격은 사용자가 터미널에서만 바꿀 수 있다. 그 밖의 설정은 사용자 확인 후 터미널이나 dispatcher에서 바꾼다.
-세션 시작 시 같은 정책의 반복 주입은 생략하되 compact·clear·resume 뒤에는 다시 주입한다. 설정이 바뀌면 담당 세션에 알린다. 인계와 수신함에서는 정책을 다시 볼 수 있다.
+세션 시작 시 같은 정책의 반복 주입은 생략하되 compact·clear·resume 뒤에는 다시 주입한다. 설정이 바뀌면 담당 세션에 알리고, 진행 중인 인계로 상속받은 워커에게도 자기 정책이 달라지면 알린다. 인계와 수신함에서는 정책을 다시 볼 수 있다.
 결정 목록은 최신 50건까지 표시한다. 에이전트는 담당 역할에만 기록하고 해당 역할의 이전 담당자가 남긴 기록도 작성자와 함께 조회할 수 있다. 역할을 넘기는 명령과 분리해 실행한다.
 MCP 전용 세션은 routine의 memo 작업에 kind=note, 제목 `[decision goal:demo] A부터 검증`,
 본문에 이유와 복구 방법을 넣는다. dispatcher의 제목은 `[decision dispatcher] 결정 내용`이다.
 높음 역할을 감시기가 처음 확인한 시점부터 기본 3시간마다(1~24시간) 담당 세션에 보고를 요청한다.
-담당자는 진행 요약과 직전 구간의 결정 건수를 dispatcher 또는 승인된 채널로 보낸다. 보통은 결과만 보고한다.
+담당자는 진행 요약과 직전 구간에 자신이 남긴 결정 건수를 dispatcher 또는 승인된 채널로 보낸다. 보통은 결과만 보고한다.
 
 ## English
 
 Roles default to normal. Goal orchestrators default to high. A goal can override the level and reporting interval independently.
 Use the commands above with an open goal. Policy changes preserve role ownership. Direct workers inherit the goal policy
-up to normal during an active handoff unless they have their own role. Only the lead receives watchdog reminders.
+up to normal during an active handoff unless they have their own role. Only the lead receives watchdog reminders. The lead is told when the policy changes, and so are inheriting workers when their own policy changes. Reminders count only decisions the lead wrote.
 
 | Decision | Examples | Low | Normal | High |
 |---|---|---|---|---|
