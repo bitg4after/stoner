@@ -54,6 +54,8 @@ const labels = {
     origin: "현재 서버 주소에서 화면을 다시 열고 시도해 주세요.",
     moreWorktrees: n => `+${n}곳`,
     sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
+    goals: "목표", goalLead: "목표 담당", goalWorker: "워커", otherSessions: "일반 세션",
+    keyResults: "핵심 결과", goalDue: "기한", offlineLead: "담당 미접속", noLead: "미배정",
     workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
     moreWorkedTrees: n => `작업한 곳 ${n}개 더 보기`, lookedTrees: n => `참고한 곳 ${n}개`,
     weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "리포트 발행",
@@ -128,6 +130,8 @@ const labels = {
     origin: "Reopen the dashboard at its current server address and try again.",
     moreWorktrees: n => `+${n} more`,
     sessionRole: "Role", dispatcherRole: "Dispatcher", sessionTags: "Tags",
+    goals: "Goals", goalLead: "Goal lead", goalWorker: "Worker", otherSessions: "Other sessions",
+    keyResults: "Key results", goalDue: "Due", offlineLead: "Lead offline", noLead: "Unassigned",
     workedTrees: "Worked in", otherRepo: "Unclassified repository",
     moreWorkedTrees: n => `Show ${n} more worktrees`, lookedTrees: n => `Viewed ${n} worktrees`,
     weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish report",
@@ -231,10 +235,24 @@ let quickTaskDone, focusConversation;
 const compact = matchMedia("(max-width: 1000px)");
 const touchPointer = matchMedia("(pointer: coarse)");
 
+// Hidden table columns no longer take up space. A wider colspan would create
+// empty columns and squeeze the title when a session is opened or resized.
+function fitGoalHeadings() {
+  if (active !== "sessions" || !states.sessions.data?.goals?.length) return;
+  const headings = ui.rows.querySelectorAll(".goal-heading > td");
+  if (!headings.length) return;
+  // A search can match an unassigned goal with no live session rows.
+  if (!ui.rows.querySelector("tr[data-id]")) ui.empty.hidden = ui.count.hidden = true;
+  const shown = [...ui.headers.querySelectorAll("th")].filter(th => getComputedStyle(th).display !== "none").length;
+  for (const td of headings) if (shown && td.colSpan !== shown) td.colSpan = shown;
+}
+matchMedia("(max-width: 1200px)").addEventListener("change", fitGoalHeadings);
+
 function placeDetail() {
   const selected = compact.matches && !document.body.classList.contains("worker-open") && !ui.detail.hidden
     ? [...ui.rows.children].find(row => row.dataset.id === states[active].selected)
     : null;
+  fitGoalHeadings();
   const current = ui.detail.closest(".inline-detail");
   if (current && selected && current === selected.nextElementSibling) return;
   const focused = ui.detail.contains(document.activeElement) ? document.activeElement : null;
@@ -276,6 +294,15 @@ function rowTitle(row) {
   return row.dispatcher && language === "ko" ? "디스패처" : row.cells[keyColumn[active]] || row.id;
 }
 
+function goalLabel(row) {
+  if (!row.session?.goals?.length) return "";
+  return row.session.role.startsWith("goal:") ? words().goalLead : words().goalWorker;
+}
+
+function goalNames(row) {
+  return (row.session?.goals || []).map(name => "#" + name).join(" ");
+}
+
 function shortSessionId(sid) {
   return sid?.slice(0, 8);
 }
@@ -298,8 +325,8 @@ function visibleRows(state) {
     (active !== "tasks" || taskMatches(row, state.status)) &&
     (!state.audience || row.audience === state.audience) &&
     (!state.filter || row.filters.includes(state.filter)) &&
-    (!query || [...row.cells, ...row.filters, ...row.facts.map(([, value]) => value),
-      ...(row.session ? [row.session.role, ...row.session.tags.map(([name]) => "#" + name),
+    (!query || [...row.cells, ...row.filters, ...row.facts.map(([, value]) => value), row.goalLead ? "#" + row.goalLead : "",
+      ...(row.session ? [row.session.role, goalNames(row), goalLabel(row), ...row.session.tags.map(([name]) => "#" + name),
         ...row.session.worktrees.worked.flat(), ...row.session.worktrees.looked.flat()] : []),
       row.reason || "", row.id, row.ask?.summary || "", row.message?.to || "", rowTitle(row),
       active === "tasks" ? words().stateLabels[taskState(row)] || "" : ""].some(
@@ -442,6 +469,56 @@ function groupTaskRows(state, rows, built) {
   return [...pinned, ...items];
 }
 
+// Group headings never become message targets or keyboard stops. One session
+// can have several matching tasks, but it keeps a single row and draft.
+function groupSessions(state, rows, built) {
+  const entries = new Map(rows.map((row, i) => [row.id, built[i]]));
+  const items = [];
+  const term = state.search.trim().toLocaleLowerCase(language);
+  const matches = goal => ("#" + goal.name).toLocaleLowerCase(language).includes(term);
+  const groups = state.data.goals;
+  function heading(title) {
+    const tr = node("tr"), td = node("td"), line = node("div");
+    tr.className = "goal-heading";
+    td.colSpan = state.data.columns.length;
+    line.setAttribute("role", "heading");
+    line.setAttribute("aria-level", "2");
+    line.append(node("strong", title));
+    td.append(line);
+    tr.append(td);
+    items.push(tr);
+    return {tr, line};
+  }
+  // If a shared worker matched a second goal by name, show it there.
+  const ordered = term ? [...groups].sort((a,b) => Number(matches(b)) - Number(matches(a))) : groups;
+  for (const goal of ordered) {
+    const members = [goal.owner, ...goal.workers].filter(id => entries.has(id));
+    if (!members.length && (state.filter || !matches(goal))) continue;
+    const {tr, line} = heading("#" + goal.name);
+    tr.dataset.goal = goal.name;
+    if (goal.status !== "live") {
+      const missing = node("b", goal.status === "offline" ? words().offlineLead : words().noLead);
+      missing.className = "goal-vacancy";
+      line.append(missing);
+    }
+    const results = node("span", words().keyResults + " " + goal.done + "/" + goal.total);
+    const meter = node("progress");
+    meter.max = Math.max(1, goal.total);
+    meter.value = goal.done;
+    meter.setAttribute("aria-hidden", "true");
+    results.append(meter);
+    const date = node("time", words().goalDue + " " + goal.due);
+    date.dateTime = goal.due;
+    line.append(results, date);
+    for (const sid of members) {
+      items.push(entries.get(sid));
+      entries.delete(sid);
+    }
+  }
+  if (entries.size && items.length) heading(words().otherSessions);
+  return [...items, ...entries.values()];
+}
+
 function renderRows(state, preserveSelect = true) {
   const control = document.activeElement;
   const focused = control.closest("tr")?.dataset.id;
@@ -508,6 +585,17 @@ function renderRows(state, preserveSelect = true) {
           sessionId.title = row.message?.to || "";
           td.append(sessionId);
         }
+        if (active === "sessions" && goalLabel(row)) {
+          const lead = row.session.role.startsWith("goal:");
+          const marker = node("span", (lead ? "" : "↳ ") + goalLabel(row));
+          marker.className = "goal-role" + (lead ? " goal-lead" : "");
+          if (row.session.goals.length > 1) marker.append(" " + goalNames(row));
+          button.setAttribute("aria-label", [goalLabel(row), goalNames(row), rowTitle(row)].join(" · "));
+          const identity = node("div");
+          identity.className = "session-identity";
+          identity.append(marker, button);
+          td.prepend(identity);
+        }
         if (personal && active === "sessions" && row.cells[3]) {
           const summary = node("span", row.cells[3]);
           summary.className = "session-subtitle";
@@ -543,6 +631,13 @@ function renderRows(state, preserveSelect = true) {
         cell.className = "task-cell-line";
         cell.title = active === "tasks" && index === 4 ? row.facts.find(([label]) => label === words().lastActivity)?.[1] || text : text;
         td.append(cell);
+        if (active === "tasks" && index === 3 && row.goalLead) {
+          const badge = node("span", "◆ #" + row.goalLead);
+          badge.className = "goal-lead task-cell-line";
+          badge.title = words().goalLead + " #" + row.goalLead;
+          badge.setAttribute("aria-label", badge.title);
+          td.append(badge);
+        }
       } else {
         td.textContent = text;
       }
@@ -559,7 +654,8 @@ function renderRows(state, preserveSelect = true) {
     return tr;
   });
   const grouped = personal && active === "tasks" && !state.filter && !state.status && !state.search.trim();
-  const items = grouped ? groupTaskRows(state, rows, built) :
+  const items = active === "sessions" && state.data?.goals?.length ? groupSessions(state, rows, built) :
+    grouped ? groupTaskRows(state, rows, built) :
     ["settings", "docs"].includes(active) ? settingSections(state, rows, built) : built;
   const at = keepInline ? items.findIndex(tr => tr.dataset.id === state.selected) : -1;
   if (at >= 0) {
@@ -937,7 +1033,7 @@ function renderDetail() {
   }
   const focusedLink = [...ui.links.children].indexOf(document.activeElement);
   const focusedReference = [...ui.references.children].indexOf(document.activeElement);
-  ui["detail-title"].textContent = rowTitle(row);
+  ui["detail-title"].textContent = goalLabel(row) ? goalLabel(row) + " " + goalNames(row) + " · " + rowTitle(row) : rowTitle(row);
   const externalLinks = (row.references || []).map(([label, href]) => {
     const link = node("a", label + " ↗");
     link.href = href;
@@ -985,7 +1081,9 @@ function renderDetail() {
   const fields = states[active].data.columns.map((label, i) => [label, row.cells[i]])
     .filter(([label, value], i) => label && value && i !== keyColumn[active]);
   ui.facts.classList.toggle("session-facts", Boolean(row.session));
-  if (row.session?.role) {
+  if (goalLabel(row)) {
+    fields.push([words().sessionRole, goalLabel(row) + " " + goalNames(row)]);
+  } else if (row.session?.role) {
     fields.push([words().sessionRole, row.session.role === "dispatcher" ? words().dispatcherRole : row.session.role]);
   }
   const tagLabel = words().taskDetailTags;
@@ -1078,6 +1176,15 @@ function render() {
   const finished = element("finished-open");
   if (finished) finished.hidden = !personal || !["tasks", "work", "sessions"].includes(active);
   ui.heading.textContent = words().views[views.indexOf(active)];
+  const goals = element("show-goals");
+  goals.hidden = active !== "tasks" || !state.data?.goalCount;
+  if (!goals.hidden) {
+    goals.textContent = words().goals + " " + state.data.goalCount + " ›";
+    goals.title = language === "ko" ? "목표 담당 세션과 워커 보기" : "View goal leads and workers";
+  }
+  if (active === "sessions" && state.data?.goals?.length) {
+    ui.heading.append(node("small", words().goals + " " + state.data.goals.length));
+  }
   ui.views.setAttribute("aria-label", words().navigation);
   ui.search.placeholder = personal && active === "sessions" ? (language === "ko" ? "세션 검색" : "Find a session") : words().search;
   ui.search.setAttribute("aria-label", words().search);
@@ -1271,6 +1378,14 @@ function openView(view, id) {
   if (!state.data && !authFailed) status("loading");
   poll();
 }
+
+element("show-goals").onclick = () => {
+  Object.assign(states.sessions, {selected:null, search:"", filter:"", info:false});
+  openView("sessions");
+  ui.heading.tabIndex = -1;
+  ui.heading.focus({preventScroll:true});
+  ui.heading.scrollIntoView({block:"nearest"});
+};
 
 // Keep infrequent tools and unassigned sessions accessible without a second row of tabs.
 const moreViews = node("details"), moreLabel = node("summary"), moreTools = node("div");

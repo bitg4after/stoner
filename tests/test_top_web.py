@@ -473,6 +473,100 @@ def test_session_and_work_control_navigation(browser_api, seeded, monkeypatch):
     assert json.loads(raw)["rows"][0]["links"][1:] == [["work", "WEB-1", "WEB-1"]]
 
 
+def test_goal_session_groups_are_read_only_and_keep_private_goal_text_out(browser_api, seeded, monkeypatch):
+    from stoner import goals
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "lead", now, "Untitled")
+        for name in ("handbook", "collect", "remove"):
+            goals.add(conn, name, "PRIVATE_OBJECTIVE", "2099-06-09", ["PRIVATE_RESULT", "PRIVATE_PLAN"], now)
+        goals.check(conn, "handbook", 1, "PRIVATE_PROOF", now)
+        goals.register_orchestrator(conn, "handbook", "lead", now)
+        goals.register_orchestrator(conn, "collect", "PRIVATE_OLD_OWNER", now)
+        goals.close(conn, "remove", "dropped", now)
+        tags.add_task(conn, tid, ["handbook"], now, "manual")
+        _open_wait(conn, "lead", now)
+    live = agents.LiveSessions({"lead": os.getpid(), "web-sid": os.getpid()}, {"claude", "codex"})
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    status, _, raw = browser_api("/api/sessions")
+    assert status == 200 and b"PRIVATE_" not in raw
+    data = json.loads(raw)
+    assert [r["id"] for r in data["rows"]] == ["lead", "web-sid"]
+    assert [g["name"] for g in data["goals"]] == ["collect", "handbook"]
+    absent, active = data["goals"]
+    assert absent["status"] == "offline" and not absent["owner"]
+    assert active == {"name": "handbook", "owner": "lead", "status": "live", "workers": ["web-sid"],
+                      "done": 1, "total": 2, "due": "2099-06-09"}
+    leader, worker = data["rows"]
+    assert "Goal lead" in leader["filters"] and leader["tone"] == "warn" and leader["session"]["role"] == "goal:handbook"
+    assert "Goal worker" in worker["filters"] and worker["session"]["role"] == ""
+    assert leader["cells"][2] == "Untitled" and worker["cells"][2] == "Web task"
+    assert "message" not in leader and "message" not in worker
+    assert "goals" not in json.loads(browser_api("/api/work")[2])
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_goal_shortcut_groups_and_filters_sessions_without_changing_recipient(browser_api, seeded, dispatcher_page):
+    from stoner import goals, tasks
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    now = time.time()
+    find = page.locator
+    with conn:
+        _claude_session(conn, "guide", now, "Untitled")
+        _claude_session(conn, "plain", now, "Ordinary session")
+        for name in ("handbook", "paused", "vacant"):
+            goals.add(conn, name, "Private description", "2099-12-01", ["One", "Two"], now)
+        goals.register_orchestrator(conn, "handbook", "guide", now)
+        goals.register_orchestrator(conn, "paused", "gone", now)
+        goals.check(conn, "handbook", 1, "Proof", now)
+        tags.add_task(conn, tid, ["handbook"], now, "manual")
+        lead_task = tasks.add(conn, "Plan handbook", now, owner="guide")
+        tasks.add(conn, "Done", now, owner="guide", state="done")
+    page.reload()
+    expect(find("#show-goals")).to_contain_text("3")
+    expect(find("#rows .goal-lead")).to_have_count(1)
+    expect(find(f'#rows [data-id="{lead_task}"] .goal-lead')).to_contain_text("#handbook")
+    find("#show-goals").click()
+    groups = find("#rows [data-goal]")
+    expect(groups).to_have_count(3)
+    expect(groups.first).to_contain_text("#handbook")
+    expect(groups.first).to_contain_text("1/2")
+    expect(groups.first).to_contain_text("2099-12-01")
+    expect(groups.nth(1)).to_contain_text("Lead offline")
+    expect(groups.nth(2)).to_contain_text("Unassigned")
+    expect(find("#rows .row-title")).to_have_count(3)
+    expect(find('#rows [data-id="guide"] .goal-role')).to_have_text("Goal lead")
+    expect(find('#rows [data-id="web-sid"] .goal-role')).to_contain_text("Worker")
+    find("#filter").select_option(label="Goal lead")
+    expect(find("#rows .row-title")).to_have_text("Untitled")
+    find("#filter").select_option("")
+    find("#search").fill("#vacant")
+    expect(groups).to_have_count(1)
+    expect(find("#rows .row-title")).to_have_count(0)
+    expect(find("#empty")).to_be_hidden()
+    expect(find("#count")).to_be_hidden()
+    find("#search").fill("#handbook")
+    expect(find("#rows .row-title")).to_have_count(2)
+    for width in (320, 390, 1080):
+        page.set_viewport_size({"width": width, "height": 760})
+        expect(groups.first).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert find("#rows .row-title").first.evaluate("n => n.clientWidth >= 60 && n.scrollWidth <= n.clientWidth + 1")
+        page.wait_for_function("""() => {
+            const cell = document.querySelector('#rows .goal-heading > td');
+            return cell.clientWidth >= cell.closest('table').clientWidth - 2;
+        }""")
+    find('#rows [data-id="guide"] .row-title').click()
+    expect(find("#detail-title")).to_contain_text("#handbook")
+    find("#reply-body").fill("Lead draft")
+    find('#rows [data-id="web-sid"] .row-title').click()
+    expect(find("#reply-body")).to_have_value("")
+    find('#rows [data-id="guide"] .row-title').click()
+    expect(find("#reply-body")).to_have_value("Lead draft")
+
+
 def test_session_detail_separates_title_tags_and_worktrees(browser_api, seeded):
     conn, _ = seeded
     now = time.time()

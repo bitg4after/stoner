@@ -9,6 +9,14 @@ Every screen below uses fictional demo data (`scripts/demo_data.py`); no real co
 `stoner top` sessions tab: live sessions and the worktree each one works in
 ![top sessions](images/top-sessions.png)
 
+In **Tasks**, `◆ #name` marks a goal lead. The **Sessions** tab groups each **◆ Goal lead** with its **↳ Workers** and shows progress and the due date. In the terminal, select the goal in the lead's session details and press Enter to inspect the key results. **Lead offline** means the assigned session is no longer active. **Unassigned** means no one holds the role.
+
+![Goal leads, workers and key results in the terminal](images/top-goal-sessions.png)
+
+On the web, select **Goals** next to **Tasks** and search for `#goal-name`. Use the **Goal lead** filter to see just the leads.
+
+![Sessions grouped by goal on the web](images/web-ui/goal-sessions.png)
+
 Work tab: Jira status, cleanup verdict and PRs per ticket; ◖ marks work with a live session
 ![top work](images/top-work.png)
 

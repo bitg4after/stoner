@@ -5,6 +5,9 @@
 Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+### Added
+
+- In the terminal and on the web, `stoner top` groups live sessions by open goal. See the lead, workers, completed key results and due date even when the lead is offline or unassigned. On the web, select **Goals** next to **Tasks** to open the list.
 
 ## [0.2.19] - 2026-12-22
 
