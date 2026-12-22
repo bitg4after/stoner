@@ -10,6 +10,16 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
+- `stoner close --stale` lists the finished tabs that can close and, for every other done (✓·✗·↪) tab, why it stays open (open PR, uncommitted changes, ends with a question, in view, in a personal workspace, and so on).
+- `stoner top --web`: a **Finished tabs** button on the tasks, work and sessions views (operator browser only). It shows whether each done tab can close and why, and closes every eligible tab at once. A tab of a session stoner did not spawn can be closed one at a time, only when it passes the same checks. Closing takes two clicks.
+- `stoner log --file waittab` shows the wait-tab move and restore log.
+
+### Fixed
+
+- A message whose last paragraph asks for approval ("허용해 주면 진행", "push 승인 필요", "waiting for your approval") now counts as waiting, like a question. A tab waiting for approval without a question mark was moved from `stoner-wait` back to `stoner-idle`, or closed automatically.
+
+### Added
+
 - `stoner setup` asks where you will use stoner when no channel is connected yet: personal (Telegram bot or Slack personal app) or company or team (Slack shared relay, Slack personal app or Telegram). It only fills the existing Slack settings. `--relay <URL>` sets the Slack relay without asking.
 - **Go to session tab** button in the web Top session detail: like `g` in the TUI, it focuses that session's herdr pane, Orca terminal or cmux tab. Shown only in write mode; it moves the terminal on the computer running the web server.
 - Top web opens on **Tasks**. Chat with the assigned worker in place and send short dispatcher instructions from the bottom bar. Back and Forward restore the list, filters and Q&A.
