@@ -152,7 +152,7 @@ def register_orchestrator(conn, name: str, sid: str, now: float, *, replace: boo
 def inherit_orchestrator(conn, owner: str, new: str, handoff: str | None, now: float) -> None:
     """역할을 준 인계가 승계됐을 때만 역할도 이동. 같은 세션의 다른 일은 제외.
     역할을 준 인계는 등록과 같은 시각에 기록된 것 (이미 다른 일을 하던 세션을 지정한 경우). 없으면 최초 인계."""
-    from stoner import mailbox
+    from stoner import autonomy, mailbox
     first = conn.execute(
         "SELECT id, sender FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ?1 "
         "ORDER BY created_at IN (SELECT assigned_at FROM session_role WHERE session_id = ?1 AND role GLOB 'goal:?*') DESC, "
@@ -162,10 +162,13 @@ def inherit_orchestrator(conn, owner: str, new: str, handoff: str | None, now: f
     role = f"goal:{name}"
     moved = conn.execute("UPDATE session_role SET session_id = ?, assigned_at = ? WHERE role = ? AND session_id = ?",
                          (new, now, role, owner))
-    if not moved.rowcount and mailbox.assignment_mark(conn, "handoff", first[1], first[0]):
+    if not moved.rowcount:
+        if not mailbox.assignment_mark(conn, "handoff", first[1], first[0]):
+            return
         # 기존 형식도 확인된 dispatcher 배정만 영구 역할로 승계한다.
         conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES (?, ?, ?) "
                      "ON CONFLICT(role) DO NOTHING", (role, new, now))
+    autonomy.close_reports(conn, role, new, now)
 
 
 def get(conn, name: str) -> dict | None:
