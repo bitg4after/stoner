@@ -170,7 +170,7 @@ The server listens on `127.0.0.1` and uses an access token in its local URL. Kee
 
 #### Talk to the dispatcher and workers
 
-Run `stoner top` in your own terminal. The web dashboard opens **Tasks**. Select a task to see the worker’s conversation on the right or full screen on a phone. Check the worker and task number above the composer, then reply there. **Pin** keeps a task at the top of the unfiltered list.
+Run `stoner top` in your own terminal. The web dashboard opens **Tasks**. Select a row to expand the worker’s conversation and reply box directly below it, even on a phone. Check the worker and task number before replying. Select the row again to collapse it, or open another task to switch conversations. **Pin** keeps a task at the top of the unfiltered list.
 
 Use the bottom bar for short instructions to the dispatcher. Select **Dispatcher** to see the last three messages and **Q&A history**. To ask about a specific task, open it and choose **Dispatcher** or press `⌘ J` / `Ctrl J`. Press `Esc` to return to your worker draft.
 

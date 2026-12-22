@@ -2777,8 +2777,16 @@ def test_task_home_worker_chat_and_browser_history(browser_api, seeded, dispatch
     expect(find("#desk-input")).to_be_visible()
     find('[data-task-state="working"]').click()
     assert "status=working" in page.url
-    find(f'#rows [data-id="{tid}"] .row-title').click()
+    task = find(f'#rows [data-id="{tid}"] .row-title')
+    columns = find("#headers th").evaluate_all("cells => cells.map(c => c.offsetWidth)")
+    task.click()
     expect(find("#reply-history")).to_contain_text("진행 중 web-sid")
+    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #conversation')).to_be_visible()
+    expect(task).to_have_attribute("aria-expanded", "true")
+    assert find("#headers th").evaluate_all("cells => cells.map(c => c.offsetWidth)") == columns
+    assert find("#reply-status").inner_text() == ""
+    assert find("#reply-history").bounding_box()["height"] < 150
+    expect(find("#reply-send")).to_be_in_viewport(ratio=1)
     expect(find("#reply-body")).to_be_focused()
     assert f"id={tid}" in page.url and "view=tasks" in page.url
     assert browser_api.server.operator not in page.url and browser_api.server.token not in page.url
@@ -2787,11 +2795,14 @@ def test_task_home_worker_chat_and_browser_history(browser_api, seeded, dispatch
     assert "source=terminal" in page.url
     find("#session-info").click()
     expect(find("#conversation")).to_be_hidden()
+    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #facts')).to_be_visible()
     page.go_back()
     expect(find("#conversation")).to_be_visible()
     expect(find("#reply-filters button").nth(2)).to_have_attribute("aria-pressed", "true")
     find("#close").click()
     expect(find("#detail")).to_be_hidden()
+    expect(task).to_be_focused()
+    expect(task).to_have_attribute("aria-expanded", "false")
     page.go_back()
     page.reload()
     expect(find("#reply-history")).to_contain_text("진행 중 web-sid")
@@ -2806,6 +2817,110 @@ def test_task_home_worker_chat_and_browser_history(browser_api, seeded, dispatch
     page.reload()
     expect(find("#reply-body")).to_have_value("")
     assert conn.execute("SELECT count(*) FROM message WHERE body='이 작업에 이어서'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_expands_one_row_and_keeps_the_editor_during_refresh(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    with conn:
+        other = tasks.add(conn, "Second task", time.time(), owner="web-sid")
+    page.reload()
+    first = find(f'#rows [data-id="{tid}"] .row-title')
+    second = find(f'#rows [data-id="{other}"] .row-title')
+    second.click()
+    expect(find(f'#rows [data-id="{other}"] + .inline-detail #reply-compose')).to_be_visible()
+    expect(first).to_be_visible()
+    editor = find("#reply-body")
+    editor.fill("입력 중")
+    editor.evaluate("el => el.addEventListener('blur', () => el.dataset.blurred = 'true')")
+    with conn:
+        tasks.add(conn, "New arrival", time.time(), owner="web-sid")
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(find("#rows .row-title")).to_have_count(3)
+    expect(editor).to_be_focused()
+    assert not editor.get_attribute("data-blurred")
+    first.click()
+    expect(find("#rows .inline-detail")).to_have_count(1)
+    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #reply-compose')).to_be_visible()
+    expect(editor).to_have_value("")
+    second.click()
+    expect(editor).to_have_value("입력 중")
+    second.click()
+    expect(find("#rows .inline-detail")).to_have_count(0)
+    expect(second).to_be_focused()
+    first.click()
+    find("#search").fill("Second")
+    expect(find("#detail")).to_be_hidden()
+    expect(second).to_be_visible()
+    page.go_back()
+    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #reply-compose')).to_be_visible()
+    editor.press("Escape")
+    expect(find("#detail")).to_be_hidden()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_reading_position_survives_updates_and_viewport_changes(browser_api, seeded, dispatcher_page, monkeypatch):
+    from stoner import top_history
+
+    page, expect = dispatcher_page
+    find = page.locator
+    conn, tid = seeded
+    now = time.time()
+    turns = [{"mine": False, "text": f"Step {i}", "time": now - 25 + i, "source": "terminal", "kind": "message"}
+             for i in range(20)]
+    monkeypatch.setattr(top_history, "_terminal", lambda agent, sid: turns.copy())
+    task = find(f'#rows [data-id="{tid}"] .row-title')
+    task.click()
+    history = find("#reply-history")
+    expect(history.locator("article").last).to_contain_text("Step 19")
+    expect(history.locator("article").last).to_be_in_viewport()
+    assert history.evaluate("el => el.scrollTop > 0")
+    history.evaluate("el => el.scrollTop = 0")
+    page.wait_for_function("document.querySelector('#reply-history').scrollTop === 0")
+    turns.append({**turns[-1], "time": now, "text": "Latest update"})
+    with conn:
+        for index in range(24):
+            tasks.add(conn, f"Other work {index}", now - 100 - index, owner="web-sid")
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(history).to_contain_text("Latest update")
+    expect(find("#reply-latest")).to_be_visible()
+    assert history.evaluate("el => el.scrollTop") == 0
+    find("#reply-latest").click()
+    expect(history.locator("article").last).to_be_in_viewport()
+    find("#reply-body").fill("워커 초안")
+    page.set_viewport_size({"width": 390, "height": 512})
+    expect(find("#reply-send")).to_be_in_viewport(ratio=1)
+    expect(find("#reply-body")).to_be_focused()
+    page.set_viewport_size({"width": 1120, "height": 800})
+    expect(find("#reply-body")).to_have_value("워커 초안")
+    assert find(".inline-detail > td").evaluate("cell => cell.colSpan") == find("#headers th").count()
+    # Scrolling down the list leaves keyboard focus in the open editor.
+    page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+    expect(find("#reply-compose")).not_to_be_in_viewport()
+    expect(find("#reply-body")).to_be_focused()
+    turns.append({**turns[-1], "time": now + 1, "text": "Background update"})
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(history).to_contain_text("Background update")
+    expect(find("#reply-compose")).not_to_be_in_viewport()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_historical_link_also_opens_in_the_list(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    with conn:
+        old = tasks.add(conn, "History only", time.time() - 3 * 86400, state="done")
+    page.goto(f"{browser_api.server.origin}/?view=tasks&id={old}")
+    expect(page.locator(f'#rows [data-id="{old}"] + .inline-detail #facts')).to_be_visible()
+    expect(page.locator('[data-task-state="done"]')).to_be_visible()
+    expect(page.locator('[data-task-state="done"] span')).to_have_text("1")
+    expect(page.locator("#reply-compose")).to_be_hidden()
+    expect(page.locator(f'#rows [data-id="{tid}"] .row-title')).to_be_visible()
+    page.locator('#rows [data-section="done"]').click()
+    expect(page.locator("#detail")).to_be_hidden()
+    expect(page.locator("#rows .inline-detail")).to_have_count(0)
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -2884,7 +2999,10 @@ def test_task_mobile_keeps_one_recipient_and_restores_the_list(browser_api, seed
     expect(find('#rows [data-id="desk"]')).to_have_count(0)
     page.go_back()
     task.tap()
-    expect(find("#list")).to_be_hidden()
+    expect(find("#list")).to_be_visible()
+    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #reply-compose')).to_be_visible()
+    expect(task).to_be_in_viewport()
+    assert find("#list").evaluate("el => el.scrollWidth <= el.clientWidth")
     expect(find("#desk-input")).to_be_hidden()
     expect(find("#reply-body")).not_to_be_focused()
     find("#reply-body").tap()

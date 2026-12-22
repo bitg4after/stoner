@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- In the personal `stoner top` web dashboard, **Tasks** now expands one conversation directly below its row on desktop and mobile. The list and filters stay in place, and switching tasks preserves each reply draft.
+
 ## [0.2.19] - 2026-12-22
 
 ### Fixed

@@ -15,7 +15,7 @@ const conversation = (() => {
       turnChanged: "진행 중인 작업이 바뀌었습니다. 초안을 옮길지 확인하세요.", turnMove: "지금 작업으로 초안 옮기기",
       disconnected: "Codex 연결 종료 · 전송할 수 없습니다.", queueHint: "지금 작업이 성공하면 다음 턴을 시작합니다.",
       write: "바로 답장을 입력하세요", to: "받는 세션", message: "메시지", reply: "답장", send: "보내기",
-      note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 목록",
+      note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 닫기",
       noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 권한을 바꾸지 않습니다. 위 확인창에서 결정하세요.",
       changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기",
       taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "저장됨 · 수신 미확인",
@@ -40,7 +40,7 @@ const conversation = (() => {
       turnChanged: "The active turn has changed. Review the draft before moving it.", turnMove: "Move draft to this turn",
       disconnected: "Codex disconnected. Sending is disabled.", queueHint: "Starts another turn if the current turn succeeds.",
       write: "Type a reply", to: "Recipient", message: "Message", reply: "Reply", send: "Send",
-      note: "Note for later", leave: "Leave note", shortcuts: "Enter send · Shift+Enter new line · Esc list",
+      note: "Note for later", leave: "Leave note", shortcuts: "Enter send · Shift+Enter new line · Esc close",
       noteHint: "Available at the session’s next activity without waking it.", blocked: "Messages cannot grant permission. Use the controls above.",
       changed: "The assignment or question changed. Your draft is safe.", move: "Move draft to new target",
       taskEnded: "This task has ended. Open the session for a new request.", saved: "Saved · awaiting receipt",
@@ -133,6 +133,7 @@ const conversation = (() => {
     hint.textContent = draft.mode === "queue" ? text().queueHint :
       row.ask?.kind === "permission" ? text().blocked : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
         note ? text().noteHint : text().shortcuts;
+    hint.dataset.shortcuts = String(hint.textContent === text().shortcuts);
     info.textContent = !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
       live?.closed ? text().disconnected : stale ? (live ? text().turnChanged : text().changed) :
         live?.busy ? text().waiting : draft.feedback;
@@ -228,7 +229,7 @@ const conversation = (() => {
       if (source !== "all") return source === m.source;
       return active !== "tasks" || !["tool","handoff"].includes(m.kind);
     });
-    const saved = rows.find(m => m.id === draft.savedId);
+    const saved = draft.savedId && rows.find(m => m.id === draft.savedId);
     if (saved && !draft.error && !draft.sending) {
       if (["answered","expired"].includes(saved.stage)) draft.until = 0;
       draft.feedback = `#${saved.id} · ${text()[saved.stage] || text().saved}`;
@@ -238,6 +239,8 @@ const conversation = (() => {
     if (current.historyKey === signature) return;
     const initial = !current.historyKey;
     current.historyKey = signature;
+    // Focus can stay in the editor while the user scrolls to other tasks.
+    const before = taskList() && (initial ? box : form).getBoundingClientRect();
     const position = history.scrollTop;
     const bottom = initial || atEnd;
     filters.hidden = !timeline;
@@ -297,7 +300,9 @@ const conversation = (() => {
     if (bottom) jumpToEnd();
     else history.scrollTop = position;
     latest.hidden = !timeline || bottom;
-    if ((initial || bottom) && !composing && document.activeElement === field) revealInput();
+    if (before && (before.bottom <= 0 || before.top >= innerHeight)) return;
+    if (initial && taskList()) revealTask(row.id);
+    else if (bottom && !composing && document.activeElement === field) revealInput();
   }
   async function refresh() {
     if (!current || !writable || document.hidden) return;
@@ -454,6 +459,14 @@ const conversation = (() => {
     const decision = current.row.ask && !["reply", "action"].includes(current.row.ask.kind);
     (decision ? requests : form).scrollIntoView({block:"nearest"});
   }
+  // A phone keyboard or a growing draft can push Send below the visible page.
+  function keepReplyVisible() {
+    if (document.activeElement === field && taskList()) form.scrollIntoView({block:"nearest"});
+  }
+  (window.visualViewport || window).addEventListener("resize", keepReplyVisible);
+  new ResizeObserver(() => {
+    if (field.value) keepReplyVisible();
+  }).observe(field);
   function focus() {
     if (!current || !writable) return false;
     const target = (!move.hidden && move) || (!form.hidden && field);
