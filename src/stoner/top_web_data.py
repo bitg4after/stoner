@@ -1257,7 +1257,7 @@ def views(conn, view, now, root, processes, *, writable=False):
         # Both task rows and taskless waits link to the session. Keep its name
         # and the message recipient intact, even if a role changes mid-draft.
         for row in results["tasks"][1]:
-            if row["state"] in tasks.OPEN_STATES:
+            if row["state"] in tasks.OPEN_STATES or row["state"] == tasks.IDLE:
                 for view_name, sid, _ in row["links"]:
                     if view_name == "sessions" and sid in leads:
                         row["goalLead"] = _text(leads[sid])

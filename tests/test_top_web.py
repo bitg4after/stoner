@@ -506,6 +506,23 @@ def test_goal_session_groups_are_read_only_and_keep_private_goal_text_out(browse
     assert "goals" not in json.loads(browser_api("/api/work")[2])
 
 
+@pytest.mark.parametrize("browser_api", [False, True], indirect=True)
+def test_task_list_keeps_goal_badge_while_lead_is_idle(browser_api, seeded):
+    from stoner import goals
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        goals.add(conn, "launch", "Ship", "2099-06-09", ["Ready"], now)
+        goals.register_orchestrator(conn, "launch", "web-sid", now)
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, turn_ended_at=? WHERE session_id='web-sid'",
+                     (now - 900, now - 800))
+        done = tasks.add(conn, "Previous work", now, owner="web-sid", state="done")
+    rows = {row["id"]: row for row in _rows(browser_api)}
+    assert rows[str(tid)]["state"] == tasks.IDLE
+    assert rows[str(tid)]["goalLead"] == "launch"
+    assert "goalLead" not in rows[str(done)]
+
+
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_goal_shortcut_groups_and_filters_sessions_without_changing_recipient(browser_api, seeded, dispatcher_page):
     from stoner import goals, tasks
