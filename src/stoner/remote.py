@@ -293,6 +293,14 @@ def dialog_shown(screen: str | None) -> bool:
     return False
 
 
+def question_shown(screen: str | None) -> bool:
+    """화면 맨 아래에 Claude 질문 창(AskUserQuestion)이 떠 있는지. 이 창은 확인 창 문구 없이 'Enter to select · …' 안내 줄로 끝남.
+    그 아래에 입력창이 보이면 지난 글. dialog_shown 은 자동 거부의 근거라 질문 창을 넣지 않고 따로 둠."""
+    lines = _bottom(screen)
+    at = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("Enter to select")), None)
+    return at is not None and not any(_input_line(x) for x in lines[at + 1:])
+
+
 # 자리 비움 중 원격 허용이 가능한 것 (safe). 위험 패턴(DANGER)이 차단 목록이라 못 잡는 것(python -c, 스크립트 실행, 2단계)을 허용 목록으로 막음
 DANGER_LONG, DANGER_UNSAFE = "긴 명령", "허용 목록 밖"
 SAFE_READ_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead", "ExitPlanMode")

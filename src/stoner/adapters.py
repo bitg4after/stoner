@@ -189,7 +189,8 @@ def herdr_agents() -> dict[str, dict]:
 
 
 def _herdr_pane_session(conn, pane_id: str) -> str | None:
-    """pane 의 foreground 프로세스 pid 또는 명령 인자(`codex resume <id>` 등)에 맞는 살아 있는 세션 ID."""
+    """pane 의 foreground 프로세스 pid 또는 명령 인자(`codex resume <id>` 등)에 맞는 살아 있는 세션 ID.
+    하위 에이전트 세션도 Codex 프로세스 pid 를 같이 씀 → 인자에 적힌 세션이 그 pid 면 먼저, 다음은 pid, 끝으로 인자만."""
     out = run(["herdr", "pane", "process-info", "--pane", pane_id], timeout=5)
     try:
         procs = json.loads(out or "")["result"]["process_info"]["foreground_processes"]
@@ -197,12 +198,13 @@ def _herdr_pane_session(conn, pane_id: str) -> str | None:
         return None
     pids = [p["pid"] for p in procs if isinstance(p.get("pid"), int)]
     args = [a for p in procs for a in p.get("argv") or [] if isinstance(a, str)]
-    for column, values in (("pid", pids), ("session_id", args)):
-        if values:
-            row = conn.execute(f"SELECT session_id FROM agent_session WHERE ended_at IS NULL AND {column} IN "
-                               f"({','.join('?' * len(values))}) ORDER BY last_seen_at DESC LIMIT 1", values).fetchone()
-            if row:
-                return row[0]
+    by_pid, by_arg = (f"{column} IN ({','.join('?' * len(values))})"
+                      for column, values in (("pid", pids), ("session_id", args)))
+    for where, values in ((f"{by_arg} AND {by_pid}", args + pids), (by_pid, pids), (by_arg, args)):
+        row = conn.execute(f"SELECT session_id FROM agent_session WHERE ended_at IS NULL AND {where} "
+                           "ORDER BY last_seen_at DESC LIMIT 1", values).fetchone()
+        if row:
+            return row[0]
     return None
 
 

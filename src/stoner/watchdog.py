@@ -291,10 +291,29 @@ def codex_approval_wait(conn, sid: str) -> bool:
                         "AND cleared_at IS NULL", (sid,)).fetchone() is not None
 
 
-def dialog_wait(conn, sid: str) -> bool:
-    """질문·권한 확인 창이 열려 있다는 hook 기록 (글로 끝난 질문 ask-text·ask-reply 는 창이 아님)."""
-    return conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND reason IN ('question', 'permission') "
-                        "AND cleared_at IS NULL", (sid,)).fetchone() is not None
+def dialog_wait(conn, sid: str, read_screen) -> bool:
+    """Claude 질문·권한 확인 창이 떠 있다고 볼 근거가 있는지 (글로 끝난 질문 ask-text·ask-reply 는 창이 아님).
+    hook 기록(session_wait)은 Esc 로 닫거나 터미널에서 허용한 뒤 도구가 도는 동안에도 열려 있음 → 대기 뒤 턴이 끝났으면
+    남은 기록으로 보고, 화면을 읽을 수 있으면 창이 보일 때만 대기. 화면을 못 읽을 때만 hook 기록을 따름.
+    read_screen: 화면 글을 읽는 함수 (열린 기록이 있을 때만 부름)."""
+    from stoner import remote
+    if not conn.execute("SELECT 1 FROM session_wait w JOIN agent_session s USING (session_id) WHERE w.session_id = ? "
+                        "AND w.reason IN ('question', 'permission') AND w.cleared_at IS NULL "
+                        "AND (s.turn_ended_at IS NULL OR s.turn_ended_at <= w.since)", (sid,)).fetchone():
+        return False
+    scr = read_screen()
+    return not (scr and scr.strip()) or remote.dialog_shown(scr) or remote.question_shown(scr)
+
+
+def _claude_screen(s: Session, in_herdr: bool, locate) -> str | None:
+    """Claude 세션 화면 글 (cmux 탭 → Orca, herdr 안이면 그 pane). 못 찾거나 못 읽으면 빈 값."""
+    from stoner import remote
+    if in_herdr:
+        term = adapters.herdr_terminal(s.session_id)
+        return remote._screen(term) if term else None
+    if surf := locate(s):
+        return screen(surf)
+    return orca_screen(term) if (term := orca_term(s)) else None
 
 
 def codex_prompt_shown(conn, sid: str, scr: str | None) -> bool:
@@ -644,7 +663,8 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         in_herdr = store.session_in_herdr(conn, sid)
         codex_wait = alive and s.agent == "codex" and codex_approval_wait(conn, sid)
         # Claude 는 질문·확인 창이 열리면 대기자를 일부러 내림 (remote.handle_hook) → 깨울 수 없고 답한 뒤 hook 이 넣음 (#ee1fa4ba)
-        claude_wait = alive and s.agent == "claude" and not s.waiter_live(now) and dialog_wait(conn, sid)
+        claude_wait = (alive and s.agent == "claude" and not s.waiter_live(now)
+                       and dialog_wait(conn, sid, lambda: _claude_screen(s, in_herdr, locate)))
         if codex_wait or claude_wait:
             surf = locate(s) if codex_wait and not in_herdr and s.pid == live_pid else None
             approval = claude_wait or codex_prompt_shown(conn, sid, screen(surf) if surf else None)

@@ -9,7 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - The watchdog can wake a Codex started with `codex resume <id>` in herdr. herdr does not know that pane's session ID, so stoner now matches it by the pane's foreground process (pid or command arguments).
-- A Claude session with a question or permission prompt open is no longer reported as not responding. The watchdog records it as waiting on a prompt and tells the sender the message arrives once the prompt is answered.
+- A Claude session with a question or permission prompt open is no longer reported as not responding. The watchdog records it as waiting on a prompt and tells the sender the message arrives once the prompt is answered. If the screen or a finished turn shows the prompt is already gone, the session is handled as usual.
 - When a wake attempt reaches nothing, the listen log and wake record say why (`herdr_unmapped`, `herdr_status=<status>`) instead of a bare `-`.
 
 ## [0.2.18] - 2026-12-22
