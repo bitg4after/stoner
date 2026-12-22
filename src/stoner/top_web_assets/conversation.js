@@ -501,11 +501,13 @@ const conversation = (() => {
     const decision = current.row.ask && !["reply", "action"].includes(current.row.ask.kind);
     (decision ? requests : form).scrollIntoView({block:"nearest"});
   }
-  // A phone keyboard or a growing draft can push Send below the visible page.
+  // A phone keyboard can cover Send or separate a confirmation from its choices.
   const editors = [field, get("desk-input")];
   function keepReplyVisible() {
+    if (!taskList()) return;
     const active = document.activeElement;
-    if (taskList() && editors.includes(active)) active.form.scrollIntoView({block:"nearest"});
+    if (editors.includes(active)) active.form.scrollIntoView({block:"nearest"});
+    else if (requests.contains(active)) active.closest(".task-ask-actions")?.scrollIntoView({block:"nearest"});
   }
   (window.visualViewport || window).addEventListener("resize", keepReplyVisible);
   const editorResize = new ResizeObserver(entries => {

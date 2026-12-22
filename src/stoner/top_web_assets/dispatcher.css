@@ -528,6 +528,7 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
 @media (max-height: 740px) {
   .worker-open #detail > header { min-height: 3rem; padding-block: .48rem; }
   .task-open #reply-requests:has(.task-ask-danger) { max-height: none; }
+  .task-open #reply-requests .task-ask-actions { scroll-margin-block: .5rem; }
   .task-open #reply-requests .task-ask-actions input { flex-basis: 5rem; }
   .task-open #reply-requests .task-ask-actions button { padding-inline: .4rem; }
   :is(.worker-open,.task-open) #conversation .task-ask:has(> .task-ask-danger) { padding-block: .4rem; gap: .22rem; line-height: 1.35; }
