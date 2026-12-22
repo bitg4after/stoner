@@ -195,9 +195,12 @@ def task_previews(conn, rows):
             UNION ALL
             SELECT task, id, time, seq, 'operator' FROM sent
             UNION ALL
+            -- Look up replies by their parent first. Otherwise SQLite 3.45
+            -- can scan every Top reply for each possible parent.
             SELECT s.task, m.id, m.created_at, m.rowid, 'reply'
-            FROM sent s JOIN temp.{web.TOP_REPLIES_VIEW} r ON r.reply_to=s.id AND NOT r.unverified
+            FROM sent s CROSS JOIN temp.{web.TOP_REPLIES_VIEW} r
             JOIN message m ON m.id=r.id
+            WHERE r.reply_to=s.id AND NOT r.unverified
         ), ranked AS (
             SELECT *, row_number() OVER (PARTITION BY task ORDER BY time DESC, seq DESC) AS pos FROM chat
         )
