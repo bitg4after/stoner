@@ -6,6 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- **Go to session tab** button in the web Top session detail: like `g` in the TUI, it focuses that session's herdr pane, Orca terminal or cmux tab. Shown only in write mode; it moves the terminal on the computer running the web server.
 ### Changed
 
 - Cap inherited worker autonomy at normal, restrict dispatcher policy changes to the user terminal and check decision ownership.

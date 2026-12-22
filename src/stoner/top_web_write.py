@@ -333,12 +333,31 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     return result
 
 
+def _focus(sid: str, payload: dict) -> dict:
+    """TUI 의 g 와 같은 세션 탭 이동 (herdr → Orca → cmux). 웹 서버가 도는 이 컴퓨터의 터미널 포커스만 바꾸고 DB 는 쓰지 않음."""
+    from stoner import top, top_web_data
+    if payload:
+        raise ValueError
+    with closing(store.connect_readonly(timeout=0.4)) as conn:
+        if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL AND continued_in IS NULL",
+                        (sid,)).fetchone() is None:
+            raise Rejected(404, "missingRow")
+        lang = top_web_data.language(conn)
+    herdr = adapters.herdr_agents()
+    with i18n.using_language(lang):
+        return {"message": top.focus_session(sid, herdr, top.session_surface(sid),
+                                             None if sid in herdr else top.session_orca(sid))}
+
+
 def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
     keys = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/keys", path)
     if keys:
         return _screen_keys(keys.group(1), payload)
+    focus = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/focus", path)
+    if focus:
+        return _focus(focus.group(1), payload)
     session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/(answer|review)", path)
     dispatch_note = path == "/api/dispatcher/memo"
     if dispatch_note:
