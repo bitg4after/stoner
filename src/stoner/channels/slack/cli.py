@@ -109,20 +109,28 @@ def setup(mode: str | None, server: str | None) -> None:
                 "stoner listen --channel slack"))
         return
     if server:
-        server = server.rstrip("/")
-        _check_base(server)
-        with conn:
-            store.set_setting(conn, "slack_mode", "relay")
-            store.set_setting(conn, "slack_relay_url", server)
-        print(t("Slack 모드: {mode}", mode=f"relay ({server})"))
+        set_relay(server)
     print(t("Slack 에서 /stoner-link → 응답에 보이는 stoner channel link slack … 명령을 이 PC 터미널에서 그대로 실행 "
             "(내 Slack 앱을 쓰려면 --mode app)"))
 
 
-def _check_base(base: str) -> None:
+def set_relay(server: str) -> None:
+    """relay 모드와 주소만 저장. 연결 방법 안내는 부르는 쪽이 함 (stoner setup 은 마지막 '다음 단계' 에 한 번)."""
+    server = server.rstrip("/")
+    check_base(server)
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "slack_mode", "relay")
+        store.set_setting(conn, "slack_relay_url", server)
+    conn.close()
+    print(t("Slack 모드: {mode}", mode=f"relay ({server})"))
+
+
+def check_base(base: str) -> None:
+    """쓸 수 없는 relay 주소면 안내와 함께 SystemExit."""
     try:
         slack_relay.check_base(base)
-    except ChannelError:
+    except (ChannelError, ValueError):  # ValueError: 'https://[' 처럼 urlsplit 이 못 읽는 주소
         raise SystemExit(t("relay 주소는 https:// 여야 함 (http:// 는 127.0.0.1·localhost·::1 만)")) from None
 
 
@@ -134,7 +142,7 @@ def link(code: str, server: str | None, yes: bool = False) -> None:
     base = (server or store.get_setting(conn, "slack_relay_url", "")).rstrip("/")
     if not base:
         raise SystemExit(t("relay 주소 없음 → Slack /stoner-link 응답의 명령을 --server 까지 그대로 실행 (또는 --server <주소>)"))
-    _check_base(base)
+    check_base(base)
     if not yes and not _tty():  # 코드는 한 번만 쓰이므로 relay 에 보내기 전에 멈춤
         raise SystemExit(t("터미널이 아니라 연결할 계정을 확인할 수 없음 → 터미널에서 실행하거나 --yes"))
     try:

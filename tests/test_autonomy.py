@@ -40,7 +40,7 @@ def test_report_once_and_decision_count(conn, monkeypatch):
     autonomy.remind(conn, 10810)
     autonomy.remind(conn, 10811)
     messages = mailbox.pending_for(conn, "disp", 10811)
-    assert len(messages) == 1 and "결정 2건" in messages[0].body
+    assert len(messages) == 1 and "결정 1건" in messages[0].body
     store.set_setting(conn, "autonomy.dispatcher", "normal")
     autonomy.remind(conn, 21611)
     assert len(mailbox.pending_for(conn, "disp", 21611)) == 1
@@ -209,3 +209,41 @@ def test_role_change_respects_goal_override(conn):
     events = [body for (body,) in conn.execute("SELECT body FROM message WHERE kind='event' AND to_value='s1' ORDER BY rowid")]
     assert len(events) == 2
     assert "goal:rds = low" in events[0] and "goal:rds = high" in events[1]
+
+
+def test_policy_change_reaches_inheriting_workers(conn):
+    add(conn)
+    dispatcher(conn)
+    conn.execute("DELETE FROM session_role WHERE role='dispatcher'")
+    conn.execute("INSERT INTO session_role VALUES ('goal:rds','s1',1,NULL)")
+    mid = mailbox.send(conn, sender="s1", kind="handoff", to_type="session", to_value="disp",
+                       body="review", now=10, sender_verified=True)
+
+    def events(sid):
+        return [body for (body,) in conn.execute(
+            "SELECT body FROM message WHERE kind='event' AND to_value=? ORDER BY rowid", (sid,))]
+
+    autonomy.configure(conn, "goal:rds", "normal", None, None)  # high → normal: the worker was already capped at normal
+    assert len(events("s1")) == 1 and events("disp") == []
+    autonomy.configure(conn, "goal:rds", "low", None, None)
+    assert len(events("disp")) == 1 and "goal:rds = low" in events("disp")[0]
+    autonomy.configure(conn, "goal:rds", None, 5, None)  # report hours do not concern workers
+    assert len(events("disp")) == 1
+    conn.execute("UPDATE message SET state='completed' WHERE id=?", (mid,))
+    autonomy.configure(conn, "goal:rds", "normal", None, None)
+    assert len(events("disp")) == 1
+
+
+def test_goal_default_change_reaches_inheriting_workers(conn):
+    add(conn)
+    dispatcher(conn)
+    conn.execute("DELETE FROM session_role WHERE role='dispatcher'")
+    conn.execute("INSERT INTO session_role VALUES ('goal:rds','s1',1,NULL)")
+    mailbox.send(conn, sender="s1", kind="handoff", to_type="session", to_value="disp",
+                 body="review", now=10, sender_verified=True)
+    autonomy.configure(conn, "goal-orchestrator", "low", None, None)
+    query = "SELECT COUNT(*) FROM message WHERE kind='event' AND to_value='disp'"
+    assert conn.execute(query).fetchone()[0] == 1
+    autonomy.configure(conn, "goal:rds", "low", None, None)
+    autonomy.configure(conn, "goal-orchestrator", "normal", None, None)  # the goal's own setting wins
+    assert conn.execute(query).fetchone()[0] == 1

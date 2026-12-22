@@ -47,6 +47,7 @@ def configure(conn, role, level, hours, caller):
     with conn:
         before = {sid: (owned, policy(conn, owned)) for sid, owned in _owners(conn)
                   if owned == role or (role == "goal-orchestrator" and owned.startswith("goal:"))}
+        workers = {sid: context(conn, sid) for sid in _workers(conn)}
         if level:
             store.set_setting(conn, "autonomy." + role, level)
         if hours:
@@ -55,6 +56,10 @@ def configure(conn, role, level, hours, caller):
             if policy(conn, owned) != previous:
                 mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid,
                              body=describe(conn, owned) + "\n" + context(conn, sid), now=time.time())
+        for sid, previous in workers.items():  # 상속은 normal 까지라 high↔normal 은 워커에게 바뀐 것이 없음
+            if (current := context(conn, sid)) != previous:
+                mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid,
+                             body=current, now=time.time())
     return describe(conn, role)
 
 
@@ -162,6 +167,15 @@ def _owners(conn):
             yield sid, role
 
 
+def _workers(conn):
+    """진행 중 handoff 로 목표 정책을 상속받은, 역할 없는 활성 세션."""
+    candidates = conn.execute(
+        "SELECT session_id FROM agent_session a WHERE ended_at IS NULL AND continued_in IS NULL AND EXISTS "
+        "(SELECT 1 FROM message WHERE to_type || ':' || to_value='session:' || a.session_id "
+        "AND kind='handoff' AND state IN ('submitted','accepted','working'))").fetchall()
+    return [sid for (sid,) in candidates if not owner(conn, sid) and _parent_goal(conn, sid)]
+
+
 def remind(conn, now):
     active = set()
     for sid, role in _owners(conn):
@@ -175,7 +189,8 @@ def remind(conn, now):
             conn.execute("INSERT OR IGNORE INTO watchdog(kind,ref,since) VALUES ('autonomy',?,?)", (ref, now))
         elif now - row[0] >= hours * 3600 and conn.execute(
                 "UPDATE watchdog SET since=? WHERE kind='autonomy' AND ref=? AND since=?", (now, ref, row[0])).rowcount:
-            count = sum(1 for _ in _entries(conn, role, row[0], limit=-1))
+            # MCP 메모는 아무 세션이나 남길 수 있으므로 담당자가 쓴 것만 셈
+            count = sum(author == sid for _, _, author in _entries(conn, role, row[0], limit=-1))
             mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
                          body=f"{role} 정기 보고 — 진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요.")
     # Avoid acquiring a write lock during an idle watchdog pass.

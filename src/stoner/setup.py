@@ -532,7 +532,7 @@ def setup_channel(dry_run: bool, interactive: bool, relay: str | None = None) ->
         return []
     link_note = t("Slack 에서 /stoner-link → 응답의 stoner channel link slack … 명령을 이 PC 터미널에서 실행")
     if relay:
-        slack_cli.setup(None, relay)
+        slack_cli.set_relay(relay)
         return [link_note]
     print(t("어디서 쓰나요? (Slack·Telegram 으로 일을 받는 채널을 고름)"))
     usage = _choose([("personal", t("개인")), ("team", t("회사·팀"))], "personal")
@@ -550,9 +550,12 @@ def setup_channel(dry_run: bool, interactive: bool, relay: str | None = None) ->
         slack_cli.setup("app", None)
         return []
     if channel == "slack-relay":
-        url = input(t("relay 주소 (https://…, Enter 면 /stoner-link 응답의 --server 를 씀): ")).strip()
-        if url:
-            slack_cli.setup(None, url)
+        while url := input(t("relay 주소 (https://…, Enter 면 /stoner-link 응답의 --server 를 씀): ")).strip():
+            try:
+                slack_cli.set_relay(url)
+                break
+            except SystemExit as e:  # 주소가 틀려도 setup 을 끝내지 않고 다시 물음
+                print(e)
         return [link_note]
     return []
 
@@ -721,6 +724,9 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     preset(minimal|full)을 주면 그 프리셋을 기록하고(기존 설정이 바뀌면 먼저 스냅샷) 단계 진행을 남김 — 중간에 끊기면
     다음 실행이 멈춘 단계를 알리고 이어서 끝냄. preset 이 없으면 프리셋 설정을 건드리지 않음 (기존 설치 동작 그대로)."""
     from stoner import features, lifecycle
+    if relay is not None:  # 틀린 주소면 아무것도 바꾸기 전에 멈춤
+        from stoner.channels.slack import cli as slack_cli
+        slack_cli.check_base(relay)
 
     def step(name: str) -> None:
         if preset and not dry_run:
