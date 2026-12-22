@@ -2310,3 +2310,105 @@ def test_usage_chips_shown_in_banner(db, monkeypatch):
     screen = FakeScreen(24, 260)
     app.draw(screen)
     assert "Codex " + usage.t("주") in screen.line(1) and "20%" in screen.line(1)
+
+
+def test_report_navigation_and_snapshot(db, monkeypatch):
+    from stoner import digest
+    app = top.App("/r", 5)
+    app.reload()
+    calls = []
+    build = digest.build
+
+    def track(conn, kind, start, end, label, now):
+        calls.append((kind, start, end))
+        return build(conn, kind, start, end, label, now)
+
+    monkeypatch.setattr(digest, "build", track)
+    active, cursor = app.active, app.cursor[app.active]
+    app.handle(ord("R"), 20)
+    assert app.detail[2:] == ("report", "daily")
+    assert "일간 report" in app.detail[0]
+    assert any("handoff 1" in str(line) for line in app.detail[1])
+    app.handle(curses.KEY_NPAGE, 20)
+    assert app.dcursor > 0
+    app.draw(FakeScreen(20, 80))
+    app.reload()
+    app.draw(FakeScreen(20, 52))
+    assert len(calls) == 1
+    app.handle(9, 20)
+    assert calls[-1][0] == "weekly" and app.dcursor == 0
+    app.handle(ord("["), 20)
+    assert calls[-1][2] == calls[-2][1]
+    app.handle(ord("]"), 20)
+    assert calls[-1] == calls[1]
+    app.handle(ord("r"), 20)
+    assert len(calls) == 5
+    app.handle(ord("R"), 20)
+    assert app.detail is None and (app.active, app.cursor[active]) == (active, cursor)
+
+
+def test_report_disabled_and_back(db, monkeypatch):
+    from stoner import digest, features
+    conn, mid = db
+    with conn:
+        store.set_setting(conn, features.FEATURES_KEY, "")
+    monkeypatch.setattr(digest, "build", lambda *a: pytest.fail("disabled report"))
+    app = top.App("/r", 5)
+    app.reload()
+    app.open_detail("message", mid)
+    app.handle(ord("R"), 20)
+    assert "feature enable report" in str(app.detail[1])
+    app.handle(27, 20)
+    assert app.detail[2:] == ("message", mid)
+
+
+@pytest.mark.parametrize("lang, title", [("ko", "주간 report"), ("en", "Weekly report")])
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_report_keys_and_width(db, monkeypatch, lang, title, cols):
+    monkeypatch.setenv("STONER_LANG", lang)
+    app = top.App("/r", 5)
+    app.reload()
+    screen = FakeScreen(22, cols)
+    app.draw(screen)
+    assert top.t("R 리포트") in screen.line(21)
+    app.handle(top.normalize_key("ㄲ"), 22)
+    app.handle(9, 22)
+    app.draw(screen)
+    body = "\n".join(screen.line(y) for y in range(22))
+    assert title in body and top.t("Tab 일간·주간") in body
+    assert all(top.width(line.text if isinstance(line, top.Item) else line) <= app.detail_w for line in app.detail[1])
+    app.handle(27, 22)
+    assert app.detail is None
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_today_line_matches_daily_report(db, monkeypatch, lang):
+    from datetime import date
+    from stoner import digest, features
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    start, end, label = digest.period("daily", date.fromtimestamp(now), False)
+    with conn:
+        for ts, kind, source in [(start, "pr_merged", "sync"), (end - 1, "pr_merged", "sync"), (now, "pr_opened", "sync"),
+                                 (start - 1, "pr_merged", "sync"), (end, "pr_opened", "sync"), (now, "pr_merged", "backfill")]:
+            conn.execute("INSERT INTO event_log (ts, kind, summary, source) VALUES (?, ?, 'x', ?)", (ts, kind, source))
+    brief = digest.brief(conn, date.fromtimestamp(now))
+    summary = digest.build(conn, "daily", start, end, label, now)["summary"]
+    assert brief == {key: summary[key] for key in brief}
+    assert brief == {"pr_merged": 2, "pr_opened": 1, "sessions": 1, "handoffs": 1}
+    app = top.App("/r", 5)
+    app.reload()
+    line = app.sections[0].meta["today"]
+    screen = FakeScreen(22, 132)
+    app.draw(screen)
+    assert line in screen.line(0) and ("오늘 PR 머지 2" if lang == "ko" else "Today 2 PRs merged") in line
+    narrow = FakeScreen(22, 48)
+    app.draw(narrow)
+    face_x = min(x for (y, x), cell in narrow.cells.items() if y == 0 and cell == app.face())
+    assert all(x + top.width(cell) <= face_x for (y, x), cell in narrow.cells.items() if y == 0 and x < face_x)
+    with conn:
+        store.set_setting(conn, features.FEATURES_KEY, "")
+    app.reload()
+    app.draw(screen)
+    assert app.sections[0].meta["today"] is None and top.t("에이전트 작업 현황") in screen.line(0)
