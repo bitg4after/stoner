@@ -717,17 +717,32 @@ def receipt_stage(now, expires, delivered, acked, replied):
     return "expired" if expires is not None and expires <= now else "pending"
 
 
-def conversation(conn, sid, now):
+def conversation(conn, sid, now, *, roots=()):
     """Public subjects, receipts, and screened text explicitly returned to this local dashboard."""
     rows = []
+    # Select the assignment before the 30-message limit. A user answer may
+    # have an extra hop through a worker's question (see question_handoff).
+    prefix = scope = ""
+    args = (sid, sid, sid, sid)
+    if roots:
+        prefix = """
+            WITH roots(id) AS (SELECT value FROM json_each(?)),
+            parents(id) AS (
+                SELECT id FROM roots UNION ALL
+                SELECT q.id FROM roots h JOIN message q ON q.reply_to=h.id
+                WHERE q.kind='reply' AND q.sender=? AND q.to_type='session'
+            )
+        """
+        scope = "AND (m.id IN roots OR m.reply_to IN parents OR v.root IN parents) "
+        args = (json.dumps(roots), sid, *args)
     for mid, sender, kind, subject, parent, ts, expires, delivered, acked, replied, text, root, unverified in conn.execute(
-        "SELECT m.id,m.sender,m.kind,m.subject,m.reply_to,m.created_at,m.expires_at,d.delivered_at,d.acked_at,"
+        prefix + "SELECT m.id,m.sender,m.kind,m.subject,m.reply_to,m.created_at,m.expires_at,d.delivered_at,d.acked_at,"
         f"EXISTS(SELECT 1 FROM temp.{TOP_REPLIES_VIEW} r WHERE r.reply_to=m.id),v.text,v.root,v.unverified "
         "FROM message m LEFT JOIN delivery d ON d.message_id=m.id AND d.session_id=? "
         f"LEFT JOIN temp.{TOP_REPLIES_VIEW} v ON v.id=m.id "
         f"AND NOT EXISTS (SELECT 1 FROM temp.{TOP_OPERATOR_VIEW} o WHERE o.id=v.reply_to AND o.context IS NOT NULL) "
-        "WHERE (m.to_type='session' AND (m.sender=? OR (m.to_value=? AND (m.sender='user' OR m.kind='handoff')))) "
-        "OR (m.sender=? AND v.id IS NOT NULL) ORDER BY m.created_at DESC,m.rowid DESC LIMIT 30", (sid, sid, sid, sid),
+        "WHERE ((m.to_type='session' AND (m.sender=? OR (m.to_value=? AND (m.sender='user' OR m.kind='handoff')))) "
+        "OR (m.sender=? AND v.id IS NOT NULL)) " + scope + "ORDER BY m.created_at DESC,m.rowid DESC LIMIT 30", args,
     ):
         if sender == sid:
             stage = "reply" if kind == "reply" else "activity"

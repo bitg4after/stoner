@@ -97,7 +97,13 @@
             <button type="button" id="response-chat" hidden></button>
             <button type="button" id="desk-pin" aria-pressed="false" hidden></button>
             <button type="button" id="session-info" hidden aria-expanded="false"></button>
+            <button type="button" id="task-direct" aria-controls="conversation" hidden></button>
             <button type="button" id="desk-quick" aria-keyshortcuts="Meta+j Control+j" hidden></button>
+            <select id="task-source" aria-controls="reply-history" hidden></select>
+            <details id="task-more" hidden>
+              <summary>•••</summary>
+              <div><button id="task-screen" type="button" hidden></button></div>
+            </details>
             <button id="close" type="button" aria-label="상세 닫기">×</button>
           </header>
           <section id="conversation" hidden>

@@ -76,6 +76,8 @@ const conversation = (() => {
     active === "responses" ? `response:${row.id}` :
     row.managed ? `codex:${row.message.to}` : row.binding ? `task:${row.binding.task}` : row.message?.quote ? `quote:${row.message.quote}` :
     active === "tasks" && row.stateEdit ? `task:${row.id}` : `session:${row.message?.to || row.id}`;
+  const hasDraft = row => Boolean(drafts.get("task:" + row.id)?.body.trim() ||
+    (canAnswer(row) && drafts.get(answerKey(row))?.body.trim()) || drafts.get(keyFor(row))?.body.trim());
   function fresh(row) {
     const mode = answeringQuestion(row) ? "answer" : row.managed ? (row.message.turn ? "steer" : "start") : "send";
     const response = active === "responses" ? {id: row.id, title: rowTitle(row)} : null;
@@ -171,6 +173,21 @@ const conversation = (() => {
     form.scrollIntoView({block:"nearest"});
   }
   const filters = get("reply-filters"), latest = get("reply-latest");
+  const sourceSelect = get("task-source");
+  const taskScreen = get("task-screen");
+  function setSource(id) {
+    states[active].source = current.source = id;
+    topNav.save();
+    current.historyKey = null;
+    viewHistory(current.rows, true);
+  }
+  sourceSelect.onchange = () => {
+    setSource(sourceSelect.value);
+    if (taskMenu.open) {
+      taskMenu.open = false;
+      taskMenu.querySelector("summary").focus({preventScroll:true});
+    }
+  };
   const worker = row => personal && !row?.managed && (
     (active === "sessions" && row?.session && row.session.role !== "dispatcher") ||
     (active === "tasks" && row?.message?.to && row.canNote)
@@ -243,25 +260,30 @@ const conversation = (() => {
     const before = taskList() && (initial ? box : form).getBoundingClientRect();
     const position = history.scrollTop;
     const bottom = initial || atEnd;
-    filters.hidden = !timeline;
+    filters.hidden = !timeline || taskList();
+    sourceSelect.hidden = !timeline || !taskList();
     if (timeline) {
       history.setAttribute("aria-label", text().recent);
-      filters.replaceChildren(...["all","top","terminal","mail"].map(id => {
+      const sources = ["all","top","terminal","mail"];
+      if (taskList()) {
+        if (sourceSelect.dataset.lang !== language) {
+          sourceSelect.dataset.lang = language;
+          sourceSelect.setAttribute("aria-label", language === "ko" ? "대화 출처" : "Conversation source");
+          sourceSelect.replaceChildren(...sources.map(id => new Option(text()[id], id)));
+        }
+        sourceSelect.value = source;
+      } else filters.replaceChildren(...sources.map(id => {
         const b = node("button", text()[id]);
         b.type = "button";
         b.setAttribute("aria-pressed", String(source === id));
-        b.onclick = () => {
-          states[active].source = current.source = id;
-          topNav.save();
-          current.historyKey = null;
-          viewHistory(current.rows, true);
-        };
+        b.onclick = () => setSource(id);
         return b;
       }));
     }
     const children = recent.map(m => {
       const item = node("article");
       item.dataset.mine = String(m.mine);
+      if (taskList() && m.id && !m.mine) item.dataset.message = m.id;
       if (m.source) item.dataset.source = m.source;
       if (m.kind === "tool") {
         item.className = "reply-tool";
@@ -296,6 +318,7 @@ const conversation = (() => {
     });
     if (timeline && !children.length) children.push(node("small", source === "terminal" ? text().noLog : text().noHistory));
     history.replaceChildren(...children);
+    if (taskList()) dispatchInbox.watch();
     history.hidden = !children.length;
     if (bottom) jumpToEnd();
     else history.scrollTop = position;
@@ -316,7 +339,9 @@ const conversation = (() => {
     loading = request;
     try {
       const sid = timeline && selected.view === "sessions" ? selected.row.id : selected.row.message.to;
-      const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/${timeline ? "timeline" : "conversation"}`, {
+      const scoped = timeline && selected.view === "tasks" && selected.row.message.replyTo && selected.row.binding?.task;
+      const path = timeline ? "timeline" + (scoped ? "?task=" + scoped : "") : "conversation";
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/${path}`, {
         headers: apiHeaders(timeline), cache: "no-store", signal: request.signal
       });
       if (!response.ok) {
@@ -324,7 +349,7 @@ const conversation = (() => {
           current.historyKey = null;
           history.hidden = false;
           history.replaceChildren(node("small", response.status === 403 ? text().protected : words().unavailable));
-          latest.hidden = filters.hidden = true;
+          latest.hidden = filters.hidden = sourceSelect.hidden = true;
         }
         return;
       }
@@ -369,7 +394,8 @@ const conversation = (() => {
   }
   function render(row) {
     if (!row || (!row.ask && !row.message)) {
-      filters.hidden = latest.hidden = true;
+      taskScreen.hidden = true;
+      filters.hidden = latest.hidden = sourceSelect.hidden = true;
       loading?.abort();
       current = null;
       box.hidden = true;
@@ -417,8 +443,24 @@ const conversation = (() => {
     if (changed || preview.dataset.screen !== previewKey) {
       preview.replaceChildren();
       preview.dataset.screen = previewKey;
+      taskScreen.hidden = true;
       if (row.managed) liveControls(row.managed);
-      else if (active !== "responses" && writable && sid && !row.ask?.screen) preview.append(screenPanel({screen: `/api/sessions/${encodeURIComponent(sid)}/screen`}));
+      else if (active !== "responses" && writable && sid && !row.ask?.screen) {
+        const screen = screenPanel({screen: `/api/sessions/${encodeURIComponent(sid)}/screen`});
+        preview.append(screen);
+        // The optional terminal preview is secondary. A pending approval keeps
+        // its own screen and keys in the request panel above the conversation.
+        if (taskList()) {
+          taskScreen.hidden = false;
+          screen.hidden = true;
+          taskScreen.textContent = words().showScreen;
+          taskScreen.onclick = () => {
+            screen.hidden = !screen.hidden;
+            taskScreen.textContent = screen.hidden ? words().showScreen : (language === "ko" ? "탭 화면 닫기" : "Hide tab screen");
+            if (!screen.hidden) screen.querySelector("button").click();
+          };
+        }
+      }
     }
     const focused = active === "responses";
     form.hidden = !writable || (!canAnswer(row) && (focused ? row.message?.waitSince == null : !sid && !draft.body));
@@ -426,7 +468,7 @@ const conversation = (() => {
       loading?.abort();
       history.replaceChildren();
       filters.replaceChildren();
-      history.hidden = filters.hidden = latest.hidden = true;
+      history.hidden = filters.hidden = latest.hidden = sourceSelect.hidden = true;
       field.value = draft.body;
       composing = false;
     }
@@ -460,15 +502,19 @@ const conversation = (() => {
     (decision ? requests : form).scrollIntoView({block:"nearest"});
   }
   // A phone keyboard or a growing draft can push Send below the visible page.
+  const editors = [field, get("desk-input")];
   function keepReplyVisible() {
-    if (document.activeElement === field && taskList()) form.scrollIntoView({block:"nearest"});
+    const active = document.activeElement;
+    if (taskList() && editors.includes(active)) active.form.scrollIntoView({block:"nearest"});
   }
   (window.visualViewport || window).addEventListener("resize", keepReplyVisible);
-  new ResizeObserver(() => {
-    if (field.value) keepReplyVisible();
-  }).observe(field);
+  const editorResize = new ResizeObserver(entries => {
+    if (entries.some(({target}) => target === document.activeElement && target.value)) keepReplyVisible();
+  });
+  editors.forEach(editor => editorResize.observe(editor));
   function focus() {
     if (!current || !writable) return false;
+    if (taskList() && dispatcher.expanded()) return dispatcher.focus();
     const target = (!move.hidden && move) || (!form.hidden && field);
     if (!target) return false;
     target.focus({preventScroll:true});
@@ -502,7 +548,7 @@ const conversation = (() => {
   });
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    if (!current || composing || submit.disabled || field.readOnly || form.hidden) return;
+    if (!current || composing || submit.disabled || field.readOnly || form.hidden || (taskList() && !form.getClientRects().length)) return;
     const {draft, row, key} = current;
     if (draft.address !== identity(row) || draft.sending) return;
     const responding = current.view === "responses";
@@ -577,5 +623,5 @@ const conversation = (() => {
     }
   });
   const catchingUp = () => current?.draft.until > Date.now();
-  return {render, focus, suggest, refresh, catchingUp, reconcileResponses};
+  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft};
 })();

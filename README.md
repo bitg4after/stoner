@@ -122,7 +122,7 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | To | Run |
 |---|---|
 | See what is in progress and where | `stoner status` (one ticket: `stoner status ABC-123`) |
-| Keep it open on screen | Open a task in `stoner top` to talk to its worker or ask the dispatcher from the bottom bar |
+| Check progress and reply | Open a task in `stoner top` and choose its worker or **Dispatcher** |
 | Refresh PR and Jira state | `stoner sync` (runs every 10 minutes with the periodic sync) |
 | See this week's or today's work | `stoner report weekly` / `daily` (`--summarize` for summary sentences, `--open` in the browser, `--slack` to Slack) |
 | My PRs and requested reviews | Launch `stoner top` directly, open Report → PR review digest, enter 1–10 comma-separated repositories and select **Load PRs**. The browser remembers the last successful repository list. `stoner pr-digest --repo OWNER/REPO` (repeat `--repo` for more repositories). Uses authenticated `gh`, skips drafts and shows approved CLEAN PRs as ready. Schedule with `--slack` for daily delivery to the report webhook, including private titles and links. |
@@ -170,9 +170,11 @@ The server listens on `127.0.0.1` and uses an access token in its local URL. Kee
 
 #### Talk to the dispatcher and workers
 
-Run `stoner top` in your own terminal. The web dashboard opens **Tasks**. Select a row to expand the worker’s conversation and reply box directly below it, even on a phone. Check the worker and task number before replying. Select the row again to collapse it, or open another task to switch conversations. **Pin** keeps a task at the top of the unfiltered list.
+Run `stoner top` in your own terminal. The web dashboard opens **Tasks**. Select a title to see the worker’s conversation and reply box directly below the row. Select it again to collapse the conversation. The list keeps your filters and shows a preview when a message can be linked to that task. Select a dispatcher preview to open the matching Q&A.
 
-Use the bottom bar for short instructions to the dispatcher. Select **Dispatcher** to see the last three messages and **Q&A history**. To ask about a specific task, open it and choose **Dispatcher** or press `⌘ J` / `Ctrl J`. Press `Esc` to return to your worker draft.
+Choose **Dispatcher** or press `⌘ J` / `Ctrl J` to ask about the open task. Check the task number above the input. Select the worker or press `Esc` to return to your direct reply. Each recipient keeps a separate draft. The **•••** menu includes **Pin** and task details.
+
+Close the task to use the bottom bar for general questions. Select **Dispatcher** to see the last three messages and **Q&A history**.
 
 Select the unread count to find new answers. From a question, use **Follow up**, **Read later** or **Save to memo**. A change of dispatcher locks any draft addressed to the previous one.
 

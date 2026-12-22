@@ -6,6 +6,8 @@ const dispatcher = (() => {
   const get = id => document.getElementById("desk-" + id);
   const panel = document.getElementById("desk");
   const field = get("input"), feed = get("feed"), quickButton = get("quick");
+  const direct = document.getElementById("task-direct");
+  const inline = () => panel.parentElement.id === "detail";
   const drafts = new Map(), contexts = new Map();
   const {unread, pinned, later} = dispatchInbox;
   const tr = (ko, en) => language === "ko" ? ko : en;
@@ -18,9 +20,10 @@ const dispatcher = (() => {
   let selection = globalThread(), source, pulling, current, pending;
   let lost = false, composing = false, draftSaved = true;
   const expanded = () => !get("recent").hidden;
-  new ResizeObserver(() => {
-    document.documentElement.style.setProperty("--desk-space", panel.offsetHeight + "px");
-  }).observe(panel);
+  function reserveSpace() {
+    document.documentElement.style.setProperty("--desk-space", (inline() ? 0 : panel.offsetHeight) + "px");
+  }
+  new ResizeObserver(reserveSpace).observe(panel);
   // One index per snapshot. A long conversation can contain many replies for one task.
   let indexedTopics, byTask = new Map();
   function assignments() {
@@ -61,8 +64,28 @@ const dispatcher = (() => {
     svg.classList.add("desk-avatar");
     return svg;
   }
+  const activity = new Map();
+  const taskActivity = id => activity.get(id) || {};
+  function refreshRecipientMarks() {
+    const id = String(source?.task);
+    direct.classList.toggle("new-reply", dispatchInbox.workerUnread.has(states.tasks.data?.previews?.[id]?.id));
+    quickButton.classList.toggle("new-reply", Boolean(activity.get(id)?.unread));
+  }
   function refreshMarks() {
     if (!personal) return;
+    activity.clear();
+    for (const m of data()?.messages || []) {
+      if (!m.focus?.task || m.unverified) continue;
+      const id = String(m.focus.task);
+      activity.set(id, {last:m, unread:activity.get(id)?.unread || (unread.has(m.id) ? m.id : null)});
+    }
+    for (const draft of drafts.values()) {
+      if (!draft.address.focus?.task || !draft.body.trim()) continue;
+      const id = String(draft.address.focus.task);
+      activity.set(id, {...activity.get(id), draft:true});
+    }
+    refreshTaskSummaries();
+    refreshRecipientMarks();
     const n = unread.size;
     get("inbox").hidden = get("first").hidden = !n;
     get("inbox").firstElementChild.textContent = n;
@@ -75,16 +98,24 @@ const dispatcher = (() => {
       entry.classList.toggle("unread", unread.has(entry.dataset.id));
     }
   }
+  let feedKey;
   function recent() {
     const messages = (data()?.messages || []).filter(m => {
       if (selection.focus?.task) return m.focus?.task === selection.focus.task;
       if (selection.focus?.owner) return m.focus?.owner === selection.focus.owner;
       return !selection.id || m.topic === selection.id;
     });
-    const rows = messages.slice(-3).map(m => {
+    const visible = messages.slice(inline() ? -10 : -3);
+    const key = JSON.stringify([language, inline(), contextKey(), visible]);
+    if (feedKey === key) return refreshMarks();
+    feedKey = key;
+    const bottom = !feed.clientHeight || feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
+    const position = feed.scrollTop;
+    const rows = visible.map(m => {
       const row = node("div");
       row.setAttribute("role", "listitem");
       row.dataset.id = m.id;
+      row.dataset.mine = String(m.mine);
       const view = button("", () => dispatchHistory.open({id:m.id}));
       const who = m.mine ? tr("나", "You") : m.unverified ? tr("미검증", "Unverified") : label();
       const name = m.focus?.task ? who + " #" + m.focus.task : who;
@@ -96,23 +127,44 @@ const dispatcher = (() => {
     if (!rows.length) rows.push(node("small", selection.id ? tr("이 일에 관한 첫 질문을 보내세요.", "Ask about this task.") :
       tr("짧은 지시와 답변이 여기에 표시됩니다.", "Your recent messages will appear here.")));
     feed.replaceChildren(...rows);
+    feed.scrollTop = bottom ? feed.scrollHeight : position;
+    if (inline()) dispatchInbox.watch();
     refreshMarks();
   }
-  function toggle(value, focus = false) {
+  function syncRecipient() {
+    const on = expanded();
+    direct.setAttribute("aria-pressed", String(!on));
+    if (inline()) quickButton.setAttribute("aria-pressed", String(on));
+    else quickButton.removeAttribute("aria-pressed");
+  }
+  function focus() {
+    field.focus({preventScroll:true});
+    if (inline()) get("form").scrollIntoView({block:"nearest"});
+    return true;
+  }
+  function toggle(value, autoFocus = false) {
     if (!personal) return;
+    const opening = value && !expanded();
     get("recent").hidden = !value;
     get("toggle").setAttribute("aria-expanded", String(value));
     document.body.classList.toggle("desk-open", value);
-    if (focus && value) field.focus({preventScroll:true});
+    syncRecipient();
+    if (opening) feed.scrollTop = feed.scrollHeight;
+    if (inline()) dispatchInbox.watch();
+    if (autoFocus && value) focus();
   }
   function show() {
+    if (inline()) setDetailInfo(false);
     toggle(true, true);
     topNav.save();
   }
   function close() {
+    if (inline()) setDetailInfo(false);
     toggle(false);
     if (!quickButton.getClientRects().length) get("toggle").focus({preventScroll:true});
-    else if (matchMedia("(pointer: coarse)").matches || !conversation.focus()) quickButton.focus({preventScroll:true});
+    else if (matchMedia("(pointer: coarse)").matches || !conversation.focus()) {
+      (inline() ? direct : quickButton).focus({preventScroll:true});
+    }
     topNav.save();
   }
   // Only use contexts that were explicitly selected in this browser. A pasted link
@@ -136,6 +188,8 @@ const dispatcher = (() => {
     saveDrafts();
   }
   function follow(q) {
+    // The archive can also open a question outside the expanded task.
+    if (inline() && (!source?.task || q.focus?.task !== source.task)) selectRow(null);
     select(q.topic, q.focus, q);
     show();
   }
@@ -208,6 +262,7 @@ const dispatcher = (() => {
     field.readOnly = Boolean(disabled);
     get("send").disabled = Boolean(disabled || !field.value.trim());
     get("send").setAttribute("aria-label", current.sending ? words().saving : tr("디스패처에게 보내기", "Send to dispatcher"));
+    get("send").dataset.label = current.sending ? words().saving : tr("보내기", "Send");
     get("send").title = get("send").getAttribute("aria-label");
     get("move").hidden = !(stale && current.body && !offline && !current.sending);
     get("move").textContent = valid() ? tr("새 대상 확인 후 초안 옮기기", "Move draft to this recipient") :
@@ -259,8 +314,14 @@ const dispatcher = (() => {
         if (selection.quote) dispatchHistory.open({id:selection.quote.id});
         else dispatchHistory.open({context:{...selection.focus, topic:selection.id}});
       });
-      const cancel = button("×", () => {select(null); topNav.save(); field.focus();});
-      cancel.setAttribute("aria-label", tr("연결 해제", "Detach context"));
+      const unquote = inline() && selection.quote && selection.focus?.task;
+      const cancel = button("×", () => {
+        if (unquote) select(selection.id, selection.focus);
+        else if (inline()) selectRow(null);
+        else select(null);
+        show();
+      });
+      cancel.setAttribute("aria-label", unquote ? tr("질문 인용 해제", "Remove quoted question") : tr("연결 해제", "Detach context"));
       quote.replaceChildren(ref, cancel);
     }
     const k = keyFor(selection);
@@ -274,7 +335,8 @@ const dispatcher = (() => {
       field.value = draft.body;
       composing = false;
     }
-    field.placeholder = selection.id ? tr("이어서 묻기", "Follow up") : tr("짧은 지시나 질문", "Ask a question");
+    field.placeholder = selection.id ? tr("이어서 묻기", "Follow up") :
+      inline() ? tr("일반 질문 · 할 일 연결 없음", "General question · no task linked") : tr("짧은 지시나 질문", "Ask a question");
     recent();
     update();
   }
@@ -304,8 +366,13 @@ const dispatcher = (() => {
         return;
       }
       drafts.delete(keyFor(selection));
-      select(null);
-      topNav.syncContext();
+      if (inline()) {
+        selectRow(null);
+        show();
+      } else {
+        select(null);
+        topNav.syncContext();
+      }
     }
     drafts.set(keyFor(selection), {address:address(selection), body:draft.body});
     render();
@@ -314,7 +381,7 @@ const dispatcher = (() => {
   };
   get("form").onsubmit = async event => {
     event.preventDefault();
-    if (field.readOnly || get("send").disabled || composing || current.sending) return;
+    if (field.readOnly || get("send").disabled || composing || current.sending || (inline() && !field.getClientRects().length)) return;
     if (!valid() || current.rejected || !same(current.address, address(selection))) return update();
     const draft = current;
     const payload = {...draft.address, body:field.value.trim()};
@@ -361,12 +428,29 @@ const dispatcher = (() => {
   };
   function bind(row) {
     if (!personal) return;
+    // Keep the same dispatcher editor and request lifecycle. Move it only when
+    // entering or leaving a task, never while polling or composing a message.
+    const dock = taskList() && document.body.classList.contains("task-open") && Boolean(row);
+    if (dock !== inline()) {
+      if (dock) ui.detail.querySelector("#conversation").after(panel);
+      else ui.results.before(panel);
+      reserveSpace();
+      recent();
+    }
     const sid = row?.message?.to;
     const task = row?.binding?.task;
     source = row && sid && !row.managed && ["tasks","sessions","responses"].includes(active) ?
       {sid, task, epoch:row.binding?.epoch, handoff:row.message.replyTo} : null;
+    direct.hidden = !dock || !source;
     quickButton.hidden = !source;
-    quickButton.textContent = label();
+    refreshRecipientMarks();
+    if (!direct.hidden) {
+      const name = row.recipient || row.cells[3] || shortSessionId(sid);
+      direct.replaceChildren(node("span", name), node("span", tr("에게 직접", " · Direct")));
+      direct.title = tr(name + "에게 직접 보내기", "Message " + name + " directly");
+      quickButton.replaceChildren(stone(), node("b", label()), node("span", tr("에게 질문", "")));
+    } else quickButton.textContent = label();
+    syncRecipient();
     quickButton.title = tr("이 일에 관해 디스패처에게 묻기", "Ask the dispatcher about this work") + " · ⌘ J / Ctrl J";
     const pin = get("pin");
     pin.hidden = active !== "tasks" || !row;
@@ -383,6 +467,7 @@ const dispatcher = (() => {
   }
   function ask() {
     if (expanded() && field === document.activeElement) return close();
+    if (inline() && !source) selectRow(null);
     if (source) {
       pending = source;
       if (data()) resolveContext();
@@ -398,8 +483,15 @@ const dispatcher = (() => {
       return;
     }
     const w = assignments().get(ctx.task);
-    if (w?.focus && w.owner === ctx.sid && w.focus.epoch === ctx.epoch && w.focus.handoff === (ctx.handoff || null)) select(w.topic, w.focus);
-    else select("missing:" + ctx.task, {task:ctx.task, owner:ctx.sid});
+    if (!w?.focus || w.owner !== ctx.sid || w.focus.epoch !== ctx.epoch || w.focus.handoff !== (ctx.handoff || null)) {
+      return select("missing:" + ctx.task, {task:ctx.task, owner:ctx.sid});
+    }
+    // A quoted follow-up has its own draft. Resume it only for the exact
+    // assignment, keeping any ordinary question for that task separate.
+    const previous = inline() && (selection.id ? selection : [...contexts.values()].reverse().find(item =>
+      item.focus?.task === ctx.task && drafts.get(keyFor(item))?.body.trim()));
+    const quote = previous?.id === w.topic && same(previous.focus, w.focus) ? previous.quote : null;
+    select(w.topic, w.focus, quote);
   }
   async function pull() {
     if (!personal || pulling || document.hidden) return;
@@ -439,6 +531,7 @@ const dispatcher = (() => {
     event.preventDefault();
     return true;
   }
+  direct.onclick = close;
   quickButton.onclick = ask;
   field.onclick = () => {if (!expanded()) show();};
   get("toggle").onclick = () => expanded() ? close() : show();
@@ -449,5 +542,6 @@ const dispatcher = (() => {
   get("later").onclick = () => dispatchHistory.open({filter:"later"});
   get("history").onclick = () => dispatchHistory.open({context:selection.focus || undefined});
   const catchingUp = () => current?.until > Date.now();
-  return {bind, render, key, pull, catchingUp, follow, worker, statusText, refreshMarks, expanded, contextKey, leave, resume, show};
+  return {bind, render, key, pull, catchingUp, follow, worker, statusText, refreshMarks, expanded, contextKey, leave, resume, show,
+    focus, taskActivity, ask};
 })();

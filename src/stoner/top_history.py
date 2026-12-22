@@ -157,29 +157,93 @@ def _terminal(agent, sid):
     return ()
 
 
-def timeline(conn, sid, now):
+def task_previews(conn, rows):
+    """One screened line per current assignment. Never open session transcripts for a list."""
+    targets = [(row["id"], row["message"]["to"], row["message"]["replyTo"]) for row in rows
+               if row.get("canNote") and row.get("message", {}).get("replyTo")]
+    if not targets:
+        return {}
+    # Use the same three private projections as timeline. An owner alone cannot
+    # distinguish simultaneous tasks. Recheck the binding and guard in this read.
+    values = ",".join("(?,?,?)" for _ in targets)
+    messages = conn.execute(f"""
+        WITH selected(task, sid, root) AS (VALUES {values}),
+        bound AS (
+            SELECT s.* FROM selected s JOIN task t ON t.id=s.task AND t.owner=s.sid AND t.handoff_id=s.root
+            WHERE NOT EXISTS (SELECT 1 FROM session_guard WHERE session_id=s.sid)
+        ), roots AS (
+            SELECT * FROM bound
+            UNION ALL
+            SELECT b.task, b.sid, f.message_id FROM bound b JOIN task_followup f ON f.task_id=b.task
+        ), worker AS (
+            SELECT b.task, b.sid, m.id, m.created_at AS time, m.rowid AS seq, w.text
+            FROM roots b JOIN message m ON m.reply_to=b.root AND m.kind='reply'
+            JOIN temp.{web.WORKER_VIEW} w ON w.id=m.id AND w.sid=b.sid
+        ), parents AS (
+            SELECT * FROM bound
+            UNION ALL
+            SELECT task, sid, id FROM worker
+        ), sent AS (
+            -- Start with the assignment's messages, then look up receipts by
+            -- indexed timestamp. Scanning all Top receipts per task is costly.
+            SELECT b.task, q.id, q.time, q.seq, q.text
+            FROM parents b JOIN message p ON p.reply_to=b.root AND p.to_value=b.sid
+            CROSS JOIN temp.{web.TOP_OPERATOR_VIEW} q
+            WHERE q.time=p.created_at AND q.id=p.id AND q.context IS NULL
+        ), chat AS (
+            SELECT task, id, time, seq, text, 0 AS mine FROM worker
+            UNION ALL
+            SELECT task, id, time, seq, text, 1 FROM sent
+            UNION ALL
+            SELECT s.task, m.id, m.created_at, m.rowid, r.text, 0
+            FROM sent s JOIN temp.{web.TOP_REPLIES_VIEW} r ON r.reply_to=s.id AND NOT r.unverified
+            JOIN message m ON m.id=r.id
+        )
+        SELECT task, id, time, text, mine FROM (
+            SELECT *, row_number() OVER (PARTITION BY task ORDER BY time DESC, seq DESC) AS pos FROM chat
+        ) WHERE pos=1
+    """, [value for target in targets for value in target])
+    previews = {}
+    for task, mid, ts, body, mine in messages:
+        line = " ".join(body.split())
+        if line:
+            previews[task] = {"id": mid, "time": ts, "mine": bool(mine), "text": line[:120] + ("…" if len(line) > 120 else "")}
+    return previews
+
+
+def timeline(conn, sid, now, *, task=None):
     session = conn.execute("SELECT agent FROM agent_session WHERE session_id=?", (sid,)).fetchone()
     if not session:
         raise top_web_write.Rejected(404, "missingRow")
     if guard.guarded(conn, sid) or mailbox.is_dispatcher(conn, sid):
         raise top_web_write.Rejected(403, "protectedSession")
-    history = web.conversation(conn, sid, now)["rows"]
-    sent = dict(
-        conn.execute(
-            f"SELECT id,text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE sid=? AND context IS NULL ORDER BY time DESC,seq DESC LIMIT 30", (sid,)
-        )
-    )
-    mail = {}
+    roots = []
+    if task is not None:
+        row = conn.execute("SELECT handoff_id FROM task WHERE id=? AND owner=?", (task, sid)).fetchone()
+        if not row or not row[0]:
+            raise top_web_write.Rejected(404, "missingRow")
+        roots.append(row[0])
+        roots.extend(mid for mid, in conn.execute(
+            "SELECT f.message_id FROM task_followup f JOIN message h ON h.id=f.message_id "
+            "WHERE f.task_id=? AND h.to_type='session' AND h.to_value=?", (task, sid)
+        ))
+    history = web.conversation(conn, sid, now, roots=roots)["rows"]
+    sent, mail = {}, {}
     if history:
         marks = ",".join("?" for _ in history)
-        mail = dict(
-            conn.execute(f"SELECT id,text FROM temp.{web.WORKER_VIEW} WHERE sid=? AND id IN ({marks})", (sid, *(m["id"] for m in history)))
-        )
+        args = (sid, *(m["id"] for m in history))
+        sent = dict(conn.execute(
+            f"SELECT id,text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE sid=? AND context IS NULL AND id IN ({marks})", args
+        ))
+        mail = dict(conn.execute(f"SELECT id,text FROM temp.{web.WORKER_VIEW} WHERE sid=? AND id IN ({marks})", args))
     for item in history:
         if item["id"] in sent:
             item["text"] = sent[item["id"]]
         item["source"] = "top" if item.get("text") else "mail"
         if item["id"] in mail:
             item["text"] = mail[item["id"]]
+        if roots and (item.get("root") or item["parent"] or item["id"]) in roots[1:]:
+            # Follow-ups belong in the history. Only the current assignment is a reply target.
+            item.update(root=roots[0], canQuote=False)
     terminal = _terminal(session[0], sid)
     return {"rows": sorted([*history, *terminal], key=lambda row: row["time"]), "hasTerminal": bool(terminal)}

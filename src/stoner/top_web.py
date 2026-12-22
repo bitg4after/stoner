@@ -523,7 +523,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise Unavailable("schema")
                 if timeline:
                     from stoner import top_history
-                    self._json(200, top_history.timeline(conn, timeline[1], time.time()))
+                    if url.query and not re.fullmatch(r"task=[1-9][0-9]{0,17}", url.query):
+                        self._json(400, {"error": "invalid"})
+                        return
+                    task = int(url.query[5:]) if url.query else None
+                    self._json(200, top_history.timeline(conn, timeline[1], time.time(), task=task))
                 else:
                     self._json(200, top_web_data.conversation(conn, history[1], time.time()))
             except top_web_write.Rejected as exc:
@@ -578,6 +582,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             snapshot = server.snapshot(view, since)
+            if view == "tasks" and snapshot is not None and self._operator_key():
+                # Never mutate the cached rows shared with token-only clients.
+                from stoner import top_history
+                previews = top_history.task_previews(server.dashboard._connection(), snapshot["rows"])
+                snapshot = {**snapshot, "previews": previews}
         except Unavailable as e:
             self._json(503, {"error": str(e)})
         except (sqlite3.Error, OSError):
