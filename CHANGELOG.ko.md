@@ -8,6 +8,7 @@
 
 ### 수정
 
+- 확인된 dispatcher가 `send --kind handoff --to session:<id> --goal-orchestrator NAME`(MCP `goal_orchestrator`)으로 이미 떠 있는 세션에 목표 담당을 넘길 수 있음. 기존 담당을 대체하고 다른 세션 앞으로 남은 미배달 정기 보고 요청은 만료됨. 전에는 `--to new` 만 받아서, 꺼진 담당 세션으로 보고 요청이 계속 가고 몇 시간마다 무응답 경보가 떴음.
 - herdr 에서 `codex resume <id>` 로 띄운 Codex 도 감시기가 깨울 수 있음. herdr 가 그 pane 의 세션 ID 를 몰라서 못 찾던 문제를 pane 의 foreground 프로세스(pid·명령 인자)로 찾아 고침.
 - Claude 세션에 질문·권한 확인 창이 열려 있으면 '세션 무응답' 으로 알리지 않음. '확인 창 대기 — 답하면 전달' 로 기록하고 보낸 쪽에 알림. 창을 이미 닫았거나 허용한 도구가 도는 중이면(화면·턴 끝으로 판정) 평소처럼 처리.
 - 깨우기가 아무 데도 닿지 않았을 때 listen 로그와 깨우기 기록에 이유(`herdr_unmapped`, `herdr_status=<상태>`)를 남김. 전에는 `-` 만 남았음.

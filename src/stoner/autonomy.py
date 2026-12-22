@@ -176,6 +176,20 @@ def _workers(conn):
     return [sid for (sid,) in candidates if not owner(conn, sid) and _parent_goal(conn, sid)]
 
 
+def _report_head(role):
+    return f"{role} 정기 보고 — "
+
+
+def close_reports(conn, role, sid, now):
+    """담당자가 sid 로 바뀜: 다른 세션 앞으로 남은 미배달 정기 보고 요청을 만료시킴 (새 담당자는 자기 주기로 새로 받음)."""
+    head = _report_head(role)
+    conn.execute(
+        "UPDATE message SET expires_at = ? WHERE sender = 'stoner' AND kind = 'event' AND to_type = 'session' "
+        "AND to_value != ? AND substr(body, 1, ?) = ? AND (expires_at IS NULL OR expires_at > ?) "
+        "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = message.id AND d.session_id = message.to_value)",
+        (now, sid, len(head), head, now))
+
+
 def remind(conn, now):
     active = set()
     for sid, role in _owners(conn):
@@ -192,7 +206,7 @@ def remind(conn, now):
             # MCP 메모는 아무 세션이나 남길 수 있으므로 담당자가 쓴 것만 셈
             count = sum(author == sid for _, _, author in _entries(conn, role, row[0], limit=-1))
             mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
-                         body=f"{role} 정기 보고 — 진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요.")
+                         body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요.")
     # Avoid acquiring a write lock during an idle watchdog pass.
     stale = [(kind, ref) for kind, ref in conn.execute(
         "SELECT kind,ref FROM watchdog WHERE kind='autonomy' OR (kind='autonomy-context' AND NOT EXISTS "

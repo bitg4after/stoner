@@ -863,8 +863,11 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise failed(str(e))
     if args.json and not args.explain:
         raise failed(t("--json 은 --explain 과 함께만"))
-    if args.goal_orchestrator is not None and (args.reply or not args.to or args.to.partition(":")[0] != "new"):
-        raise failed("--goal-orchestrator requires --to new")
+    if args.goal_orchestrator is not None:
+        if args.reply or not args.to or args.to.partition(":")[0] not in ("new", "session"):
+            raise failed("--goal-orchestrator requires --to new or session:<id>")
+        if args.explain or args.follow_up is not None:
+            raise failed("--goal-orchestrator cannot be combined with --explain or --follow-up")
     if args.reassign and (args.kind != "handoff" or args.reply):
         raise failed(t("--reassign 은 --kind handoff 에만"))
     if args.supersedes and (args.kind != "handoff" or args.reply):
@@ -945,7 +948,13 @@ def cmd_send(args: argparse.Namespace) -> None:
     try:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
         herdr = adapters.herdr_agents() if args.require else None  # 외부 명령은 쓰기 잠금 밖에서
+        now, tag_names = time.time(), args.tag
+        if args.goal_orchestrator is not None:
+            from stoner import goals
+            lead = goals.orchestrator_target(conn, sender, kind, r.to_type, r.to_value, verified)
         with conn:
+            if args.goal_orchestrator is not None:
+                tag_names = [*tag_names, goals.register_orchestrator(conn, args.goal_orchestrator, lead, now, replace=True)]
             if args.require:
                 # M8 강제: explain 과 같은 판정. 판정·저장·재판정을 한 쓰기 트랜잭션에서 (그 사이 다른 연결이 세션을
                 # 등록하지 못함). refuse 면 메시지를 만들지 않음 (예외로 되돌림)
@@ -954,8 +963,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                 plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr)
                 _refuse_if(plan, failed)
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
-                                  now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
-                                  reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
+                                  now=now, subject=args.subject, ticket_key=args.ticket, refs=args.ref,
+                                  reply_to=args.reply, priority=args.priority, attach=r.attach, tags=tag_names,
                                   tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign,
                                   supersedes=args.supersedes, lineage=lineage, choices=choices,
                                   follow_up=args.follow_up, scope=args.scope)

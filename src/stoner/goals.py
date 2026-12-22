@@ -57,6 +57,8 @@ t = i18n.translator({
     "열림": "open",
     "달성": "done",
     "내림": "dropped",
+    "{role} 담당이 세션 {sid} 로 바뀜 — 이 세션은 더는 이 목표의 담당이 아님": (
+        "{role} is now led by session {sid} — this session no longer leads the goal"),
     "할 일": "requests",
     "작업": "work",
 })
@@ -102,28 +104,59 @@ def orchestrator_goal(conn, sid: str) -> str | None:
     return name if conn.execute("SELECT 1 FROM goal WHERE name = ? AND state = 'open'", (name,)).fetchone() else None
 
 
-def register_orchestrator(conn, name: str, sid: str, now: float) -> str:
-    """같은 쓰기 트랜잭션에서 종료가 확인된 담당자만 교체한다."""
-    from stoner import assignment, ingress, lease_failover
+def orchestrator_target(conn, sender: str, kind: str, to_type: str, to_value: str | None, verified: bool) -> str:
+    """이미 떠 있는 세션을 담당자로 지정할 때의 확인. 받는 세션의 지금 전체 ID. 프로세스 목록을 읽으므로 쓰기 잠금 밖에서 부른다."""
+    from stoner import ingress, mailbox, store
+    if kind != "handoff" or to_type != "session":
+        raise ValueError("goal_orchestrator requires a handoff to new or session:<id>")
+    if not verified or not ingress.is_active_dispatcher(conn, sender):
+        raise ValueError("goal_orchestrator requires a verified dispatcher")
+    sid = store.resolve_session(conn, mailbox.session_target(conn, to_value or ""))
+    if ingress.is_active_dispatcher(conn, sid):
+        raise ValueError("the dispatcher cannot be a goal orchestrator")
+    if not ingress.is_alive(conn, sid):
+        raise ValueError(f"session {sid} is not running")
+    return sid
+
+
+def register_orchestrator(conn, name: str, sid: str, now: float, *, replace: bool = False) -> str:
+    """담당자를 등록하고 옛 담당자가 못 받은 정기 보고 요청을 닫는다 (메시지 기록과 같은 쓰기 트랜잭션).
+    기본은 종료가 확인된 담당자만 교체한다. replace: dispatcher 가 살아 있는 세션을 직접 지정한 경우 (orchestrator_target).
+    기존 담당자의 생존 여부와 관계없이 교체하고, 종료 기록이 없는 옛 담당자에게 알린다."""
+    from stoner import assignment, autonomy, ingress, lease_failover, mailbox
     if not isinstance(name, str):
         raise ValueError("goal_orchestrator must be a goal name")
     assignment.begin(conn)
     name = _require_open(conn, name)["name"]
     role = f"goal:{name}"
     old = ingress.get_role(conn, role)
-    if old and not lease_failover.confirmed_ended(conn, old.session_id, now):
+    previous = []
+    if replace:
+        other = orchestrator_goal(conn, sid)
+        if other and other != name:
+            raise ValueError(f"session {sid} already leads goal:{other}")
+        # 역할 등록 없이 첫 인계 제목으로만 판정되던 담당자도 포함 (등록하면 더는 담당자로 보지 않음)
+        previous = [s for s, owned in autonomy._owners(conn) if owned == role and s != sid]
+    elif old and not lease_failover.confirmed_ended(conn, old.session_id, now):
         raise ValueError(f"{role} already assigned")
     conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES (?, ?, ?) "
                  "ON CONFLICT(role) DO UPDATE SET session_id = excluded.session_id, assigned_at = excluded.assigned_at, "
                  "spawned_at = NULL", (role, sid, now))
+    autonomy.close_reports(conn, role, sid, now)
+    for s in previous:  # 깨우지 않는 event: 꺼진 세션이어도 무응답 경보를 만들지 않음
+        mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=s, now=now,
+                     body=t("{role} 담당이 세션 {sid} 로 바뀜 — 이 세션은 더는 이 목표의 담당이 아님", role=role, sid=sid[:8]))
     return name
 
 
 def inherit_orchestrator(conn, owner: str, new: str, handoff: str | None, now: float) -> None:
-    """기동 인계가 승계됐을 때만 역할도 이동. 같은 세션의 다른 일은 제외."""
+    """역할을 준 인계가 승계됐을 때만 역할도 이동. 같은 세션의 다른 일은 제외.
+    역할을 준 인계는 등록과 같은 시각에 기록된 것 (이미 다른 일을 하던 세션을 지정한 경우). 없으면 최초 인계."""
     from stoner import mailbox
-    first = conn.execute("SELECT id, sender FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ? "
-                         "ORDER BY created_at, rowid LIMIT 1", (owner,)).fetchone()
+    first = conn.execute(
+        "SELECT id, sender FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ?1 "
+        "ORDER BY created_at IN (SELECT assigned_at FROM session_role WHERE session_id = ?1 AND role GLOB 'goal:?*') DESC, "
+        "created_at, rowid LIMIT 1", (owner,)).fetchone()
     if not first or first[0] != handoff or not (name := orchestrator_goal(conn, owner)):
         return
     role = f"goal:{name}"

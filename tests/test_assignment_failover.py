@@ -1769,6 +1769,24 @@ def test_goal_orchestrator_follows_confirmed_replacement(conn, legacy):
     assert goals.orchestrator_goal(conn, WORK) is None
 
 
+def test_goal_role_follows_the_handoff_that_granted_it(conn):
+    """이미 다른 일을 맡은 세션을 담당자로 지정한 경우: 최초 인계가 아니라 역할을 준 인계를 따라감."""
+    from stoner import goals
+
+    assigned(conn)
+    first, = conn.execute("SELECT id FROM message WHERE kind = 'handoff' AND to_value = ? ORDER BY created_at LIMIT 1",
+                          (WORK,)).fetchone()
+    with conn:
+        goals.add(conn, "demo", "goal", "2099-12-31", ["test"], NOW - 700)
+        goals.register_orchestrator(conn, "demo", WORK, NOW - 100, replace=True)
+        grant = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK,
+                             body="lead the goal", now=NOW - 100, sender_verified=True)
+        goals.inherit_orchestrator(conn, WORK, "new", first, NOW)
+        assert ingress.get_role(conn, "goal:demo").session_id == WORK
+        goals.inherit_orchestrator(conn, WORK, "new", grant, NOW)
+    assert ingress.get_role(conn, "goal:demo").session_id == "new"
+
+
 def test_goal_role_stays_with_owner_when_another_task_moves(conn):
     from stoner import goals
 

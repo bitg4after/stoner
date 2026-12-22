@@ -2769,6 +2769,119 @@ def test_goal_launch_requires_verification_and_rolls_back_on_spawn_error(conn, d
     assert ingress.get_role(conn, "goal:demo") is None
 
 
+@pytest.fixture
+def goal_lead(conn, disp, monkeypatch):
+    """goal demo 담당 old(응답 없음)와 살아 있는 세션 next. 정기 보고 요청이 old 앞에 밀려 있음."""
+    from stoner import autonomy, goals
+
+    start_session("old")
+    start_session("next")
+    monkeypatch.setattr(mailbox, "sender_verified", lambda *a, **kw: True)
+    monkeypatch.setattr(ingress, "is_alive", lambda c, sid, live=None: sid in ("disp", "next"))
+    now = time.time()
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+        goals.register_orchestrator(conn, "demo", "old", 20)
+        autonomy.remind(conn, now - 11000)
+        autonomy.remind(conn, now - 100)
+    return now
+
+
+def _send_goal(monkeypatch, capsys, mcp, to="session:next", goal="demo", kind="handoff"):
+    """(성공 여부, 출력)"""
+    if mcp:
+        res = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "send", "arguments": {"to": to, "kind": kind, "session": "disp",
+                                         "body": "이어서 진행", "goal_orchestrator": goal}}})["result"]
+        return not res.get("isError"), res["content"][0]["text"]
+    argv = ("이어서 진행", "--kind", kind, "--to", to, "--goal-orchestrator", goal)
+    monkeypatch.setattr(sys, "argv", ["stoner", "send", *argv])
+    try:
+        cli.main()
+    except SystemExit as e:
+        return False, str(e)
+    return True, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("mcp", [True, False])
+def test_reassign_goal_orchestrator_to_live_session(conn, disp, goal_lead, monkeypatch, capsys, mcp, legacy):
+    from stoner import autonomy, goals, watchdog
+
+    if legacy:  # 역할 등록 없이 첫 인계 제목·태그로만 판정되는 담당자
+        with conn:
+            ingress.unassign(conn, "goal:demo")
+            mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="old", body="일", now=30,
+                         subject="goal demo 오케스트레이터", tags=["demo"], ttl=1, sender_verified=True)
+        assert goals.orchestrator_goal(conn, "old") == "demo"
+    now = goal_lead
+    assert len(watchdog.undelivered(conn, now)["old"]) == 1
+    ok, out = _send_goal(monkeypatch, capsys, mcp)
+    assert ok, out
+    assert not disp[1]  # 새 세션을 띄우지 않음
+    assert ingress.get_role(conn, "goal:demo").session_id == "next"
+    assert goals.orchestrator_goal(conn, "next") == "demo" and goals.orchestrator_goal(conn, "old") is None
+    tags_json, = conn.execute("SELECT tags FROM message WHERE kind = 'handoff' AND to_value = 'next'").fetchone()
+    assert "demo" in json.loads(tags_json)
+    # 밀린 정기 보고는 닫히고, 남는 것은 깨우지 않는 교체 알림뿐 → 옛 세션 무응답 경보가 더 안 생김
+    later = time.time() + 1
+    assert "old" not in watchdog.undelivered(conn, later)
+    assert [m.priority for m in mailbox.pending_for(conn, "old", later) if "goal:demo" in m.body] == ["normal"]
+    autonomy.remind(conn, later)
+    autonomy.remind(conn, later + 3 * 3600)
+    reports = [sid for (sid,) in conn.execute(
+        "SELECT to_value FROM message WHERE body LIKE 'goal:demo 정기 보고%' AND created_at >= ?", (later,))]
+    assert reports == ["next"]
+
+
+def test_reassign_goal_orchestrator_keeps_delivered_and_unrelated_messages(conn, goal_lead, monkeypatch, capsys):
+    with conn:
+        report, = conn.execute("SELECT id FROM message WHERE body LIKE 'goal:demo 정기 보고%'").fetchone()
+        mailbox.mark_delivered(conn, [report], "old", "test", goal_lead)
+        other = mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value="old",
+                             body="goal:demo2 정기 보고 — 다른 목표", now=goal_lead)
+    before = dict(conn.execute("SELECT id, expires_at FROM message WHERE id IN (?, ?)", (report, other)).fetchall())
+    ok, out = _send_goal(monkeypatch, capsys, False)
+    assert ok, out
+    assert before == dict(conn.execute("SELECT id, expires_at FROM message WHERE id IN (?, ?)", (report, other)).fetchall())
+
+
+@pytest.mark.parametrize("mcp", [True, False])
+@pytest.mark.parametrize("case", ["dead", "unknown", "dispatcher", "other-goal", "no-goal", "event", "ticket",
+                                  "unverified", "not-dispatcher"])
+def test_reassign_goal_orchestrator_refusals(conn, goal_lead, monkeypatch, capsys, mcp, case):
+    from stoner import goals
+
+    args = {"dead": {"to": "session:old"}, "unknown": {"to": "session:" + "f" * 12},
+            "dispatcher": {"to": "session:disp"}, "no-goal": {"goal": "none"}, "event": {"kind": "event"},
+            "ticket": {"to": "ticket:AB-1"}}.get(case, {})
+    if case == "other-goal":
+        with conn:
+            goals.add(conn, "second", "목표", "2099-12-31", ["검증"], 10)
+            goals.register_orchestrator(conn, "second", "next", 20)
+    elif case == "unverified":
+        monkeypatch.setattr(mailbox, "sender_verified", lambda *a, **kw: False)
+    elif case == "not-dispatcher":
+        with conn:
+            ingress.assign(conn, "next", 40.0)
+    before = conn.execute("SELECT id, expires_at FROM message ORDER BY id").fetchall()
+    ok, out = _send_goal(monkeypatch, capsys, mcp, **args)
+    assert not ok, out
+    assert {"dead": "not running", "dispatcher": "cannot be a goal orchestrator", "other-goal": "already leads goal:second",
+            "event": "handoff", "ticket": "session:<id>", "unverified": "verified dispatcher",
+            "not-dispatcher": "verified dispatcher", "unknown": "f" * 12, "no-goal": "none"}[case] in out
+    assert ingress.get_role(conn, "goal:demo").session_id == "old"
+    assert conn.execute("SELECT id, expires_at FROM message ORDER BY id").fetchall() == before
+
+
+@pytest.mark.parametrize("extra", [("--follow-up", "1"), ("--explain",)])
+def test_goal_orchestrator_rejects_combined_options(conn, goal_lead, monkeypatch, capsys, extra):
+    out = send_cli_fails(monkeypatch, capsys, "일", "--kind", "handoff", "--to", "session:next",
+                         "--goal-orchestrator", "demo", *extra)
+    assert "cannot be combined" in out
+    assert ingress.get_role(conn, "goal:demo").session_id == "old"
+
+
 @pytest.mark.parametrize("state", ["ended", "dead", "live", "partial", "unknown", "launching", "expired"])
 def test_goal_owner_replacement(conn, monkeypatch, state):
     from stoner import agents, goals, tabs
