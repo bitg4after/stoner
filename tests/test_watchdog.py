@@ -732,3 +732,114 @@ def test_app_wake_skipped_cases_alert_as_before(conn, calls, case):
         alerts += watchdog.check(conn, now, exclude=frozenset({"other"}))
     assert len(alerts) == 1 and "dispatcher 에 앱 깨우기 요청" not in alerts[0].text
     assert conn.execute("SELECT COUNT(*) FROM watchdog WHERE kind = 'app-wake'").fetchone()[0] == 0
+
+
+def test_claude_dialog_wait_defers_instead_of_wake(conn, calls):
+    """Claude 질문 창이 열리면 대기자가 내려감 → 깨우지 않고 '창 대기' 로 알림, 오경보 '무응답' 안 냄 (#ee1fa4ba)."""
+    from stoner import waittab
+
+    session(conn, "s1", surface="SURF")
+    calls["surface"] = "SURF"
+    mid = send(conn, "s1", 100.0)
+    waittab.mark(conn, "s1", "question", 99.0, move=False)
+    (alert,) = check(conn, 2000.0)
+    assert alert.message_id == mid and "확인 창 대기" in alert.text and "무응답" not in alert.text
+    assert calls["cmux"] == [] and calls["paste"] == [] and not alert.managed_approval
+    assert check(conn, 2001.0) == []
+    (payload,) = conn.execute("SELECT payload FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone()
+    assert json.loads(payload)["outcome"] == "deferred" and json.loads(payload)["reason"] == "dialog"
+
+    waittab.clear(conn, "s1", 2002.0)  # 답함 → 다시 평소처럼 깨움
+    assert check(conn, 2003.0) == []
+    assert len(calls["cmux"]) == 1
+
+
+@pytest.mark.parametrize("herdr, reason", [({}, "herdr_unmapped"),
+                                           ({"s1": {"agent_status": "blocked", "pane_id": "p"}}, "herdr_status=blocked")])
+def test_herdr_skip_reason_in_code_and_log(conn, calls, monkeypatch, herdr, reason):
+    session(conn, "s1")
+    with conn:
+        store.set_terminal_env(conn, "s1", ["cmux", "herdr"], None)
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: herdr)
+    send(conn, "s1", 100.0)
+    logs = []
+    watchdog.check(conn, 105.0, log=logs.append)
+    assert logs == [f"watchdog: s1 깨우기 1회차 → - ({reason})"]
+    (payload,) = conn.execute("SELECT payload FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone()
+    assert json.loads(payload)["reason"] == reason
+
+
+QUESTION_SCREEN = "어떤 방식으로 할까요?\n\n❯ 1. A 안\n  2. B 안\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"
+PERMISSION_SCREEN = "Bash command\n  pytest -q\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+IDLE_SCREEN = "⏺ Interrupted by user\n\n────────────\n❯ \n────────────\n  ? for shortcuts\n"
+
+
+@pytest.mark.parametrize("reason, shown", [("question", QUESTION_SCREEN), ("permission", PERMISSION_SCREEN)])
+def test_claude_dialog_on_screen_defers_wake(conn, calls, reason, shown):
+    from stoner import waittab
+
+    session(conn, "s1", surface="SURF")
+    calls.update(surface="SURF", screen=shown)
+    send(conn, "s1", 100.0)
+    waittab.mark(conn, "s1", reason, 99.0, move=False)
+    (alert,) = check(conn, 2000.0)
+    assert "확인 창 대기" in alert.text and calls["cmux"] == [] and calls["paste"] == []
+
+
+def test_claude_dialog_closed_without_hook_is_woken(conn, calls):
+    """Esc 로 닫으면 대기를 푸는 hook 이 안 옴 → 화면에 창이 없으면 평소처럼 깨움 (PR #364 리뷰)."""
+    from stoner import waittab
+
+    session(conn, "s1", surface="SURF")
+    calls.update(surface="SURF", screen=IDLE_SCREEN)
+    waittab.mark(conn, "s1", "question", 99.0, move=False)
+    send(conn, "s1", 100.0)
+    assert check(conn, 105.0) == []
+    assert len(calls["cmux"]) == 1 and calls["paste"] == ["SURF"]
+
+
+def test_claude_dialog_record_before_turn_end_is_ignored(conn, calls):
+    """대기 뒤 턴이 끝났으면 남은 기록 → 화면을 못 읽어도 깨움."""
+    from stoner import waittab
+
+    session(conn, "s1", surface="SURF")
+    calls["surface"] = "SURF"
+    waittab.mark(conn, "s1", "permission", 50.0, move=False)
+    with conn:
+        conn.execute("UPDATE agent_session SET turn_ended_at = 60 WHERE session_id = 's1'")
+    send(conn, "s1", 100.0)
+    assert check(conn, 105.0) == []
+    assert len(calls["cmux"]) == 1
+
+
+def test_claude_approved_long_tool_is_busy_not_dialog(conn, calls):
+    """터미널에서 허용한 뒤 도구가 오래 돌면 기록은 열려 있지만 작업 중 → 알리지도 깨우지도 않음."""
+    from stoner import waittab
+
+    session(conn, "s1", surface="SURF")
+    calls.update(surface="SURF", screen="⏺ Bash(pytest)\n  Running…\n\n✻ Working (esc to interrupt)\n")
+    waittab.mark(conn, "s1", "permission", 99.0, move=False)
+    send(conn, "s1", 100.0)
+    assert check(conn, 2000.0) == [] and calls["cmux"] == [] and calls["paste"] == []
+
+
+def test_claude_dialog_in_herdr_reads_its_pane(conn, calls, monkeypatch):
+    from stoner import remote, waittab
+
+    session(conn, "s1")
+    with conn:
+        store.set_terminal_env(conn, "s1", ["cmux", "herdr"], None)
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {"s1": {"agent_status": "blocked", "pane_id": "p"}})
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: QUESTION_SCREEN if term.id == "p" else "")
+    waittab.mark(conn, "s1", "question", 99.0, move=False)
+    send(conn, "s1", 100.0)
+    (alert,) = check(conn, 2000.0)
+    assert "확인 창 대기" in alert.text
+
+
+def test_question_shown_ignores_past_question():
+    from stoner import remote
+
+    assert remote.question_shown(QUESTION_SCREEN)
+    assert not remote.question_shown(QUESTION_SCREEN + IDLE_SCREEN)
+    assert not remote.question_shown(IDLE_SCREEN) and not remote.question_shown(None)

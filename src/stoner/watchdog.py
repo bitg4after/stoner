@@ -44,6 +44,7 @@ _EN = {
         "idle with no waiter (last activity {ago} ago; waiters end after 7 days)",
     "쉬는 중, 알림을 안 읽음": "idle, notice not read",
     "Codex 승인 대기 — /pending 으로 확인": "waiting for Codex approval — see /pending",
+    "확인 창 대기 — 답하면 전달 (hook-inject)": "waiting on a prompt — delivered once answered (hook-inject)",
     "Codex 작업 중 — 다음 훅에서 메시지를 받을 수 있음": "Codex is busy — it can pick up messages at the next hook",
     "Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 배달 (hook-inject)":
         "Codex is working (no approval prompt) — delivered at its next tool call (hook-inject)",
@@ -290,6 +291,31 @@ def codex_approval_wait(conn, sid: str) -> bool:
                         "AND cleared_at IS NULL", (sid,)).fetchone() is not None
 
 
+def dialog_wait(conn, sid: str, read_screen) -> bool:
+    """Claude 질문·권한 확인 창이 떠 있다고 볼 근거가 있는지 (글로 끝난 질문 ask-text·ask-reply 는 창이 아님).
+    hook 기록(session_wait)은 Esc 로 닫거나 터미널에서 허용한 뒤 도구가 도는 동안에도 열려 있음 → 대기 뒤 턴이 끝났으면
+    남은 기록으로 보고, 화면을 읽을 수 있으면 창이 보일 때만 대기. 화면을 못 읽을 때만 hook 기록을 따름.
+    read_screen: 화면 글을 읽는 함수 (열린 기록이 있을 때만 부름)."""
+    from stoner import remote
+    if not conn.execute("SELECT 1 FROM session_wait w JOIN agent_session s USING (session_id) WHERE w.session_id = ? "
+                        "AND w.reason IN ('question', 'permission') AND w.cleared_at IS NULL "
+                        "AND (s.turn_ended_at IS NULL OR s.turn_ended_at <= w.since)", (sid,)).fetchone():
+        return False
+    scr = read_screen()
+    return not (scr and scr.strip()) or remote.dialog_shown(scr) or remote.question_shown(scr)
+
+
+def _claude_screen(s: Session, in_herdr: bool, locate) -> str | None:
+    """Claude 세션 화면 글 (cmux 탭 → Orca, herdr 안이면 그 pane). 못 찾거나 못 읽으면 빈 값."""
+    from stoner import remote
+    if in_herdr:
+        term = adapters.herdr_terminal(s.session_id)
+        return remote._screen(term) if term else None
+    if surf := locate(s):
+        return screen(surf)
+    return orca_screen(term) if (term := orca_term(s)) else None
+
+
 def codex_prompt_shown(conn, sid: str, scr: str | None) -> bool:
     """Codex 확인 창이 떠 있다고 볼 근거가 있는지. 근거는 PermissionRequest hook 이 연 대기(session_wait)인데, 이 대기는
     승인한 뒤에도 그 도구가 끝날 때(PostToolUse)까지 열려 있음 → 승인 뒤 긴 명령이 도는 동안 승인 대기로 오판함.
@@ -310,12 +336,15 @@ def _notice(conn: sqlite3.Connection, sid: str, ids) -> str:
 
 def wake(
     conn: sqlite3.Connection, s: Session, ids: list[str], alive: bool, *, locate=None, now: float | None = None,
+    why: list[str] | None = None,
 ) -> list[str]:
-    """Try the available routes and return the labels used in watchdog alerts."""
+    """Try the available routes and return the labels used in watchdog alerts.
+    why: 수단을 건너뛰어 못 전했으면 그 이유 코드(health 와 같은 값)를 붙여 줌 (listen 로그용)."""
     at = time.time() if now is None else now
     tried = []
     transports = []
     delivered = False
+    skipped = None
 
     def attempt(transport, ok, label):
         nonlocal delivered
@@ -326,6 +355,8 @@ def wake(
         return ok
 
     def finish(code: str | None) -> list[str]:
+        if skipped and code == skipped and why is not None:
+            why.append(code)
         health.record_wake(conn, s.session_id, s.agent, transports, "failed" if code else "delivered",
                            code, at, source="watchdog", event_id=f"{s.session_id}@{now!r}" if now is not None else None)
         return tried
@@ -364,11 +395,14 @@ def wake(
                     attempt("herdr-prompt", ok, "herdr 입력")
                 elif not in_herdr and not info and not surface and (term := orca_term(s)):
                     attempt("orca-input", orca_type(term, notice), "Orca 입력")
+                elif in_herdr:
+                    skipped = (f"herdr_status={info.get('agent_status')}" if info and info.get("pane_id")
+                               else "herdr_unmapped")
     failed = {
         "codex-queue": "queue_failed", "cmux-unhibernate": "unhibernate_failed", "cmux-message": "cmux_message_failed",
         "cmux-paste": "paste_failed", "herdr-prompt": "herdr_prompt_failed", "orca-input": "orca_input_failed",
     }
-    code = failed[transports[-1]] if transports else "no_surface"
+    code = failed[transports[-1]] if transports else skipped or "no_surface"
     return finish(None if delivered else code)
 
 
@@ -627,17 +661,22 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                 alerts.append(alert)
         live_pid = live.pids.get(sid) if s.agent in live.agents else None
         in_herdr = store.session_in_herdr(conn, sid)
-        if alive and s.agent == "codex" and codex_approval_wait(conn, sid):
-            surf = locate(s) if not in_herdr and s.pid == live_pid else None
-            approval = codex_prompt_shown(conn, sid, screen(surf) if surf else None)
+        codex_wait = alive and s.agent == "codex" and codex_approval_wait(conn, sid)
+        # Claude 는 질문·확인 창이 열리면 대기자를 일부러 내림 (remote.handle_hook) → 깨울 수 없고 답한 뒤 hook 이 넣음 (#ee1fa4ba)
+        claude_wait = (alive and s.agent == "claude" and not s.waiter_live(now)
+                       and dialog_wait(conn, sid, lambda: _claude_screen(s, in_herdr, locate)))
+        if codex_wait or claude_wait:
+            surf = locate(s) if codex_wait and not in_herdr and s.pid == live_pid else None
+            approval = claude_wait or codex_prompt_shown(conn, sid, screen(surf) if surf else None)
             # 확인 창 없이 작업 중이면 깨울 수 없고(입력 불가) 다음 도구 호출 hook 이 메시지를 넣음 → 그 이유를 알림
             _record_deferred(conn, s, mids[0], [], "dialog" if approval else "busy", now)
             prior = _watch(conn, "approval-wait", sid)
             if now - oldest >= wake_sec + alert_sec and (not prior or msgs[-1][1] > prior[3]):
                 text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=msgs[0][0],
-                         reason=t("Codex 승인 대기 — /pending 으로 확인") if approval
+                         reason=t("확인 창 대기 — 답하면 전달 (hook-inject)") if claude_wait
+                         else t("Codex 승인 대기 — /pending 으로 확인") if approval
                          else t("Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 배달 (hook-inject)"))
-                managed = approval and _managed_worker(conn, sid)
+                managed = codex_wait and approval and _managed_worker(conn, sid)
                 with conn:
                     conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) "
                                  "VALUES ('approval-wait', ?, ?, 0, ?) "
@@ -688,8 +727,9 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                 if cmux_outcome == "unavailable" and "cmux-paste" not in transports:
                     _record_deferred(conn, s, mids[0], transports, code, now)
             else:
+                why = []
                 done = wake(conn, s, mids, alive, locate=locate if s.agent != "codex" or surf else lambda _: None,
-                            now=now)
+                            now=now, why=why)
             if cmux_outcome or (not alive and not done):
                 attempts = WAKES  # This path has no safe automatic retry.
             else:
@@ -707,7 +747,8 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             if cmux_outcome:
                 log(t("watchdog: {sid} Codex cmux → {tried}", sid=sid[:8], tried=", ".join(done)))
             else:
-                log(t("watchdog: {sid} 깨우기 {n}회차 → {tried}", sid=sid[:8], n=attempts, tried=", ".join(done) or "-"))
+                log(t("watchdog: {sid} 깨우기 {n}회차 → {tried}", sid=sid[:8], n=attempts,
+                      tried=", ".join(done) or ("- (" + ", ".join(why) + ")" if why else "-")))
             attempt_at = now
             if attempts < WAKES:
                 continue

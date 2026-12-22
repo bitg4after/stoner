@@ -170,9 +170,15 @@ def herdr_agents() -> dict[str, dict]:
     except (json.JSONDecodeError, KeyError):
         return {}
     found = {a["agent_session"]["value"]: a for a in agents if a.get("agent_session", {}).get("value")}
-    # 백그라운드로 옮겨 이어진 세션은 herdr 가 아직 옛 세션 ID 로 알고 있음. 그 pane 이 새 세션 화면을 보여 주므로 같이 연결
     conn = store.connect()
     try:
+        # `codex resume <id>` 로 띄운 pane 은 herdr 가 세션 ID 를 모름 (12-22 #ee1fa4ba) → pane 의 foreground 프로세스로 찾음
+        for a in agents:
+            if a.get("pane_id") and not a.get("agent_session", {}).get("value"):
+                sid = _herdr_pane_session(conn, a["pane_id"])
+                if sid and sid not in found:
+                    found[sid] = a
+        # 백그라운드로 옮겨 이어진 세션은 herdr 가 아직 옛 세션 ID 로 알고 있음. 그 pane 이 새 세션 화면을 보여 주므로 같이 연결
         for old, new in conn.execute("SELECT session_id, continued_in FROM agent_session "
                                      "WHERE continued_in IS NOT NULL ORDER BY ended_at"):
             if old in found and new not in found:
@@ -180,6 +186,26 @@ def herdr_agents() -> dict[str, dict]:
     finally:
         conn.close()
     return found
+
+
+def _herdr_pane_session(conn, pane_id: str) -> str | None:
+    """pane 의 foreground 프로세스 pid 또는 명령 인자(`codex resume <id>` 등)에 맞는 살아 있는 세션 ID.
+    하위 에이전트 세션도 Codex 프로세스 pid 를 같이 씀 → 인자에 적힌 세션이 그 pid 면 먼저, 다음은 pid, 끝으로 인자만."""
+    out = run(["herdr", "pane", "process-info", "--pane", pane_id], timeout=5)
+    try:
+        procs = json.loads(out or "")["result"]["process_info"]["foreground_processes"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+    pids = [p["pid"] for p in procs if isinstance(p.get("pid"), int)]
+    args = [a for p in procs for a in p.get("argv") or [] if isinstance(a, str)]
+    by_pid, by_arg = (f"{column} IN ({','.join('?' * len(values))})"
+                      for column, values in (("pid", pids), ("session_id", args)))
+    for where, values in ((f"{by_arg} AND {by_pid}", args + pids), (by_pid, pids), (by_arg, args)):
+        row = conn.execute(f"SELECT session_id FROM agent_session WHERE ended_at IS NULL AND {where} "
+                           "ORDER BY last_seen_at DESC LIMIT 1", values).fetchone()
+        if row:
+            return row[0]
+    return None
 
 
 def herdr_notice(session_id: str, count: int, handoffs: int = 0, assigned: int = 0, others: bool = True,
