@@ -732,3 +732,38 @@ def test_app_wake_skipped_cases_alert_as_before(conn, calls, case):
         alerts += watchdog.check(conn, now, exclude=frozenset({"other"}))
     assert len(alerts) == 1 and "dispatcher 에 앱 깨우기 요청" not in alerts[0].text
     assert conn.execute("SELECT COUNT(*) FROM watchdog WHERE kind = 'app-wake'").fetchone()[0] == 0
+
+
+def test_claude_dialog_wait_defers_instead_of_wake(conn, calls):
+    """Claude 질문 창이 열리면 대기자가 내려감 → 깨우지 않고 '창 대기' 로 알림, 오경보 '무응답' 안 냄 (#ee1fa4ba)."""
+    from stoner import waittab
+
+    session(conn, "s1", surface="SURF")
+    calls["surface"] = "SURF"
+    mid = send(conn, "s1", 100.0)
+    waittab.mark(conn, "s1", "question", 99.0, move=False)
+    (alert,) = check(conn, 2000.0)
+    assert alert.message_id == mid and "확인 창 대기" in alert.text and "무응답" not in alert.text
+    assert calls["cmux"] == [] and calls["paste"] == [] and not alert.managed_approval
+    assert check(conn, 2001.0) == []
+    (payload,) = conn.execute("SELECT payload FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone()
+    assert json.loads(payload)["outcome"] == "deferred" and json.loads(payload)["reason"] == "dialog"
+
+    waittab.clear(conn, "s1", 2002.0)  # 답함 → 다시 평소처럼 깨움
+    assert check(conn, 2003.0) == []
+    assert len(calls["cmux"]) == 1
+
+
+@pytest.mark.parametrize("herdr, reason", [({}, "herdr_unmapped"),
+                                           ({"s1": {"agent_status": "blocked", "pane_id": "p"}}, "herdr_status=blocked")])
+def test_herdr_skip_reason_in_code_and_log(conn, calls, monkeypatch, herdr, reason):
+    session(conn, "s1")
+    with conn:
+        store.set_terminal_env(conn, "s1", ["cmux", "herdr"], None)
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: herdr)
+    send(conn, "s1", 100.0)
+    logs = []
+    watchdog.check(conn, 105.0, log=logs.append)
+    assert logs == [f"watchdog: s1 깨우기 1회차 → - ({reason})"]
+    (payload,) = conn.execute("SELECT payload FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone()
+    assert json.loads(payload)["reason"] == reason

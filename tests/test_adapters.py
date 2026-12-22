@@ -558,3 +558,29 @@ def test_recheck_batch_after_urgent_item_consumed(db, monkeypatch):
 def _cancel(conn):
     with conn:
         adapters.stop_waiter(conn, "c1")
+
+
+def test_herdr_agents_maps_resumed_pane_by_process(db, monkeypatch):
+    """`codex resume <id>` pane 은 herdr 가 세션 ID 를 모름 → foreground pid·인자로 찾음 (#ee1fa4ba)."""
+    import json
+
+    conn = store.connect()
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = 4242 WHERE session_id = 'c1'")
+        conn.execute("UPDATE agent_session SET pid = NULL WHERE session_id = 'x1'")
+    listing = {"result": {"agents": [
+        {"agent": "claude", "agent_status": "idle", "pane_id": "w1:p1"},
+        {"agent": "codex", "agent_status": "idle", "pane_id": "w1:p2"},
+        {"agent": "codex", "agent_status": "idle", "pane_id": "w1:p3"},
+    ]}}
+    procs = {"w1:p1": [{"pid": 4242, "argv": ["claude"]}], "w1:p2": [{"pid": 7, "argv": ["codex", "resume", "x1"]}],
+             "w1:p3": [{"pid": 8, "argv": ["codex"]}]}
+
+    def run(args, **_):
+        if args[1:3] == ["agent", "list"]:
+            return json.dumps(listing)
+        return json.dumps({"result": {"process_info": {"foreground_processes": procs[args[-1]]}}})
+
+    monkeypatch.setattr(adapters, "run", run)
+    found = adapters.herdr_agents()
+    assert found["c1"]["pane_id"] == "w1:p1" and found["x1"]["pane_id"] == "w1:p2" and len(found) == 2
