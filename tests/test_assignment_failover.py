@@ -1757,6 +1757,9 @@ def test_goal_orchestrator_follows_confirmed_replacement(conn, legacy):
                          (json.dumps(["demo"]), assignment.latest(conn, tid)[2]))
         else:
             ingress.assign(conn, WORK, NOW - 500, role="goal:demo")
+        report, other = (mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=WORK,
+                                      body=f"goal:{name} 정기 보고 — 진행 요약", now=NOW - 100, priority="wake")
+                         for name in ("demo", "demo2"))
     enable(conn)
     clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
     seen_alive_when_turned_on(conn, fake, clock.wall)
@@ -1767,6 +1770,9 @@ def test_goal_orchestrator_follows_confirmed_replacement(conn, legacy):
     assert ingress.get_role(conn, "goal:demo").session_id == new
     assert goals.orchestrator_goal(conn, new) == "demo"
     assert goals.orchestrator_goal(conn, WORK) is None
+    # 옛 세션 앞 미배달 정기 보고는 만료, 다른 목표 것은 그대로
+    live = {r[0] for r in conn.execute("SELECT id FROM message WHERE to_value = ? AND expires_at > ?", (WORK, clock.wall))}
+    assert report not in live and other in live
 
 
 def test_goal_role_follows_the_handoff_that_granted_it(conn):
@@ -1796,5 +1802,8 @@ def test_goal_role_stays_with_owner_when_another_task_moves(conn):
         ingress.assign(conn, WORK, NOW - 500, role="goal:demo")
         other = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK,
                              body="another task", now=NOW - 200, sender_verified=True)
+        report = mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=WORK,
+                              body="goal:demo 정기 보고 — 진행 요약", now=NOW - 100, priority="wake")
         goals.inherit_orchestrator(conn, WORK, "new", other, NOW)
     assert ingress.get_role(conn, "goal:demo").session_id == WORK
+    assert conn.execute("SELECT expires_at > ? FROM message WHERE id = ?", (NOW, report)).fetchone()[0]
