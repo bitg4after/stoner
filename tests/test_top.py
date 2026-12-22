@@ -2379,3 +2379,36 @@ def test_report_keys_and_width(db, monkeypatch, lang, title, cols):
     assert all(top.width(line.text if isinstance(line, top.Item) else line) <= app.detail_w for line in app.detail[1])
     app.handle(27, 22)
     assert app.detail is None
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_today_line_matches_daily_report(db, monkeypatch, lang):
+    from datetime import date
+    from stoner import digest, features
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    start, end, label = digest.period("daily", date.fromtimestamp(now), False)
+    with conn:
+        for ts, kind, source in [(start, "pr_merged", "sync"), (end - 1, "pr_merged", "sync"), (now, "pr_opened", "sync"),
+                                 (start - 1, "pr_merged", "sync"), (end, "pr_opened", "sync"), (now, "pr_merged", "backfill")]:
+            conn.execute("INSERT INTO event_log (ts, kind, summary, source) VALUES (?, ?, 'x', ?)", (ts, kind, source))
+    brief = digest.brief(conn, date.fromtimestamp(now))
+    summary = digest.build(conn, "daily", start, end, label, now)["summary"]
+    assert brief == {key: summary[key] for key in brief}
+    assert brief == {"pr_merged": 2, "pr_opened": 1, "sessions": 1, "handoffs": 1}
+    app = top.App("/r", 5)
+    app.reload()
+    line = app.sections[0].meta["today"]
+    screen = FakeScreen(22, 132)
+    app.draw(screen)
+    assert line in screen.line(0) and ("오늘 PR 머지 2" if lang == "ko" else "Today 2 PRs merged") in line
+    narrow = FakeScreen(22, 48)
+    app.draw(narrow)
+    face_x = min(x for (y, x), cell in narrow.cells.items() if y == 0 and cell == app.face())
+    assert all(x + top.width(cell) <= face_x for (y, x), cell in narrow.cells.items() if y == 0 and x < face_x)
+    with conn:
+        store.set_setting(conn, features.FEATURES_KEY, "")
+    app.reload()
+    app.draw(screen)
+    assert app.sections[0].meta["today"] is None and top.t("에이전트 작업 현황") in screen.line(0)

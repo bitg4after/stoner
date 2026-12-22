@@ -122,7 +122,7 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | To | Run |
 |---|---|
 | See what is in progress and where | `stoner status` (one ticket: `stoner status ABC-123`) |
-| Keep it open on screen | `stoner top` — Dispatcher (personal browser), Sessions, Tasks, Needs you, Work, Events, Messages, Memos, Settings and reports |
+| Keep it open on screen | Open a task in `stoner top` to talk to its worker or ask the dispatcher from the bottom bar |
 | Refresh PR and Jira state | `stoner sync` (runs every 10 minutes with the periodic sync) |
 | See this week's or today's work | `stoner report weekly` / `daily` (`--summarize` for summary sentences, `--open` in the browser, `--slack` to Slack) |
 | My PRs and requested reviews | Launch `stoner top` directly, open Report → PR review digest, enter 1–10 comma-separated repositories and select **Load PRs**. The browser remembers the last successful repository list. `stoner pr-digest --repo OWNER/REPO` (repeat `--repo` for more repositories). Uses authenticated `gh`, skips drafts and shows approved CLEAN PRs as ready. Schedule with `--slack` for daily delivery to the report webhook, including private titles and links. |
@@ -156,7 +156,7 @@ When relaying to Slack, reply in the original request thread and pass the same `
 
 Run `stoner top` (or `stoner top --web`) to start the dashboard in the background, print its local URL, and open your default browser. Running it again reuses the dashboard for the same database, access mode and stoner checkout (a source worktree gets its own dashboard); `stoner top --web-stop` stops all of them for the database. Use `stoner top --tui` for the terminal view. Set the refresh interval when starting either view with `-n` / `--interval` (default 5 seconds).
 
-In `stoner top --tui`, press **R** to open today’s status report. **Tab** switches between daily and weekly reports. **[** shows yesterday or last week and **]** returns to the current period. Press **r** for a fresh snapshot, **PgUp/PgDn** to jump between sections, and **R** or **Esc** to return. The panel uses `stoner report --view status` data without exporting or posting it.
+The top line of `stoner top --tui` shows today’s merged and opened PRs, sessions worked and handoffs. Press **R** to open today’s status report. **Tab** switches between daily and weekly reports. **[** shows yesterday or last week and **]** returns to the current period. Press **r** for a fresh snapshot, **PgUp/PgDn** to jump between sections, and **R** or **Esc** to return. The panel uses `stoner report --view status` data without exporting or posting it.
 
 The web view shows tasks, sessions, Needs you, work, events, messages, memos and settings. Search and filters apply to the current list. Select a row title to see details and related items. The browser checks for database changes only while visible and periodically reevaluates time-dependent states. Messages show delivery information and titles. Channel originals, approval memo bodies and configuration secrets stay out of the dashboard.
 
@@ -170,11 +170,13 @@ The server listens on `127.0.0.1` and uses an access token in its local URL. Kee
 
 #### Talk to the dispatcher and workers
 
-Run `stoner top` in your own terminal. In the browser, open **Dispatcher → Overview** to see each worker's tasks, recent replies and unanswered questions. Next to the search box, choose **By worker** or **By request** to group the list. Your open conversation and draft stay in place.
+Run `stoner top` in your own terminal. The web dashboard opens **Tasks**. Select a task to see the worker’s conversation on the right or full screen on a phone. Check the worker and task number above the composer, then reply there. **Pin** keeps a task at the top of the unfiltered list.
 
-Search **Q&A history** and choose **Follow up** to ask the dispatcher about the original question and task. **Save to memo** lets you edit an excerpt before it appears in ordinary memos. Open the memo to return to the conversation.
+Use the bottom bar for short instructions to the dispatcher. Select **Dispatcher** to see the last three messages and **Q&A history**. To ask about a specific task, open it and choose **Dispatcher** or press `⌘ J` / `Ctrl J`. Press `Esc` to return to your worker draft.
 
-Choose **Worker chat** to read and reply in **Sessions**. From **Sessions** or **Tasks**, press `⌘ J` / `Ctrl J` to ask the dispatcher about that work. Press `Esc` to return to your worker draft. [See which records appear](docs/web-ui.md#디스패처와-대화하기).
+Select the unread count to find new answers. From a question, use **Follow up**, **Read later** or **Save to memo**. A change of dispatcher locks any draft addressed to the previous one.
+
+Back and Forward restore the selected task, filters, conversation and Q&A. Reloading the same personal tab also restores recent search terms. Search text stays out of the URL. **More** contains Sessions, Work, Events, Settings, Docs and reports. [See which records appear](docs/web-ui.md#디스패처와-대화하기).
 
 #### Reply from the selected row
 

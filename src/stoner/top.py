@@ -18,6 +18,8 @@ _EN = {
     "R 리포트": "R Report", "R/Esc 닫기": "R/Esc Close", "Tab 일간·주간": "Tab Day/Week",
     "[ 이전": "[ Previous", "] 현재": "] Current", "리포트": "Report",
     "리포트를 읽을 수 없음": "Could not read the report",
+    "오늘 PR 머지 {m} · 새 PR {o} · 작업한 세션 {s} · handoff {h}":
+        "Today {m} PRs merged · {o} opened · {s} sessions worked · {h} handoffs",
     "작업 세션 권한 생략 폴더": "Worker folders without permission prompts",
     " (승인 안 됨 → 쓰지 않음)": " (not approved → unused)",
     " (형식 오류 → 쓰지 않음)": " (invalid value → unused)",
@@ -1955,12 +1957,13 @@ def draw_item(stdscr, y, x, w, item: Item, style: str, widths, selected: bool) -
 
 def draw_banner(stdscr, y, x, w, meta: dict, face: str) -> None:
     """두 줄 배너.
-    1줄: ◆ stoner 칩 · 설명 ……… 마스코트 · 시각
+    1줄: ◆ stoner 칩 · 오늘 요약(report 를 껐으면 설명) ……… 마스코트 · 시각
     2줄: 현황 칩들 (값이 있으면 뜻 색, 없으면 회색) + 에이전트별 세션 수"""
     nx = put(stdscr, y, x, " ◆ stoner ", chip_attr("brand"), w)
-    put(stdscr, y, nx + 2, t("에이전트 작업 현황"), role_attr("muted"), max(0, x + w - nx - 2))
     clock = time.strftime("%H:%M")
     right = x + w - width(clock)
+    put(stdscr, y, nx + 2, meta.get("today") or t("에이전트 작업 현황"), role_attr("muted"),
+        max(0, right - 4 - width(face) - nx - 2))
     put(stdscr, y, right, clock, curses.A_BOLD, width(clock))
     put(stdscr, y, right - 2 - width(face), face, role_attr("brand"), width(face))
     if not meta:
@@ -2140,6 +2143,7 @@ class App:
                                               task_tag=self.task_tag, memo_filter=self.memo_filter,
                                               memo_query=self.memo_query, msg_audience=self.audience,
                                               memo_audience=self.audience) if not s.meta.get("events")]
+            self.sections[0].meta["today"] = self.today_line(conn)
             self.stream = stream_section(conn, self.root, self.audience)
             for index, before in enumerate(previous):
                 if not before.priority_columns or (reset_cursor and index == self.active):
@@ -2185,6 +2189,17 @@ class App:
         if kind in LINEAGE_OF.values():  # 계보는 처음 연 노드(▶) 줄에 커서 (맨 위 범례 줄이 아니라)
             self.dcursor = next((i for i, line in enumerate(lines)
                                  if isinstance(line, Item) and line.kind and "▶" in line.text), 0)
+
+    @staticmethod
+    def today_line(conn) -> str | None:
+        """상단 배너의 오늘 요약 한 줄. report 확장을 껐으면 None."""
+        from datetime import date
+        from stoner import digest, features
+        if not features.is_enabled(conn, "report"):
+            return None
+        d = digest.brief(conn, date.today())
+        return t("오늘 PR 머지 {m} · 새 PR {o} · 작업한 세션 {s} · handoff {h}",
+                 m=d["pr_merged"], o=d["pr_opened"], s=d["sessions"], h=d["handoffs"])
 
     def show_report(self, kind: str, prev: bool = False) -> None:
         """Build the status report on request, without running exports, reminders or a summarizer."""

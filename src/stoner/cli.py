@@ -293,6 +293,8 @@ _EN = {
     "새 Claude hook에 일상 도구 기본 승인을 추가하지 않음":
         "skip default routine-tool approvals when registering the Claude hook for the first time",
     "10분마다 sync 도 등록 (macOS launchd)": "also register sync every 10 minutes (macOS launchd)",
+    "회사가 운영하는 Slack relay 주소. 주면 채널을 묻지 않고 Slack relay 로 설정":
+        "Slack relay URL run by your company. With it, setup skips the channel question and uses the Slack relay",
     "minimal: 코어(장부·우편함·승인·텔레그램)만 켜고 확장은 끔 · full: 모두. 안 주면 지금 설정 그대로":
         "minimal: core only (ledger, mailbox, approvals, Telegram), extensions off · full: everything. "
         "Omit to keep the current setup",
@@ -1443,7 +1445,15 @@ def _approve(conn, key: str) -> None:
     print(t("{key} 승인", key=key))
 
 
+def _config_key(key: str) -> str:
+    if key.startswith(("autonomy.", "report_hours.")):
+        raise SystemExit("use role set ROLE --autonomy LEVEL or goal set NAME --autonomy LEVEL (--report-hours N)")
+    return key
+
+
 def cmd_config(args: argparse.Namespace) -> None:
+    if args.action in ("set", "unset") and args.key:
+        _config_key(args.key)
     conn = store.connect()
     with conn:
         if args.action == "set":
@@ -2002,6 +2012,8 @@ def _main() -> None:
     setup_p.add_argument("--verbose", action="store_true", help=t("미리보기에서 전체 변경 내역과 점검 결과 표시"))
     setup_p.add_argument("--no-import", action="store_true", help=t("처음 sync·기록 가져오기 건너뜀"))
     setup_p.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
+    setup_p.add_argument("--relay", metavar="URL",
+                         help=t("회사가 운영하는 Slack relay 주소. 주면 채널을 묻지 않고 Slack relay 로 설정"))
     setup_p.add_argument("--preset", choices=["minimal", "full"],
                          help=t("minimal: 코어(장부·우편함·승인·텔레그램)만 켜고 확장은 끔 · full: 모두. 안 주면 지금 설정 그대로"))
     feat_p = sub.add_parser("feature", help=t("확장 켜기·끄기 (report·goals·clean·search·agentnet·practice). 인자 없이 목록"))
@@ -2111,7 +2123,7 @@ def _main() -> None:
     codex_telegram_p.add_argument("prompt", help="Prompt for this Codex turn")
     config_p = sub.add_parser("config", help=t("설정 보기·바꾸기"))
     config_p.add_argument("action", nargs="?", choices=["get", "set", "unset", "approve"], default="get")
-    config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
+    config_p.add_argument("key", nargs="?", type=_config_key, choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
     if args.command == "top" and args.responses:
@@ -2315,10 +2327,16 @@ def _main() -> None:
         conn = store.connect()
         try:
             role = "goal:" + goals._require(conn, args.goal)["name"] if args.goal else args.role
+            caller = mailbox.caller_session(conn)
+            if caller is not None and not (mailbox.sender_verified(conn, caller) or
+                                           mailbox.codex_cli_sender_verified(conn, caller)):
+                raise ValueError("결정 기록·조회 세션을 확인할 수 없음")
+            if caller is None and not exception_mod.person_at_terminal():
+                raise ValueError("결정 기록·조회는 사용자 터미널 또는 담당 세션에서만 가능")
             if args.action == "list":
-                print(autonomy.decisions(conn, role))
+                print(autonomy.decisions(conn, role, caller))
             else:
-                print(autonomy.record(conn, role, args.text, args.why, args.undo, mailbox.caller_session(conn), time.time()))
+                print(autonomy.record(conn, role, args.text, args.why, args.undo, caller, time.time()))
         except ValueError as e:
             raise SystemExit(str(e))
     elif args.command == "role":
@@ -2395,7 +2413,7 @@ def _main() -> None:
         setup.setup(args.setup_root, args.schedule, args.dry_run,
                     apply_codex_sandbox=args.apply_codex_sandbox,
                     offer_codex_sandbox=not args.no_codex_sandbox, default_codex_tools=not args.no_codex_approve,
-                    default_claude_routine=not args.no_claude_approve, verbose=args.verbose,
+                    default_claude_routine=not args.no_claude_approve, verbose=args.verbose, relay=args.relay,
                     **({"preset": args.preset} if args.preset else {}))
         if not args.dry_run and not args.no_import:
             # 설치 직후 바로 쓸 수 있게: worktree·PR·Jira 를 먼저 맞추고(작업 단위가 있어야 세션을 붙임) 지난 기록을 가져옴

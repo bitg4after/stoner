@@ -160,6 +160,16 @@ _EN = {
         "Telegram approvals: store the bot token in the Keychain item stoner.telegram → "
         "stoner install-listen --channel telegram (docs/channels.md)",
     "확장 보기·켜기: stoner feature": "see or enable extensions: stoner feature",
+    "어디서 쓰나요? (Slack·Telegram 으로 일을 받는 채널을 고름)": "Where will you use it? (picks the channel that receives work from Slack or Telegram)",
+    "개인": "personal", "회사·팀": "company or team",
+    "번호 선택 (Enter = {choice}, n = 건너뜀, 나중에 stoner channel setup 으로 바꿈): ":
+        "choose a number (Enter = {choice}, n = skip, change later with stoner channel setup): ",
+    "Telegram 개인 봇": "Telegram personal bot", "Slack 개인 앱 (내 Slack 앱·토큰)": "Slack personal app (your own Slack app and tokens)",
+    "Slack 공용 relay (회사가 운영하는 서버)": "Slack shared relay (a server your company runs)",
+    "relay 주소 (https://…, Enter 면 /stoner-link 응답의 --server 를 씀): ":
+        "relay URL (https://…, Enter to use the --server from the /stoner-link reply): ",
+    "Slack 에서 /stoner-link → 응답의 stoner channel link slack … 명령을 이 PC 터미널에서 실행":
+        "run /stoner-link in Slack → run the stoner channel link slack … command it shows in this PC's terminal",
 }
 t = i18n.translator(_EN)
 
@@ -490,6 +500,63 @@ def linked_channels(conn) -> list[str]:
     return found
 
 
+def _choose(options: list[tuple[str, str]], default: str) -> str | None:
+    """(키, 표시) 중 번호로 고름. Enter 는 default, n 은 건너뜀(None)."""
+    for i, (_, label) in enumerate(options, 1):
+        print(f"  {i}) {label}")
+    names = dict(options)
+    while True:
+        answer = input(t("번호 선택 (Enter = {choice}, n = 건너뜀, 나중에 stoner channel setup 으로 바꿈): ",
+                         choice=names[default])).strip().lower()
+        if not answer:
+            return default
+        if answer in ("n", "no"):
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1][0]
+
+
+def setup_channel(dry_run: bool, interactive: bool, relay: str | None = None) -> list[str]:
+    """채널이 아직 없을 때 사용 환경(개인 / 회사·팀)과 채널·Slack 연결 방식을 고르게 함. 새 모드 값은 저장하지 않고
+    기존 설정(slack_mode·slack_relay_url)만 채움. relay 를 주면 묻지 않고 relay 로. 이미 연결된 채널이 있거나
+    Slack 모드를 정해 두었으면 건드리지 않음. 다음 단계 안내 줄을 반환."""
+    from stoner.channels.slack import cli as slack_cli
+    if dry_run or not (relay or interactive):
+        return []
+    conn = store.connect()
+    try:
+        configured = linked_channels(conn) or store.get_setting(conn, "slack_mode", "")
+    finally:
+        conn.close()
+    if configured:
+        return []
+    link_note = t("Slack 에서 /stoner-link → 응답의 stoner channel link slack … 명령을 이 PC 터미널에서 실행")
+    if relay:
+        slack_cli.setup(None, relay)
+        return [link_note]
+    print(t("어디서 쓰나요? (Slack·Telegram 으로 일을 받는 채널을 고름)"))
+    usage = _choose([("personal", t("개인")), ("team", t("회사·팀"))], "personal")
+    if usage == "personal":
+        channel = _choose([("telegram", t("Telegram 개인 봇")), ("slack-app", t("Slack 개인 앱 (내 Slack 앱·토큰)"))], "telegram")
+    elif usage == "team":
+        channel = _choose([("slack-relay", t("Slack 공용 relay (회사가 운영하는 서버)")),
+                           ("slack-app", t("Slack 개인 앱 (내 Slack 앱·토큰)")), ("telegram", t("Telegram 개인 봇"))],
+                          "slack-relay")
+    else:
+        return []
+    if channel == "telegram":
+        return [t("텔레그램 승인: 봇 토큰을 키체인 stoner.telegram 에 저장 → stoner install-listen --channel telegram (docs/channels.md)")]
+    if channel == "slack-app":
+        slack_cli.setup("app", None)
+        return []
+    if channel == "slack-relay":
+        url = input(t("relay 주소 (https://…, Enter 면 /stoner-link 응답의 --server 를 씀): ")).strip()
+        if url:
+            slack_cli.setup(None, url)
+        return [link_note]
+    return []
+
+
 def _choose_launcher(tools: list[str], default: str) -> str | None:
     """번호로 고름. Enter 는 default, n 은 건너뜀(None). 터미널이 아니면 묻지 않고 None (install._ask 와 같은 기본값)."""
     if not sys.stdin.isatty():
@@ -649,7 +716,7 @@ def _preset_preview(preset: str) -> None:
 
 def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False,
           offer_codex_sandbox: bool = True, default_codex_tools: bool = True, default_claude_routine: bool = True,
-          verbose: bool = False, preset: str | None = None) -> None:
+          verbose: bool = False, preset: str | None = None, relay: str | None = None) -> None:
     """~/.stoner 구조 맞추기 → 작업 폴더 저장 → hook·MCP·스킬·스캐너 등록 → (선택) 주기 sync → 점검. 여러 번 실행해도 같은 결과.
     preset(minimal|full)을 주면 그 프리셋을 기록하고(기존 설정이 바뀌면 먼저 스냅샷) 단계 진행을 남김 — 중간에 끊기면
     다음 실행이 멈춘 단계를 알리고 이어서 끝냄. preset 이 없으면 프리셋 설정을 건드리지 않음 (기존 설치 동작 그대로)."""
@@ -755,7 +822,8 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     if schedule:
         install.install_schedule(600, dry_run)
     step("ingress")
-    ingress_notes = setup_ingress(dry_run, sys.stdin.isatty())
+    channel_notes = setup_channel(dry_run, sys.stdin.isatty(), relay)
+    ingress_notes = channel_notes + setup_ingress(dry_run, sys.stdin.isatty())
     print(f"\n[{t('환경 점검')}]")
     step("doctor")
     doctor(root=str(path))

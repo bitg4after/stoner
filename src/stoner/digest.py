@@ -146,6 +146,22 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float) -> 
     }
 
 
+def brief(conn, day: date) -> dict:
+    """그날 status report 의 요약 숫자 일부 (build 와 같은 기준). 화면을 갱신할 때마다 불러도 되게 인덱스로만 셈."""
+    start, end, _ = period("daily", day, False)
+    events = dict(conn.execute(
+        "SELECT kind, COUNT(*) FROM event_log WHERE source != 'backfill' AND kind IN ('pr_merged', 'pr_opened') "
+        "AND ts >= ? AND ts < ? GROUP BY kind", (start, end)))
+    sessions = conn.execute(
+        "SELECT COUNT(DISTINCT sw.session_id) FROM session_worktree sw JOIN agent_session s USING (session_id) "
+        "LEFT JOIN worktree w ON w.path = sw.worktree_path "
+        "WHERE sw.worked_at >= ? AND sw.worked_at < ? AND COALESCE(w.is_base, 0) = 0", (start, end)).fetchone()[0]
+    handoffs = conn.execute("SELECT COUNT(*) FROM message WHERE kind = 'handoff' AND created_at >= ? AND created_at < ?",
+                            (start, end)).fetchone()[0]
+    return {"pr_merged": events.get("pr_merged", 0), "pr_opened": events.get("pr_opened", 0),
+            "sessions": sessions, "handoffs": handoffs}
+
+
 def _title(data: dict) -> str:
     return f"{t('일간 report') if data['kind'] == 'daily' else t('주간 report')} · {data['label']}"
 
