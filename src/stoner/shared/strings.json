@@ -43,8 +43,8 @@
     "en": "handoff only. The number of a task the receiving session already holds: the handoff joins that task as a follow-up (stop, a pointer, more detail) instead of becoming a new task. No task row, assignment or lease of its own; the receiver sees 'follow-up for task #N'. Only from the current dispatcher session, with to = the one session:<id> holding the task. Without it a dispatcher handoff is a new task"
   },
   "mcp.send_goal_orchestrator": {
-    "ko": "열린 목표 이름. 확인된 dispatcher가 new handoff로 목표 담당자를 띄울 때만 사용. 하위 작업에는 태그만 지정",
-    "en": "Open goal name for a verified dispatcher launching its orchestrator via a new handoff. Use tags alone for child workers."
+    "ko": "열린 목표 이름. 확인된 dispatcher가 handoff로 목표 담당자를 새로 띄우거나(new) 살아 있는 세션으로 바꿀 때(session:<id>)만 사용. 하위 작업에는 태그만 지정",
+    "en": "Open goal name for a verified dispatcher launching its orchestrator (to=new) or handing the lead to a live session (to=session:<id>) via a handoff. Use tags alone for child workers."
   },
   "mcp.send_reassign": {
     "ko": "handoff 만. refs 의 사용자 원문 할 일을 다른 세션이 아직 살아서 맡고 있어도 받는 세션이 넘겨받음 (앞 세션의 답장·완료는 보류·거부). 주지 않으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, to 가 session:<id> 하나일 때만 (작업 폴더 밖 new 와는 같이 못 씀)",

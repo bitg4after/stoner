@@ -189,8 +189,10 @@ def call(name: str, args: dict) -> str:
             light = args.get("light", False)
             if not isinstance(light, bool):
                 raise ValueError("light must be a boolean")
-            if args.get("goal_orchestrator") is not None and to_type != "new":
-                raise ValueError("goal_orchestrator requires to=new")
+            goal, tag_names = args.get("goal_orchestrator"), args.get("tags") or []
+            if goal is not None and (routine or args.get("reply_to") or follow_up is not None
+                                     or to_type not in ("new", "session")):
+                raise ValueError("goal_orchestrator requires to=new or session:<id> (not with reply_to, follow_up or in a routine)")
             if to_type == "new":
                 from stoner import ingress
                 if args.get("asks"):
@@ -201,7 +203,7 @@ def call(name: str, args: dict) -> str:
                                                       refs=args.get("refs", []), engine=args.get("engine"), light=light,
                                                       model=args.get("model"), tags=args.get("tags") or [],
                                                       tag_new=args.get("tag_new"), sender_verified=verified,
-                                                      goal_orchestrator=args.get("goal_orchestrator"),
+                                                      goal_orchestrator=goal,
                                                       reassign=reassign, lineage=lineage, scope=scope)
                 except ingress.OutsideRoot as e:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게 (CLI 와 같음)
                     if reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절 (CLI 와 같음)
@@ -225,6 +227,9 @@ def call(name: str, args: dict) -> str:
             r = mailbox.via_dispatcher(conn, sender, to_type, to_value or None, args["body"], args.get("reply_to"))
             herdr = adapters.herdr_agents() if required else None  # 외부 명령은 쓰기 잠금 밖에서 (CLI 와 같음)
             plan, warning = None, ""
+            if goal is not None:
+                from stoner import goals
+                lead = goals.orchestrator_target(conn, sender, kind, r.to_type, r.to_value, verified)
 
             def judge() -> dict:
                 p = engine_capabilities.send_plan(conn, sender=sender, kind=kind, to_type=to_type,
@@ -235,13 +240,15 @@ def call(name: str, args: dict) -> str:
                 return p
 
             with conn:
+                if goal is not None:
+                    tag_names = [*tag_names, goals.register_orchestrator(conn, goal, lead, now, replace=True)]
                 if required:  # 판정·저장·재판정을 한 쓰기 트랜잭션에서 (CLI 와 같음)
                     if not conn.in_transaction:
                         conn.execute("BEGIN IMMEDIATE")
                     plan = judge()
                 msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value,
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
-                                      refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [],
+                                      refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=tag_names,
                                       tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign, lineage=lineage,
                                       choices=args.get("choices"), follow_up=follow_up, scope=scope)
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)

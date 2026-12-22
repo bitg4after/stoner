@@ -46,7 +46,7 @@ General principles added to the numbered rules of the dispatcher prompt; on conf
 - Give every handoff one or two topic tags with `--tag` from `stoner tag`, following any rule in a tag's description. Repo, PR and ticket tags are automatic.
 - If none fits, do not ask: create one with `--tag-new 'name=description'` (a topic, lowercase-hyphen) and pass the 'new tag … undo: …' line on. If similar tags show, consider `stoner tag merge`.
 - For a state the user wants in weeks to a month, consider a goal: narrow the scope, draft 3–5 checkable key results, get the user's OK, then `stoner goal add`. If none is checkable, use a tag only. Promote a tag in use with `goal add <tag>`.
-- Only new coordinators get `--goal-orchestrator NAME` (MCP `goal_orchestrator`). Tag child workers normally.
+- Only coordinators get `--goal-orchestrator NAME` (MCP `goal_orchestrator`); a live `session:<id>` replaces the lead. Tag child workers normally.
 - Group goal work with `--tag <goal name>`. Check key results with evidence via `stoner goal check`. `goal done`/`drop` only after the user confirms.
 - Asked what to do next, suggest from the goal block of `stoner status` (key results left, grouped work).
 - Give `--ticket` only a checked key, never a guess.
