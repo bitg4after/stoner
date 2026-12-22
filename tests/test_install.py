@@ -1362,6 +1362,7 @@ def channel_setup(monkeypatch):
     state = {"channels": [], "typed": [], "slack": []}
     monkeypatch.setattr(setup, "linked_channels", lambda conn: state["channels"])
     monkeypatch.setattr(slack_cli, "setup", lambda mode, server: state["slack"].append((mode, server)))
+    monkeypatch.setattr(slack_cli, "set_relay", lambda server: state["slack"].append((None, server)))
     monkeypatch.setattr("builtins.input", lambda prompt="": state["typed"].pop(0))
     return state
 
@@ -1381,6 +1382,30 @@ def test_setup_channel_picks_usage_then_channel(channel_setup, typed, slack, not
     notes = setup.setup_channel(dry_run=False, interactive=True)
     assert channel_setup["slack"] == slack and channel_setup["typed"] == []
     assert (note in notes[0]) if note else notes == []
+
+
+@pytest.mark.parametrize("retry, saved", [("https://relay.example.com/", "https://relay.example.com"), ("", "")])
+def test_setup_channel_asks_again_after_bad_relay_url(monkeypatch, capsys, retry, saved):
+    from stoner import setup, store
+    typed = ["2", "", "relay.example.com", "https://[", retry]
+    monkeypatch.setattr(setup, "linked_channels", lambda conn: [])
+    monkeypatch.setattr("builtins.input", lambda prompt="": typed.pop(0))
+    notes = setup.setup_channel(dry_run=False, interactive=True)
+    out = capsys.readouterr().out
+    assert typed == [] and out.count("https:// 여야 함") == 2
+    assert "/stoner-link" not in out and len(notes) == 1 and "/stoner-link" in notes[0]  # 안내는 다음 단계에 한 번만
+    conn = store.connect()
+    assert store.get_setting(conn, "slack_relay_url", "") == saved
+    assert store.get_setting(conn, "slack_mode", "") == ("relay" if saved else "")
+    conn.close()
+
+
+@pytest.mark.parametrize("relay", ["relay.example.com", "http://relay.example.com", ""])
+def test_setup_checks_relay_flag_before_changing_anything(monkeypatch, relay):
+    from stoner import lifecycle, setup
+    monkeypatch.setattr(lifecycle, "ensure_layout", lambda *a, **k: pytest.fail("changed before the check"))
+    with pytest.raises(SystemExit, match="https://"):
+        setup.setup(None, False, False, relay=relay)
 
 
 def test_setup_channel_relay_flag_skips_questions(channel_setup):
