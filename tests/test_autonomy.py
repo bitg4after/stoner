@@ -30,7 +30,7 @@ def test_goal_policy_and_inheritance(conn):
 def test_report_once_and_decision_count(conn, monkeypatch):
     monkeypatch.setattr(autonomy.guard_exception, "person_at_terminal", lambda: True)
     dispatcher(conn)
-    autonomy.configure(conn, "dispatcher", "high", 3, None)
+    store.set_setting(conn, "autonomy.dispatcher", "high")
     autonomy.remind(conn, 10)
     autonomy.record(conn, "dispatcher", "choose A", "cost", "restore B", "disp", 12)
     assert "restore B" in autonomy.decisions(conn, "dispatcher")
@@ -40,8 +40,8 @@ def test_report_once_and_decision_count(conn, monkeypatch):
     autonomy.remind(conn, 10810)
     autonomy.remind(conn, 10811)
     messages = mailbox.pending_for(conn, "disp", 10811)
-    assert len(messages) == 1 and "결정 1건" in messages[0].body
-    autonomy.configure(conn, "dispatcher", "normal", None, None)
+    assert len(messages) == 1 and "결정 2건" in messages[0].body
+    store.set_setting(conn, "autonomy.dispatcher", "normal")
     autonomy.remind(conn, 21611)
     assert len(mailbox.pending_for(conn, "disp", 21611)) == 1
 
@@ -155,12 +155,57 @@ def test_start_only_hook(conn, tmp_path):
     assert "dispatcher = normal" not in (hook.handle("claude", payload, 12) or "")
 
 
-def test_decision_list_is_bounded_and_owner_scoped(conn):
+def test_decision_list_is_bounded_and_follows_role(conn):
     from stoner import memo
     dispatcher(conn)
     for i in range(51):
         autonomy.record(conn, "dispatcher", f"choice-{i:03d}", "reason", "rollback", "disp", 10 + i)
     memo.add(conn, "[decision dispatcher] unrelated", now=70, author="s1", kind="note", notify=False)
-    listing = autonomy.decisions(conn, "dispatcher", "disp")
+    conn.execute("UPDATE session_role SET session_id='s1' WHERE role='dispatcher'")
+    with pytest.raises(ValueError):
+        autonomy.decisions(conn, "dispatcher", "disp")
+    listing = autonomy.decisions(conn, "dispatcher", "s1")
+    assert "author=disp" in listing and "author=s1" in listing
+    assert listing == autonomy.decisions(conn, "dispatcher")
     assert "choice-000" not in listing and "choice-050" in listing
-    assert "unrelated" not in listing and listing.count("choice-") == 50
+    assert "unrelated" in listing and listing.count("choice-") == 49
+
+
+@pytest.mark.parametrize("key", ["autonomy.dispatcher", "report_hours.goal:rds"])
+def test_config_cannot_bypass_policy(conn, monkeypatch, key):
+    from stoner import cli
+    monkeypatch.setattr("sys.argv", ["stoner", "config", "set", key, "3"])
+    with pytest.raises(SystemExit, match="role set"):
+        cli.main()
+    from argparse import Namespace
+    with pytest.raises(SystemExit, match="role set"):
+        cli.cmd_config(Namespace(action="set", key=key, value="3"))
+    assert not store.get_setting(conn, key, "")
+
+
+@pytest.mark.parametrize("source", ["compact", "clear", "resume"])
+def test_restored_hook_gets_policy_again(conn, tmp_path, source):
+    from stoner import hook
+    dispatcher(conn)
+    payload = {"session_id": "disp", "cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": source}
+    for now in (10, 11):
+        assert "dispatcher = normal" in hook.handle("claude", payload, now)
+
+
+def test_notify_policy_change_only(conn, monkeypatch):
+    monkeypatch.setattr(autonomy.guard_exception, "person_at_terminal", lambda: True)
+    dispatcher(conn)
+    autonomy.configure(conn, "dispatcher", "low", None, None)
+    autonomy.configure(conn, "dispatcher", "low", None, None)
+    assert len(conn.execute("SELECT id FROM message WHERE kind='event' AND to_value='disp' AND body LIKE '%low%'").fetchall()) == 1
+
+
+def test_role_change_respects_goal_override(conn):
+    add(conn)
+    conn.execute("INSERT INTO session_role VALUES ('goal:rds','s1',1,NULL)")
+    autonomy.configure(conn, "goal-orchestrator", "low", None, None)
+    autonomy.configure(conn, "goal:rds", "high", None, None)
+    autonomy.configure(conn, "goal-orchestrator", "normal", None, None)
+    events = [body for (body,) in conn.execute("SELECT body FROM message WHERE kind='event' AND to_value='s1' ORDER BY rowid")]
+    assert len(events) == 2
+    assert "goal:rds = low" in events[0] and "goal:rds = high" in events[1]

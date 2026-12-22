@@ -1,5 +1,6 @@
 """Decision guidance only. Never issues a grant or changes an assignment."""
 import hashlib
+import time
 
 from stoner import goals, guard_exception, mailbox, memo, store
 
@@ -44,10 +45,16 @@ def configure(conn, role, level, hours, caller):
     if (level is not None and level not in LEVELS) or (hours is not None and hours not in range(1, 25)):
         raise ValueError("low|normal|high, 1–24h")
     with conn:
+        before = {sid: (owned, policy(conn, owned)) for sid, owned in _owners(conn)
+                  if owned == role or (role == "goal-orchestrator" and owned.startswith("goal:"))}
         if level:
             store.set_setting(conn, "autonomy." + role, level)
         if hours:
             store.set_setting(conn, "report_hours." + role, str(hours))
+        for sid, (owned, previous) in before.items():
+            if policy(conn, owned) != previous:
+                mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid,
+                             body=describe(conn, owned) + "\n" + context(conn, sid), now=time.time())
     return describe(conn, role)
 
 
@@ -102,7 +109,7 @@ def context(conn, sid):
     return "\n".join(lines)
 
 
-def start_context(conn, sid, now):
+def start_context(conn, sid, now, *, source=None):
     """Suppress identical startup guidance on repeated SessionStart hooks."""
     policy_text = context(conn, sid)
     digest = hashlib.sha256(policy_text.encode()).hexdigest()
@@ -111,7 +118,7 @@ def start_context(conn, sid, now):
         if row:
             conn.execute("DELETE FROM watchdog WHERE kind='autonomy-context' AND ref=?", (sid,))
         return ""
-    if row and row[0] == digest:
+    if row and row[0] == digest and source not in ("compact", "clear", "resume"):
         return ""
     conn.execute("INSERT INTO watchdog(kind,ref,since,tried) VALUES ('autonomy-context',?,?,?) "
                  "ON CONFLICT(kind,ref) DO UPDATE SET since=excluded.since,tried=excluded.tried", (sid, now, digest))
@@ -131,29 +138,33 @@ def record(conn, role, text, why, undo, author, now):
                     kind="note", notify=False)
 
 
-def _entries(conn, role, since=0, limit=50, author=None):
-    return conn.execute("SELECT id,body FROM memo WHERE kind='note' AND instr(body,?)=1 AND created_at>? "
-                        "AND (? IS NULL OR author=?) ORDER BY id DESC LIMIT ?",
-                        (f"[decision {role}] ", since, author, author, limit))
+def _entries(conn, role, since=0, limit=50):
+    return conn.execute("SELECT id,body,author FROM memo WHERE kind='note' AND instr(body,?)=1 AND created_at>? "
+                        "ORDER BY id DESC LIMIT ?",
+                        (f"[decision {role}] ", since, limit))
 
 
 def decisions(conn, role, caller=None):
     _check_access(conn, role, caller)
-    return "\n".join(f"#{key} {body}" for key, body in _entries(conn, role, author=caller)) or "—"
+    return "\n".join(f"#{key} author={author or '-'} {body}"
+                     for key, body, author in _entries(conn, role)) or "—"
 
 
-def remind(conn, now):
+def _owners(conn):
     candidates = conn.execute(
         "SELECT session_id FROM agent_session a WHERE ended_at IS NULL AND continued_in IS NULL AND "
         "(session_id IN (SELECT session_id FROM session_role) OR "
         "(EXISTS (SELECT 1 FROM goal WHERE state='open') AND EXISTS "
         "(SELECT 1 FROM message WHERE to_type || ':' || to_value='session:' || a.session_id "
         "AND kind='handoff' AND tags IS NOT NULL)))").fetchall()
-    active = set()
     for (sid,) in candidates:
-        role = owner(conn, sid)
-        if not role:
-            continue
+        if role := owner(conn, sid):
+            yield sid, role
+
+
+def remind(conn, now):
+    active = set()
+    for sid, role in _owners(conn):
         level, hours = policy(conn, role)
         ref = f"{role}/{sid}"
         if level != "high":
@@ -164,7 +175,7 @@ def remind(conn, now):
             conn.execute("INSERT OR IGNORE INTO watchdog(kind,ref,since) VALUES ('autonomy',?,?)", (ref, now))
         elif now - row[0] >= hours * 3600 and conn.execute(
                 "UPDATE watchdog SET since=? WHERE kind='autonomy' AND ref=? AND since=?", (now, ref, row[0])).rowcount:
-            count = sum(1 for _ in _entries(conn, role, row[0], limit=-1, author=sid))
+            count = sum(1 for _ in _entries(conn, role, row[0], limit=-1))
             mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
                          body=f"{role} 정기 보고 — 진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요.")
     # Avoid acquiring a write lock during an idle watchdog pass.

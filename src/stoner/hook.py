@@ -392,7 +392,8 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
                     context.append(mail)
             if event == "SessionStart":
                 from stoner import autonomy
-                if (policy := autonomy.start_context(conn, session_id, now)) and not any(policy in part for part in context):
+                policy = autonomy.start_context(conn, session_id, now, source=payload.get("source"))
+                if policy and not any(policy in part for part in context):
                     context.append(policy)
     _clear_wait_after_record(conn, session_id, event, payload, now)
     if agent == "codex" and event == "Stop":

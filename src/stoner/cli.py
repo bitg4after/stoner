@@ -1443,7 +1443,15 @@ def _approve(conn, key: str) -> None:
     print(t("{key} 승인", key=key))
 
 
+def _config_key(key: str) -> str:
+    if key.startswith(("autonomy.", "report_hours.")):
+        raise SystemExit("use role set ROLE --autonomy LEVEL or goal set NAME --autonomy LEVEL (--report-hours N)")
+    return key
+
+
 def cmd_config(args: argparse.Namespace) -> None:
+    if args.action in ("set", "unset") and args.key:
+        _config_key(args.key)
     conn = store.connect()
     with conn:
         if args.action == "set":
@@ -2111,7 +2119,7 @@ def _main() -> None:
     codex_telegram_p.add_argument("prompt", help="Prompt for this Codex turn")
     config_p = sub.add_parser("config", help=t("설정 보기·바꾸기"))
     config_p.add_argument("action", nargs="?", choices=["get", "set", "unset", "approve"], default="get")
-    config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
+    config_p.add_argument("key", nargs="?", type=_config_key, choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
     if args.command == "top" and args.responses:

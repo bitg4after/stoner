@@ -26,8 +26,8 @@ stoner decision list --goal demo
 ```
 
 dispatcher 자신의 적극도와 보고 간격은 사용자가 터미널에서만 바꿀 수 있다. 그 밖의 설정은 사용자 확인 후 터미널이나 dispatcher에서 바꾼다.
-세션 시작 시 같은 정책의 반복 주입은 생략한다. 인계와 수신함에서는 정책을 다시 볼 수 있다.
-결정 목록은 최신 50건까지 표시한다. 에이전트는 담당 역할에만 기록하고 자신의 기록만 조회할 수 있다. 역할을 넘기는 명령과 분리해 실행한다.
+세션 시작 시 같은 정책의 반복 주입은 생략하되 compact·clear·resume 뒤에는 다시 주입한다. 설정이 바뀌면 담당 세션에 알린다. 인계와 수신함에서는 정책을 다시 볼 수 있다.
+결정 목록은 최신 50건까지 표시한다. 에이전트는 담당 역할에만 기록하고 해당 역할의 이전 담당자가 남긴 기록도 작성자와 함께 조회할 수 있다. 역할을 넘기는 명령과 분리해 실행한다.
 MCP 전용 세션은 routine의 memo 작업에 kind=note, 제목 `[decision goal:demo] A부터 검증`,
 본문에 이유와 복구 방법을 넣는다. dispatcher의 제목은 `[decision dispatcher] 결정 내용`이다.
 높음 역할을 감시기가 처음 확인한 시점부터 기본 3시간마다(1~24시간) 담당 세션에 보고를 요청한다.
@@ -49,6 +49,6 @@ Always obtain explicit approval for orders, spending, account operations, merges
 Jira changes, default-branch pushes, work-branch pushes and PRs outside approved scope, external posts or submissions, key or settings changes, server restarts, clear-halt and accept-exposure.
 No level grants permissions. Agents handle the objection window and notifications. The watchdog reminds high-level
 owners to report progress and the decision count to the dispatcher or an approved channel every three hours by default.
-Only the user at a terminal can change dispatcher policy. Identical startup guidance is suppressed on repeated starts.
-Decision lists show up to 50 recent notes. Agents can record only for their own role and list their own entries. MCP sessions can save the same record with routine memo, kind note,
+Only the user at a terminal can change dispatcher policy. Active owners receive policy updates. Repeat starts suppress identical guidance except on compact, clear or resume.
+Decision lists show up to 50 recent notes. Agents can record only for their own role and list that role’s entries across owner changes, with authors. MCP sessions can save the same record with routine memo, kind note,
 title `[decision goal:demo] Choice` and a body explaining the rationale and rollback.
