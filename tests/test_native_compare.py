@@ -1434,4 +1434,4 @@ def test_goal_autonomy_native_hook_and_inbox(native_dir, tmp_path):
     cli = subprocess.run([str(native_dir / "stoner-cli"), "inbox", "--session", "worker"],
                          env=base_env(tmp_path), cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
     for output in (context, inbox, cli.stdout):
-        assert "goal:demo = high" in output and "accept-exposure" in output
+        assert "goal:demo = normal" in output and "accept-exposure" in output

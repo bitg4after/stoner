@@ -16,6 +16,22 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - A message whose last paragraph asks for approval ("허용해 주면 진행", "push 승인 필요", "waiting for your approval") now counts as waiting, like a question. A tab waiting for approval without a question mark was moved from `stoner-wait` back to `stoner-idle`, or closed automatically.
 
+### Added
+
+- `stoner setup` asks where you will use stoner when no channel is connected yet: personal (Telegram bot or Slack personal app) or company or team (Slack shared relay, Slack personal app or Telegram). It only fills the existing Slack settings. `--relay <URL>` sets the Slack relay without asking.
+- **Go to session tab** button in the web Top session detail: like `g` in the TUI, it focuses that session's herdr pane, Orca terminal or cmux tab. Shown only in write mode; it moves the terminal on the computer running the web server.
+### Changed
+
+- Cap inherited worker autonomy at normal, restrict dispatcher policy changes to the user terminal and check decision ownership.
+### Added
+
+- Top web opens on **Tasks**. Chat with the assigned worker in place and send short dispatcher instructions from the bottom bar. Back and Forward restore the list, filters and Q&A.
+- Pin tasks, find unread replies and save replies for later. Reloading the same tab restores dispatcher drafts and markers.
+
+### Fixed
+
+- Dispatcher reply previews now stay unread until you open the answer or mark it read.
+
 ## [0.2.16] - 2026-12-21
 
 ### Added
