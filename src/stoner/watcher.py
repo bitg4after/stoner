@@ -1,0 +1,254 @@
+"""Usage-based, read-only polling for the dispatcher. Never route observations through ingress."""
+from contextlib import closing
+import json
+import os
+import re
+import shutil
+import threading
+import time
+
+from stoner import mailbox, store
+from stoner.periodic_check import DAY, FAILED, _command
+
+
+def local(conn, now):
+    items = {}
+    for tid, in conn.execute("""
+        SELECT t.id FROM task t JOIN agent_session s ON s.session_id=t.owner
+        WHERE t.done_at IS NULL AND s.ended_at IS NOT NULL AND s.continued_in IS NULL
+    """):
+        items[f"task #{tid}"] = "owner session ended"
+    for tid, repo, number in conn.execute("""
+        SELECT t.id,p.repo,p.number FROM task t JOIN session_pr sp ON sp.session_id=t.owner
+        JOIN pull_request p ON p.url=sp.url WHERE p.state='MERGED' AND t.done_at IS NULL
+        AND t.state IN ('review','waiting-session','waiting-user') AND sp.created_at>=t.created_at
+    """):
+        items[f"task #{tid} · {repo}#{number}"] = "merged, check pending task"
+    for mid, in conn.execute("""
+        SELECT id FROM memo WHERE done_at IS NULL AND COALESCE(kind,'') != 'done'
+        AND (until_at IS NULL OR until_at>?) AND COALESCE(changed_at,created_at)<=?
+    """, (now, now - 30 * DAY)):
+        items[f"memo #{mid}"] = "unchanged for 30 days"
+    return items
+
+
+def pr_status(row, previous=""):
+    parts = [row.get("reviewDecision") or "open"]
+    reviews = row.get("latestReviews") or []
+    if reviews:
+        latest = max(reviews, key=lambda r: r.get("submittedAt") or "")
+        parts.append(f"{latest['state']} {latest.get('submittedAt', '')}")
+    mergeable = row["mergeable"]
+    if mergeable == "CONFLICTING" or (mergeable == "UNKNOWN" and "conflict" in previous.split(" · ")):
+        parts.append("conflict")
+    if any((c.get("conclusion") or c.get("state")) in FAILED for c in row["statusCheckRollup"] or []):
+        parts.append("CI failed")
+    return " · ".join(parts)
+
+
+def prs(repo, old):
+    items, removed = {}, {}
+    for query, role in (("author:@me", "mine"), ("review-requested:@me", "review requested")):
+        rows = json.loads(_command(["gh", "pr", "list", "--repo", repo, "--state", "open",
+                                    "--search", query, "--limit", "1000", "--json",
+                                    "number,reviewDecision,latestReviews,mergeable,statusCheckRollup"]))
+        if len(rows) >= 1000:
+            raise ValueError("GitHub search limit")
+        for row in rows:
+            number = str(row["number"])
+            items[number] = f"{role} · {pr_status(row, old.get(number, ''))}"
+    for number in old.keys() - items.keys():
+        state = json.loads(_command(["gh", "pr", "view", number, "--repo", repo, "--json", "state"]))["state"]
+        removed[number] = "no longer listed" if state == "OPEN" else state
+    return items, removed
+
+
+def jira():
+    rows = json.loads(_command(["acli", "jira", "workitem", "search", "--jql", "assignee = currentUser()",
+                                "--fields", "key,status", "--paginate", "--json"]))
+    return {r["key"]: r["fields"]["status"]["name"] for r in rows}
+
+
+def collect(conn, source, old, now):
+    if source == "slack":
+        return slack(old, now)
+    removed = {}
+    if source == "local":
+        items = local(conn, now)
+    elif source == "jira":
+        items = jira()
+        removed = {key: "no longer listed" for key in (old or {}).keys() - items.keys()}
+    else:
+        items, removed = prs(source[3:], old or {})
+    if old is None and source != "local":
+        return items, []
+    lines = []
+    for key, value in (items | removed).items():
+        before = (old or {}).get(key)
+        if before != value:
+            change = f"{before} → {value}" if before else value
+            lines.append(f"{key} · {change}"[:180])
+    return items, lines
+
+
+def poll(conn, source, now, batch, *, automatic=False):
+    row = conn.execute("SELECT snapshot FROM watcher_state WHERE source=?", (source,)).fetchone()
+    previous = row[0] if row else None
+    snapshot, lines = collect(conn, source, json.loads(previous) if previous else None, now)
+    if automatic and previous is None and source != "local":
+        lines.insert(0, f"Watching {source} automatically · set STONER_WATCH=local for local checks only")
+    current = json.dumps(snapshot, sort_keys=True)
+    if previous == current and not lines:
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT snapshot FROM watcher_state WHERE source=?", (source,)).fetchone() != row:
+            return  # Another listener already advanced the snapshot.
+        for i in range(0, len(lines), batch):
+            mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
+                         subject=f"watch · {source} · {int(now)} · {i // batch + 1}", body="\n".join(lines[i:i + batch]), now=now)
+        conn.execute("INSERT OR REPLACE INTO watcher_state VALUES (?,?)", (source, current))
+
+
+def discover(conn, now):
+    from stoner.channels import keychain
+
+    sources = []
+    if shutil.which("gh"):
+        repos = os.getenv("STONER_WATCH_REPOS")
+        rows = conn.execute("SELECT url FROM pull_request WHERE state='OPEN' OR updated_at>=?", (now - 30 * DAY,))
+        for url, in rows:
+            match = re.fullmatch(r"https://github[.]com/([\w.-]+/[\w.-]+)/pull/[0-9]+/?", url)
+            if match and (repos is None or match[1] in repos.split(",")):
+                sources.append(f"pr:{match[1]}")
+    if shutil.which("acli") and conn.execute(
+            "SELECT 1 FROM work_unit WHERE ticket_key IS NOT NULL AND jira_status IS NOT NULL AND closed_at IS NULL LIMIT 1"
+    ).fetchone():
+        sources.append("jira")
+    if keychain.exists("stoner.slack.user"):
+        sources.append("slack")
+    return sorted(set(sources))
+
+
+def start(stop, log):
+    automatic = "STONER_WATCH" not in os.environ
+    enabled = set(os.getenv("STONER_WATCH", "local").split(","))
+    sources = ["local"] if "local" in enabled else []
+    if "pr" in enabled:
+        repos = dict.fromkeys(os.getenv("STONER_WATCH_REPOS", "").split(","))
+        sources.extend(f"pr:{r}" for r in repos if re.fullmatch(r"[\w.-]+/[\w.-]+", r))
+        if not any(s.startswith("pr:") for s in sources):
+            log("watch: missing STONER_WATCH_REPOS")
+    sources.extend(s for s in ("jira", "slack") if s in enabled)
+    if not sources:
+        return
+    try:
+        seconds = max(60, int(os.getenv("STONER_WATCH_SECONDS", "300")))
+        batch = min(20, max(1, int(os.getenv("STONER_WATCH_BATCH", "10"))))
+    except ValueError:
+        log("watch: invalid interval or batch size")
+        return
+
+    def run():
+        while not stop.is_set():
+            extra = []
+            if automatic:
+                try:
+                    with closing(store.connect()) as conn:
+                        extra = discover(conn, time.time())
+                except Exception as exc:
+                    log(f"watch discovery: {type(exc).__name__}")
+            for source in sources + extra:
+                if stop.is_set():
+                    return
+                try:
+                    with closing(store.connect()) as conn:
+                        poll(conn, source, time.time(), batch, automatic=automatic)
+                except Exception as exc:
+                    log(f"watch {source}: {type(exc).__name__}")
+            stop.wait(seconds)
+
+    threading.Thread(target=run, daemon=True, name="stoner-watch").start()
+
+
+def _search(web, query):
+    page = 1
+    while True:
+        result = web.call("search.messages", {"query": query, "sort": "timestamp", "count": 100, "page": page})["messages"]
+        yield from result["matches"]
+        if page >= result.get("paging", {}).get("pages", 1):
+            return
+        page += 1
+
+
+def slack(old, now):
+    from datetime import date
+    from urllib.parse import parse_qs, urlsplit
+
+    from stoner.channels import ChannelError, keychain
+    from stoner.channels.slack.app import SlackWeb
+
+    web = SlackWeb(keychain.get("stoner.slack.user"), pattern=re.compile(r"xoxp-[\w-]+"), label="user")
+    auth = web.call("auth.test")
+    uid = auth["user_id"]
+    account = f"{auth['team_id']}:{uid}"
+    initial = not old or old["account"] != account
+    if initial:
+        old = {"account": account, "start": now, "until": now, "seen": {}, "threads": {}}
+    since = max(old["start"], old["until"] - 600)
+    after = date.fromtimestamp(since - DAY)
+    seen = {k: ts for k, ts in old["seen"].items() if ts >= now - 7 * DAY}
+    lines = []
+
+    def record(channel, msg, kind, cutoff):
+        ts = msg["ts"]
+        key = f"{channel}:{ts}"
+        if msg.get("user") == uid or key in seen or not cutoff < float(ts) <= now:
+            return
+        seen[key] = float(ts)
+        lines.append(f"{kind} · {auth['url'].rstrip('/')}/archives/{channel}/p{ts.replace('.', '')}")
+
+    for query, kind in (("to:me", "DM"), (f"<@{uid}>", "mention")):
+        for msg in _search(web, f"{query} after:{after}"):
+            record(msg["channel"]["id"], msg, kind, since)
+
+    # Search hits can carry the parent timestamp only in the permalink.
+    threads = old["threads"]
+    history = date.fromtimestamp(now - 7 * DAY) if initial else after
+    for msg in _search(web, f"from:me after:{history}"):
+        parent = msg.get("thread_ts") or parse_qs(urlsplit(msg.get("permalink", "")).query).get("thread_ts", [msg["ts"]])[0]
+        if msg["channel"]["id"].startswith("D"):  # Already covered by to:me.
+            continue
+        key = f"{msg['channel']['id']}:{parent}"
+        last = float(msg["ts"])
+        thread = threads.setdefault(key, {"last": last, "cursor": max(last, old["start"]), "checked": 0})
+        thread["last"] = max(last, thread["last"])
+        if not thread["checked"]:
+            thread["cursor"] = max(old["start"], min(last, thread["cursor"]))
+    threads = {k: v for k, v in threads.items() if v["last"] >= now - 7 * DAY}
+    # Round robin for apps limited to one conversations.replies call per minute.
+    due = [key for key, thread in threads.items() if thread["cursor"] < now]
+    if due:
+        key = min(due, key=lambda k: threads[k]["checked"])
+        channel, parent = key.split(":")
+        threads[key]["checked"] = now
+        cursor = threads[key]["cursor"]
+        try:
+            result = web.call("conversations.replies", {"channel": channel, "ts": parent, "oldest": cursor,
+                                                        "latest": now, "limit": 15})
+        except ChannelError as exc:
+            if "thread_not_found" in str(exc):
+                del threads[key]
+            else:
+                # Keep the cursor for retry without blocking DM and mention delivery.
+                if not threads[key].get("error"):
+                    lines.append("Slack thread lookup unavailable · check access and rate limits")
+                threads[key]["error"] = True
+        else:
+            threads[key].pop("error", None)
+            replies = result["messages"]
+            for msg in replies:
+                if msg["ts"] != parent:
+                    record(channel, msg, "thread", cursor)
+            threads[key]["cursor"] = float(replies[-1]["ts"]) if result.get("has_more") else now
+    return {**old, "until": now, "seen": seen, "threads": threads}, lines

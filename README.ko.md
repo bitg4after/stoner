@@ -90,6 +90,7 @@ flowchart LR
 | **원격 답변** | 세션이 권한 확인 창·질문에서 멈추면 채널로 버튼과 함께 보내고, 사용자가 누른 대로 답함 | `remote.py`, [remote-answer v1](docs/spec/remote-answer-v1.md) |
 | **guard** | 다른 사람(다른 사용자·Slack relay·agentnet)이 쓴 요청을 받은 세션은 도구 사용이 제한됨: 비밀값 읽기 차단, 외부로 내보내기·되돌리기 어려운 일은 사용자 확인 | `guard.py`, `shellscan.py` |
 | **감시** | `watchdog`(listen 안)은 메시지를 못 가져가는 세션을 깨워 보고 이유를 알림. `stoner watchdog`(launchd 1분마다, listen 과 별개)은 멈춘 dispatcher 를 감지해 교체를 제안. `account` 는 Claude 로그인 만료·사용 한도로 세션이 멈추면 알림 | `watchdog.py`, `failover.py`, `account.py` |
+| **작업 변화 알림** | `stoner listen`은 기본으로 로컬 작업을 확인하고 GitHub PR·Jira·Slack 연동을 자동으로 감지함. 로컬만 확인하려면 `STONER_WATCH=local`, 이 확인을 모두 끄려면 `STONER_WATCH=off`로 설정. launchd에서는 listen plist의 `EnvironmentVariables`에 `STONER_WATCH`를 설정하고 에이전트를 다시 로드함. | `watcher.py` |
 | **agentnet** (선택) | 다른 사람의 stoner 로 블록체인(주소록 + 우체국)을 거쳐 메시지 보내기. 서명·암호화, 양쪽 모두 사람이 승인 | `agentnet/`, `contracts/agentnet/`, [agentnet v0](docs/spec/agentnet-v0-draft.md) |
 | **보기** | `status`·`top`(TUI)은 DB 만 읽어 바로 답함. `report` 는 하루·한 주 정리, `clean` 은 끝난 worktree 정리, `search` 는 지난 대화 찾기 | `report.py`, `top.py`, `digest.py`, `gc.py`, `search.py` |
 

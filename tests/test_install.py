@@ -317,6 +317,22 @@ def test_existing_wide_data_folder_is_narrowed_on_setup_connect(tmp_path, monkey
     assert store.secure_data_dir() == 0
 
 
+def test_listen_reinstall_preserves_watch_settings(tmp_path, monkeypatch):
+    import plistlib
+    import subprocess
+
+    path = tmp_path / "listen.plist"
+    monkeypatch.setattr(install, "listen_plist_path", lambda: path)
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "data" / "stoner.db"))
+    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    watch = {"STONER_WATCH": "off", "STONER_WATCH_REPOS": "a/b", "STONER_WATCH_SECONDS": "600"}
+    path.write_bytes(plistlib.dumps({"EnvironmentVariables": {**watch, "PATH": "old", "OTHER": "skip"}}))
+    install.install_listen("slack", dry_run=False, uninstall=False, show=False)
+    env = plistlib.loads(path.read_bytes())["EnvironmentVariables"]
+    assert watch.items() <= env.items()
+    assert env["PATH"] != "old" and "OTHER" not in env
+
+
 def test_listen_plist_sets_umask_and_log_is_private(tmp_path, monkeypatch):
     import subprocess
     from stoner import ingress

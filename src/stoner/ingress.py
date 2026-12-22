@@ -2579,6 +2579,8 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         exceptions.start()
         works.start()
         decides.start()
+        from stoner import watcher
+        watcher.start(stop, _log)
         from stoner import listen_stall
         while True:
             listen_stall.beat()  # 감시기가 받기 루프 멈춤을 알아챔 (listen_stall.check)
