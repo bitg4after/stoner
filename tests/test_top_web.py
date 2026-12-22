@@ -540,11 +540,25 @@ def test_goal_shortcut_groups_and_filters_sessions_without_changing_recipient(br
         goals.check(conn, "handbook", 1, "Proof", now)
         tags.add_task(conn, tid, ["handbook"], now, "manual")
         lead_task = tasks.add(conn, "Plan handbook", now, owner="guide")
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, turn_ended_at=? WHERE session_id='guide'",
+                     (now - 900, now - 800))
         tasks.add(conn, "Done", now, owner="guide", state="done")
     page.reload()
     expect(find("#show-goals")).to_contain_text("3")
     expect(find("#rows .goal-lead")).to_have_count(1)
-    expect(find(f'#rows [data-id="{lead_task}"] .goal-lead')).to_contain_text("#handbook")
+    badge = find(f'#rows [data-id="{lead_task}"] .goal-lead')
+    expect(badge).to_contain_text("#handbook")
+    for width in (390, 560, 561, 1000, 1001):
+        page.set_viewport_size({"width": width, "height": 760})
+        expect(badge).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    server = browser_api.server
+    with closing(page.context.browser.new_page(viewport={"width": 320, "height": 760})) as shared:
+        shared.goto(f"{server.origin}/#{server.token}")
+        row = shared.locator(f'#rows [data-id="{lead_task}"]')
+        expect(row.locator(".goal-lead")).to_be_visible()
+        expect(row.locator(".row-title")).to_be_visible()
+        assert shared.evaluate("document.documentElement.scrollWidth <= innerWidth")
     find("#show-goals").click()
     groups = find("#rows [data-goal]")
     expect(groups).to_have_count(3)
