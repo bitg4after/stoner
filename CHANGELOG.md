@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
+- `stoner setup` asks where you will use stoner when no channel is connected yet: personal (Telegram bot or Slack personal app) or company or team (Slack shared relay, Slack personal app or Telegram). It only fills the existing Slack settings. `--relay <URL>` sets the Slack relay without asking.
 - **Go to session tab** button in the web Top session detail: like `g` in the TUI, it focuses that session's herdr pane, Orca terminal or cmux tab. Shown only in write mode; it moves the terminal on the computer running the web server.
 ### Changed
 

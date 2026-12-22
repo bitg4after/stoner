@@ -293,6 +293,8 @@ _EN = {
     "새 Claude hook에 일상 도구 기본 승인을 추가하지 않음":
         "skip default routine-tool approvals when registering the Claude hook for the first time",
     "10분마다 sync 도 등록 (macOS launchd)": "also register sync every 10 minutes (macOS launchd)",
+    "회사가 운영하는 Slack relay 주소. 주면 채널을 묻지 않고 Slack relay 로 설정":
+        "Slack relay URL run by your company. With it, setup skips the channel question and uses the Slack relay",
     "minimal: 코어(장부·우편함·승인·텔레그램)만 켜고 확장은 끔 · full: 모두. 안 주면 지금 설정 그대로":
         "minimal: core only (ledger, mailbox, approvals, Telegram), extensions off · full: everything. "
         "Omit to keep the current setup",
@@ -2010,6 +2012,8 @@ def _main() -> None:
     setup_p.add_argument("--verbose", action="store_true", help=t("미리보기에서 전체 변경 내역과 점검 결과 표시"))
     setup_p.add_argument("--no-import", action="store_true", help=t("처음 sync·기록 가져오기 건너뜀"))
     setup_p.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
+    setup_p.add_argument("--relay", metavar="URL",
+                         help=t("회사가 운영하는 Slack relay 주소. 주면 채널을 묻지 않고 Slack relay 로 설정"))
     setup_p.add_argument("--preset", choices=["minimal", "full"],
                          help=t("minimal: 코어(장부·우편함·승인·텔레그램)만 켜고 확장은 끔 · full: 모두. 안 주면 지금 설정 그대로"))
     feat_p = sub.add_parser("feature", help=t("확장 켜기·끄기 (report·goals·clean·search·agentnet·practice). 인자 없이 목록"))
@@ -2409,7 +2413,7 @@ def _main() -> None:
         setup.setup(args.setup_root, args.schedule, args.dry_run,
                     apply_codex_sandbox=args.apply_codex_sandbox,
                     offer_codex_sandbox=not args.no_codex_sandbox, default_codex_tools=not args.no_codex_approve,
-                    default_claude_routine=not args.no_claude_approve, verbose=args.verbose,
+                    default_claude_routine=not args.no_claude_approve, verbose=args.verbose, relay=args.relay,
                     **({"preset": args.preset} if args.preset else {}))
         if not args.dry_run and not args.no_import:
             # 설치 직후 바로 쓸 수 있게: worktree·PR·Jira 를 먼저 맞추고(작업 단위가 있어야 세션을 붙임) 지난 기록을 가져옴

@@ -8,6 +8,7 @@
 
 ### 추가
 
+- `stoner setup` 이 연결된 채널이 없을 때 어디서 쓰는지 물음: 개인(Telegram 봇 또는 Slack 개인 앱) / 회사·팀(Slack 공용 relay, Slack 개인 앱, Telegram). 기존 Slack 설정만 채움. `--relay <URL>` 이면 묻지 않고 Slack relay 로 설정.
 - 웹 Top 세션 상세에 **세션 탭으로 이동** 버튼 추가: TUI 의 `g` 처럼 그 세션의 herdr pane·Orca 터미널·cmux 탭으로 포커스를 옮김. 쓰기 모드에서만 보이고, 웹 서버가 도는 컴퓨터의 터미널이 움직임.
 ### 변경
 
