@@ -8,6 +8,10 @@ import zlib
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS watcher_state (
+    source TEXT PRIMARY KEY,
+    snapshot TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agent_session (
     session_id      TEXT PRIMARY KEY,
     agent           TEXT NOT NULL,

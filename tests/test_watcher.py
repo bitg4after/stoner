@@ -1,0 +1,208 @@
+import json
+
+import pytest
+
+from stoner import store, watcher
+from stoner.channels import keychain
+from stoner.channels.slack.app import SlackWeb
+
+NOW = 100 * watcher.DAY
+
+
+def messages(conn):
+    return [body for body, in conn.execute("SELECT body FROM message WHERE kind='event' AND to_value='dispatcher'")]
+
+
+def test_local_restart_and_resolved():
+    with store.connect() as conn:
+        store.insert_session(conn, "s", "codex", None, [], "/", 1, 1)
+        conn.execute("UPDATE agent_session SET ended_at=4")
+        conn.execute("INSERT INTO task(title,owner,state,created_at,updated_at) VALUES ('secret','s','review',1,2)")
+        conn.execute("INSERT INTO session_pr VALUES ('s','url',2)")
+        conn.execute("INSERT INTO pull_request(url,repo,number,head,base,state,work_unit_id,first_seen_at,updated_at) VALUES ('url','a/b',1,'x','y','MERGED','x',1,3)")
+        conn.execute("INSERT INTO memo(body,created_at) VALUES ('secret',1)")
+    watcher.poll(conn, "local", NOW, 2)
+    assert len(messages(conn)) == 2
+    assert "secret" not in str(messages(conn))
+    with store.connect() as conn:
+        watcher.poll(conn, "local", NOW + 1, 2)
+        assert len(messages(conn)) == 2
+    with conn:
+        conn.execute("UPDATE agent_session SET continued_in='next'")
+        conn.execute("UPDATE task SET state='working'")
+        conn.execute("UPDATE memo SET changed_at=?", (NOW,))
+    assert not watcher.local(conn, NOW + 2)
+
+
+def test_pr_review_ci_merge(monkeypatch):
+    row = dict(number=3, mergeable="MERGEABLE", statusCheckRollup=[], reviewDecision="")
+    rows = [row]
+
+    def gh(args):
+        if "view" in args:
+            return '{"state":"MERGED"}'
+        return json.dumps(rows if "review-requested:@me" in args else [])
+
+    monkeypatch.setattr(watcher, "_command", gh)
+    conn = store.connect()
+    watcher.poll(conn, "pr:a/b", NOW, 10)
+    assert not messages(conn)
+    row.update(mergeable="CONFLICTING", statusCheckRollup=[{"conclusion": "FAILURE"}], reviewDecision="APPROVED")
+    watcher.poll(conn, "pr:a/b", NOW + 1, 10)
+    assert all(word in messages(conn)[0] for word in ["conflict", "CI failed", "APPROVED"])
+    rows.clear()
+    watcher.poll(conn, "pr:a/b", NOW + 2, 10)
+    watcher.poll(conn, "pr:a/b", NOW + 3, 10)
+    assert len(messages(conn)) == 2 and "MERGED" in messages(conn)[1]
+
+
+def test_jira_rollback(monkeypatch):
+    conn = store.connect()
+    status = {"name": "Open"}
+    monkeypatch.setattr(watcher, "_command", lambda argv: json.dumps([{"key": "A-1", "fields": {"status": status}}]))
+    watcher.poll(conn, "jira", NOW, 10)
+    status["name"] = "Done"
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise RuntimeError
+        patch.setattr(watcher.mailbox, "send", fail)
+        with pytest.raises(RuntimeError):
+            watcher.poll(conn, "jira", NOW + 1, 10)
+    watcher.poll(conn, "jira", NOW + 2, 10)
+    assert messages(conn) == ["A-1 · Open → Done"]
+
+
+def test_slack_overlap_and_own_messages(monkeypatch):
+    monkeypatch.setattr(keychain, "get", lambda service: None)
+    mine = {"user": "U", "ts": str(NOW - 5), "channel": {"id": "C"}, "thread_ts": "123"}
+    dm = {"user": "A", "ts": str(NOW + 1), "channel": {"id": "D"}, "text": "secret"}
+    reply = {**dm, "channel": {"id": "C"}, "ts": str(NOW + 2)}
+
+    def call(self, method, params=None):
+        if method == "auth.test":
+            return {"user_id": "U", "team_id": "T", "url": "https://example.slack.com/"}
+        if method == "conversations.replies":
+            assert params["ts"] == "123"
+            return {"messages": [reply, mine]}
+        query = params["query"].split()[0]
+        return {"messages": {"matches": {"from:me": [mine], "to:me": [dm], "<@U>": [dm, mine]}[query]}}
+
+    monkeypatch.setattr(SlackWeb, "call", call)
+    conn = store.connect()
+    for n in (0, 3, 4):
+        watcher.poll(conn, "slack", NOW + n, 10)
+    body, = messages(conn)
+    assert body.count("DM") == body.count("thread") == 1
+    assert "secret" not in body and "mention" not in body
+
+
+def test_disabled(monkeypatch):
+    monkeypatch.setenv("STONER_WATCH", "")
+    monkeypatch.setattr(watcher.threading, "Thread", lambda **kwargs: pytest.fail())
+    watcher.start(None, pytest.fail)
+
+
+def test_listener_isolates_failures_and_routes_to_dispatcher(monkeypatch):
+    with store.connect() as conn:
+        store.insert_session(conn, "dispatcher-session", "codex", None, [], "/", 1, 1)
+        conn.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES ('dispatcher','dispatcher-session',1)")
+    monkeypatch.setenv("STONER_WATCH", "pr,jira")
+    monkeypatch.setenv("STONER_WATCH_REPOS", "a/b")
+    monkeypatch.setenv("STONER_WATCH_SECONDS", "1")
+    monkeypatch.setenv("STONER_WATCH_BATCH", "1")
+    calls, logs = [], []
+
+    def collect(conn, source, old, now):
+        calls.append(source)
+        if source == "pr:a/b":
+            raise ValueError("secret")
+        return {"key": "status"}, ["one", "two"]
+
+    class Stop:
+        done = False
+
+        def is_set(self):
+            return self.done
+
+        def wait(self, seconds):
+            assert seconds == 60
+            self.done = True
+
+    monkeypatch.setattr(watcher, "collect", collect)
+    monkeypatch.setattr(watcher.threading.Thread, "start", lambda thread: thread.run())
+    watcher.start(Stop(), logs.append)
+    assert calls == ["pr:a/b", "jira"]
+    assert logs == ["watch pr:a/b: ValueError"]
+    assert conn.execute("SELECT count(DISTINCT subject) FROM message WHERE to_type='session' "
+                        "AND to_value='dispatcher-session' AND kind='event'").fetchone() == (2,)
+
+
+def test_slack_thread_failure_preserves_cursor_and_delivers_dm(monkeypatch):
+    from stoner.channels import ChannelError
+
+    monkeypatch.setattr(keychain, "get", lambda service: None)
+    old = {"account": "T:U", "start": NOW, "until": NOW, "seen": {},
+           "threads": {"C:123": {"cursor": NOW, "last": NOW, "checked": 0}}}
+
+    def call(self, method, params=None):
+        if method == "auth.test":
+            return {"team_id": "T", "user_id": "U", "url": "https://example.slack.com/"}
+        if method == "conversations.replies":
+            raise ChannelError("missing_scope")
+        dm = {"channel": {"id": "D"}, "user": "other", "ts": str(NOW + 1)}
+        return {"messages": {"matches": [dm] if params["query"].startswith("to:me") else []}}
+
+    monkeypatch.setattr(SlackWeb, "call", call)
+    state, lines = watcher.slack(old, NOW + 2)
+    assert len(lines) == 2 and lines[0].startswith("DM")
+    assert state["threads"]["C:123"]["cursor"] == NOW
+    assert watcher.slack(state, NOW + 3)[1] == []
+
+
+def test_discover_from_usage(monkeypatch):
+    monkeypatch.delenv("STONER_WATCH_REPOS", raising=False)
+    monkeypatch.setattr(watcher.shutil, "which", lambda tool: tool)
+    monkeypatch.setattr(keychain, "exists", lambda name: False)
+    conn = store.connect()
+    assert watcher.discover(conn, NOW) == []
+    with conn:
+        conn.execute("INSERT INTO work_unit(id,ticket_key,jira_status,origin,created_at,updated_at) "
+                     "VALUES ('A-1','A-1','Open','ticket',1,1)")
+        for n in (1, 2):
+            conn.execute("INSERT INTO pull_request(url,repo,number,head,base,state,work_unit_id,first_seen_at,updated_at) "
+                         "VALUES (?,'b',?,'x','y','OPEN','A-1',1,1)", (f"https://github.com/a/b/pull/{n}", n))
+    monkeypatch.setattr(keychain, "exists", lambda name: name == "stoner.slack.user")
+    assert watcher.discover(conn, NOW) == ["jira", "pr:a/b", "slack"]
+    monkeypatch.setenv("STONER_WATCH_REPOS", "other/repo")
+    assert watcher.discover(conn, NOW) == ["jira", "slack"]
+    with conn:
+        conn.execute("UPDATE work_unit SET closed_at=2")
+        conn.execute("UPDATE pull_request SET state='MERGED'")
+    monkeypatch.delenv("STONER_WATCH_REPOS")
+    assert watcher.discover(conn, NOW) == ["slack"]
+
+
+def test_auto_add_after_start_and_notify_once(monkeypatch):
+    monkeypatch.delenv("STONER_WATCH", raising=False)
+    calls = []
+
+    class Stop:
+        rounds = 0
+
+        def is_set(self):
+            return self.rounds == 3
+
+        def wait(self, seconds):
+            self.rounds += 1
+
+    stop = Stop()
+    monkeypatch.setattr(watcher, "discover", lambda conn, now: ["jira"] if stop.rounds else [])
+    monkeypatch.setattr(watcher, "collect", lambda conn, source, old, now: (calls.append(source) or {}, []))
+    monkeypatch.setattr(watcher.threading.Thread, "start", lambda thread: thread.run())
+    watcher.start(stop, pytest.fail)
+    assert calls == ["local", "local", "jira", "local", "jira"]
+    notice, = messages(store.connect())
+    assert "Watching jira automatically" in notice
+    monkeypatch.setenv("STONER_WATCH", "local")
+    watcher.start(Stop(), pytest.fail)
+    assert calls[-3:] == ["local"] * 3
