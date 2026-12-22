@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.17] - 2026-12-22
+
 ### Added
 
 - `stoner close --stale` lists the finished tabs that can close and, for every other done (✓·✗·↪) tab, why it stays open (open PR, uncommitted changes, ends with a question, in view, in a personal workspace, and so on).
@@ -20,24 +22,25 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - `stoner setup` asks where you will use stoner when no channel is connected yet: personal (Telegram bot or Slack personal app) or company or team (Slack shared relay, Slack personal app or Telegram). It only fills the existing Slack settings. `--relay <URL>` sets the Slack relay without asking.
 - **Go to session tab** button in the web Top session detail: like `g` in the TUI, it focuses that session's herdr pane, Orca terminal or cmux tab. Shown only in write mode; it moves the terminal on the computer running the web server.
+- Top web opens on **Tasks**. Chat with the assigned worker in place and send short dispatcher instructions from the bottom bar. Back and Forward restore the list, filters and Q&A.
+- Pin tasks, find unread replies and save replies for later. Reloading the same tab restores dispatcher drafts and markers.
+- Keep goal orchestrator tabs in `stoner-goal` with the goal name visible. Approval and question prompts still move them to `stoner-wait`.
+- A verified dispatcher can launch an orchestrator with `send --kind handoff --to new --goal-orchestrator NAME` or MCP `goal_orchestrator`. The role follows confirmed failover of the original assignment. A new launch can replace a confirmed dead owner. The terminal or current dispatcher can clear a registration with `role unset goal:NAME`.
+
 ### Changed
 
 - Cap inherited worker autonomy at normal, restrict dispatcher policy changes to the user terminal and check decision ownership.
-### Added
-
-- Top web opens on **Tasks**. Chat with the assigned worker in place and send short dispatcher instructions from the bottom bar. Back and Forward restore the list, filters and Q&A.
-- Pin tasks, find unread replies and save replies for later. Reloading the same tab restores dispatcher drafts and markers.
+- An idle Claude dispatcher groups routine worker progress reports for up to 30 seconds or five messages. Questions, handoffs and explicit wake requests still interrupt the wait.
 
 ### Fixed
 
 - Dispatcher reply previews now stay unread until you open the answer or mark it read.
+- New footer prompt (auto-mode denial card): auto-deny (away expiry and failover) sends the on-screen `ctrl+x d` instead of Esc, and reports "denied" only after a fresh screen read shows the card gone (an unreadable screen counts as unconfirmed, a stray `d` typed into the input box is removed, and nothing is sent on herdr or Orca). Cards that stay up after the turn ends are now caught by lane wait tabs and the stuck-prompt alert. A card with multi-line input in the box still counts.
 
 ## [0.2.16] - 2026-12-21
 
 ### Added
 
-- Keep goal orchestrator tabs in `stoner-goal` with the goal name visible. Approval and question prompts still move them to `stoner-wait`.
-- A verified dispatcher can launch an orchestrator with `send --kind handoff --to new --goal-orchestrator NAME` or MCP `goal_orchestrator`. The role follows confirmed failover of the original assignment. A new launch can replace a confirmed dead owner. The terminal or current dispatcher can clear a registration with `role unset goal:NAME`.
 - Stuck-prompt alert (`watchdog_prompt_sec`, default 300 s, 0 = off): when a permission or question prompt of the dispatcher, a worker or a session working on a channel request stays open for 5 minutes, seen from hook records or the screen, the channel gets one direct alert. Prompts already posted to the channel are not repeated; the dispatcher's own prompt always alerts and does not go through the dispatcher. Screen detection covers the new Claude permission prompt (`ctrl+x y … · ctrl+x d deny`) and Codex prompts.
 - [Role and goal autonomy](docs/spec/autonomy.md) with handoff guidance, decision notes and periodic reporting reminders. Goal orchestrators default to high.
 
@@ -47,7 +50,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- New footer prompt (auto-mode denial card): auto-deny (away expiry and failover) sends the on-screen `ctrl+x d` instead of Esc, and reports "denied" only after a fresh screen read shows the card gone (an unreadable screen counts as unconfirmed, a stray `d` typed into the input box is removed, and nothing is sent on herdr or Orca). Cards that stay up after the turn ends are now caught by lane wait tabs and the stuck-prompt alert. A card with multi-line input in the box still counts.
 - Screen prompt detection (`remote.dialog_shown`): the Claude Code v2.1.353 auto-mode denial card (`ctrl+x y always · ctrl+x o once · ctrl+x d deny · Learn more`, with the input box and status lines below it) now counts as a prompt, checked against a real screen. An answer ending in a question and a numbered list is not a prompt when the input box shows below it.
 - Screen prompt detection: a prompt counts even when a parallel tool spinner shows above it (only a busy line below the prompt means busy). A finished answer ending in "Would you like …?" is not a prompt without option lines. The new Claude footer counts only at the very end of the screen. Lane wait-tab detection now uses the same check (`remote.dialog_shown`), so old Claude and Codex prompts also count as waiting.
 - Tabs with a Claude Code Ctrl+X permission prompt or a task marked `waiting-user` now move to `stoner-wait` even when the wait hook was missed.
