@@ -2776,6 +2776,46 @@ def dispatcher_page(browser_api, seeded, request):
         assert not errors
 
 
+def test_task_previews_mask_only_the_latest_visible_message_per_task(seeded):
+    from stoner import top_history, top_message
+
+    conn, _ = seeded
+    _dispatcher(conn)
+    now = time.time() - 60
+    with conn:
+        for title in ("Worker", "Operator", "Answer"):
+            root = mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid",
+                                subject=title, body="Brief", sender_verified=True, now=now)
+            mailbox.mark_delivered(conn, [root], "web-sid", "hook-inject", now)
+            mailbox.ack(conn, root, "web-sid", now, "accepted")
+            # Equal timestamps use insertion order. A newer private reply must not hide the visible one.
+            for body in ("Earlier", title, "Private"):
+                mid = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk",
+                                   reply_to=root, body=body, sender_verified=True, now=now + 1)
+            conn.execute("INSERT INTO message_guard(message_id,peer) VALUES(?, 'private')", (mid,))
+            if title != "Worker":
+                question, _ = top_message.send(conn, "web-sid", "My " + title, now + 2, reply_to=root)
+                mailbox.mark_delivered(conn, [question], "web-sid", "hook-inject", now + 2)
+                if title == "Answer":
+                    mailbox.send(conn, kind="reply", sender="web-sid", to_type="top", to_value=question, reply_to=question,
+                                 body="Final answer", sender_verified=True, now=now + 3)
+
+    masked = []
+
+    def mask(body):
+        masked.append(body)
+        return top_web_data._text(body)
+
+    with closing(top_web.Dashboard("/r", 5, writable=True)) as dashboard:
+        rows = dashboard.get("tasks", "")["rows"]
+        reader = dashboard._connection()
+        reader.create_function("top_web_reply_text", 1, mask, deterministic=True)
+        previews = top_history.task_previews(reader, rows)
+    assert sorted((p["text"], p["mine"]) for p in previews.values()) == [
+        ("Final answer", False), ("My Operator", True), ("Worker", False)]
+    assert sorted(masked) == ["Final answer", "My Operator", "Worker"]
+
+
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_preview_follows_verified_top_replies_only(browser_api, seeded):
     from stoner import top_message

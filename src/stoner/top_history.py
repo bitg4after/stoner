@@ -176,7 +176,7 @@ def task_previews(conn, rows):
             UNION ALL
             SELECT b.task, b.sid, f.message_id FROM bound b JOIN task_followup f ON f.task_id=b.task
         ), worker AS (
-            SELECT b.task, b.sid, m.id, m.created_at AS time, m.rowid AS seq, w.text
+            SELECT b.task, b.sid, m.id, m.created_at AS time, m.rowid AS seq
             FROM roots b JOIN message m ON m.reply_to=b.root AND m.kind='reply'
             JOIN temp.{web.WORKER_VIEW} w ON w.id=m.id AND w.sid=b.sid
         ), parents AS (
@@ -186,22 +186,29 @@ def task_previews(conn, rows):
         ), sent AS (
             -- Start with the assignment's messages, then look up receipts by
             -- indexed timestamp. Scanning all Top receipts per task is costly.
-            SELECT b.task, q.id, q.time, q.seq, q.text
+            SELECT b.task, q.id, q.time, q.seq
             FROM parents b JOIN message p ON p.reply_to=b.root AND p.to_value=b.sid
             CROSS JOIN temp.{web.TOP_OPERATOR_VIEW} q
             WHERE q.time=p.created_at AND q.id=p.id AND q.context IS NULL
         ), chat AS (
-            SELECT task, id, time, seq, text, 0 AS mine FROM worker
+            SELECT task, id, time, seq, 'worker' AS source FROM worker
             UNION ALL
-            SELECT task, id, time, seq, text, 1 FROM sent
+            SELECT task, id, time, seq, 'operator' FROM sent
             UNION ALL
-            SELECT s.task, m.id, m.created_at, m.rowid, r.text, 0
+            SELECT s.task, m.id, m.created_at, m.rowid, 'reply'
             FROM sent s JOIN temp.{web.TOP_REPLIES_VIEW} r ON r.reply_to=s.id AND NOT r.unverified
             JOIN message m ON m.id=r.id
-        )
-        SELECT task, id, time, text, mine FROM (
+        ), ranked AS (
             SELECT *, row_number() OVER (PARTITION BY task ORDER BY time DESC, seq DESC) AS pos FROM chat
-        ) WHERE pos=1
+        )
+        -- Rank only visible IDs. Reading text from the same projection here
+        -- keeps credential masking out of the sort and off older messages.
+        SELECT task, id, time, CASE source
+            WHEN 'worker' THEN (SELECT text FROM temp.{web.WORKER_VIEW} WHERE id=c.id)
+            WHEN 'operator' THEN (SELECT text FROM temp.{web.TOP_OPERATOR_VIEW}
+                                  WHERE id=c.id AND time=c.time AND context IS NULL)
+            WHEN 'reply' THEN (SELECT text FROM temp.{web.TOP_REPLIES_VIEW} WHERE id=c.id AND NOT unverified)
+        END, source='operator' FROM ranked c WHERE pos=1
     """, [value for target in targets for value in target])
     previews = {}
     for task, mid, ts, body, mine in messages:
