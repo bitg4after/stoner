@@ -4,9 +4,11 @@ STONER_RELAY_TEST_MYSQL=user:password@host:port 를 주면 서버마다 새 MySQ
 (pymysql 필요: uv run --extra relay-mysql pytest). 없으면 SQLite — MySQL 이 없는 PC 에서도 전체가 돌게."""
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
+import select
 import shlex
 import socket
 import subprocess
@@ -269,7 +271,6 @@ def test_unlinked_user_gets_hint_and_nothing_is_queued(server):
     assert server.http("GET", "/v1/inbox", token=token, params={"cursor": 0, "timeout": 0})[1]["items"] == []
 
 
-@pytest.mark.parametrize("server", [{"STONER_RELAY_MAX_CONN": 1}], indirect=True)
 def test_inbox_long_poll_cursor_and_timeout(server):
     token = server.link(UA)
     server.dm(UA, "첫째", "1700000001.000100")
@@ -283,16 +284,18 @@ def test_inbox_long_poll_cursor_and_timeout(server):
         "items": [], "cursor": cursor}
     assert 0.9 <= time.monotonic() - started < 3
     # 기다리는 중에 오면 바로 돌아옴
-    result = {}
-    t = threading.Thread(target=lambda: result.update(r=server.http("GET", "/v1/inbox", token=token,
-                                                                    params={"cursor": cursor, "timeout": 20})))
-    started = time.monotonic()
-    t.start()
-    wait_for(lambda: server.http("GET", "/healthz")[0] == 503)
-    server.dm(UA, "둘째", "1700000002.000100")
-    t.join(10)
-    assert time.monotonic() - started < 5
-    assert [i["text"] for i in result["r"][1]["items"]] == ["둘째"]
+    poll = http.client.HTTPConnection(urllib.parse.urlsplit(server.url).netloc, timeout=10)
+    try:
+        started = time.monotonic()
+        poll.request("GET", f"/v1/inbox?cursor={cursor}&timeout=20", headers={"Authorization": f"Bearer {token}"})
+        assert not select.select([poll.sock], [], [], 0.3)[0]  # 새 메시지가 없으니 응답 없이 기다림
+        server.dm(UA, "둘째", "1700000002.000100")
+        response = poll.getresponse()
+        assert response.status == 200
+        assert [i["text"] for i in json.loads(response.read())["items"]] == ["둘째"]
+        assert time.monotonic() - started < 5
+    finally:
+        poll.close()
     # 같은 커서로 다시 읽어도 같은 결과 (서버는 지우지 않음, TTL 까지 보관)
     assert [i["text"] for i in server.http("GET", "/v1/inbox", token=token, params={"cursor": 0})[1]["items"]] == [
         "첫째", "둘째"]
