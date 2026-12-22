@@ -501,6 +501,78 @@ def test_watchdog_restricts_cmux_but_explicit_close_still_works(env, said, monke
     assert calls[-1] is None
 
 
+# ---------- 끝난 탭 판정 (close --stale · top 웹 '끝난 탭') ----------
+
+def _handed(conn, sid, pid, live, state="completed"):
+    """사용자가 연 세션(stoner 가 띄운 기록 없음)에 dispatcher 가 일을 넘기고 그 일이 끝남."""
+    session(conn, sid)
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=sid, body="일", now=T0)
+        mailbox.mark_delivered(conn, [mid], sid, "hook-inject", T0)
+        mailbox.ack(conn, mid, sid, T0, state)
+    live.pids[sid] = pid
+
+
+def test_done_tabs_reports_each_finished_tab_without_closing(env, said, monkeypatch, capsys):
+    import sys
+    from stoner import waittab
+    conn = env["conn"]
+    _, live = work(conn)
+    _handed(conn, "mine-0001", 9, live)  # 사용자가 연 세션: 기준은 통과해도 자동으로는 안 닫음
+    _handed(conn, "busy-0001", 11, live)  # 작업 중 화면
+    env["screens"]["surf-11"] = "✻ Thinking… (esc to interrupt)"
+    _handed(conn, "wait-0001", 12, live)  # 확인 창 대기: 완료 레인이 아니라 목록에 안 나옴
+    waittab.mark(conn, "wait-0001", "permission", T0, move=False)
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    monkeypatch.setattr(remote, "_cmux_close_args", lambda sid, allowed: None if sid == "surf-13" else ["close-surface"])
+    _handed(conn, "home-0001", 13, live)  # 개인 작업 공간 탭: 레인 밖이라 안 닫음
+    monkeypatch.setattr(tabs, "_background", lambda term: term.id != "surf-9" or env.get("mine_hidden", True))
+    now = T0 + WAIT
+    found = {x["session"]: x for x in tabs.done_tabs(conn, now, live)}
+    assert set(found) == {WORK, "mine-0001", "busy-0001", "home-0001"}
+    assert not found["home-0001"]["ok"] and "작업 공간 밖" in found["home-0001"]["reason"]
+    assert found[WORK]["ok"] and not found[WORK]["manual"] and found[WORK]["reason"] is None
+    assert found["mine-0001"]["ok"] and found["mine-0001"]["manual"]
+    assert not found["busy-0001"]["ok"] and "쉬는 중이 아니거나" in found["busy-0001"]["reason"]
+    env["mine_hidden"] = False  # 지금 보고 있는 탭은 닫을 수 있음으로 안 셈
+    mine = next(x for x in tabs.done_tabs(conn, now, live) if x["session"] == "mine-0001")
+    assert not mine["ok"] and "보고 있는" in mine["reason"]
+    monkeypatch.setattr(sys, "argv", ["stoner", "close", "--stale"])
+    monkeypatch.setattr(tabs, "done_tabs", lambda conn, now, live=None: list(found.values()))
+    cli.main()
+    out = capsys.readouterr().out
+    assert WORK in out and "busy-000" in out and "쉬는 중이 아니거나" in out and "top 웹" in out
+    assert env["closed"] == []
+
+
+def test_close_finished_closes_a_user_tab_only_when_finished(env, said):
+    from stoner import waittab
+    conn = env["conn"]
+    _, live = work(conn)
+    _handed(conn, "mine-0001", 9, live)
+    now = T0 + WAIT
+    assert tabs.close_done(conn, now, WAIT, live) == [WORK]  # 자동 닫기는 띄운 세션만
+    assert env["closed"] == ["surf-7"]
+    waittab.mark(conn, "mine-0001", "permission", now, move=False)
+    ok, text = tabs.close_finished(conn, "mine-0001", now, live)
+    assert not ok and "끝난 탭이 아님" in text
+    waittab.clear(conn, "mine-0001", now)
+    said["value"] = "push·PR 은 허용해 주면 진행"
+    ok, text = tabs.close_finished(conn, "mine-0001", now + WAIT, live)
+    assert not ok and "질문" in text
+    said["value"] = "끝."
+    ok, text = tabs.close_finished(conn, "mine-0001", now + WAIT, live)
+    assert ok and env["closed"] == ["surf-7", "surf-9"]
+
+
+def test_unfinished_user_tab_is_never_closed_explicitly(env, said):
+    conn = env["conn"]
+    _, live = work(conn)
+    _handed(conn, "mine-0001", 9, live, state="accepted")
+    ok, text = tabs.close_finished(conn, "mine-0001", T0 + WAIT, live)
+    assert not ok and env["closed"] == []
+
+
 def test_herdr_private_watchdog(env, said, monkeypatch):
     conn = env["conn"]
     _, live = work(conn)

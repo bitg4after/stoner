@@ -59,3 +59,15 @@
 .clean-reason { flex-basis: 100%; padding-inline-start: 1.6rem; color: var(--muted); }
 .clean-resume { display: block; padding-inline-start: 1.6rem; }
 .clean-danger { outline: 2px solid var(--accent); }
+/* 끝난 탭 (clean.js 아래쪽): 완료 레인 탭마다 닫을 수 있는지·안 닫는 이유 (운영자만) */
+#finished-open {
+  padding: .42rem .75rem; border: 1px solid var(--line); border-radius: .35rem;
+  background: var(--sunken); color: var(--fg); cursor: pointer;
+}
+#finished-dialog { width: min(48rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); }
+#finished-items { list-style: none; margin: 0; padding: 0; }
+#finished-items li { display: flex; flex-wrap: wrap; gap: .3rem .8rem; align-items: baseline; padding: .4rem 0; border-bottom: 1px solid var(--line); }
+.finished-name { flex: 1 1 14rem; overflow-wrap: anywhere; }
+.finished-reason { flex-basis: 100%; color: var(--muted); overflow-wrap: anywhere; }
+.finished-ok { font-weight: 600; }
+#finished-status { color: var(--muted); }

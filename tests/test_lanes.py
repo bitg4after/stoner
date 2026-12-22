@@ -1063,6 +1063,19 @@ def test_workspace_setup_skips_busy_lock(conn, monkeypatch):
     assert list(fake.ws) == ["W"]
 
 
+@pytest.mark.parametrize("text, asks", [
+    ("남은 일: push 와 PR 생성. 허용해 주면 진행", True),
+    ("결과 정리.\n\npush 승인 필요", True),
+    ("설계안 회신. 승인 후 구현", True),
+    ("Ready. Waiting for your approval to push", True),
+    ("승인 필요 없음. 끝.", False),
+    ("A안 승인됨, 구현 끝.", False),
+    ("push 승인 필요했던 건 해결.\n\n끝.", False),  # 마지막 문단만 봄
+])
+def test_approval_request_counts_as_asking(text, asks):
+    assert lanes.asks_question(text) is asks
+
+
 def test_herdr_private_first_placement(conn, monkeypatch):
     from stoner import tabs
     with conn:
