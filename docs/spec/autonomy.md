@@ -37,7 +37,7 @@ MCP 전용 세션은 routine의 memo 작업에 kind=note, 제목 `[decision goal
 
 Roles default to normal. Goal orchestrators default to high. A goal can override the level and reporting interval independently.
 Use the commands above with an open goal. Policy changes preserve role ownership. Direct workers inherit the goal policy
-up to normal during an active handoff unless they have their own role. Only the lead receives watchdog reminders.
+up to normal during an active handoff unless they have their own role. Only the lead receives watchdog reminders. The lead is told when the policy changes, and so are inheriting workers when their own policy changes. Reminders count only decisions the lead wrote.
 
 | Decision | Examples | Low | Normal | High |
 |---|---|---|---|---|
