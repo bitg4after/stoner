@@ -34,6 +34,19 @@ def test_local_restart_and_resolved():
     assert not watcher.local(conn, NOW + 2)
 
 
+def test_pr_unknown_keeps_conflict(monkeypatch):
+    row = dict(number=3, statusCheckRollup=[])
+    monkeypatch.setattr(watcher, "_command", lambda args: json.dumps([row] if "author:@me" in args else []))
+    conn = store.connect()
+    for i, state in enumerate(["MERGEABLE", "CONFLICTING", "UNKNOWN", "CONFLICTING"]):
+        row["mergeable"] = state
+        watcher.poll(conn, "pr:a/b", NOW + i, 10)
+    assert len(messages(conn)) == 1 and "conflict" in messages(conn)[0]
+    row["mergeable"] = "MERGEABLE"
+    watcher.poll(conn, "pr:a/b", NOW + 4, 10)
+    assert len(messages(conn)) == 2
+
+
 def test_pr_review_ci_merge(monkeypatch):
     row = dict(number=3, mergeable="MERGEABLE", statusCheckRollup=[], reviewDecision="")
     rows = [row]

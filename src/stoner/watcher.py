@@ -32,13 +32,14 @@ def local(conn, now):
     return items
 
 
-def pr_status(row):
+def pr_status(row, previous=""):
     parts = [row.get("reviewDecision") or "open"]
     reviews = row.get("latestReviews") or []
     if reviews:
         latest = max(reviews, key=lambda r: r.get("submittedAt") or "")
         parts.append(f"{latest['state']} {latest.get('submittedAt', '')}")
-    if row["mergeable"] == "CONFLICTING":
+    mergeable = row["mergeable"]
+    if mergeable == "CONFLICTING" or (mergeable == "UNKNOWN" and "conflict" in previous.split(" · ")):
         parts.append("conflict")
     if any((c.get("conclusion") or c.get("state")) in FAILED for c in row["statusCheckRollup"] or []):
         parts.append("CI failed")
@@ -54,7 +55,8 @@ def prs(repo, old):
         if len(rows) >= 1000:
             raise ValueError("GitHub search limit")
         for row in rows:
-            items[str(row["number"])] = f"{role} · {pr_status(row)}"
+            number = str(row["number"])
+            items[number] = f"{role} · {pr_status(row, old.get(number, ''))}"
     for number in old.keys() - items.keys():
         state = json.loads(_command(["gh", "pr", "view", number, "--repo", repo, "--json", "state"]))["state"]
         removed[number] = "no longer listed" if state == "OPEN" else state

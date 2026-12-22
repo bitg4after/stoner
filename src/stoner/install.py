@@ -403,6 +403,15 @@ def install_listen(channel: str, dry_run: bool, uninstall: bool, show: bool = Tr
         plist.unlink(missing_ok=True)
         print(t("제거: {plist}", plist=plist))
         return
+    try:
+        env = plistlib.loads(plist.read_bytes()).get("EnvironmentVariables")
+    except Exception:  # Missing or malformed plist: install with defaults.
+        env = None
+    if isinstance(env, dict):
+        data["EnvironmentVariables"].update({
+            key: value for key, value in env.items()
+            if (key == "STONER_WATCH" or key.startswith("STONER_WATCH_")) and isinstance(value, str)
+        })
     if show:
         print(plistlib.dumps(data).decode())
     if dry_run:
