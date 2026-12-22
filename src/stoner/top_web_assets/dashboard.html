@@ -43,6 +43,7 @@
           <select id="filter" aria-label="필터" hidden></select>
           <button id="toggle-sections" type="button" hidden></button>
           <button id="clean-open" type="button" hidden>정리(AI)</button>
+          <button id="finished-open" type="button" aria-haspopup="dialog" hidden>끝난 탭</button>
           <button id="dispatcher-archive" type="button" aria-haspopup="dialog" hidden></button>
           <button id="new-item" type="button" hidden></button>
         </div>
@@ -264,6 +265,16 @@
       <button id="clean-all" type="button">추천 전부</button>
       <button id="clean-apply" type="button">고른 것 적용</button>
       <button id="clean-close" type="button">닫기</button>
+    </div>
+  </dialog>
+  <dialog id="finished-dialog" aria-labelledby="finished-title">
+    <h2 id="finished-title">끝난 탭</h2>
+    <p id="finished-status" role="status"></p>
+    <ul id="finished-items"></ul>
+    <div class="dialog-actions">
+      <button id="finished-all" type="button">닫을 수 있는 탭 전부 닫기</button>
+      <button id="finished-reload" type="button">다시 확인</button>
+      <button id="finished-close" type="button">닫기</button>
     </div>
   </dialog>
 </body>
