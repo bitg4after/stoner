@@ -424,7 +424,7 @@ class _Slot:
     started: bool = False
     proc: "subprocess.Popen | _Adopted | None" = None
     stopped: bool = False
-    late: bool = False                 # 이어받은 실행이 제한 시간을 넘김
+    late_at: float | None = None       # 이어받은 실행이 제한 시간을 넘겨 처음 멈추게 한 때 (time.monotonic())
 
 
 BOOT = uuid.uuid4().hex                 # 이 프로세스 (listen 이 다시 뜨면 바뀜 → 옛 코드는 무효)
@@ -1126,20 +1126,26 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
 
 def _sweep_lost(conn: sqlite3.Connection, ch, now: float, log) -> None:
     """이전 listen 이 띄운 실행. 프로세스마다 한 번. 아직 돌고 있으면 자리를 이어받아 (다른 실행이 겹치지 않고 /run stop 이 닿게)
-    끝날 때까지 지켜보고, 아니면 결과를 모르므로 다시 실행하지 않고 'lost' 로 닫고 알림."""
+    끝날 때까지 지켜보고, 아니면 결과를 모르므로 다시 실행하지 않고 'lost' 로 닫고 알림.
+    확인이나 기록에 실패하면 (ps 실패, DB 잠김) 끝난 것으로 치지 않고 다음 회차에 다시 봄."""
     global _swept, _slot
     if _swept:
         return
-    _swept = True
+    unsure = False
     for row in _rows(conn, "state = 'running' AND (boot IS NULL OR boot != ?)", (BOOT,)):
-        alive = _still_running(row, now)
         with _lock:
-            adopt = _slot is None and alive
-            if adopt:
-                _slot = _Slot(row["id"], time.monotonic(), started=True, proc=_Adopted(int(row["pid"])))
-        if not adopt:
+            mine = _slot is not None and _slot.id == row["id"]
+        alive = None if mine else _still_running(row)
+        if alive is False:
             _lose(conn, ch, row, now, log)
+        if alive is not True:
+            unsure = unsure or alive is None and not mine
             continue
+        with _lock:
+            if _slot is not None:  # 그 사이 다른 실행이 시작됨 → 자리가 나면 이어받음
+                unsure = True
+                continue
+            _slot = _Slot(row["id"], time.monotonic(), started=True, proc=_Adopted(int(row["pid"])))
         with conn:
             _tell(conn, row["requester"], row["id"],
                   t("listen 이 다시 시작됐지만 스크립트는 계속 돌고 있음 → 다시 등록하지 말고 기다릴 것. 끝나면 알려 줌"), now)
@@ -1147,6 +1153,7 @@ def _sweep_lost(conn: sqlite3.Connection, ch, now: float, log) -> None:
         if row["thread_ref"]:
             _say(ch, row, t(
                 "🔄 #{id}: listen 이 다시 시작됨. 스크립트는 계속 돌고 있음 → 끝나면 알림. 중단: `/run stop`", id=row["id"]), log)
+    _swept = not unsure
 
 
 def _say(ch, row: dict, text: str, log) -> None:
@@ -1182,7 +1189,8 @@ def _lose(conn: sqlite3.Connection, ch, row: dict, now: float, log, state: str =
 
 
 def _watch_adopted(conn: sqlite3.Connection, ch, now: float, log) -> None:
-    """이어받은 실행이 끝났는지. 제한 시간은 처음 시작한 때부터 세고, 도는 사이 원격 실행을 꺼도(/run off) 그대로 적용함."""
+    """이어받은 실행이 끝났는지. 제한 시간은 처음 시작한 때부터 세고, 도는 사이 원격 실행을 꺼도(/run off) 그대로 적용함.
+    자리는 기록한 뒤에 비움: DB 가 잠겨 실패하면 다음 회차에 다시 함."""
     global _slot
     with _lock:
         slot = _slot
@@ -1191,18 +1199,17 @@ def _watch_adopted(conn: sqlite3.Connection, ch, now: float, log) -> None:
     rows = _rows(conn, "id = ?", (slot.id,))
     if slot.proc.poll() is None:
         limit = _num(conn, TIMEOUT_KEY, TIMEOUT, TIMEOUT_MIN, TIMEOUT_MAX)
-        over = now - (rows[0]["started_at"] or now) - limit if rows else 0
-        if over > 0:
-            slot.late = True
-            _kill(slot.proc, signal.SIGKILL if over > KILL_WAIT else signal.SIGTERM)
+        if rows and now - (rows[0]["started_at"] or now) > limit:
+            slot.late_at = slot.late_at or time.monotonic()  # 정리할 틈을 주고 (SIGTERM) 그래도 안 끝나면 SIGKILL
+            _kill(slot.proc, signal.SIGKILL if time.monotonic() - slot.late_at > KILL_WAIT else signal.SIGTERM)
         return
+    if slot.stopped or slot.late_at:
+        _kill(slot.proc, signal.SIGKILL)  # 멈추게 한 실행은 남은 자식까지
+    if rows:
+        _lose(conn, ch, rows[0], now, log, "stopped" if slot.stopped else "timeout" if slot.late_at else "lost")
     with _lock:
         if _slot is slot:
             _slot = None
-    if slot.stopped or slot.late:
-        _kill(slot.proc, signal.SIGKILL)  # 멈추게 한 실행은 남은 자식까지
-    if rows:
-        _lose(conn, ch, rows[0], now, log, "stopped" if slot.stopped else "timeout" if slot.late else "lost")
 
 
 def _sweep_unstarted(conn: sqlite3.Connection, ch, now: float, log) -> None:
@@ -1772,32 +1779,64 @@ class _Adopted:
             return -1
 
 
-def _still_running(row: dict, now: float) -> bool:
+def _still_running(row: dict) -> bool | None:
     """DB 에 적힌 pid 가 정말 그 실행인지: 묶음의 우두머리이고 시작 시각이 맞음 (번호를 물려받은 다른 프로세스를 잡지 않게).
-    명령은 안 봄: 스크립트가 exec 로 바꿀 수 있음."""
+    명령은 안 봄: 스크립트가 exec 로 바꿀 수 있음. 확인하지 못하면 None."""
     if not row["pid"] or not row["started_at"]:
         return False
     try:
-        out = subprocess.run(["/bin/ps", "-o", "pgid=,etime=", "-p", str(int(row["pid"]))], capture_output=True, text=True,
-                             timeout=5).stdout.split()
-    except (OSError, ValueError, subprocess.SubprocessError):
+        os.kill(int(row["pid"]), 0)
+        done = subprocess.run(["/bin/ps", "-o", "pgid=,etime=", "-p", str(int(row["pid"]))], capture_output=True, text=True, timeout=5)
+    except (ProcessLookupError, PermissionError):
         return False
-    if len(out) != 2 or out[0] != str(row["pid"]):
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return None
+    out = done.stdout.split()
+    if len(out) != 2:
+        return None
+    if out[0] != str(row["pid"]):
         return False
     days, _, clock = out[1].rpartition("-")
     age = int(days or 0) * 86400
     for unit, part in zip((1, 60, 3600), reversed(clock.split(":"))):
         age += unit * int(part)
-    return abs(now - age - row["started_at"]) < 60
+    # 회차가 시작된 시각이 아니라 지금 시각: 앞 단계가 오래 걸리면 (채널 시간 초과) 산 것을 끝났다고 봤음
+    return abs(time.time() - age - row["started_at"]) < 60
 
 
-def _feed(fd: int, data: bytes) -> None:
-    """실행기가 읽을 파이프에 내용을 다 쓰고 닫음. 쓰는 쪽 끝은 listen 만 쥐고 있어 다른 프로세스가 덧붙일 수 없음."""
+# 내용을 끝까지 받은 뒤에만 넘기는 프로세스. listen 이 도중에 죽어 덜 받았으면 아무것도 넘기지 않음 (빈 스크립트 → 아무 일도 안 함)
+_FEEDER = "import sys; d = sys.stdin.buffer.read(); len(d) == int(sys.argv[1]) and sys.stdout.buffer.write(d)"
+PIPE_ROOM = 8192  # 읽는 쪽이 없어도 파이프에 한 번에 다 들어가는 크기 (macOS 는 16KB 부터)
+
+
+def _content_pipe(data: bytes) -> int:
+    """실행기가 읽을, 내용이 든 파이프. 실행기를 띄우기 전에 부름.
+    listen 이 직접 조금씩 쓰면 listen 이 죽을 때 스크립트가 잘려 `rm -rf /srv/data/…` 가 `rm -rf /srv/d` 로 실행될 수 있음 →
+    작은 것은 띄우기 전에 다 써 두고, 큰 것은 listen 과 따로 사는 프로세스가 다 받은 뒤에 씀.
+    쓰는 쪽 끝은 listen 이나 그 프로세스만 쥐고 있어 다른 프로세스가 덧붙일 수 없음."""
+    r, w = os.pipe()
     try:
-        with os.fdopen(fd, "wb") as f:
+        if len(data) <= PIPE_ROOM:
+            os.write(w, data)
+        else:
+            feeder = subprocess.Popen([sys.executable, "-I", "-S", "-c", _FEEDER, str(len(data))], stdin=subprocess.PIPE, stdout=w,
+                                      stderr=subprocess.DEVNULL, env={}, start_new_session=True)
+            threading.Thread(target=_feed, args=(feeder, data), daemon=True).start()
+    except OSError:
+        os.close(r)
+        raise
+    finally:
+        os.close(w)
+    return r
+
+
+def _feed(feeder: subprocess.Popen, data: bytes) -> None:
+    try:
+        with feeder.stdin as f:
             f.write(data)
-    except OSError:  # 실행기가 다 읽기 전에 끝남 (제한 시간·중단 포함)
+    except OSError:
         pass
+    feeder.wait()  # 실행기가 다 읽거나 끝나면 같이 끝남
 
 
 def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, log=_log, clock=time.time) -> str:
@@ -1859,16 +1898,16 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
             log(f"run #{pin.id} → refused: {e}")
             return "refused"
         started = clock()
-        script_r = feed_w = spool = None
+        script_r = spool = None
         try:
             out_fd, output = _new_file(folder, "output.log")
-            script_r, feed_w = os.pipe()
+            script_r = _content_pipe(pin.content)
             spool = _spool(folder)
             proc = subprocess.Popen([*argv, f"/dev/fd/{script_r}"], pass_fds=(script_r,), cwd=str(Path(pin.path).parent),
                                     env=child_env(pin, staging), stdin=subprocess.DEVNULL, stdout=spool, stderr=subprocess.STDOUT,
                                     start_new_session=True)
         except OSError as e:
-            for fd in (script_r, feed_w, spool):
+            for fd in (script_r, spool):
                 if fd is not None:
                     os.close(fd)
             _finish(conn, pin, "error", clock(), error=str(e), output=output)
@@ -1877,7 +1916,6 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
             log(f"run #{pin.id} → error: {e}")
             return "error"
         os.close(script_r)
-        threading.Thread(target=_feed, args=(feed_w, pin.content), daemon=True).start()
         captured = _Output(spool, os.dup(out_fd), proc.pid)
         with _lock:
             slot.proc = proc
