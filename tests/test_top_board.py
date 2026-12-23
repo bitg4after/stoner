@@ -256,7 +256,7 @@ def test_question_text_reaches_only_the_operator_browser(browser_api, seeded):
     personal = _board(browser_api, **key)[1]["session:web-sid"]["requests"][0]
     assert personal["question"] == "SECRET_QUESTION shall I continue?" and personal["reason"].startswith("SECRET_QUESTION")
     for _ in range(2):  # the shared cache never keeps the personal copy
-        assert b"SECRET_QUESTION" not in browser_api("/api/board")[2]
+        assert b"SECRET_QUESTION" not in browser_api("/api/board", operator=False)[2]
 
 
 def test_board_needs_the_token_and_changes_nothing(browser_api, seeded):
