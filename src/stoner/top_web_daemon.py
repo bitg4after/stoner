@@ -7,6 +7,7 @@ import json
 import os
 import pkgutil
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 from stoner import distribution, store, top_web
 
 START_TIMEOUT = 5
+RETIRE_WAIT = 3
 RECORD_LIMIT = 16 * 1024
 
 
@@ -98,7 +100,8 @@ def start(root: str | None, interval: int, writable: bool) -> tuple[str, bool]:
     operator = ""
     with _state(_name(writable), create=True) as fd:
         state = _read(fd)
-        if state is None or not _request(state, "GET"):
+        # Reopening a version that was asked to finish keeps it running. Code before this header ignores it.
+        if state is None or not _request(state, "GET", **{"X-Stoner-Retire": "0"}):
             os.ftruncate(fd, 0)
             env = {**os.environ, "STONER_DB": str(store.db_path().resolve())}
             child = subprocess.Popen(
@@ -135,27 +138,44 @@ def start(root: str | None, interval: int, writable: bool) -> tuple[str, bool]:
 def retire_replaced(writable: bool) -> tuple[int, int]:
     """Ask dashboards that an upgrade left behind to finish: (asked, running ones that never recorded their code).
     Only the private record and the token that the process answers to identify a dashboard, never a PID.
-    A dashboard whose code is unknown may belong to a worktree, so it is only counted."""
-    asked = unknown = 0
+    A dashboard whose code is unknown may belong to a worktree, so it is only counted.
+    A port that hangs costs at most RETIRE_WAIT; the next stoner top tries again."""
+    found = [0, 0]
+    worker = threading.Thread(target=_retire_replaced, args=(writable, found), daemon=True)
+    worker.start()
+    worker.join(RETIRE_WAIT)
+    return found[0], found[1]
+
+
+def _retire_replaced(writable: bool, found: list[int]) -> None:
     folder = store.data_dir() / "top-web"
     if distribution.brew_prefix() is None or not folder.is_dir():
-        return asked, unknown
-    mode = "write" if writable else "read"
+        return
+    mode, own = "write" if writable else "read", _name(writable)
     for path in sorted(folder.glob(f"{_db_key()}-*-{mode}")):
-        if path.name == _name(writable) or not re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}-(read|write)", path.name):
+        if path.name == own or not re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}-(read|write)", path.name):
             continue
         try:
             with _state(path.name, create=False) as fd:
                 state = _read(fd) if fd is not None else None
                 if state is None:
                     continue
-                if "code" not in state:
-                    unknown += _request(state, "GET")
+                if not _listening(state["port"]):
+                    os.ftruncate(fd, 0)  # That dashboard is gone.
+                elif "code" not in state:
+                    found[1] += _request(state, "GET")
                 elif _replaced(state["code"]):
-                    asked += _request(state, "POST", **{"X-Stoner-Retire": "1"})
+                    found[0] += _request(state, "POST", **{"X-Stoner-Retire": "1"})
         except (OSError, http.client.HTTPException):
             continue  # Another program may own the port now. The new dashboard is open either way.
-    return asked, unknown
+
+
+def _listening(port: int) -> bool:
+    try:
+        with closing(socket.create_connection((top_web.LOOPBACK, port), timeout=1)):
+            return True
+    except ConnectionRefusedError:
+        return False
 
 
 def _stop_legacy(writable: bool) -> None:
@@ -189,6 +209,7 @@ def stop() -> bool:
 def _preload() -> None:
     """Load the modules that requests import on first use: an upgrade deletes this version's folder while its pages are open."""
     import stoner
+    distribution.remember_python()
     for module in pkgutil.walk_packages(stoner.__path__, "stoner.", onerror=lambda name: None):
         if not module.name.endswith("__main__"):
             try:

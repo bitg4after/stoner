@@ -210,27 +210,38 @@ const operatorKey = "stoner-top-operator";
 const operator = (!pairing && credential) || (savedToken(tokenKey) === token && savedToken(operatorKey));
 const personal = Boolean(writable && operator);
 function apiHeaders(privateView = false) {
-  return {"X-Stoner-Token": token, "X-Stoner-Page": pageId + (unsent() ? ";draft" : ""),
+  return {"X-Stoner-Token": token, "X-Stoner-Page": pageState(),
     ...(privateView && personal ? {"X-Stoner-Operator": operator} : {})};
 }
 // An upgrade retires the server behind this page. It waits for pages that say they hold unsent text.
 const pageId = crypto.randomUUID();
-let replaced = false;
-const unsent = () => conversation.unsent() || dispatcher.unsent() || ui.editor.open;
-function serverNotice(reached) {
+let replaced = false, leaving = false, told = "";
+const unsent = () => conversation.unsent() || dispatcher.unsent() || ui.editor.open ||
+  [...document.querySelectorAll("input.setting-input")].some(input => input.value !== input.defaultValue);
+// sendable: the server can still save what this page sends.
+function serverNotice(sendable) {
   const draft = unsent();
-  const keys = reached ? (replaced ? [draft ? "replacedDraft" : "replaced"] : []) : [...(draft ? ["goneDraft"] : []), replaced ? "replaced" : "gone"];
+  const keys = sendable ? (replaced ? [draft ? "replacedDraft" : "replaced"] : []) : [...(draft ? ["goneDraft"] : []), replaced ? "replaced" : "gone"];
   if (keys.length && personal) keys.push("reconnect");
   const text = keys.map(key => words()[key]).join(" ");
   if (ui["server-notice"].textContent !== text) ui["server-notice"].textContent = text;
   ui["server-notice"].hidden = !text;
 }
-function tellServer(state) {
-  fetch("/api/dashboard-instance", {headers: {"X-Stoner-Token": token, "X-Stoner-Page": pageId + ";" + state}, keepalive: true}).catch(() => {});
+function pageState() {
+  told = unsent() ? "draft" : "";
+  return pageId + (told && ";" + told);
 }
-addEventListener("pagehide", () => { if (unsent()) tellServer("closed"); });
-// Text started after the last refresh of a replaced page still needs the server.
-document.addEventListener("input", () => { if (replaced && !timer && !inFlight) poll(); });
+function tellServer(state = pageState()) {
+  return fetch("/api/dashboard-instance", {headers: {"X-Stoner-Token": token, "X-Stoner-Page": state}, keepalive: true}).catch(() => null);
+}
+// Chromium hides a closing page after pagehide. Its last word must stay "closed".
+addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });
+addEventListener("pageshow", () => { leaving = false; });
+// Do not wait for the next refresh to say that there is unsent text: the interval can be long.
+document.addEventListener("input", async () => {
+  if ((unsent() ? "draft" : "") !== told && !await tellServer()) poll();
+  if (replaced && !timer && !inFlight) poll();
+});
 if (personal) {
   document.documentElement.dataset.personal = "true";
   ui.stone.closest(".brand").after(ui.views);
@@ -502,6 +513,7 @@ function settingControl(row) {
     input.value = edit.options.find(([, label]) => label === row.cells[1])?.[0] || "";
   }
   const savedValue = input.value;
+  if (isText) input.defaultValue = savedValue;
   const notice = node("span");
   notice.className = "setting-feedback";
   notice.setAttribute("role", "status");
@@ -1428,9 +1440,8 @@ async function poll() {
       headers: apiHeaders(view === "tasks" || view === "responses"), cache: "no-store", signal: request.signal
     });
     reachedServer = true;
-    replaced ||= response.headers.has("X-Stoner-Retired");
+    replaced = response.headers.has("X-Stoner-Retired");
     if (request.signal.aborted) return;
-    serverNotice(true);
     if (response.status === 401) {
       authFailed = true;
       status("auth", true);
@@ -1439,6 +1450,7 @@ async function poll() {
     if (!response.ok) {
       const {error} = await response.json().catch(() => ({}));
       if (!request.signal.aborted) {
+        serverNotice(!(replaced && error === "schema"));
         status(["missing", "schema"].includes(error) ? error : state.data ? "unavailable" : "noData", true);
       }
       return;
@@ -1480,6 +1492,7 @@ async function poll() {
       }
     }
     rememberToken();
+    serverNotice(true);
     status(state.selected && !chosen(state) ? "outside" : "live");
     const checked = new Date();
     ui.updated.dateTime = checked.toISOString();
@@ -2924,7 +2937,7 @@ document.addEventListener("keydown", event => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopPolling();
-    if (unsent()) tellServer("draft");
+    if (!leaving && (told || unsent())) tellServer();
     clearTimeout(weeklyTimer);
     clearTimeout(receiptTimer);
   } else {

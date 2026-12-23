@@ -91,7 +91,8 @@ def busy() -> bool:
 
 
 def _spawn(action: str, root: str, idle_days: int) -> int:
-    proc = subprocess.Popen([sys.executable, "-m", "stoner.top_clean", action, root, str(idle_days)],
+    from stoner import distribution
+    proc = subprocess.Popen([distribution.python(), "-m", "stoner.top_clean", action, root, str(idle_days)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True, env={**os.environ, "STONER_NO_RECORD": "1"})
     return proc.pid

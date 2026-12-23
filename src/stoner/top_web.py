@@ -74,7 +74,7 @@ PAIR_TTL = 60.0
 PAIR_MAX = 8  # 동시에 살아 있는 연결 코드 상한
 # 업데이트로 바뀐 대시보드의 마무리 (Server.retire): 열려 있는 화면이 끝날 때까지 기다렸다가 스스로 끝남
 PAGE = re.compile(r"([A-Za-z0-9-]{1,64})(?:;(draft|closed))?")
-PAGE_KEEP = 60.0  # 화면의 마지막 요청 뒤 기다리는 시간
+PAGE_KEEP = 60.0  # 화면의 마지막 요청 뒤 기다리는 시간. 갱신 주기가 더 길면 그 주기보다 길게 (Server.page_keep)
 DRAFT_KEEP = 24 * 3600.0  # 보내지 않은 글이 있는 화면은 가려져 있어도 이만큼
 RETIRE_CHECK = 5.0
 
@@ -312,6 +312,8 @@ class Handler(BaseHTTPRequestHandler):
             server.stopping = True
             # Close the listening socket before acknowledging stop; the accepted request stays open.
             server.socket.close()
+        elif self.headers.get("X-Stoner-Retire") == "0":
+            server.resume()
         self.send_response(204)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Stoner-Instance", "1")
@@ -657,6 +659,7 @@ class Server(HTTPServer):
         self.codex = None
         self.managed = self.stopping = self.retiring = False
         self.pages: dict[str, float] = {}  # 화면 → 이때까지 기다림 (monotonic)
+        self.page_keep = max(PAGE_KEEP, interval + PAGE_KEEP / 2)
         self.weekly_report = top_web_report.WeeklyReport(store.data_dir() / "reports" / "web-weekly")
         self.receipt_report = top_web_report.ReceiptReport(store.data_dir() / "reports" / "web-receipt")
         super().__init__((LOOPBACK, 0), Handler)
@@ -664,21 +667,24 @@ class Server(HTTPServer):
         self.origin = f"http://{self.host}"
 
     def seen(self, page: str | None) -> None:
-        """요청을 보낸 화면. draft: 보내지 않은 글이 있음, closed: 닫힘."""
+        """요청을 보낸 화면. draft: 보내지 않은 글이 있음, closed: 닫히거나 새로 고치는 중 (다시 읽을 동안은 기다림)."""
         if not (found := PAGE.fullmatch(page or "")):
             return
         name, state = found.groups()
-        self.pages.pop(name, None)
-        if state != "closed":
-            self.pages[name] = time.monotonic() + (DRAFT_KEEP if state == "draft" else PAGE_KEEP)
-            if len(self.pages) > 100:
-                del self.pages[min(self.pages, key=self.pages.get)]
+        self.pages[name] = time.monotonic() + (DRAFT_KEEP if state == "draft" else
+                                               PAGE_KEEP if state == "closed" else self.page_keep)
+        if len(self.pages) > 100:
+            del self.pages[min(self.pages, key=self.pages.get)]
 
     def retire(self) -> None:
         """새 버전이 떴음: 새 화면을 쓰라고 알리고, 쓰던 글과 만들던 리포트가 끝나면 스스로 끝남."""
         if not self.retiring:
             self.retiring, self.timeout = True, RETIRE_CHECK
-            self.retire_after = time.monotonic() + PAGE_KEEP
+            self.retire_after = time.monotonic() + self.page_keep
+
+    def resume(self) -> None:
+        """같은 버전을 다시 열었음 (이전 버전으로 되돌린 경우): 계속 씀."""
+        self.retiring, self.timeout = False, None
 
     def finished(self) -> bool:
         if self.stopping or not self.retiring:
@@ -756,6 +762,12 @@ def run(root: str | None, interval: int, *, writable: bool = False, responses: b
     public_url = url.rsplit(".", 1)[0] if "." in url.partition("#")[2] else url
     print(t("웹 열기: {url}", url=public_url), flush=True)
     print(t("종료: stoner top --web-stop"), flush=True)
+    if options_changed:
+        print(t("실행 중인 대시보드의 옵션을 사용합니다. 옵션을 바꾸려면 종료 후 다시 여세요"), flush=True)
+    if not open_browser(url):
+        if url != public_url:
+            print(t("웹 열기: {url}", url=url), flush=True)
+        print(t("브라우저를 자동으로 열지 못했습니다. 위 주소를 열어 주세요"))
     replaced, unknown = top_web_daemon.retire_replaced(writable)
     if replaced:
         print(t("업데이트 전 대시보드 {n}개는 쓰던 글이 없으면 곧 스스로 꺼짐. 다른 브라우저는 새 창의 더보기 → 다른 브라우저 연결에서 다시 연결",
@@ -763,12 +775,6 @@ def run(root: str | None, interval: int, *, writable: bool = False, responses: b
     if unknown:
         print(t("어느 코드로 열었는지 알 수 없는 대시보드 {n}개가 떠 있음. 필요 없으면 stoner top --web-stop 뒤 다시 열기 (이 DB 의 대시보드가 모두 꺼짐)",
                 n=unknown), flush=True)
-    if options_changed:
-        print(t("실행 중인 대시보드의 옵션을 사용합니다. 옵션을 바꾸려면 종료 후 다시 여세요"), flush=True)
-    if not open_browser(url):
-        if url != public_url:
-            print(t("웹 열기: {url}", url=url), flush=True)
-        print(t("브라우저를 자동으로 열지 못했습니다. 위 주소를 열어 주세요"))
 
 
 def stop() -> None:
