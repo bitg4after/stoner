@@ -201,7 +201,8 @@ def call(name: str, args: dict) -> str:
                     msg_id, notice = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
                                                       subject=args.get("subject"), ticket_key=ticket,
                                                       refs=args.get("refs", []), engine=args.get("engine"), light=light,
-                                                      model=args.get("model"), tags=args.get("tags") or [],
+                                                      model=args.get("model"), effort=args.get("effort"),
+                                                      tags=args.get("tags") or [],
                                                       tag_new=args.get("tag_new"), sender_verified=verified,
                                                       goal_orchestrator=goal,
                                                       reassign=reassign, lineage=lineage, scope=scope)
@@ -216,12 +217,15 @@ def call(name: str, args: dict) -> str:
                     rid = oprequest.request_launch(conn, sender, str(e.path), args["body"], now,
                                                    subject=args.get("subject"), ticket_key=ticket,
                                                    refs=tuple(args.get("refs") or ()), engine=e.profile.engine, model=e.profile.model,
-                                                   profile_in_card=True, tags=tuple(args.get("tags") or ()),
+                                                   effort=e.profile.effort, profile_in_card=True,
+                                                   tags=tuple(args.get("tags") or ()),
                                                    sender_verified=verified)
                     raise ValueError(str(e) + oprequest.refusal_note(rid)) from None
                 return t("mcp.sent", id=msg_id) + "\n" + notice + _tag_new_notice(conn, args.get("tag_new"))
             if "engine" in args or "model" in args:
                 raise ValueError("engine and model require to=new")
+            if "effort" in args:
+                raise ValueError("effort requires to=new")
             if "light" in args:
                 raise ValueError("light requires to=new")
             r = mailbox.via_dispatcher(conn, sender, to_type, to_value or None, args["body"], args.get("reply_to"))

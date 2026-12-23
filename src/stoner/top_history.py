@@ -221,6 +221,39 @@ def task_previews(conn, rows):
     return previews
 
 
+def with_questions(conn, view, rows):
+    """Copies of rows that wait for a reply, with the worker's question. For the operator's browser only: the text
+    comes from the same screened projection as timeline, so rows shared with other clients stay unchanged.
+    The binding belongs to the session, so its permission and terminal-question rows carry it too. Skip those:
+    the text above an answer must be the request that the answer goes to."""
+    asked = {row["id"]: (row["message"]["to"], row["binding"]["question"]) for row in rows
+             if row.get("ask", {}).get("kind") == "reply" and row.get("canNote")
+             and row.get("binding", {}).get("question") and row.get("message", {}).get("to")}
+    if not asked:
+        return rows
+    marks = ",".join("(?,?)" for _ in asked)
+    texts = {(sid, mid): text for sid, mid, text in conn.execute(
+        f"SELECT sid,id,question FROM temp.{web.WORKER_VIEW} WHERE (sid,id) IN (VALUES {marks}) "
+        "AND NOT EXISTS (SELECT 1 FROM session_guard WHERE session_id=sid)", [v for pair in asked.values() for v in pair])}
+    result = []
+    for row in rows:
+        text = texts.get(asked.get(row["id"]), "")
+        if text and row["ask"]["summary"]:
+            row = {**row, "question": text}  # A shared choice already states its question. The reply is background.
+        elif text:
+            items = web._decisions(text)
+            line = web.question_line(text, items)
+            row = {**row, "question": text, "questionLine": line}
+            if view == "responses":
+                row["reason"] = line
+                if items:
+                    row["decisions"] = items
+            elif line not in row["reason"]:
+                row["reason"] = " · ".join(filter(None, (row["reason"], line)))
+        result.append(row)
+    return result
+
+
 def timeline(conn, sid, now, *, task=None):
     session = conn.execute("SELECT agent FROM agent_session WHERE session_id=?", (sid,)).fetchone()
     if not session:

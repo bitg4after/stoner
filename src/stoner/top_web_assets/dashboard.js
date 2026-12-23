@@ -685,7 +685,10 @@ function renderRows(state, preserveSelect = true) {
           td.append(summary);
         }
         if (active === "responses" && (row.message?.to || row.sessionIdShort)) {
-          const sessionId = node("small", shortSessionId(row.message?.to) || row.sessionIdShort);
+          const short = shortSessionId(row.message?.to) || row.sessionIdShort;
+          const sessionId = node("small", (row.taskNumber ? `#${row.taskNumber} · ` : "") + short);
+          // Narrow layouts have no session column.
+          if (row.taskNumber && row.cells[2]) sessionId.append(node("span", " · " + row.cells[2]));
           sessionId.className = "response-session-id";
           sessionId.title = row.message?.to || "";
           td.append(sessionId);
@@ -1391,7 +1394,7 @@ async function poll() {
   try {
     if (personal) dispatcher.pull();
     const response = await fetch(`/api/${view}?since=${state.data?.revision || ""}`, {
-      headers: apiHeaders(view === "tasks"), cache: "no-store", signal: request.signal
+      headers: apiHeaders(view === "tasks" || view === "responses"), cache: "no-store", signal: request.signal
     });
     reachedServer = true;
     if (request.signal.aborted) return;
@@ -1843,7 +1846,7 @@ const askPanels = new Map();
 
 function askPanel(row) {
   const {ask} = row;
-  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, ask]);
+  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, ask]);
   if (askPanels.has(key)) {
     const panel = askPanels.get(key);
     const age = panel.querySelector(".request-heading small");
@@ -1866,18 +1869,24 @@ function askPanel(row) {
   title.append(node("strong", row.decisions ? words().decisions(row.decisions.length) : words().askKinds[ask.kind] || ask.kind));
   if (focused && row.cells[3]) title.append(node("small", row.cells[3]));
   box.append(title);
-  const said = [ask.tool, ask.summary].filter(Boolean).join(" · ");
+  // The tasks list shows the question in the chat below. Here it is the only place to read it.
+  const question = focused && ask.kind === "reply" ? row.question : "";
+  const said = [ask.tool, ask.summary || question].filter(Boolean).join(" · ");
+  const background = () => {
+    const original = node("details");
+    original.className = "response-original";
+    original.append(node("summary", words().original), node("p", question || said));
+    return original;
+  };
   if (row.decisions) {
     const list = node("ol");
     list.className = "response-questions";
     for (const question of row.decisions) list.append(node("li", question));
-    const original = node("details");
-    original.className = "response-original";
-    original.append(node("summary", words().original), node("p", said));
-    box.append(list, original);
+    box.append(list, background());
   } else if (said) {
     const summary = node(row.managed && ask.kind === "permission" ? "code" : "p", said);
     box.append(summary);
+    if (question && ask.summary) box.append(background());
   }
   if (ask.reissued) {
     const since = new Date(ask.reissued.since * 1000).toLocaleTimeString(language);
@@ -1911,8 +1920,7 @@ function askPanel(row) {
   }
   if (ask.note) {
     // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)
-    if (ask.kind === "reply" && row.question && !ask.summary) box.append(node("p", row.question));
-    else if (ask.note !== "reply" || !ask.summary) box.append(node("p", words().askNotes[ask.note] || ask.note));
+    if (ask.note !== "reply" || !said) box.append(node("p", words().askNotes[ask.note] || ask.note));
     const reply = ask.note === "reply" && writable && row.message?.to ? row.message : null;
     ask.options.forEach((label, index) => {
       if (!reply) {

@@ -1912,7 +1912,8 @@ def test_top_quote_reply_only_to_an_internal_participant(browser_api, seeded):
 
 @pytest.mark.parametrize(("session_title", "role", "task_title", "summary", "expected"), [
     ("Session title", "dispatcher", "Assigned task", "Review the release?", "dispatcher"),
-    ("  Session   title  ", None, "Assigned task", "Review the release?", "Session title"),
+    ("  Session   title  ", None, "Assigned task", "Review the release?", "Assigned task"),
+    ("  Session   title  ", None, None, "Review the release?", "Session title"),
     (" ", None, "Assigned task", "Review the release?", "Assigned task"),
     (None, None, None, "Review the release? More details.", "Review the release?"),
     (None, None, None, "\n  배포를 확인할까요？세부 사항입니다.", "배포를 확인할까요？"),
@@ -1940,6 +1941,133 @@ def test_response_title_uses_readable_context(browser_api, seeded, monkeypatch, 
     assert row["ask"]["summary"] == summary
 
 
+def _ask_reply(conn, body, *, title="Partitions", verified=True, **extra):
+    """A worker's reply question on a dispatcher assignment, waiting for the user."""
+    if not conn.execute("SELECT 1 FROM agent_session WHERE session_id='desk'").fetchone():
+        _dispatcher(conn)
+    now = time.time() - 60
+    with conn:
+        root = mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid",
+                            subject=title, body="PRIVATE_ASSIGNMENT", sender_verified=True, now=now)
+        mailbox.mark_delivered(conn, [root], "web-sid", "hook-inject", now)
+        mailbox.ack(conn, root, "web-sid", now + 1, "accepted")
+        question = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk",
+                                reply_to=root, body=body, sender_verified=verified, now=now + 2, **extra)
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now + 3, move=False, reply_id=question)
+    return root, question
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_reply_question_is_readable_only_in_the_operator_browser(browser_api, seeded):
+    conn, other = seeded
+    _ask_reply(conn, "Two options.\n\n1. Start with 24?\n2. Keep 7 days? token=abc_credential_that_must_be_masked ok?")
+    tid, = conn.execute("SELECT id FROM task WHERE title='Partitions'").fetchone()
+    shared, = _rows(browser_api, "responses")
+    # The session also owns another open task. The question decides which one is named.
+    assert shared["cells"][1:3] == ["Partitions", "Web task"] and shared["taskNumber"] == tid != other
+    assert "question" not in shared and "Start with 24" not in json.dumps(_rows(browser_api))
+    row, = _personal(browser_api, "/api/responses")[1]["rows"]
+    assert row["question"].startswith("Two options.") and row["reason"] == "Start with 24?"
+    assert "abc_credential" not in json.dumps(row)
+    task = next(r for r in _personal(browser_api, "/api/tasks")[1]["rows"] if r["id"] == str(tid))
+    assert task["reason"].endswith(" · Start with 24?")
+    # The copy for the operator never reaches the cached rows.
+    assert "question" not in _rows(browser_api, "responses")[0]
+    with conn:
+        conn.execute("INSERT INTO session_guard(session_id,peer,since) VALUES('web-sid','other',0)")
+    assert "question" not in _personal(browser_api, "/api/responses")[1]["rows"][0]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_reply_question_never_replaces_another_request(browser_api, seeded, dispatcher_page):
+    conn, other = seeded
+    with conn:
+        conn.execute("DELETE FROM task WHERE id=?", (other,))
+    _ask_reply(conn, "Questions\n1. Start with 24?\n2. Keep 7 days?")
+    with conn:
+        for token, kind, tool, summary in (("p", "permission", "Bash", "git push origin main"),
+                                           ("q", "question", None, "Delete the old cluster?")):
+            conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
+                         "VALUES(?,'web-sid',?,?,?,'sent',?)", (token, kind, tool, summary, time.time()))
+    rows = {row["ask"]["kind"]: row for row in _personal(browser_api, "/api/responses")[1]["rows"]}
+    assert rows["reply"]["decisions"] == ["Start with 24?", "Keep 7 days?"]
+    for kind, said in (("permission", "git push origin main"), ("question", "Delete the old cluster?")):
+        assert said in rows[kind]["reason"] and "Start with 24" not in json.dumps(rows[kind])
+    task, = (r for r in _personal(browser_api, "/api/tasks")[1]["rows"] if r["cells"][2] == "Partitions")
+    assert "Start with 24" not in task["reason"]
+
+    page, expect = dispatcher_page
+    page.goto(page.url.split("#")[0] + "?view=responses")
+    page.locator("#rows tr[data-id]").filter(has_text="git push").locator(".row-title").click()
+    expect(page.locator(".task-ask > p").first).to_have_text("Bash · git push origin main")
+    expect(page.locator(".task-ask")).not_to_contain_text("Start with 24?")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_shared_choice_keeps_its_question_above_its_buttons(browser_api, seeded, dispatcher_page):
+    conn, _ = seeded
+    _ask_reply(conn, "Compared both.\n\nQuestions\n1. Start with 24?", choices={
+        "question": "Which database?", "show_on_web": True, "options": [{"label": "Postgres"}, {"label": "MySQL"}]})
+    row, = _personal(browser_api, "/api/responses")[1]["rows"]
+    assert "Which database?" in row["reason"] and "decisions" not in row
+    page, expect = dispatcher_page
+    page.goto(page.url.split("#")[0] + "?view=responses")
+    page.locator("#rows .row-title").click()
+    expect(page.locator(".task-ask > p").first).to_have_text("Which database?")
+    expect(page.locator(".response-original p")).to_contain_text("Compared both.")
+    expect(page.locator(".task-ask > button").first).to_have_text("1. Postgres")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_long_report_keeps_the_closing_question(browser_api, seeded):
+    body = "Why is it slow?\n" + "Detail line\n" * 500 + "token=abc_credential_that_must_be_masked\nShall I drop the old table?"
+    _ask_reply(seeded[0], body, body_limit=None)
+    row, = _personal(browser_api, "/api/responses")[1]["rows"]
+    assert row["reason"] == "Shall I drop the old table?"
+    assert row["question"].startswith("Why is it slow?") and row["question"].endswith("Shall I drop the old table?")
+    assert "[…]" in row["question"] and len(row["question"]) < 4000 and "abc_credential" not in json.dumps(row)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_unverified_question_stays_hidden_and_unmatched_wait_names_the_session(browser_api, seeded):
+    conn, _ = seeded
+    _ask_reply(conn, "PRIVATE_UNVERIFIED?", verified=False)
+    row, = _personal(browser_api, "/api/responses")[1]["rows"]
+    assert "question" not in row and "PRIVATE_UNVERIFIED" not in json.dumps(row)
+    with conn:
+        conn.execute("UPDATE session_wait SET reply_id='gone' WHERE session_id='web-sid'")
+    row, = _rows(browser_api, "responses")
+    assert row["cells"][1] == "Web task" and "taskNumber" not in row
+
+
+@pytest.mark.parametrize(("body", "items", "expected"), [
+    ("Done.\n\n1. Start?\n2. Keep?", [], "Start?"),
+    ("Why now?\nBecause.\n**Merge it?**", [], "Merge it?"),
+    ("Done.\nWaiting for you.", [], "Done."),
+    ("Report", ["First decision"], "First decision"),
+    ("x" * 120 + "?", [], "x" * 100 + "…"),
+    ("", [], ""),
+])
+def test_question_line_picks_what_is_asked(body, items, expected):
+    assert top_web_data.question_line(body, items) == expected
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_response_detail_shows_the_question_next_to_the_answer_box(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    find = page.locator
+    _ask_reply(seeded[0], "Compared both.\n\nQuestions\n1. Start with 24?\n2. Keep 7 days?")
+    page.goto(page.url.split("#")[0] + "?view=responses")
+    row = find("#rows tr[data-id]")
+    expect(row).to_contain_text("Start with 24?")
+    row.locator(".row-title").click()
+    expect(find("#detail-title")).to_have_text("Partitions")
+    expect(find(".response-questions li")).to_have_text(["Start with 24?", "Keep 7 days?"])
+    expect(find(".response-original p")).to_contain_text("Compared both.")
+    expect(find("#reply-target")).to_contain_text("Web task")
+    expect(find("#reply-body")).to_be_visible()
+
+
 @pytest.mark.parametrize("browser_api", [True, False], indirect=True)
 def test_response_leads_with_numbered_decisions_and_keeps_context(browser_api, seeded):
     conn, _ = seeded
@@ -1950,7 +2078,7 @@ def test_response_leads_with_numbered_decisions_and_keeps_context(browser_api, s
         conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
                      "VALUES('q-detail','web-sid','question',?,'sent',?)", (question, now))
     row, = _rows(browser_api, "responses")
-    assert row["openedAt"] == now and row["cells"][1] == "Web task"
+    assert row["openedAt"] == now and row["cells"][1:3] == ["Visible task", "Web task"]
     assert row["decisions"][:2] == ["검토를 맡길까요?", "PR을 만들까요?"]
     assert len(row["decisions"]) == 3 and row["reason"] == "검토를 맡길까요?"
     assert row["ask"]["summary"].startswith("긴 현황") and "abc_credential" not in json.dumps(row)

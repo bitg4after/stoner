@@ -50,6 +50,12 @@ def _text(value: str | None) -> str:
     return incident.scrub_credentials(value or "")[:4000]
 
 
+def _question_text(value: str | None) -> str:
+    """Workers ask at the end of a report. Keep both ends of a long one, and mark the gap."""
+    text = incident.scrub_credentials(value or "").strip()
+    return text if len(text) < 4000 else text[:2300] + "\n\n[…]\n\n" + text[-1600:]
+
+
 def _row(ref, cells, *, tone="", filters=(), facts=(), links=()):
     return {"id": _text(str(ref)), "cells": [_text(v) for v in cells], "tone": tone,
             "filters": [_text(v) for v in filters], "facts": [[k, _text(v)] for k, v in facts],
@@ -102,6 +108,7 @@ WORKER_VIEW = "_top_web_worker_messages"
 def install_reply_projection(conn):
     """Keep each class of visible text behind a dedicated, redacted projection."""
     conn.create_function("top_web_reply_text", 1, _text, deterministic=True)
+    conn.create_function("top_web_question_text", 1, _question_text, deterministic=True)
     conn.execute(f"""
         CREATE TEMP VIEW {TOP_REPLIES_VIEW} AS
         SELECT r.id, top_web_reply_text(r.body) AS text, r.reply_to,
@@ -133,7 +140,7 @@ def install_reply_projection(conn):
     # Public views, the general conversation route and dispatcher summaries never use these bodies.
     conn.execute(f"""
         CREATE TEMP VIEW {WORKER_VIEW} AS
-        SELECT m.id, h.to_value AS sid, top_web_reply_text(m.body) AS text
+        SELECT m.id, h.to_value AS sid, top_web_reply_text(m.body) AS text, top_web_question_text(m.body) AS question
           FROM message m JOIN message h ON h.id=CASE WHEN m.kind='reply' THEN m.reply_to ELSE m.id END
          WHERE h.kind='handoff' AND h.to_type='session' AND m.to_type='session'
            AND (m.kind='handoff' OR (m.kind='reply' AND m.sender=h.to_value AND m.to_value=h.sender
@@ -589,7 +596,7 @@ def _attach_reply(conn, row, sid, owned, now, writable):
     if not wait or wait[0] not in lanes.ASK_REASONS:
         return
     choices = {}
-    task_title = ""
+    found = None
     if wait[1]:
         # The question can belong to an older task. Resolve its actual handoff before looking up choices.
         candidates = conn.execute(
@@ -603,7 +610,8 @@ def _attach_reply(conn, row, sid, owned, now, writable):
         if item and (not wait[1] or top_message.binding(conn, item.task).get("question") == wait[1]):
             if writable and wait[1]:
                 _session_target(conn, row, sid, [(task_id, item.task.title)])
-            task_title = item.task.title
+            # Several open tasks and no recorded question: the first one is only a guess.
+            found = (task_id, item.task.title) if wait[1] or len(owned) == 1 else None
             choices = item.choices or {}
             break
     if choices:
@@ -611,7 +619,7 @@ def _attach_reply(conn, row, sid, owned, now, writable):
         row["facts"].insert(0, [reply_choices.heading(), _text(reply_choices.display(choices))])
     _attach_ask(row, {"kind": "reply", "tool": "", "summary": _text(choices.get("question")), "note": "reply",
                       "options": [_text(option["label"]) for option in choices.get("options", [])]}, writable, sid)
-    return task_title
+    return found
 
 
 _DECISION_HEADING = re.compile(
@@ -638,6 +646,18 @@ def _decisions(summary: str) -> list[str]:
                 return [text for _, text in items]
         break
     return []
+
+
+def question_line(text, items=()):
+    """One line that says what is being asked: the first decision, the first of the closing questions, or the opening line."""
+    lines = [" ".join(line.strip("#*_ ").split()) for line in text.splitlines() if line.strip("#*_ ")]
+    end = max((i for i, line in enumerate(lines) if line.endswith(("?", "？"))), default=-1)
+    start = end
+    while start > 0 and lines[start - 1].endswith(("?", "？")):
+        start -= 1
+    line = items[0] if items else lines[max(start, 0)] if lines else ""
+    line = re.sub(r"^(?:[-•]|[1-9][0-9]?[.)])\s+", "", line)
+    return line[:100] + ("…" if len(line) > 100 else "")
 
 
 def _question_heading(ask):
@@ -672,7 +692,7 @@ def _responses(conn, now, _root, *, writable=False):
             requests.append((f"reply:{sid}:{since}", None, since))
         for ref, ask, opened in requests:
             kind = t(labels.get(ask["kind"] if ask else "reply", "확인"))
-            task_title = owned[0][1] if len(owned) == 1 else ""
+            task = owned[0] if len(owned) == 1 else None
             links = [("sessions", sid, name or agent), *(("tasks", tid, f"#{tid} {label}") for tid, label in owned)]
             row = _row(ref, [kind, "", name, report.ago(opened or now, now)], tone="warn",
                        filters=[kind, agent], links=links, facts=[(t("시각"), _when(opened or now))])
@@ -685,12 +705,16 @@ def _responses(conn, now, _root, *, writable=False):
                 ask["path"] = f"/api/sessions/{sid}/answer"
                 _attach_ask(row, ask, writable, sid)
             else:
-                task_title = _attach_reply(conn, row, sid, owned, now, writable) or task_title
+                task = _attach_reply(conn, row, sid, owned, now, writable)
             payload = row.get("ask", {})
             if payload.get("kind") == "question" and (items := _decisions(payload["summary"])):
                 row["decisions"] = items
                 row["reason"] = items[0][:100]
-            heading = name or " ".join(task_title.split())
+            # Lead with the task being decided. The session has its own column.
+            task_title = " ".join(task[1].split()) if task and role != "dispatcher" else ""
+            if task_title:
+                row["taskNumber"] = task[0]
+            heading = task_title or name
             if not heading:
                 if payload and (heading := _question_heading(payload)):
                     row["titleFromQuestion"] = True
