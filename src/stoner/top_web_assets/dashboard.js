@@ -220,7 +220,7 @@ function apiHeaders(privateView = false) {
 const pageId = crypto.randomUUID();
 let replaced = false, leaving = false, told = "";
 const stranded = () => personal ? dispatchInbox.stranded() : [];
-const unsent = () => conversation.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open ||
+const unsent = () => conversation.unsent() || board.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open ||
   [...document.querySelectorAll("input.setting-input")].some(input => input.value !== input.defaultValue);
 // sendable: the server can still save what this page sends.
 function serverNotice(sendable) {
@@ -1354,6 +1354,7 @@ function renderReport(periods) {
 function render() {
   const state = states[active];
   document.documentElement.lang = language;
+  document.title = (responseCount ? `(${responseCount}) ` : "") + "stoner top";
   renderSectionToggle();
   // 정리(AI) 는 할 일·작업·세션 화면의 도구 (버튼 하나·백그라운드 작업 하나를 같이 씀)
   const clean = element("clean-open");
@@ -1420,7 +1421,7 @@ function render() {
     dispatcher.bind(null);
     document.body.classList.remove("worker-open", "task-open");
     ui.detail.hidden = true;
-    conversation.render();
+    if (!board.chatting()) conversation.render();
     placeDetail();
     if (isReport) renderReport(state.data?.periods || []);
     else ui.audience.hidden = ui.filter.hidden = true;
@@ -1482,7 +1483,7 @@ async function poll() {
       }
       return;
     }
-    if (response.status === 204 && personal && ["sessions","tasks"].includes(view)) conversation.refresh();
+    if (response.status === 204 && personal && ["sessions","tasks","board"].includes(view)) conversation.refresh();
     if (response.status !== 204) {
       const data = await response.json();
       if (request.signal.aborted) return;

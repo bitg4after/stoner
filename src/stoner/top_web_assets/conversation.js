@@ -61,26 +61,28 @@ const conversation = (() => {
   const info = get("reply-status"), move = get("reply-move"), hint = get("reply-help");
   const drafts = new Map(), originals = new Map(), answerModes = new Map();
   const text = () => labels[language];
+  // The chat next to the board works as on the session page.
+  const page = () => active === "board" ? "sessions" : active;
   let current, loading, composing = false;
   const webQuestion = row => !row.managed && row.ask?.kind === "question" && row.ask.token && !row.ask.note && !row.ask.danger;
-  const canAnswer = row => webQuestion(row) || (row.managed && row.ask?.other && (row.pending === 1 || active === "responses"));
-  const answerKey = row => `answer:${active}:${row.id}:${row.ask.token}`;
+  const canAnswer = row => webQuestion(row) || (row.managed && row.ask?.other && (row.pending === 1 || page() === "responses"));
+  const answerKey = row => `answer:${page()}:${row.id}:${row.ask.token}`;
   function answeringQuestion(row) {
     if (!canAnswer(row)) return false;
-    if (active === "responses" || row.managed || !row.message?.to) return true;
-    return answerModes.get(answerKey(row)) ?? (active !== "sessions");
+    if (page() === "responses" || row.managed || !row.message?.to) return true;
+    return answerModes.get(answerKey(row)) ?? (page() !== "sessions");
   }
   const identity = row => JSON.stringify([row.message?.to, row.message?.replyTo, row.message?.quote, row.message?.waitSince, row.binding,
     row.message?.turn, row.message?.generation, answeringQuestion(row) ? [row.ask.token, row.ask.summary] : null]);
   const keyFor = row => answeringQuestion(row) ? answerKey(row) :
-    active === "responses" ? `response:${row.id}` :
+    page() === "responses" ? `response:${row.id}` :
     row.managed ? `codex:${row.message.to}` : row.binding ? `task:${row.binding.task}` : row.message?.quote ? `quote:${row.message.quote}` :
-    active === "tasks" && row.stateEdit ? `task:${row.id}` : `session:${row.message?.to || row.id}`;
+    page() === "tasks" && row.stateEdit ? `task:${row.id}` : `session:${row.message?.to || row.id}`;
   const hasDraft = row => Boolean(drafts.get("task:" + row.id)?.body.trim() ||
     (canAnswer(row) && drafts.get(answerKey(row))?.body.trim()) || drafts.get(keyFor(row))?.body.trim());
   function fresh(row) {
     const mode = answeringQuestion(row) ? "answer" : row.managed ? (row.message.turn ? "steer" : "start") : "send";
-    const response = active === "responses" ? {id: row.id, title: rowTitle(row)} : null;
+    const response = page() === "responses" ? {id: row.id, title: rowTitle(row)} : null;
     return {address: identity(row), body: "", mode, quote: null, feedback: "", response};
   }
   function reconcileResponses(rows) {
@@ -189,8 +191,8 @@ const conversation = (() => {
     }
   };
   const worker = row => personal && !row?.managed && (
-    (active === "sessions" && row?.session && row.session.role !== "dispatcher") ||
-    (active === "tasks" && row?.message?.to && row.canNote)
+    (page() === "sessions" && row?.session && row.session.role !== "dispatcher") ||
+    (page() === "tasks" && row?.message?.to && row.canNote)
   );
   let atEnd = true;
   function jumpToEnd() {
@@ -231,7 +233,7 @@ const conversation = (() => {
     else updates.lastElementChild.replaceWith(list);
   }
   function viewHistory(rows, timeline = false) {
-    if (active === "responses") return showUpdates(rows);
+    if (page() === "responses") return showUpdates(rows);
     const {row, draft} = current;
     current.rows = rows;
     const root = row.message?.replyTo;
@@ -242,9 +244,9 @@ const conversation = (() => {
       originals.get(m.id)?.key === current.key;
     const recent = rows.filter(m => {
       if (!timeline) return related(m);
-      if (active === "tasks" && m.source !== "terminal" && !related(m)) return false;
+      if (page() === "tasks" && m.source !== "terminal" && !related(m)) return false;
       if (source !== "all") return source === m.source;
-      return active !== "tasks" || !["tool","handoff"].includes(m.kind);
+      return page() !== "tasks" || !["tool","handoff"].includes(m.kind);
     });
     const saved = draft.savedId && rows.find(m => m.id === draft.savedId);
     if (saved && !draft.error && !draft.sending) {
@@ -329,7 +331,7 @@ const conversation = (() => {
   }
   async function refresh() {
     if (!current || !writable || document.hidden) return;
-    if (active === "responses" && !requests.querySelector(".response-updates")) return;
+    if (page() === "responses" && !requests.querySelector(".response-updates")) return;
     const timeline = worker(current.row);
     if (!timeline && !current.row.message?.to) return;
     if (current.row.managed) return viewHistory(current.row.managed.history);
@@ -409,15 +411,15 @@ const conversation = (() => {
     box.hidden = false;
     const key = keyFor(row);
     const sid = row.message?.to;
-    const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== active;
+    const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== page();
     const name = row.dispatcher && language === "ko" ? "디스패처" :
-      row.recipient || (active === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
+      row.recipient || (page() === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
     let draft = drafts.get(key);
     if (!draft || (draft.address !== identity(row) && !draft.body && !draft.sending)) {
       draft = fresh(row);
       drafts.set(key, draft);
     }
-    current = {key, row, draft, name, view:active, source:states[active].source || "all",
+    current = {key, row, draft, name, view:page(), source:states[active].source || "all",
       rows: changed ? [] : current.rows, historyKey: changed ? null : current.historyKey};
     const ask = row.ask && askPanel(row);
     if ((ask || null) !== requests.firstElementChild) {
@@ -433,7 +435,7 @@ const conversation = (() => {
           if (read && !ask.querySelector("pre")?.textContent) read.click();
         }
       }
-      if (row.pending > 1 && active !== "responses") {
+      if (row.pending > 1 && page() !== "responses") {
         const more = node("button", text().more(row.pending));
         more.onclick = () => openView("responses");
         requests.append(more);
@@ -445,7 +447,7 @@ const conversation = (() => {
       preview.dataset.screen = previewKey;
       taskScreen.hidden = true;
       if (row.managed) liveControls(row.managed);
-      else if (active !== "responses" && writable && sid && !row.ask?.screen) {
+      else if (page() !== "responses" && writable && sid && !row.ask?.screen) {
         const screen = screenPanel({screen: `/api/sessions/${encodeURIComponent(sid)}/screen`});
         preview.append(screen);
         // The optional terminal preview is secondary. A pending approval keeps
@@ -462,7 +464,7 @@ const conversation = (() => {
         }
       }
     }
-    const focused = active === "responses";
+    const focused = page() === "responses";
     form.hidden = !writable || (!canAnswer(row) && (focused ? row.message?.waitSince == null : !sid && !draft.body));
     if (changed) {
       loading?.abort();
@@ -608,7 +610,7 @@ const conversation = (() => {
       draft.feedback = text().retry;
     } finally {
       draft.sending = false;
-      if (responding && active === "responses" && current?.draft !== draft) reconcileResponses(states.responses.data.rows);
+      if (responding && page() === "responses" && current?.draft !== draft) reconcileResponses(states.responses.data.rows);
       if (current?.draft === draft) {
         field.value = draft.body;
         update();

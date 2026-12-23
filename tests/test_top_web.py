@@ -1149,7 +1149,7 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
     monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     # 권한: 웹에서 y·n. 답은 event_log 에 남음 (비밀값 가림)
     assert answer("perm1", "maybe")[0] == 400
-    assert answer("perm1", "y") == (200, {"id": str(task_id), "result": "✅ 허용함"}) and picked == [("perm1", "y")]
+    assert answer("perm1", "y") == (200, {"id": str(task_id), "result": "✅ 허용함", "answered": False}) and picked == [("perm1", "y")]
     logged = conn.execute("SELECT summary, source FROM event_log WHERE kind = 'web_approval'").fetchone()
     assert logged[1] == "web" and "허용" in logged[0] and "abc_credential_that_must_be_masked" not in logged[0]
     # 위험 확인: 웹엔 명령 원문(비밀값 가림), 허용은 '허용' 입력이 있어야 (쓰기 웹 토큰은 작업 세션도 읽을 수 있음)
@@ -1181,7 +1181,7 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
     picked.clear()
     monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 보냄: B", None))
     assert answer("choice1", "3")[0] == 400 and answer("other", "1")[0] == 404
-    assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B"}) and picked == [("choice1", "2")]
+    assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B", "answered": False}) and picked == [("choice1", "2")]
 
 
 class _NoticeChannel:
@@ -1659,7 +1659,7 @@ def test_web_needs_you_lists_prompts_of_sessions_without_tasks(browser_api, seed
         assert status == 405 and picked == []
         return
     assert status == 200, raw
-    assert json.loads(raw) == {"id": "session:lone-sid", "result": "✅ 허용함"} and picked == [("lone1", "y")]
+    assert json.loads(raw) == {"id": "session:lone-sid", "result": "✅ 허용함", "answered": False} and picked == [("lone1", "y")]
     # 다른 세션의 token 이나 끝난 세션은 거절
     status, _, _ = browser_api("/api/sessions/web-sid/answer", method="POST", same_origin=True,
                                payload={"token": "lone1", "answer": "y"})
@@ -4367,7 +4367,7 @@ def test_browser_can_queue_dashboard_assets_for_two_tabs():
     from contextlib import ExitStack
 
     paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-inbox.js",
-             "/dispatch-history.js", "/conversation.js", "/clean.js", "/board.js", "/board.css"]
+             "/dispatch-history.js", "/conversation.js", "/clean.js", "/board-answer.js", "/board.js", "/board.css"]
     with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
         clients = []
         for path in paths * 2:

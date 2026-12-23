@@ -1,3 +1,4 @@
+import re
 import time
 from pathlib import Path
 
@@ -86,7 +87,7 @@ def test_a_card_moves_to_the_column_that_the_ledger_gives_it(dispatcher_page, se
 
 
 @personal
-def test_opening_a_card_goes_to_the_page_that_has_it(dispatcher_page, seeded):
+def test_opening_a_card_shows_its_chat_or_the_page_that_has_it(browser_api, dispatcher_page, seeded):
     page, expect = dispatcher_page
     conn, tid = seeded
     now = time.time()
@@ -95,10 +96,17 @@ def test_opening_a_card_goes_to_the_page_that_has_it(dispatcher_page, seeded):
         _open_wait(conn, "asks", now - 70, reason="question")
         goals.add(conn, "no-lead", "Private outcome", "2099-01-31", ["Private result"], now)
     _open(page)
+    for key in ("session:asks", "session:web-sid"):
+        _card(page, key).locator(".open").press("Enter")
+        expect(_card(page, key)).to_have_class(re.compile(r"\bon\b"))
+        expect(page.locator("#board-pane #reply-compose")).to_be_visible()
+        assert "view=board" in page.url
+    server, page = browser_api.server, page.context.browser.new_page(viewport={"width": 1440, "height": 900})
+    page.goto(f"{server.origin}/#{server.token}")  # a browser that is not paired goes to the page with the work
+    _open(page)
     _card(page, "session:asks").locator(".open").click()
     expect(page.locator('#views [data-view="responses"]')).to_have_attribute("aria-current", "true")
     page.go_back()
-    expect(page.locator("#board")).to_be_visible()
     _card(page, "session:web-sid").locator(".open").press("Enter")
     assert f"view=tasks&id={tid}" in page.url
     page.go_back()
@@ -234,14 +242,16 @@ def test_text_being_copied_holds_only_its_own_column_and_not_for_long(dispatcher
 @personal
 def test_coming_back_to_the_board_shows_the_present_and_the_card_that_was_opened(dispatcher_page, seeded):
     page, expect = dispatcher_page
-    conn, tid = seeded
+    conn, _ = seeded
+    with conn:
+        free = tasks.add(conn, "Nobody has this", time.time())
     bare = page.url
     _open(page)
     page.go_back()  # the first address says nothing about the layout; it was the list
     assert page.url == bare
     expect(page.locator("#results")).to_be_visible()
     page.go_forward()
-    card = _card(page, "session:web-sid").locator(".open")
+    card = _card(page, f"task:{free}").locator(".open")
     card.press("Enter")
     expect(page.locator("#board")).to_be_hidden()
     page.go_back()

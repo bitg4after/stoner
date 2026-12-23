@@ -114,6 +114,13 @@ def _session_answer(conn, sid: str, payload: dict, now: float) -> dict:
 
 def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: float) -> dict:
     from stoner import remote
+
+    def report(result):
+        # The terminal can decline input while returning a normal, localized status message.
+        answered = conn.execute("SELECT 1 FROM remote_ask WHERE token=? AND state='done' AND answered_at IS NOT NULL",
+                                (payload["token"],)).fetchone()
+        return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered)}
+
     if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \
             or not all(isinstance(payload[key], str) for key in payload):
         raise ValueError
@@ -144,21 +151,15 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
             (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
              json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "answer": answer,
                          "danger": row["danger"], "result": incident.scrub_credentials(result)}, ensure_ascii=False)))
-        return {"id": str(ref), "result": incident.scrub_credentials(result)}
+        return report(result)
     if row["danger"]:
         raise Rejected(403, "permissionAtTerminal")
     if row["kind"] == "choice":
         options = json.loads(row["options"]) if row["options"] else []
         if not (answer.isdigit() and 1 <= int(answer) <= len(options)):
             raise ValueError
-        result = remote._answer(conn, row, answer, now, source="web")[0]
-    else:
-        result = remote._type_answer(conn, row, answer, now)
-        # The terminal can decline input while returning a normal, localized status message.
-        answered = conn.execute("SELECT 1 FROM remote_ask WHERE token=? AND state='done' AND answered_at IS NOT NULL",
-                                (row["token"],)).fetchone()
-        return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered)}
-    return {"id": str(ref), "result": incident.scrub_credentials(result)}
+        return report(remote._answer(conn, row, answer, now, source="web")[0])
+    return report(remote._type_answer(conn, row, answer, now))
 
 
 def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> int:
