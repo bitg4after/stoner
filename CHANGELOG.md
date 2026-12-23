@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- The terminal `stoner top` task list keeps the waiting reason on narrow screens (less than 104 columns of content). Group names and reasons get their own lines, so `permission wait 47m` is no longer cut off at 48 or 80 columns, and the command or question to check follows it. Task details show the same. Below 72 columns the left tabs shrink to icons.
+- The terminal `stoner top` task list keeps the waiting reason on narrow screens (less than 104 columns of content). Group names and reasons get their own lines, so `permission wait 47m` is no longer cut off at 48 or 80 columns, and the command or question in the prompt follows it when it was recorded. Task details show the same. `--once` prints the reason only. Below 72 columns the left tabs shrink to icons.
 
 ## [0.2.20] - 2026-12-23
 

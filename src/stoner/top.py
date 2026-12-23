@@ -74,7 +74,7 @@ _EN = {
     # 할 일표
     "할 일 {n}": "Tasks {n}", "요청 할 일 {n}": "Requested tasks {n}", " · 거름: {state}": " · filter: {state}",
     "이 상태 할 일 없음 — f 로 거르기 바꾸기": "no tasks in this state — f to change filter",
-    "⚠ 위험 확인 ({name})": "⚠ Risky ({name})", "그 세션 탭에서 확인": "check that session's tab", "외 {n}건": "+{n} more",
+    "⚠ 위험 확인 ({name})": "⚠ Risky ({name})", "그 세션 탭에서 확인": "check that session's tab",
     "번호": "No.", "맡은 세션": "Owner", "표시": "Flags", "다음·회신": "Next / reply",
     "할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}": "tasks open {open} · waiting {wait} · idle {idle}",
     "할 일": "Tasks", "선택 대기": "waiting",
@@ -544,6 +544,7 @@ class Item:
     cells: list[tuple[str, str]] | None = None  # (글자, 역할) 열 목록. 스타일마다 색·정렬을 다르게 그림
     sub: str | None = None  # 바로 아래 '└ ' 줄로 붙는 이어지는 말 (할 일의 회신·다음 단계)
     sep: str = " "  # cells 사이에 넣는 글자 (문서 본문은 조각을 붙여 그려서 "")
+    ask: str | None = None  # 지금 확인창이 묻는 것. 화면에서만 sub 대신 그림 (--once 출력에는 안 넣음, remote_ask 는 query 로도 막혀 있음)
     group: tuple[str, str] | None = None  # 좁은 할 일 목록에서 묶음 위에 그리는 (이름, 역할)
 
 
@@ -751,18 +752,26 @@ TASK_ROLE = {"waiting-user": "warn", tasks.OWNER_ENDED: "warn", tasks.IDLE: "war
 
 
 def waiting_for(conn, sid: str, now: float) -> str:
-    """확인창을 기다리는 세션이 무엇을 묻는지 한 줄 (도구 · 명령이나 질문). 기록이 없으면 답할 곳."""
-    from stoner import top_web_data  # 웹 '내 응답' 과 같은 요청·가림 규칙
-    asks = top_web_data._open_asks(conn, sid, now)
-    if not asks:
+    """열린 확인창이 묻는 것 한 줄 (도구 · 명령이나 질문). 그 창의 기록을 찾지 못하면 빈 글.
+    세션에는 답이 끝난 옛 질문이나 앞 창의 기록도 남아 있어 지금 대기의 도구 ID, 없으면 대기 시작 시각으로 고름."""
+    from stoner import remote, top_web_data
+    wait = conn.execute("SELECT since, reason, tool_use_id FROM session_wait WHERE session_id = ? AND cleared_at IS NULL",
+                        (sid,)).fetchone()
+    if not wait or wait[1] not in ("permission", "question"):
         return ""
-    ask = asks[0][1]
+    since, reason, key = wait
+    rows = remote._rows(conn, "session_id = ? AND kind = ? AND state <> 'reissued' AND answered_at IS NULL "
+                        "AND (wait_key = ? OR (created_at >= ? AND (wait_key IS NULL OR ? IS NULL))) "
+                        "ORDER BY wait_key IS ? DESC, created_at DESC, rowid DESC LIMIT 1",
+                        (sid, "permission" if reason == "permission" else "choice", key, since - remote.STALE_SLACK, key, key))
+    if not rows:
+        return ""
+    row = rows[0]
+    ask = top_web_data._ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
+    if row["danger"] == "비밀값":  # 가림 규칙이 못 잡는 모양이 있어 명령은 그 탭에서만 봄
+        ask["summary"] = t("그 세션 탭에서 확인")
     said = " · ".join(" ".join(part.split()) for part in (ask["tool"], ask["summary"]) if part.strip())
-    if ask.get("danger"):
-        said = t("⚠ 위험 확인 ({name})", name=ask["danger"]) + " · " + said
-    elif ask.get("note") and not ask["summary"]:
-        said = " · ".join(filter(None, (said, t("그 세션 탭에서 확인"))))
-    return said + (" " + t("외 {n}건", n=len(asks) - 1) if len(asks) > 1 else "")
+    return t("⚠ 위험 확인 ({name})", name=remote.t(row["danger"])) + " · " + said if row["danger"] else said
 
 
 def wait_label(row, now: float) -> str:
@@ -798,8 +807,6 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 flag = ""
             nxt = tasks.t("다음: {text}", text=task.next_step) if task.next_step else \
                 tasks.t("회신: {text}", text=task.note) if task.note else ""
-            if r.wait_reason in ("permission", "question") and (asked := waiting_for(conn, task.owner, now)):
-                nxt = asked  # 지금 답할 내용이 지난 회신보다 먼저
             done = state == "done"
             owner = r.owner_title or (task.owner or "-")[:8]
             if not done and not r.owner_ended and task.owner in leads:
@@ -812,7 +819,9 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 (tasks.completion_label(r, now) if done else report.ago(task.updated_at, now), "time"),
                 (flag, "warn" if flag else ""),
             ], "task", str(task.id), bold=state == "waiting-user")
-            item.sub = nxt.replace("\n", " ") or None  # 확인할 내용·회신·다음 단계는 그 할 일 바로 아래 '└' 줄로
+            item.sub = nxt.replace("\n", " ") or None  # 회신·다음 단계는 그 할 일 바로 아래 '└' 줄로
+            if r.wait_reason in ("permission", "question"):  # 지금 답할 내용이 지난 회신보다 먼저
+                item.ask = waiting_for(conn, task.owner, now) or None
             item.group = (f"{label} {len(rows)}", TASK_ROLE[state])
             items.append(item)
     if not items:
@@ -1785,7 +1794,7 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     def body(text: str) -> list[str]:
         return [x for raw in text.splitlines() for x in (memo.wrap("  " + raw, cols, "    ") if cols else ["  " + raw])]
     if waits:
-        waits += body(asked) if asked else []
+        waits += body(asked or t("그 세션 탭에서 확인")) if row.wait_reason in ("permission", "question") else []
     lines = [t("#{id}  {state}  ·  채널 {channel}", id=task.id, state=tasks.t(tasks.LABELS[state]), channel=task.channel or "-"),
              t("만듦 {created}  ·  마지막 변경 {updated}  ·  끝남 {done}", created=report.ago(task.created_at, now),
                updated=report.ago(task.updated_at, now), done=tasks.completion_label(row, now))]
@@ -2024,8 +2033,8 @@ def narrow_board(items: list[Item], w: int) -> tuple[list[Item], list[str]]:
         _, number, title, owner, last, flag = it.cells
         lead = owner[0].split(" · ")[0] if owner[0].startswith("◆") else ""
         cells = [number, title] + ([last] if w >= 48 else [])
-        result.append(Item(it.text, it.kind, it.ref, it.bold, cells, " · ".join(filter(None, (flag[0], lead, it.sub))) or None,
-                           it.sep, it.group))
+        result.append(Item(it.text, it.kind, it.ref, it.bold, cells, " · ".join(filter(None, (flag[0], lead, it.ask or it.sub))) or None,
+                           it.sep, group=it.group))
     return result, [t("번호"), t("제목")] + ([t("마지막")] if w >= 48 else [])
 
 
@@ -3324,7 +3333,7 @@ class App:
                 self.detail_w = w
                 if self.detail[2] == "report":
                     self.detail = (title, self.report_rows(), "report", self.detail[3])
-                elif self.detail[2] in {"memo", "message", "event", "doc", "tool"}:
+                elif self.detail[2] in {"memo", "message", "event", "doc", "tool", "task"}:
                     self.rewrap_detail()
             self.draw_detail(stdscr, y0, x0, h, w)
         else:
@@ -3420,7 +3429,8 @@ class App:
         # 항목마다 1줄, 이어지는 말(sub)이 있으면 2줄. 고른 항목이 화면 맨 아래에 오도록 위로 거슬러 첫 항목을 정함
         # 좁은 할 일 목록은 묶음이 시작되는 항목과 맨 위에 그린 항목 위에 묶음 이름 한 줄이 더 붙음
         opens = [narrow and bool(it.group) and (j == 0 or items[j - 1].group != it.group) for j, it in enumerate(items)]
-        rows_of = [1 + bool(it.sub) + opens[j] for j, it in enumerate(items)]
+        subs = [it.sub if narrow else it.ask or it.sub for it in items]
+        rows_of = [1 + bool(subs[j]) + opens[j] for j, it in enumerate(items)]
         top_line = lambda j: int(narrow and bool(items[j].group) and not opens[j])  # noqa: E731
         first, used = min(cur, max(0, len(items) - 1)), 0
         if items:
@@ -3433,11 +3443,11 @@ class App:
             sub_x += sum(widths[:sub_col]) + sub_col
         y, drawn = y0, 0
         for j, item in enumerate(items[first:], first):
-            room = y0 + h - y - 1 - (bool(item.sub) if j == cur else 0)  # 고른 항목은 묶음 이름보다 이유 줄이 먼저
+            room = y0 + h - y - 1 - (bool(subs[j]) if j == cur else 0)  # 고른 항목은 묶음 이름보다 이유 줄이 먼저
             if narrow and item.group and (opens[j] or j == first) and room > 0:
                 put(stdscr, y, x0, item.group[0], curses.A_BOLD | role_attr(item.group[1]), w)
                 y += 1
-            if y >= y0 + h:
+            if y >= y0 + h or (opens[j] and j != cur and room <= 0):  # 이름 없이 그리면 앞 묶음의 할 일로 보임
                 break
             selected = sec.selectable and j == cur and not self.on_tabs
             if item.kind == "setting" and item.ref == self.editing and item.cells:
@@ -3448,13 +3458,13 @@ class App:
                 selected = False
             draw_item(stdscr, y, x0, w, item, self.style, widths, selected)
             y, drawn = y + 1, drawn + 1
-            if item.sub and y < y0 + h:
+            if subs[j] and y < y0 + h:
                 base = sel_attr() if selected else 0
                 if selected:
                     put(stdscr, y, x0 - 1, "▎", role_attr("accent"), 1)
                     put(stdscr, y, x0, " " * w, base, w)
                 nx = put(stdscr, y, sub_x, "└ ", base | (0 if selected else role_attr("muted")), x0 + w - sub_x)
-                put(stdscr, y, nx, item.sub, base, x0 + w - nx)
+                put(stdscr, y, nx, subs[j], base, x0 + w - nx)
                 y += 1
         self.visible[self.active] = max(1, drawn)
 

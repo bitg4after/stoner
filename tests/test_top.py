@@ -848,9 +848,10 @@ def _board_app(conn, now):
     from stoner import tasks
     with conn:
         conn.execute("UPDATE agent_session SET title='Release worker', pid=? WHERE session_id='sess-1'", (os.getpid(),))
-        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('sess-1',?,'permission')", (now - 2820,))
-        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
-                     "VALUES('t','sess-1','permission','Bash','git push origin feature/a','sent',?)", (now - 60,))
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,tool_use_id) VALUES('sess-1',?,'permission','use-1')",
+                     (now - 2820,))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at,wait_key) "
+                     "VALUES('t','sess-1','permission','Bash','git push origin feature/a','expired',?,'use-1')", (now - 2820,))
         waiting = tasks.add(conn, "배포 전에 재시도 상한을 설정으로 빼기", now, owner="sess-1")
         for i in range(12):
             tasks.add(conn, f"Plain {i}", now - i, next_step="Write tests" if i % 2 else None)
@@ -876,6 +877,48 @@ def test_task_list_keeps_the_wait_reason_at_every_width(db, cols):
         assert "메모 0" not in "".join(lines) and any("✎" in line for line in lines)
 
 
+@pytest.mark.parametrize("style", ["badge", "panel", "table"])
+def test_narrow_task_list_never_shows_a_row_under_another_group(db, style):
+    from stoner import tasks
+    conn, _ = db
+    now = time.time()
+    with conn:
+        for state in ("review", "waiting-session", "done"):
+            for i in range(3):
+                tasks.add(conn, f"{state} {i}", now - i, state=state)
+    app, _ = _board_app(conn, now)
+    app.style = style
+    items = {item.ref: item.group[0] for item in app.sections[1].items}
+    for rows in range(12, 45):
+        for cursor in (0, 8, len(items) - 1):
+            app.cursor[1] = cursor
+            screen = FakeScreen(rows, 80)
+            app.draw(screen)
+            group = None
+            for y in range(4, rows - 1):
+                line = screen.line(y)
+                group = next((g for g in items.values() if g in line), group)
+                ref = next((ref for ref in items if f"#{ref} " in line), None)
+                assert ref is None or items[ref] == group, (rows, cursor, line)
+
+
+def test_old_requests_do_not_stand_in_for_the_open_prompt(db, capsys):
+    conn, _ = db
+    now = time.time()
+    _board_app(conn, now)
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
+                     "VALUES('q','sess-1','question','Which region?','sent',?)", (now - 5,))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at,wait_key) "
+                     "VALUES('old','sess-1','permission','Bash','ls','sent',?,'use-0')", (now - 3000,))
+    assert top.waiting_for(conn, "sess-1", now) == "Bash · git push origin feature/a"
+    # The request text stays on the interactive screen. Plain output is readable by any session.
+    assert "git push" not in top.once("/r", 200) and "권한 확인 대기 47분" in top.once("/r", 200)
+    with conn:
+        conn.execute("UPDATE session_wait SET tool_use_id='use-2'")
+    assert top.waiting_for(conn, "sess-1", now) == ""
+
+
 @pytest.mark.parametrize("rows", [9, 12, 16])
 def test_narrow_task_list_always_shows_the_selected_row_and_its_group(db, rows):
     conn, _ = db
@@ -887,7 +930,7 @@ def test_narrow_task_list_always_shows_the_selected_row_and_its_group(db, rows):
         app.draw(screen)
         body = [screen.line(y).split("│", 1)[-1] for y in range(rows)]
         at = next(i for i, line in enumerate(body) if "▎" in line and f"#{items[cursor].ref} " in line)
-        if items[cursor].sub:
+        if items[cursor].sub or items[cursor].ask:
             assert "└" in body[at + 1]
         assert rows == 9 or any(items[cursor].group[0] in line for line in body[:at])
 
@@ -905,9 +948,12 @@ def test_task_detail_says_what_the_session_waits_for(db):
         conn.execute("UPDATE remote_ask SET danger='rm -rf', command='rm -rf build', summary='hidden'")
     assert top.waiting_for(conn, "sess-1", now) == "⚠ 위험 확인 (rm -rf) · Bash · rm -rf build"
     with conn:
+        conn.execute("UPDATE remote_ask SET danger='비밀값', command='mysql --password hunter2'")
+    assert "hunter2" not in top.waiting_for(conn, "sess-1", now)
+    with conn:
         conn.execute("DELETE FROM remote_ask")
-        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='sess-1'")
-    assert top.waiting_for(conn, "sess-1", now) == "Codex · 그 세션 탭에서 확인"
+    _, lines = top.detail(conn, "task", str(waiting), now, "/r")
+    assert "  그 세션 탭에서 확인" in lines
 
 
 def test_goal_worker_needs_an_open_tagged_task_or_current_verified_delegation(db):
