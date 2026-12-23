@@ -364,8 +364,9 @@ _EN = {
     "Claude·Codex 사용 한도 사용률 (5시간·주간, 읽기만)": "Claude and Codex usage-limit levels (5-hour and weekly, read only)",
     "statusline 뒤 -- <명령>: 이미 쓰던 statusLine 명령을 같은 입력으로 돌려 그 출력을 보여 줌":
         "after statusline, -- <command>: run your existing statusLine command on the same input and show its output",
-    "statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장)":
-        "statusline: register as the Claude Code statusLine command (caches only the usage levels)",
+    "statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장) · tokens: 모델별 토큰 사용량 (옵션은 tokens --help)":
+        "statusline: register as the Claude Code statusLine command (caches only the usage levels) · "
+        "tokens: token usage per model (options: tokens --help)",
     "handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)":
         "handoff, approval, run and wake health for one local calendar week (reads the DB only)",
     "지난주": "previous week",
@@ -1915,8 +1916,9 @@ def _main() -> None:
     rqc.add_argument("request_id", help=t("요청 ID (거부 문구 끝의 '일회 승인 요청 #<ID>')"))
     rqc.add_argument("--session", help=t("요청한 세션 ID (기본: 지금 세션)"))
     us = sub.add_parser("usage", help=t("Claude·Codex 사용 한도 사용률 (5시간·주간, 읽기만)"))
-    us.add_argument("action", nargs="?", choices=["show", "statusline"], default="show",
-                    help=t("statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장)"))
+    us.add_argument("action", nargs="?", choices=["show", "statusline", "tokens"], default="show",
+                    help=t("statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장) · "
+                           "tokens: 모델별 토큰 사용량 (옵션은 tokens --help)"))
     us.add_argument("--json", action="store_true")
     us.add_argument("then", nargs=argparse.REMAINDER,
                     help=t("statusline 뒤 -- <명령>: 이미 쓰던 statusLine 명령을 같은 입력으로 돌려 그 출력을 보여 줌"))
@@ -2300,6 +2302,9 @@ def _main() -> None:
         if args.action == "statusline":
             then = args.then[1:] if args.then[:1] == ["--"] else args.then
             usage.statusline(sys.stdin, sys.stdout, usage.cache_path(), now, then=then or None)
+        elif args.action == "tokens":
+            from stoner import token_usage
+            token_usage.main(args.then, as_json=args.json)
         else:
             snap = usage.read_all(now)
             if args.json:
