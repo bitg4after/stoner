@@ -323,6 +323,7 @@ function shortSessionId(sid) {
 }
 
 function taskState(row) {
+  if (row.state === "waiting-session" && row.ask) return "waiting-user";  // 기다리는 동안 물은 것이 있음
   return taskStateGroups[row.state] || row.state;
 }
 
@@ -662,7 +663,7 @@ function renderRows(state, preserveSelect = true) {
       if (active === "tasks" && index === 0) {
         const status = taskState(row);
         td.textContent = words().stateLabels[status] || text;
-        if (status !== row.state) {
+        if (status !== row.state || row.ask?.kind === "action") {
           const note = node("small", text);
           note.className = "task-status-note";
           td.append(note);
@@ -720,7 +721,7 @@ function renderRows(state, preserveSelect = true) {
           summary.className = "session-subtitle";
           td.append(summary);
         }
-        if (active === "tasks" && row.state === "waiting-session") {
+        if (active === "tasks" && row.state === "waiting-session" && !row.ask) {
           const note = node("div", row.waitingNote ? words().waitingNote(row.waitingNote) : words().noWaitingNote);
           note.className = "task-waiting-note";
           td.append(note);
@@ -1523,6 +1524,8 @@ function openView(view, id) {
 element("own-actions").onclick = () => {
   Object.assign(states.tasks, {selected:null, search:"", filter:"", status:"waiting-user", info:false});
   openView("tasks");
+  ui.heading.tabIndex = -1;  // 누른 버튼이 사라지므로 초점을 제목으로
+  ui.heading.focus({preventScroll:true});
 };
 element("show-goals").onclick = () => {
   Object.assign(states.sessions, {selected:null, search:"", filter:"", info:false});

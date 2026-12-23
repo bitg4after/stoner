@@ -2343,6 +2343,37 @@ def test_memo_list_uses_relative_time_and_keeps_the_exact_time_in_details(browse
     assert any(time.strftime("%Y-%m-%d %H:%M", time.localtime(created)) in value for _, value in row["facts"])
 
 
+def test_open_tasks_are_ordered_by_the_time_they_show(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        conn.execute("UPDATE task SET updated_at=? WHERE id=?", (now - 60, tid))
+        ids = {}
+        for sid, edited, seen in (("late-seen", 7200, 120), ("early-seen", 600, 3300)):
+            conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES(?,'claude',?,?,?,?)",
+                         (sid, os.getpid(), now - 9000, now - seen, sid))
+            ids[sid] = tasks.add(conn, sid, now - edited, owner=sid)
+    opened, _ = tasks.board(conn, now)
+    for state in {row.shown_state for row in opened}:
+        times = [row.active_at for row in opened if row.shown_state == state]
+        assert times == sorted(times, reverse=True)
+    shown = {row["id"]: row["cells"][4] for row in _rows(browser_api)}
+    assert shown[str(ids["late-seen"])].startswith("2m") and shown[str(ids["early-seen"])].startswith("10m")
+
+
+def test_own_action_shows_its_wait_and_survives_a_closed_tab(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        conn.execute("UPDATE task SET state='waiting-user', manual_state_at=?, updated_at=? WHERE id=?", (now - 7200, now - 7200, tid))
+    row = next(r for r in _rows(browser_api) if r["id"] == str(tid))
+    assert "your action" in row["reason"] and "2h" in row["reason"] and row["ask"]["kind"] == "action"
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (now,))
+    row = next(r for r in _rows(browser_api) if r["id"] == str(tid))
+    assert row["state"] == tasks.OWNER_ENDED and "PRIVATE_NEXT" in row["reason"]
+
+
 def test_responses_count_only_tasks_without_a_prompt(browser_api, seeded):
     conn, tid = seeded
     now = time.time()
@@ -2353,12 +2384,14 @@ def test_responses_count_only_tasks_without_a_prompt(browser_api, seeded):
         return json.loads(browser_api("/api/responses")[2])["ownActions"]
 
     assert own() == 0
+    direct = json.loads(browser_api("/api/responses")[2])
+    assert direct["ownActions"] == 0 and direct["rows"] == []
     with conn:
         tasks.add(conn, "Share the numbers", now, state="waiting-user")
         tasks.add(conn, "Waits for a release", now, owner="web-sid", state="waiting-session")
         conn.execute("UPDATE task SET state='waiting-user', manual_state_at=? WHERE id=?", (now, tid))
     assert own() == 2 and not _rows(browser_api, "responses")
-    with conn:  # 같은 할 일에 답할 창이 열리면 내 응답에 나오므로 빼고 셈
+    with conn:  # 맡은 세션이 무엇이든 묻는 동안에는 할 일 줄이 그 대기를 보여 주므로 빼고 셈
         _open_wait(conn, "web-sid", now - 30)
     assert own() == 1 and len(_rows(browser_api, "responses")) == 1
 
@@ -3481,6 +3514,25 @@ def test_task_expands_one_row_and_keeps_the_editor_during_refresh(browser_api, s
     expect(find(f'#rows [data-id="{tid}"] + .inline-detail #reply-compose')).to_be_visible()
     editor.press("Escape")
     expect(find("#detail")).to_be_hidden()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_own_actions_link_opens_the_matching_tasks(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    with conn:
+        tasks.add(conn, "Share the numbers", time.time(), state="waiting-user")
+        tasks.add(conn, "Waits for a release", time.time(), state="waiting-session")
+    page.locator('#views [data-view="responses"]').click()
+    link = page.locator("#own-actions")
+    expect(link).to_have_text("1 to do yourself, with no prompt to answer. View in Tasks ›")
+    link.click()
+    expect(link).to_be_hidden()
+    expect(page.locator("#heading")).to_be_focused()
+    rows = page.locator("#rows tr[data-id]")
+    expect(rows).to_have_count(1)  # 다른 세션을 기다리는 일은 내 답 필요가 아님
+    expect(rows).to_contain_text("Share the numbers")
+    expect(rows.locator(".task-status-note")).to_have_text("Needs your action")
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

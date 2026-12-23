@@ -28,7 +28,7 @@ t = i18n.translator({
     "작업 경로": "Worktrees", "티켓": "Ticket",
     "Codex 화면에서 확인": "Review the Codex screen", "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
     "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
-    "내 액션 필요": "Needs your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
+    "내 액션 필요": "Needs your action", "내 액션": "your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
     "분류": "Class", "무엇이 바뀌었나": "What changed", "관련": "Related", "원래 종류": "Raw kind", "정확한 시각": "Exact time",
     "작업 요청": "Operation request", "실행 요청": "Run request", "묶음 승인": "Batch approval",
@@ -376,6 +376,10 @@ def _task_row(conn, r, now, jira_base, writable):
     if r.quiet_since is not None:
         reasons.append(tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since)))
     active_at = r.active_at or task.updated_at
+    if _own_action(r) and r.quiet_since is None and r.wait_since:  # 맡은 세션이 바빠도 얼마나 미뤄졌는지 보이게
+        reasons.append(tasks.t("{reason} 대기 {when}", reason=t("내 액션"), when=tasks._dur(now - r.wait_since)))
+    if r.owner_ended and task.state == "waiting-user" and task.next_step:  # 탭이 닫혀도 사용자가 할 일은 남음
+        reasons.append(_text(task.next_step))
     facts = [(t("시각"), _when(task.created_at)), (t("마지막 활동"), _when(active_at)), (t("태그"), tasks._tag_label(r))]
     if r.choices:
         facts.insert(0, (reply_choices.heading(), reply_choices.display(r.choices)))
