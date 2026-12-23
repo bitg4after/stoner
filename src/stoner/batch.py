@@ -102,6 +102,19 @@ def reset() -> None:
         _state["repost"] = False
 
 
+def unqueue(run_id: str) -> bool:
+    """줄에 서 있던 실행 요청이면 줄에서 뺌 (만료될 때). 서 있었는지."""
+    with _lock():
+        before = len(_queue)
+        _queue[:] = [q for q in _queue if q[0] != run_id]
+        return len(_queue) < before
+
+
+def queued() -> set[str]:
+    with _lock():
+        return {q[0] for q in _queue}
+
+
 def repost() -> None:
     """/pending·/run 목록을 보면 다음 회차에 묶음 글을 맨 아래에 다시 올림."""
     with _lock():

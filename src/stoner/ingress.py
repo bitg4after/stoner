@@ -2175,7 +2175,11 @@ def remote_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, *,
 def run_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
     """사용자 승인 원격 실행 (userrun.py): 새 요청을 승인 전용 대화에 알림, 만료·취소 정리. 실행은 하지 않음.
     상시 실행(listen)만 부름 — 코드가 이 프로세스 메모리에만 있어서 --once 로는 승인 요청을 올리지 않음."""
-    from stoner import userrun
+    from stoner import rerun, userrun
+    try:  # 만료된 요청 다시 받기: 다시 등록한 것이 이번 회차에 바로 올라가게 userrun.flush 앞에
+        rerun.flush(conn, ch, now, log)
+    except Exception as e:
+        log(f"run again error: {type(e).__name__}: {e}")
     try:
         userrun.flush(conn, ch, now, log)
     except Exception as e:  # 여기서 문제가 나도 회신·감시는 계속
