@@ -88,6 +88,8 @@ def _parts(row, agent, sid):
         text.append(value)
     if body := "\n".join(text).strip():
         yield role, web._text(body)
+    elif role == "user" and content:
+        yield "hidden", ""  # a turn that no user wrote: an assignment, a notice or a command
     for name in tools:
         yield "tool", name
 
@@ -97,7 +99,7 @@ def _tail(path, agent, sid, inode, length, modified):
     return _read(path, agent, sid, inode, length, modified, MAX_BYTES)
 
 
-def _read(path, agent, sid, inode, length, modified, limit):
+def _read(path, agent, sid, inode, length, modified, limit, hidden=False):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
@@ -134,6 +136,8 @@ def _read(path, agent, sid, inode, length, modified, limit):
                 continue
             stamp = _timestamp(raw)
             for n, (role, text) in reversed(list(enumerate(_parts(raw, agent, sid)))):
+                if role == "hidden" and not hidden:
+                    continue
                 result.append(
                     {
                         "id": f"log-{stamp}-{index}-{n}",
@@ -171,9 +175,9 @@ def _known_path(agent, sid, minute):
 
 @lru_cache(maxsize=128)
 def _words(path, agent, sid, inode, length, modified):
-    """The agent's own text since the user last spoke. A session that waits does not write, so this is read once."""
-    for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES)):
-        if row["kind"] == "user":
+    """The agent's own text in this turn, whoever began it. A session that waits does not write, so this is read once."""
+    for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES, hidden=True)):
+        if row["kind"] in ("user", "hidden"):
             break
         if row["kind"] == "assistant":
             return row["text"]

@@ -79,6 +79,14 @@ def test_a_press_never_answers_the_question_that_took_its_place(dispatcher_page,
         _ask(conn, "a", "a-2", 90, summary="second command")
     _refresh(page)
     expect(card).to_contain_text("first command")  # what is under the pointer is what was read
+    page.evaluate("""() => {
+      window.columns = new Set();
+      const look = () => {
+        window.columns.add(document.querySelector('[data-card="session:a"]')?.closest("[data-column]").dataset.column);
+        requestAnimationFrame(look);
+      };
+      look();
+    }""")
     page.mouse.up()
     expect(card).to_contain_text("Not delivered: Allow. The question closed or changed in the meantime.")
     if replaced:
@@ -87,6 +95,7 @@ def test_a_press_never_answers_the_question_that_took_its_place(dispatcher_page,
         expect(card.locator(".answer")).to_have_count(0)
     page.mouse.down()  # at once, in the same place
     page.mouse.up()
+    assert page.evaluate("() => [...window.columns]") == ["mine"]  # also while the answer was on its way, not for one frame
     page.wait_for_timeout(QUIET)
     _refresh(page)
     assert delivered == []
@@ -897,6 +906,42 @@ def test_a_card_shows_what_the_question_depends_on(dispatcher_page, seeded, deli
     expect(_card(page, "session:b").locator(".says")).to_have_text("Three of the four are set: sprout, stem, fruit.")
 
 
+@pytest.mark.parametrize("start", ["[stoner #12] New handoff: publish the release", "<task-notification>done</task-notification>", "<command-name>/deploy</command-name>"])
+def test_a_card_never_quotes_an_earlier_turn(browser_api, seeded, start):
+    """"It is safe to delete" was about something else when the question belongs to a turn that began with an assignment."""
+    from tests.test_top_board import _board
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", summary="git push")
+    before = [("user", "Clean the test data"), ("assistant", "It is safe to delete."), ("user", start)]
+    key = {"X-Stoner-Operator": browser_api.server.operator}
+    _transcript("a", before)
+    assert "says" not in _board(browser_api, **key)[1]["session:a"]["requests"][0]
+    _transcript("a", [*before, ("assistant", "The release needs a push.")])
+    with conn:
+        conn.execute("UPDATE agent_session SET title='Release'")  # another revision: the page reads it again
+    assert _board(browser_api, **key)[1]["session:a"]["requests"][0]["says"] == "The release needs a push."
+
+
+def test_an_answer_in_words_stays_until_the_agent_has_read_it(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, time.time() - 60, move=False)
+    _open(page)
+    card = _card(page, "session:web-sid", "mine")
+    card.locator("textarea").fill("Blue")
+    page.wait_for_timeout(QUIET)
+    card.locator("textarea").press("Enter")
+    expect(card).to_contain_text("You answered: Blue")
+    page.mouse.move(5, 5)
+    page.wait_for_timeout(5000)
+    _refresh(page)
+    expect(card).to_contain_text("You answered: Blue")  # an open question without buttons would say nothing
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at=? WHERE session_id='web-sid'", (time.time(),))
+    _refresh(page)
+    expect(card).to_have_count(0, timeout=5000)
+
+
 def test_the_last_answer_can_be_looked_up_and_changed(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
@@ -1110,11 +1155,20 @@ def test_a_refusal_does_not_deny_an_earlier_answer(browser_api, dispatcher_page,
     assert delivered == [("a-1", "y")]
 
 
-def _real_terminal(monkeypatch, screen, pressed):
+def _real_terminal(monkeypatch, screen, pressed, lost=0):
+    """A tab whose prompt goes away when it gets a key, except for the first keys, which get lost on the way."""
     from stoner import adapters
+    keys = []
+
+    def press(*key):
+        taken = pressed(*key)
+        if taken:
+            keys.append(key)
+        return taken
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "surface:9"))
-    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen)
-    monkeypatch.setattr(remote, "press", pressed)
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen if len(keys) <= lost else "Running\n")
+    monkeypatch.setattr(remote, "press", press)
+    return keys
 
 
 def test_a_key_that_may_have_arrived_is_not_called_undelivered(dispatcher_page, seeded, monkeypatch):
@@ -1130,6 +1184,56 @@ def test_a_key_that_may_have_arrived_is_not_called_undelivered(dispatcher_page, 
     _close(conn, "a-1")
     _refresh(page)
     expect(page.locator("#board-log")).to_contain_text("It is unknown whether this arrived: Allow")
+
+
+def test_a_lost_key_brings_the_question_back(dispatcher_page, seeded, monkeypatch):
+    """The terminal reports the key as taken, but the prompt never saw it. Its answer is recorded, so nothing else would show it."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", summary="pytest -q")
+    with conn:
+        _turn(conn, "a", time.time() - 600)
+    keys = _real_terminal(monkeypatch, DIALOG, lambda *_: True, lost=1)
+    _open(page)
+    card = _card(page, "session:a", "mine")
+    page.wait_for_timeout(QUIET)
+    _button(card, "Allow").click()
+    expect(card).to_contain_text("You answered: Allow")
+    page.wait_for_timeout(2300)
+    _refresh(page)
+    expect(card.locator(".refused")).to_have_text("Your answer was sent, but the prompt is still there. Answer again.")
+    page.wait_for_timeout(QUIET)
+    _button(card, "Allow").click()
+    expect(card).to_contain_text("You answered: Allow")
+    assert len(keys) == 2  # a new request: the first answer is not taken from memory
+    page.wait_for_timeout(2300)
+    _refresh(page)
+    expect(card.locator(".refused")).to_have_count(0)
+    assert conn.execute("SELECT state, answer FROM remote_ask WHERE token='a-1'").fetchone() == ("done", "y")
+
+
+DIALOG = "Bash command\n  pytest -q\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+
+
+@pytest.mark.parametrize("change, again", [
+    ("", True),
+    ("UPDATE session_wait SET cleared_at=1", False),  # it ended: what is on the screen is only its text
+    ("UPDATE session_wait SET tool_use_id='next'", False),  # the same command again, with its own request
+    ("UPDATE remote_ask SET mode='away'", False),  # no key was pressed
+    ("UPDATE remote_ask SET state='stale'", False)])
+def test_only_the_prompt_that_was_answered_opens_again(browser_api, seeded, monkeypatch, change, again):
+    from stoner import top_web_write
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", summary="pytest -q")
+    keys = _real_terminal(monkeypatch, DIALOG, lambda *_: True)
+    now = time.time()
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=?", (now,))
+        if change:
+            conn.execute(change)
+    assert top_web_write.recheck("a-1", "sent", now + 2) is again
+    assert conn.execute("SELECT state='sent' AND answered_at IS NULL FROM remote_ask").fetchone() == (int(again),)
+    assert not keys  # it only looks
 
 
 @pytest.mark.parametrize("answer", ["Allow", "Deny"])
@@ -1359,6 +1463,32 @@ def test_nothing_moves_under_a_thumb_that_answers_and_types(dispatcher_page, see
 
 
 @TOUCH
+def test_news_does_not_stop_a_list_that_rolls(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _many(conn, 12)
+    _open(page, 390, 844)
+    page.evaluate("""() => {
+      window.list = document.querySelector('[data-column="mine"] .body');
+      window.kept = true;
+      const end = performance.now() + 1500;
+      const roll = () => {
+        window.kept &&= window.list.isConnected;
+        window.list.scrollTop += 2;
+        if (performance.now() < end) requestAnimationFrame(roll);
+        else window.at = window.list.scrollTop;
+      };
+      roll();
+    }""")
+    _ask(conn, "late", "late", 1, summary="news")
+    _refresh(page)
+    page.wait_for_function("() => window.at")
+    assert page.evaluate("() => window.kept")
+    expect(_card(page, "session:late")).to_have_count(1)  # as soon as it stands still
+    assert abs(page.evaluate("""() => document.querySelector('[data-column="mine"] .body').scrollTop - window.at""")) <= 1
+
+
+@TOUCH
 def test_answered_cards_leave_from_where_nobody_sees_them(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
@@ -1368,8 +1498,11 @@ def test_answered_cards_leave_from_where_nobody_sees_them(dispatcher_page, seede
     for n in range(2):
         _button(_card(page, f"session:s{n}"), f"Yes {n}").tap()
     expect(_card(page, "session:s1")).to_contain_text("You answered: Yes 1")
-    body = page.locator('[data-column="mine"] .body')
-    body.evaluate("el => { el.scrollTop = document.querySelector('[data-card=\"session:s4\"]').offsetTop - el.offsetTop; }")
+    # In one step: the page may draw the list again between finding it and scrolling it.
+    page.evaluate("""() => {
+      const el = document.querySelector('[data-column="mine"] .body');
+      el.scrollTop = document.querySelector('[data-card="session:s4"]').offsetTop - el.offsetTop;
+    }""")
     where = _card(page, "session:s5").bounding_box()["y"]
     expect(_card(page, "session:s0", "mine")).to_have_count(0, timeout=4000)
     expect(_card(page, "session:s1", "mine")).to_have_count(0)

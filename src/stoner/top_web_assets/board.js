@@ -12,7 +12,7 @@ const board = (() => {
   const columns = ["backlog", "work", "mine", "review", "done"];
   const wide = {backlog: 1, work: 1.15, mine: 1.75, review: 1, done: .85};
   const layoutKey = "stoner-top-task-layout";
-  const LIMIT = 8, STALE = 3 * 86400, COPYING = 10000, SETTLE = 4000, AIMING = 20000;
+  const LIMIT = 8, STALE = 3 * 86400, COPYING = 10000, SETTLE = 4000, AIMING = 20000, ROLLS = 200;
   const labels = {
     ko: {
       list: "목록", board: "보드", layout: "보는 방법", loading: "불러오는 중입니다.",
@@ -82,7 +82,7 @@ const board = (() => {
     },
   };
   const text = () => labels[language];
-  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, left = null;
+  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = 0, rolling, left = null;
   let places = new Map(), arrived = new Set();
   const unfolded = new Set();
   // Answering. Every question shows its buttons at once: nothing unfolds, so nothing moves under the pointer. said: cards answered here,
@@ -124,7 +124,7 @@ const board = (() => {
   const first = card => waiting(card)[0] || card.requests?.[0];
   const isNow = card => data.cards.some(item => item === card);
   // A card answered here still stands in "needs you", but it counts where its agent is now: the numbers move with each answer.
-  const back = column => [...said.keys()].filter(id => data.cards.some(card => card.id === id && card.column === column)).length;
+  const back = column => data.cards.filter(card => card.column === column && kept(card.id)).length;
   const tally = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.length + back(column);
   const name = card => card.dispatcher ? text().dispatcher : card.title;
 
@@ -257,13 +257,15 @@ const board = (() => {
   const choresIn = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (card.chores?.length || 0), 0) : 0;
   const riskyIn = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).filter(row => row.ask.danger).length : 0), 0) : 0;
 
-  // A card answered here stays where it was. It is counted out at once, and leaves when the pointer rests.
+  // A card answered here stays where it was, also while the answer is on its way. It is counted out at once, and leaves when the pointer rests.
+  const flying = new Map(), kept = id => said.has(id) || flying.has(id);
   function cardsOf(column) {
-    const cards = data.cards.filter(card => card.column === column && (column === "mine" || !said.has(card.id)));
+    const cards = data.cards.filter(card => card.column === column && (column === "mine" || !kept(card.id)));
     if (column !== "mine") return cards;
     for (const {id, since} of cards) if (!rank.has(id)) rank.set(id, since || 0);
     const here = new Set(cards.map(card => card.id));
-    return [...cards, ...[...said.values()].map(({card}) => card).filter(card => !here.has(card.id))]
+    const others = new Map([...flying, ...[...said].map(([id, {card}]) => [id, card])]);
+    return [...cards, ...[...others.values()].filter(card => !here.has(card.id))]
       .sort((a, b) => rank.get(a.id) - rank.get(b.id) || (a.id < b.id ? -1 : 1));
   }
 
@@ -326,7 +328,7 @@ const board = (() => {
   // A card that changes its column travels there, so that the eye can follow it. Only a copy moves: nothing in the board shifts for it.
   const plain = matchMedia("(prefers-reduced-motion: reduce)");
   function movers() {
-    const to = new Map(data.cards.map(card => [card.id, said.has(card.id) ? "mine" : card.column])), from = [];
+    const to = new Map(data.cards.map(card => [card.id, kept(card.id) ? "mine" : card.column])), from = [];
     if (plain.matches || document.hidden) return from;
     for (const el of root.querySelectorAll("[data-card]")) {
       const column = to.get(el.dataset.card);
@@ -364,7 +366,8 @@ const board = (() => {
     return Date.now() - selected < COPYING && !selection.isCollapsed && el.contains(selection.anchorNode);
   }
   // While a button is held down or a syllable is being composed, nothing is drawn. A field that left the page never ends its composition.
-  const busy = () => held || Boolean(composing?.isConnected);
+  const ours = new WeakMap();  // where this page put each list: only another place was the user's doing
+  const busy = () => held || Boolean(composing?.isConnected) || Date.now() - rolled < ROLLS;
   // What the user looks at stays where it is on the screen when cards above it come, go or grow: the card with the
   // focus, or else under the mouse, or else the first visible one that is still there. Other columns that show their top go on showing it.
   function anchors(at) {
@@ -405,6 +408,7 @@ const board = (() => {
     arrived = new Set();
     for (const el of root.querySelectorAll("[data-scroll]")) if (scrolled.get(el.dataset.scroll)) el.scrollTop = scrolled.get(el.dataset.scroll);
     hold(steady);
+    for (const el of root.querySelectorAll("[data-scroll]")) ours.set(el, el.scrollTop);
     paintPane();
     seen();
     if (!inside || (!wanted && root.contains(document.activeElement))) return;
@@ -427,7 +431,17 @@ const board = (() => {
     held = false;
     resume();
   };
-  for (const end of ["pointerup", "pointercancel", "contextmenu"]) document.addEventListener(end, release, true);
+  for (const end of ["pointerup", "contextmenu", "touchend", "touchcancel"]) document.addEventListener(end, release, true);
+  // A finger that scrolls ends its "pointer" at once, but it is still there until touchend.
+  document.addEventListener("pointercancel", event => { if (event.pointerType !== "touch") release(); }, true);
+  // A list that is drawn again stops under the finger, or while it still rolls.
+  root.addEventListener("scroll", event => {
+    if (ours.get(event.target) === event.target.scrollTop) return;
+    ours.delete(event.target);
+    rolled = Date.now();
+    clearTimeout(rolling);
+    rolling = setTimeout(resume, ROLLS + 20);
+  }, {capture: true, passive: true});
   window.addEventListener("blur", release);  // not captured: a press moves the focus, which blurs an element
   document.addEventListener("selectionchange", () => {
     if (root.hidden) return;
@@ -471,7 +485,10 @@ const board = (() => {
   }
   answers.onchange((card, state) => {
     const el = root.querySelector(`[data-card="${CSS.escape(card.id)}"]`), here = el?.contains(document.activeElement);
-    if (state.sending) tall.set(card.id, el?.getBoundingClientRect().height || 0);
+    if (state.sending) {
+      tall.set(card.id, el?.getBoundingClientRect().height || 0);
+      flying.set(card.id, card);
+    } else flying.delete(card.id);
     if (state.done) {
       const row = (card.requests || []).find(row => answers.key(row) === state.key), [asked, command] = row ? question(row) : [state.title];
       gave.set(card.id, [command || asked, answers.saidText(state)]);
@@ -498,7 +515,9 @@ const board = (() => {
   root.addEventListener("scroll", event => { if (event.target.dataset?.scroll === "mine") moved = Date.now(); }, {capture: true, passive: true});
   // Answered cards that may go now. While the user is in the column, a card goes only from where nobody sees it.
   function leaving() {
-    const idle = Date.now() - moved, ids = [...said.keys()], body = root.querySelector(".column.mine .body");
+    // An answer in words stays on its card until the agent has read it. Without it, the card looks like an open question with no buttons.
+    const held = card => card.column === "mine" && (card.requests || []).some(row => !row.ask.token && answers.done(row));
+    const idle = Date.now() - moved, ids = [...said.keys()].filter(id => !data.cards.some(card => card.id === id && held(card))), body = root.querySelector(".column.mine .body");
     if (calm(cardsOf("mine"))) return idle >= 1500 ? ids : [];
     const at = document.activeElement, typing = at.matches("textarea, input") && at.value && at.closest(".column.mine");
     const aims = pointer && document.elementFromPoint(...pointer)?.closest(".column.mine") || at.matches(":focus-visible") && at.closest(".column.mine");
@@ -745,14 +764,14 @@ const board = (() => {
     if (data && data.cards.some(card => waiting(card).some(row => !answers.sending(row) && !keys.has(answers.key(row))))) answered = false;
     arrived = new Set(data ? next.cards.filter(card => places.get(card.id) !== card.column).map(card => card.id) : []);
     // The answer itself is already in the log, and says more than the move that it caused.
-    for (const card of next.cards) if (data && arrived.has(card.id) && places.has(card.id) && !said.has(card.id)) note(text().moved(name(card), text().columns[card.column]), "move");
+    for (const card of next.cards) if (data && arrived.has(card.id) && places.has(card.id) && !kept(card.id)) note(text().moved(name(card), text().columns[card.column]), "move");
     places = now;
     data = next;
     if (before) for (const key of keys) if (!before.has(key)) unseen.add(key);
     for (const key of unseen) if (!keys.has(key)) unseen.delete(key);
     answers.reconcile(next.cards.flatMap(card => card.requests || []), state => state.error ? miss(state) : note(text().lost(state.title, state.body.trim())));
-    for (const id of rank.keys()) if (now.get(id) !== "mine" && !said.has(id)) rank.delete(id);
-    for (const id of tall.keys()) if (now.get(id) !== "mine" && !said.has(id)) tall.delete(id);
+    for (const id of rank.keys()) if (now.get(id) !== "mine" && !kept(id)) rank.delete(id);
+    for (const id of tall.keys()) if (now.get(id) !== "mine" && !kept(id)) tall.delete(id);
   }
   new ResizeObserver(() => {
     if (!data || root.hidden) return;

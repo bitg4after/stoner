@@ -160,8 +160,9 @@ def snapshot(conn, now, responses) -> dict:
         chores = [chore(row) for row in rows if row.task.id in own]
         links = prs.get(sid, [])
         # An answered prompt keeps its wait until the tool ends. Allowed: it runs. Refused with Esc: the agent stopped there.
-        answered, refused = (None, False) if waits else web.answered_wait(conn, sid) or (None, False)
-        lane = lanes.view_state(conn, sid, now) if not answered else lanes.IDLE if refused else lanes.RUNNING
+        done = None if waits else web.answered_wait(conn, sid)
+        answered, refused = (done["at"], done["refused"]) if done else (None, False)
+        lane = lanes.view_state(conn, sid, now) if not done else lanes.IDLE if refused else lanes.RUNNING
         placed = place(Facts(asks=bool(waits), chores=bool(chores), states=tuple(row.task.state for row in rows),
                              lane=lane, crew=crew["total"] if crew else 0, prs=len(links),
                              lead=sid in leads, member=sid in members, gone=gone.get(sid, False)))

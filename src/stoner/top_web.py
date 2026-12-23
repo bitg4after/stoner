@@ -103,6 +103,9 @@ def _authorizer(action, table, column, _db, source):
     return sqlite3.SQLITE_OK
 
 
+RECHECK = (2.0, 8.0)  # seconds until a pressed prompt must be gone from the screen, and once more if it could not be read
+
+
 class Dashboard:
     def __init__(self, root: str | None, interval: int, writable: bool = False):
         self.root = root
@@ -433,12 +436,15 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self._json(503, {"error": "saveFailed"})
         else:
+            before = result.pop("before", None) if self.path.endswith("/answer") else None
             if request_id:
                 server.saved_writes[request_id] = (fingerprint, result)
                 if len(server.saved_writes) > 100:
                     server.saved_writes.pop(next(iter(server.saved_writes)))
             server.dashboard.cache.clear()
             self._json(200, result)
+            if before and result.get("answered"):
+                server.recheck(payload["token"], before, RECHECK)
 
     def _tab_screen(self, sid: str) -> None:
         """그 세션 탭 화면 그대로 (tabscreen.view). 키를 넣을 수 있는 쓰기 모드에서만."""
@@ -662,6 +668,7 @@ class Server(HTTPServer):
             if writable else {}
         self.pairings: dict[str, float] = {}
         self.saved_writes = {}
+        self.rechecks: set[threading.Timer] = set()
         self.codex = None
         self.managed = self.stopping = self.retiring = False
         self.pages: dict[str, float] = {}  # 화면 → 이때까지 기다림 (monotonic)
@@ -721,6 +728,20 @@ class Server(HTTPServer):
         return {**data, "revision": revision, "rows": owner.overlay(view, data["lang"]) + rows,
                 "responseCount": data.get("responseCount", 0) + len(owner.pending)}
 
+    def recheck(self, token, state, delays):
+        """Look at the screen once after an answer, away from the thread that serves the page (top_web_write.recheck)."""
+        def look():
+            self.rechecks.discard(timer)
+            try:
+                if top_web_write.recheck(token, state, time.time()) is None and delays[1:]:
+                    self.recheck(token, state, delays[1:])
+            except (sqlite3.Error, OSError):
+                pass
+        timer = threading.Timer(delays[0], look)
+        timer.daemon = True
+        self.rechecks.add(timer)
+        timer.start()
+
     def get_request(self):
         sock, address = super().get_request()
         sock.settimeout(2)
@@ -728,6 +749,8 @@ class Server(HTTPServer):
 
     def server_close(self):
         super().server_close()
+        for timer in list(self.rechecks):
+            timer.cancel()
         self.dashboard.close()
 
 
