@@ -3,6 +3,7 @@
 import curses
 import json
 import os
+import select
 import sqlite3
 import subprocess
 import sys
@@ -3856,10 +3857,15 @@ class App:
         self.reload()
         self.draw(stdscr)
         drawn_face = None
+        # 터미널이 사라지면 get_wch 가 기다리지 않고 바로 실패함. 보통은 SIGHUP 으로 끝나지만 nohup 처럼 무시하는 부모 아래에서는
+        # 쉬지 않고 돌며 CPU 하나를 다 씀
+        terminal = os.isatty(0)
         while True:
             try:
                 raw = stdscr.get_wch()
             except curses.error:  # timeout 동안 입력 없음
+                if terminal and hung_up():
+                    return
                 raw = None
             key = normalize_key(raw) if raw is not None else -1
             if raw is not None:
@@ -3900,6 +3906,13 @@ class App:
                 drawn_face = face
 
 
+def hung_up() -> bool:
+    """표준 입력의 터미널이 닫혔는지. macOS 의 isatty 는 닫힌 뒤에도 참이라 poll 로 봄. POLLIN 없이 물으면 macOS 는 POLLHUP 을 안 알려 줌."""
+    poll = select.poll()
+    poll.register(0, select.POLLIN)
+    return any(event & (select.POLLHUP | select.POLLERR | select.POLLNVAL) for _, event in poll.poll(0))
+
+
 def key_probe(stdscr) -> None:
     """stoner top --keys: 터미널이 보내는 키를 그대로 보여줌. 단축키가 안 먹을 때 원인 확인용. q 로 종료."""
     curses.curs_set(0)
@@ -3908,6 +3921,7 @@ def key_probe(stdscr) -> None:
     names = {v: k for k, v in vars(curses).items() if k.startswith("KEY_") and isinstance(v, int)}
     seen: list[str] = []
     probe = App("", 5)
+    terminal = os.isatty(0)
     while True:
         stdscr.erase()
         rows, cols = stdscr.getmaxyx()
@@ -3918,6 +3932,8 @@ def key_probe(stdscr) -> None:
         try:
             raw = stdscr.get_wch()
         except curses.error:
+            if terminal and hung_up():
+                return
             continue
         if raw == "q":
             return

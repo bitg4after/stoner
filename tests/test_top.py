@@ -3150,3 +3150,31 @@ def test_today_line_matches_daily_report(db, monkeypatch, lang):
     app.reload()
     app.draw(screen)
     assert app.sections[0].meta["today"] is None and top.t("에이전트 작업 현황") in screen.line(0)
+
+
+def test_top_ends_when_its_terminal_is_gone_even_if_the_parent_ignores_hangups(tmp_path):
+    """닫힌 터미널에서는 입력 읽기가 바로 실패함. 이를 '입력 없음' 으로 보고 CPU 하나를 3시간 넘게 다 쓴 적이 있음."""
+    import pty
+    import select
+    import signal
+    import sys
+
+    code = "import signal; signal.signal(signal.SIGHUP, signal.SIG_IGN); from stoner import top; top.run('.', 60)"
+    pid, screen = pty.fork()
+    if not pid:
+        os.execve(sys.executable, [sys.executable, "-c", code], {**os.environ, "TERM": "xterm"})
+    try:
+        drawn, end = b"", time.time() + 30
+        while b"stoner" not in drawn and time.time() < end and select.select([screen], [], [], 1):
+            drawn += os.read(screen, 65536)
+        assert b"stoner" in drawn
+        os.close(screen)
+        end = time.time() + 10
+        while (ended := os.waitpid(pid, os.WNOHANG))[0] == 0 and time.time() < end:
+            time.sleep(.05)
+        pid = pid if ended[0] == 0 else 0
+        assert ended != (0, 0) and ended[1] == 0  # 오류로 죽은 것이 아니라 스스로 끝남
+    finally:
+        if pid:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
