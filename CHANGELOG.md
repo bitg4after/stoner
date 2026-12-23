@@ -18,7 +18,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends.
+- A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
 - When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
 
 ## [0.2.22] - 2026-12-23

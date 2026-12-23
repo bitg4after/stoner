@@ -1573,6 +1573,30 @@ def test_news_does_not_stop_a_list_that_rolls(dispatcher_page, seeded):
 
 
 @TOUCH
+def test_a_list_is_not_replaced_under_a_finger_that_rests(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _many(conn, 12)
+    _open(page, 390, 844)
+    page.evaluate("() => { window.list = document.querySelector('[data-column=\"mine\"] .body'); }")
+    cdp = page.context.new_cdp_session(page)
+
+    def touch(kind, y=None):
+        cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [] if y is None else [{"x": 200, "y": y}]})
+    touch("touchStart", 600)
+    for step in range(1, 8):
+        touch("touchMove", 600 - 12 * step)
+        page.wait_for_timeout(16)
+    page.wait_for_timeout(400)  # it scrolled, and now it only rests
+    _ask(conn, "late", "late", 1, summary="news")
+    _refresh(page)
+    page.wait_for_timeout(300)
+    assert page.evaluate("() => window.list.isConnected")
+    touch("touchEnd")
+    expect(_card(page, "session:late")).to_have_count(1)
+
+
+@TOUCH
 def test_a_message_under_the_finger_does_not_stop_the_board(dispatcher_page, seeded):
     """The text that the finger touches leaves the page with the next message, and the end of the touch goes with it."""
     page, expect = dispatcher_page
@@ -1613,6 +1637,9 @@ def test_answered_cards_leave_from_where_nobody_sees_them(dispatcher_page, seede
     for n in range(2):
         _button(_card(page, f"session:s{n}"), f"Yes {n}").tap()
     expect(_card(page, "session:s1")).to_contain_text("You answered: Yes 1")
+    page.evaluate("() => { const now = Date.now; Date.now = () => now() + 120000; }")
+    page.wait_for_timeout(1500)
+    expect(_card(page, "session:s0", "mine")).to_be_visible()  # in sight: the finger may be about to press the next one
     # In one step: the page may draw the list again between finding it and scrolling it.
     page.evaluate("""() => {
       const el = document.querySelector('[data-column="mine"] .body');
