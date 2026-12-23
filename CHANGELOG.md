@@ -10,6 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Telegram replies, buttons and approval cards go out faster: `stoner listen` keeps its connection to Telegram open instead of connecting again for every call. Six calls in a row took 2.2 s instead of 4.8 s on one Mac. A message that was fully sent but got no answer is not repeated on the spot, and proxy setups work as before.
 - After you answer in the web's **Needs you**, it shows what happens next: sent → read → "Moving again after waiting 38m" → replied. It stays through a reload and tells you to check the worker's tab when an answer is unread for over 5 minutes. Before, it only said "Saved · receipt unconfirmed" and the task turned into "⚠ quiet 49m", which looked worse than before you answered. The task list and `stoner status` also show "answer sent" and "answer read · working again". Answering a worker's question from the terminal `stoner top` now ends its wait at once, too.
+- Select a goal in the web session list to open its aim and key results, with what is left first. An overdue goal starts open. Before, it only said "Key results 0/3" and did nothing when selected, so only the terminal showed what was left.
 
 ### Fixed
 
