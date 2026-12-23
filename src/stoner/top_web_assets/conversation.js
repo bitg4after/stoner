@@ -98,7 +98,7 @@ const conversation = (() => {
   function showQuote() {
     const {row, draft} = current;
     const label = draft.mode === "answer" || draft.response ? "" : draft.quote?.label || (row.message?.quote && row.cells[1]) ||
-      (row.binding?.question && (row.question || row.ask?.summary || `${text().question} #${row.binding.question}`));
+      (row.binding?.question && (row.questionLine || row.question || row.ask?.summary || `${text().question} #${row.binding.question}`));
     quote.hidden = !label;
     quote.replaceChildren();
     if (!label) return;

@@ -201,7 +201,7 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 |---|---|
 | 읽기 도구 | `Read`·`Grep`·`Glob`·`LS`·`NotebookRead`, 계획 승인(`ExitPlanMode`) |
 | 파일 편집 | `Edit`·`Write`·`MultiEdit`·`NotebookEdit` 의 경로가 그 세션 worktree(`session_worktree`)·hook `cwd` 안 |
-| Bash | 단일 명령 (`;`·`&`·`\|`·`<`·`>`·`$(`·백틱·줄바꿈 없음) 이고 앞 낱말이 `ls` `cat` `head` `tail` `wc` `grep` `rg` `pwd` `git status|diff|log|show` `pytest` `uv run pytest` 또는 `remote_safe_commands` 에 추가한 것 |
+| Bash | 단일 명령 (`;`·`&`·`\|`·`<`·`>`·`$(`·백틱·줄바꿈 없음) 이고 앞 낱말이 `ls` `cat` `head` `tail` `wc` `grep` `rg` `pwd` `git status\|diff\|log\|show` `pytest` `uv run pytest` 또는 `remote_safe_commands` 에 추가한 것 |
 
 `pytest` 는 저장소 코드(conftest 등)를 실행하므로 worktree 안 편집과 이어지면 결국 코드 실행이 됨 (자주 쓰여서 기본 목록에 둔 편의 쪽 선택). `remote_away_policy=legacy` 면 예전처럼 위험 패턴만 거름 (잘린 요약 거부는 그대로).
 `/away off` 면 전역 자리 비움 모드가 끝남 (기다리던 hook 은 결정 없이 끝나 화면 확인 창으로). stoner 가 띄운 Codex 작업 세션에는 아래 기본 동작이 적용됨.
@@ -270,7 +270,7 @@ Legacy remote approval callbacks require both the posted message ID and the call
 | `remote_answer` | on | off 면 기록·전송 안 함 |
 | `remote_answer_ttl_sec` | 600 | 버튼 유효 시간 (자리 비움에서는 답을 기다리는 시간) |
 | `remote_hook_wait_sec` | 90 | stoner 가 띄운 Claude 작업 세션에서 PreToolUse hook 이 답을 기다리는 시간 (초, 최대 600, 0 이면 끔) |
-| `remote_away` | 꺼짐 | 자리 비움. Telegram `/away on|off` 로 바꿈 |
+| `remote_away` | 꺼짐 | 자리 비움. Telegram `/away on\|off` 로 바꿈 |
 | `remote_away_policy` | `safe` | 자리 비움 중 원격 허용 범위. `safe`: 위 허용 목록만 · `legacy`: 위험 패턴만 거름 |
 | `remote_safe_commands` | | `safe` 가 허용할 읽기 전용 명령 추가 (쉼표로, 앞 낱말 일치. 예: `make lint,npm test`) |
 | `remote_via_dispatcher` | on | off 면 dispatcher 를 거치지 않고 채널로 바로 (권한 확인·질문·급하지 않은 알림) |

@@ -582,11 +582,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             snapshot = server.snapshot(view, since)
-            if view == "tasks" and snapshot is not None and self._operator_key():
+            if view in ("tasks", "responses") and snapshot is not None and self._operator_key():
                 # Never mutate the cached rows shared with token-only clients.
                 from stoner import top_history
-                previews = top_history.task_previews(server.dashboard._connection(), snapshot["rows"])
-                snapshot = {**snapshot, "previews": previews}
+                conn, rows = server.dashboard._connection(), snapshot["rows"]
+                snapshot = {**snapshot, "rows": top_history.with_questions(conn, view, rows)}
+                if view == "tasks":
+                    snapshot["previews"] = top_history.task_previews(conn, rows)
         except Unavailable as e:
             self._json(503, {"error": str(e)})
         except (sqlite3.Error, OSError):
