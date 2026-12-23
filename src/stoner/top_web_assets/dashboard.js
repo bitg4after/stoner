@@ -60,6 +60,7 @@ const labels = {
     origin: "현재 서버 주소에서 화면을 다시 열고 시도해 주세요.",
     moreWorktrees: n => `+${n}곳`,
     sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
+    resultLeft: "남음", resultDone: "끝남", noResults: "핵심 결과가 아직 없습니다.",
     goals: "목표", goalLead: "목표 담당", goalWorker: "워커", otherSessions: "일반 세션",
     keyResults: "핵심 결과", goalDue: "기한", overdue: days => `${days}일 지남`, offlineLead: "담당 미접속", noLead: "미배정",
     workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
@@ -142,6 +143,7 @@ const labels = {
     origin: "Reopen the dashboard at its current server address and try again.",
     moreWorktrees: n => `+${n} more`,
     sessionRole: "Role", dispatcherRole: "Dispatcher", sessionTags: "Tags",
+    resultLeft: "Left", resultDone: "Done", noResults: "No key results yet.",
     goals: "Goals", goalLead: "Goal lead", goalWorker: "Worker", otherSessions: "Other sessions",
     keyResults: "Key results", goalDue: "Due", overdue: days => `${days} day${days === 1 ? "" : "s"} overdue`, offlineLead: "Lead offline", noLead: "Unassigned",
     workedTrees: "Worked in", otherRepo: "Unclassified repository",
@@ -620,7 +622,34 @@ function daysPast(date) {
   return Math.round((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - Date.parse(date + "T00:00:00Z")) / 86400000);
 }
 
-// Group headings never become message targets or keyboard stops. One session
+// Goals that the user opened or closed. An overdue goal starts open, because what is left matters most there.
+const goalOpen = new Map();
+// Only the operator's browser has these. Other pages show the heading without a button.
+const goalResults = name => {
+  const plans = states.dispatcher?.data?.goals;
+  return plans && Object.hasOwn(plans, name) ? plans[name] : null;
+};
+const goalIsOpen = goal => goalOpen.get(goal.name) ?? daysPast(goal.due) > 0;
+
+function goalPlan(goal) {
+  const {aim, results} = goalResults(goal.name);
+  const box = node("div");
+  box.className = "goal-plan";
+  box.id = "goal-plan-" + goal.name;
+  const list = node("ul");
+  for (const {text, done, evidence} of results) {
+    const item = node("li");
+    item.dataset.done = String(done);
+    const state = node("b", done ? words().resultDone : words().resultLeft);
+    item.append(state, node("span", text));
+    if (evidence) item.append(node("small", evidence));
+    list.append(item);
+  }
+  box.append(node("p", aim), results.length ? list : node("p", words().noResults));
+  return box;
+}
+
+// Group headings never become message targets. One session
 // can have several matching tasks, but it keeps a single row and draft.
 function groupSessions(state, rows, built) {
   const entries = new Map(rows.map((row, i) => [row.id, built[i]]));
@@ -641,12 +670,33 @@ function groupSessions(state, rows, built) {
     return {tr, line};
   }
   // If a shared worker matched a second goal by name, show it there.
+  const focused = document.activeElement?.closest(".goal-toggle")?.closest("tr").dataset.goal;
+  if (focused) queueMicrotask(() => ui.rows.querySelector(`tr[data-goal="${CSS.escape(focused)}"] .goal-toggle`)?.focus({preventScroll:true}));
   const ordered = term ? [...groups].sort((a,b) => Number(matches(b)) - Number(matches(a))) : groups;
   for (const goal of ordered) {
     const members = [goal.owner, ...goal.workers].filter(id => entries.has(id));
     if (!members.length && (state.filter || !matches(goal))) continue;
-    const {tr, line} = heading("#" + goal.name);
+    const {tr, line: title} = heading("#" + goal.name);
     tr.dataset.goal = goal.name;
+    const planned = Boolean(goalResults(goal.name));
+    const line = planned ? node("button") : title;
+    if (planned) {
+      line.type = "button";
+      line.className = "goal-toggle";
+      const open = goalIsOpen(goal);
+      line.setAttribute("aria-expanded", String(open));
+      if (open) line.setAttribute("aria-controls", "goal-plan-" + goal.name);
+      line.onclick = () => {
+        goalOpen.set(goal.name, !open);
+        renderRows(state);
+      };
+      const chevron = node("span");
+      chevron.className = "chevron";
+      chevron.setAttribute("aria-hidden", "true");
+      line.append(chevron, ...title.childNodes);
+      title.append(line);
+      if (open) title.after(goalPlan(goal));
+    }
     if (goal.status !== "live") {
       const missing = node("b", goal.status === "offline" ? words().offlineLead : words().noLead);
       missing.className = "goal-vacancy";

@@ -538,7 +538,9 @@ const dispatcher = (() => {
       if (!res.ok) throw new Error();
       const snapshot = res.status === 204 ? null : await res.json();
       const first = !data();
+      const plans = JSON.stringify(data()?.goals);
       if (snapshot) states.dispatcher.data = snapshot;
+      if (active === "sessions" && states.sessions.data && JSON.stringify(data()?.goals) !== plans) renderRows(states.sessions);
       const changed = lost || snapshot;
       lost = false;
       if (pending) {

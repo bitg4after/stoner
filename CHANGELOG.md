@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Select a goal in the web session list to open its aim and key results, with what is left first. An overdue goal starts open. Before, it only said "Key results 0/3" and did nothing when selected, so only the terminal showed what was left.
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed
