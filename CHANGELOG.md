@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- `stoner usage tokens` skips a transcript line in an unexpected format and counts the rest. One such line used to stop the whole report. User prompts recorded without an ID are now counted one by one instead of as a single prompt.
+
 ## [0.2.21] - 2026-12-23
 
 ### Added
