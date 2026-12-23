@@ -20,6 +20,7 @@ MCP_SCREEN = """─────────────────────�
 
 @pytest.fixture
 def env(monkeypatch):
+    unstarted._busy_until.clear()
     env = {"ps": f"  501 /bin/zsh -c claude\n  777 claude --effort high --session-id {SID} --name x hello\n", "screen": MCP_SCREEN,
            "reads": 0}
     monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
@@ -54,18 +55,47 @@ def test_session_stuck_at_a_startup_dialog_is_reported_once_with_its_screen(env)
     assert texts(env, 300.0) == [] and env["reads"] == 1  # 한 번만, 다시 읽지도 않음
 
 
+def test_busy_session_is_looked_at_once_a_minute(env):
+    env["screen"] = "✻ Baking… (3m)\n esc to interrupt"
+    for now in (300.0, 303.0, 306.0, 359.0):
+        assert texts(env, now) == []
+    assert env["reads"] == 1
+    texts(env, 361.0)
+    assert env["reads"] == 2
+
+
+def test_codex_session_is_not_said_to_have_no_process(env):
+    """Codex 는 명령 인자에 세션 ID 가 없어 프로세스를 못 찾음 → 없다고 단정하면 같은 일을 둘이 하게 됨."""
+    env["ps"] = "  777 codex\n"
+    with env["conn"] as conn:
+        conn.execute("UPDATE spawned_work SET engine = 'codex', launch_expires_at = 3700")
+    (text,) = texts(env, 3701.0)
+    assert "프로세스를 찾지 못함" in text and "프로세스 없음" not in text and "탭이 없으면 다른 세션에" in text
+
+
+def test_message_trail_says_the_session_has_not_begun(env):
+    from stoner import trail
+    texts(env, 300.0)
+    out = trail.message(env["conn"], env["mid"], 400.0)
+    assert f"차익 점검 ({SID[:8]}) — 띄웠지만 아직 시작 안 함 (5분째)" in out and "시작 못 함을 알림" in out
+    assert "받는 이 0명" not in out and "기록 없는 세션" not in out and "디스패처" not in out
+
+
 def test_session_that_never_got_a_process_says_so(env):
     env["ps"] = "  501 /bin/zsh\n"
     (text,) = texts(env, 300.0)
     assert "프로세스 없음" in text and "그 탭에서" not in text
 
 
-@pytest.mark.parametrize("change", ["prompted", "done", "closed", "off", "busy", "old", "codex_launching"])
+@pytest.mark.parametrize("change", ["prompted", "worked", "done", "closed", "off", "busy", "old", "codex_launching"])
 def test_not_reported(env, change):
     conn, now = env["conn"], 300.0
     with conn:
         if change == "prompted":
             hook.handle("claude", {"session_id": SID, "hook_event_name": "UserPromptSubmit", "cwd": "/tmp", "prompt": "x"}, 105.0)
+        elif change == "worked":  # 첫 입력 기록만 빠진 세션
+            store.insert_session(conn, SID, "claude", None, "cmux", "/tmp", 777, 110.0)
+            conn.execute("UPDATE agent_session SET turn_ended_at = 200 WHERE session_id = ?", (SID,))
         elif change == "done":
             conn.execute("UPDATE message SET state = 'declined' WHERE id = ?", (env["mid"],))
         elif change == "closed":
@@ -100,4 +130,4 @@ def test_watch_round_posts_it_and_stale_lists_it(env, monkeypatch):
     assert [mid for mid, _ in posted] == [env["mid"]]
     monkeypatch.setattr(tabs, "done_tabs", lambda *a, **k: [])
     lines = tabs.stale_lines(env["conn"], 310.0)
-    assert "시작 못 함 (1개)" in lines and "New MCP server found in this project: demo" in lines[-1]
+    assert any(x.startswith("시작 못 함 (1개)") for x in lines) and "New MCP server found in this project: demo" in lines[-1]

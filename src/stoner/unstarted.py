@@ -16,17 +16,22 @@ _EN = {
     "화면:": "Screen:",
     "프로세스 없음 — 시작하다 끝났거나 탭이 닫힘": "no process: it exited while starting, or the tab was closed",
     "화면을 못 읽음": "its screen could not be read",
+    "Codex 세션이라 프로세스를 찾지 못함 — 탭이 떠 있는지 직접 확인": "a Codex session, whose process cannot be looked up: check whether its tab is open",
+    "할 수 있는 것: 탭이 멈춰 있으면 그 탭에서 답하기 · 탭이 없으면 다른 세션에 넘기기":
+        "Options: answer in that tab if it is waiting · hand the work to another session if there is no tab",
     "할 수 있는 것: 그 탭에서 골라 주면 이어서 시작함 · 다른 세션에 넘기기":
         "Options: answer it in that tab and it goes on · hand the work to another session",
     "할 수 있는 것: 다른 세션에 넘기기": "Options: hand the work to another session",
-    "시작 못 함 ({n}개)": "not started ({n})",
+    "시작 못 함 ({n}개) — 그 탭의 창에 답하면 시작함": "not started ({n}) — each begins once you answer in its tab",
 }
 t = i18n.translator(_EN)
 
 KIND = "unstarted"          # watchdog 기록 종류: 세션마다 한 번
 SETTING = "watchdog_unstarted_sec"
+BUSY_AGAIN_SEC = 60.0       # 일하는 중으로 보인 세션은 이만큼 뒤에 다시 봄 (회차마다 프로세스·화면을 읽지 않게)
 SCREEN_KEEP = 8             # 알림에 넣을 화면 줄 수
 _EDGE = " │┃|╭╰╮╯─━"
+_busy_until: dict[str, float] = {}
 
 
 @dataclass
@@ -35,11 +40,13 @@ class Unstarted:
     title: str
     handoff_id: str | None
     since: float
-    alive: bool
+    alive: bool | None  # None = 알 수 없음 (Codex)
     screen: list[str]
 
     @property
     def why(self) -> str:
+        if self.alive is None:
+            return t("Codex 세션이라 프로세스를 찾지 못함 — 탭이 떠 있는지 직접 확인")
         if not self.alive:
             return t("프로세스 없음 — 시작하다 끝났거나 탭이 닫힘")
         return " / ".join(self.screen[:2]) if self.screen else t("화면을 못 읽음")
@@ -74,23 +81,26 @@ def find(conn: sqlite3.Connection, now: float, untold=False) -> list[Unstarted]:
     if after <= 0:
         return []
     rows = conn.execute(
-        "SELECT w.session_id, COALESCE(w.title, ''), m.id, w.spawned_at FROM spawned_work w "
+        "SELECT w.session_id, COALESCE(w.title, ''), m.id, w.spawned_at, w.engine FROM spawned_work w "
         "JOIN message m ON m.kind = 'handoff' AND m.to_type = 'session' AND m.to_value = w.session_id "
         "AND m.state NOT IN ('completed', 'failed', 'declined') AND (m.expires_at IS NULL OR m.expires_at > ?1) "
         "WHERE w.closed_at IS NULL AND w.spawned_at > ?2 AND COALESCE(w.launch_expires_at, w.spawned_at + ?3) <= ?1 "
         "AND NOT EXISTS (SELECT 1 FROM agent_session s WHERE s.session_id = w.session_id "
-        "AND (s.last_prompt_at IS NOT NULL OR s.continued_in IS NOT NULL)) "
+        "AND (s.last_prompt_at IS NOT NULL OR s.turn_ended_at IS NOT NULL OR s.continued_in IS NOT NULL)) "
         "AND NOT EXISTS (SELECT 1 FROM watchdog d WHERE d.kind = 'wake' AND d.ref = w.session_id AND d.alerted_at IS NOT NULL) "
         "AND NOT (?4 AND EXISTS (SELECT 1 FROM watchdog d WHERE d.kind = ?5 AND d.ref = w.session_id)) "
         "GROUP BY w.session_id ORDER BY w.spawned_at", (now, now - watchdog.WINDOW, after, untold, KIND)).fetchall()
+    if untold:
+        rows = [r for r in rows if _busy_until.get(r[0], 0) <= now]
     pids = _pids() if rows else {}
     out = []
-    for sid, title, mid, since in rows:
+    for sid, title, mid, since, engine in rows:
         pid = pids.get(sid)
         screen = _screen(pid, sid) if pid else ""
         if any(m in screen.lower() for m in watchdog.BUSY_MARKS):
+            _busy_until[sid] = now + BUSY_AGAIN_SEC
             continue  # 이미 일하는 중 (기록만 늦음)
-        out.append(Unstarted(sid, title or sid[:8], mid, since, bool(pid), _lines(screen)))
+        out.append(Unstarted(sid, title or sid[:8], mid, since, None if engine == "codex" and not pid else bool(pid), _lines(screen)))
     return out
 
 
@@ -102,7 +112,8 @@ def check(conn: sqlite3.Connection, now: float) -> list[watchdog.Alert]:
                  t("맡긴 일: #{id}", id=u.handoff_id)]
         lines += [t("화면:"), *(f"> {x}" for x in u.screen)] if u.screen else [u.why]
         lines.append(t("할 수 있는 것: 그 탭에서 골라 주면 이어서 시작함 · 다른 세션에 넘기기") if u.alive
-                     else t("할 수 있는 것: 다른 세션에 넘기기"))
+                     else t("할 수 있는 것: 다른 세션에 넘기기") if u.alive is False
+                     else t("할 수 있는 것: 탭이 멈춰 있으면 그 탭에서 답하기 · 탭이 없으면 다른 세션에 넘기기"))
         text = "\n".join(lines)
         with conn:
             conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES (?, ?, ?, 0, ?)",
@@ -115,4 +126,4 @@ def check(conn: sqlite3.Connection, now: float) -> list[watchdog.Alert]:
 def listing(conn: sqlite3.Connection, now: float) -> list[str]:
     """stoner close --stale 끝에 붙일 줄."""
     found = find(conn, now)
-    return [t("시작 못 함 ({n}개)", n=len(found)), *(f"  {u.title} ({u.session_id[:8]}) — {u.why}" for u in found)] if found else []
+    return [t("시작 못 함 ({n}개) — 그 탭의 창에 답하면 시작함", n=len(found)), *(f"  {u.title} ({u.session_id[:8]}) — {u.why}" for u in found)] if found else []

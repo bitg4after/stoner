@@ -21,6 +21,8 @@ _EN = {
     "경고: 받는 이 0명": "warning: zero recipients",
     "받는 세션": "recipient",
     "살아 있음": "alive", "종료됨": "ended", "기록 없는 세션": "unknown session",
+    "띄웠지만 아직 시작 안 함 ({ago}째)": "started by stoner but has not begun ({ago})",
+    "시작 못 함을 알림 {when}": "alerted: has not begun {when}",
     "{new} 로 이어짐": "continued in {new}",
     "마지막 활동 {ago} 전": "last activity {ago} ago",
     "깨우기 대기자 있음 ({when} 까지)": "wake waiter present (until {when})",
@@ -108,6 +110,10 @@ def _busy_text(conn, s: watchdog.Session, now: float) -> str | None:
 def _session_line(conn, sid: str, now: float, live) -> tuple[str, watchdog.Session | None, bool]:
     s = watchdog.load_session(conn, sid)
     if not s:
+        spawned = conn.execute("SELECT COALESCE(title, ''), spawned_at FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
+        if spawned:  # 시작 창에 멈추면 hook 이 안 돌아 세션 기록이 없음 (unstarted.py)
+            name = f"{spawned[0]} ({sid[:8]})" if spawned[0] else sid[:8]
+            return f"{name} — " + t("띄웠지만 아직 시작 안 함 ({ago}째)", ago=watchdog._ago(max(0, now - spawned[1]))), None, False
         return f"{sid[:8]} — {t('기록 없는 세션')}", None, False
     alive = _alive(conn, s, live)
     parts = [t("살아 있음") if alive else t("종료됨"), t("마지막 활동 {ago} 전", ago=watchdog._ago(now - s.last_seen_at))]
@@ -133,6 +139,8 @@ def _watch_lines(conn, refs: list[str]) -> list[str]:
                 parts.append(t("못 깨웠다고 알림 {when}", when=_when(alerted_at, True)))
         elif kind == "stall":
             parts = [t("받고 확인 없음 알림 {when}", when=_when(alerted_at, True))]
+        elif kind == "unstarted":
+            parts = [t("시작 못 함을 알림 {when}", when=_when(alerted_at, True))]
         elif kind == "approval-wait":
             parts = [t("확인 창에서 멈춘 것을 알림 {when}", when=_when(alerted_at, True))]
         else:
@@ -218,6 +226,8 @@ def message(conn: sqlite3.Connection, ref: str, now: float, live=None) -> str | 
         mine = [d for d in deliveries if d[0] == sid]
         if mine:
             lines += [f"  {t('배달')}  " + delivered(*d[1:]) for d in mine]
+        elif not s and conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ?", (sid,)).fetchone():
+            lines.append(f"  {t('배달')}  " + t("아직 안 가져감 ({ago}째)", ago=watchdog._ago(now - m.created_at)))
         elif not s and not deliveries:
             lines.append("  " + t("경고: 받는 이 0명"))
         elif store.resolve_session(conn, m.sender) == sid:
