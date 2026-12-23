@@ -542,15 +542,15 @@ def _attach_ask(row, ask, writable, sid=None):
 
 
 def unanswerable(data):
-    """운영자 키가 없는 브라우저에 보낼 사본: 확인창에 답할 수단과, 답하는 창에만 보이던 명령(비밀값이 있을 수 있음)을 뺌."""
+    """운영자 키가 없는 브라우저에 보낼 사본: 확인창에 답할 수단과 탭 화면, 답하는 창에만 보이던 명령(비밀값이 있을 수 있음)을 뺌."""
     if isinstance(data, list):
         return [unanswerable(item) for item in data]
     if not isinstance(data, dict):
         return data
     data = {key: unanswerable(value) for key, value in data.items()}
     ask = data.get("ask")
-    if isinstance(ask, dict) and ask.keys() & {"token", "keys"}:
-        data["ask"] = {**{k: v for k, v in ask.items() if k not in ("token", "keys", "reissued", "listed")},
+    if isinstance(ask, dict) and ask.keys() & {"token", "keys", "screen"}:
+        data["ask"] = {**{k: v for k, v in ask.items() if k not in ("token", "keys", "screen", "reissued", "listed")},
                        "summary": ask.get("listed", ask["summary"]), "note": "connect"}
     return data
 

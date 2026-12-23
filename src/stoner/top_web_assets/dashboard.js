@@ -2445,7 +2445,7 @@ function approvalPanel(ask) {
     invalidate();
     status.textContent = words().loading;
     try {
-      const response = await fetch(ask.screen, {headers:apiHeaders(false), cache:"no-store"});
+      const response = await fetch(ask.screen, {headers:apiHeaders(true), cache:"no-store"});
       const result = await response.json();
       if (!response.ok || result.error) {
         status.textContent = words()[result.error] || words().saveFailed;
@@ -2540,7 +2540,7 @@ function screenPanel(ask) {
     controls().forEach(el => { el.disabled = true; });
     status.textContent = "";
     try {
-      const response = await fetch(ask.screen, {headers: {"X-Stoner-Token": token}, cache: "no-store"});
+      const response = await fetch(ask.screen, {headers: apiHeaders(true), cache: "no-store"});
       const view = await response.json();
       if (!response.ok || view.error) {
         pre.textContent = checked.textContent = "";
