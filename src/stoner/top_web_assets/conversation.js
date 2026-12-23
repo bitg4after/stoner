@@ -83,7 +83,22 @@ const conversation = (() => {
   function fresh(row) {
     const mode = answeringQuestion(row) ? "answer" : row.managed ? (row.message.turn ? "steer" : "start") : "send";
     const response = page() === "responses" ? {id: row.id, title: rowTitle(row)} : null;
-    return {address: identity(row), body: "", mode, quote: null, feedback: "", response};
+    return {address: identity(row), body: "", mode, quote: null, feedback: "", response, home: home(row), waits: row.message?.waitSince ?? null};
+  }
+  // The work of an agent can change while the user writes to it. The text stays with the agent: without this the field was emptied,
+  // and only the rest of the sentence was sent.
+  const home = row => page() === "sessions" && !row.managed ? row.id : null;
+  function follow(row, key) {
+    const at = home(row), now = drafts.get(key);
+    if (!at || now?.body || now?.sending) return;
+    for (const [old, draft] of drafts) {
+      if (old === key || draft.home !== at || !draft.body || draft.sending || draft.quote || draft.mode === "answer") continue;
+      drafts.delete(old);
+      drafts.set(key, draft);
+      // The same agent reads it. When a question came or went in between, the text waits for the user to move it.
+      if (row.message?.to && draft.waits === (row.message.waitSince ?? null)) draft.address = identity(row);
+      return;
+    }
   }
   function reconcileResponses(rows) {
     // Another question may be selected when this one disappears.
@@ -411,6 +426,7 @@ const conversation = (() => {
     box.hidden = false;
     const key = keyFor(row);
     const sid = row.message?.to;
+    follow(row, key);
     const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== page();
     const name = row.dispatcher && language === "ko" ? "디스패처" :
       row.recipient || (page() === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
@@ -471,8 +487,10 @@ const conversation = (() => {
       history.replaceChildren();
       filters.replaceChildren();
       history.hidden = filters.hidden = latest.hidden = sourceSelect.hidden = true;
-      field.value = draft.body;
-      composing = false;
+      if (field.value !== draft.body) {
+        field.value = draft.body;
+        composing = false;
+      }
     }
     const recipient = focused ? text().replyLabel(name) : name;
     destination.textContent = [recipient, shortSessionId(sid), draft.mode !== "answer" && row.binding && `#${row.binding.task}`].filter(Boolean).join(" · ");

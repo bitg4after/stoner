@@ -28,15 +28,17 @@ const boardAnswers = (() => {
     ko: {hint: "답을 입력하세요", to: name => `${name}의 질문에 답하기`, send: "답 보내기", sending: said => `보내는 중입니다: ${said}`,
       said: said => `보낸 답: ${said}`, allow: "허용", deny: "거부", openToAllow: "대화에서 허용하기", screen: "화면 읽고 답하기",
       elsewhere: "이 요청이 있는 화면 열기", retry: "전달됐는지 알 수 없습니다. 같은 답을 다시 보내도 두 번 전달되지 않습니다.",
+      check: "이미 전달됐을 수 있습니다. 대화를 확인한 뒤 다시 답해 주세요.",
       still: "답을 보냈지만 에이전트가 아직 기다리고 있습니다.", closed: "질문이 그사이 닫히거나 바뀌었습니다.",
       missed: (said, why) => `전달되지 않은 답: ${said}. ${why}`,
-      unsure: said => `전달됐는지 확인하지 못한 답: ${said}. 질문은 닫혔습니다. 대화에서 확인해 주세요.`},
+      unsure: said => `전달됐는지 확인하지 못한 답: ${said}. 대화에서 확인해 주세요.`},
     en: {hint: "Type your answer", to: name => `Answer ${name}`, send: "Send answer", sending: said => `Sending: ${said}`,
       said: said => `You answered: ${said}`, allow: "Allow", deny: "Deny", openToAllow: "Allow in the chat", screen: "Read the screen and answer",
       elsewhere: "Open the page with this request", retry: "It is unknown whether this arrived. Sending the same answer again delivers it only once.",
+      check: "It may have arrived. Check the chat before you answer again.",
       still: "Your answer was sent, but the agent is still waiting.", closed: "The question closed or changed in the meantime.",
       missed: (said, why) => `Not delivered: ${said}. ${why}`,
-      unsure: said => `It is unknown whether this arrived: ${said}. The question has closed. Check the chat.`},
+      unsure: said => `It is unknown whether this arrived: ${said}. Check the chat.`},
   };
   const text = () => labels[language];
   const entries = new Map();
@@ -58,7 +60,7 @@ const boardAnswers = (() => {
       return !ask.danger && ["choice", "question"].includes(ask.kind) ? ask.kind : "elsewhere";
     }
     if (ask.kind === "reply" && message?.waitSince != null) return "question";
-    return ask.screen ? "screen" : "elsewhere";
+    return ask.screen && ask.note !== "cut" ? "screen" : "elsewhere";
   }
 
   async function send(row, card, said, answer, more) {
@@ -72,9 +74,11 @@ const boardAnswers = (() => {
     Object.assign(state, {sending: true, error: "", said, card});  // unsure stays: a later refusal says nothing about the first answer
     changed(card, state);
     try {
-      const {ok, result} = await postWrite(ask.token ? ask.path : "/api/messages", payload, state.request);
+      const {ok, status, result} = await postWrite(ask.token ? ask.path : "/api/messages", payload, state.request);
       if (ok && result.answered !== false) Object.assign(state, {done: Date.now(), body: "", confirm: "", unsure: ""});
-      else Object.assign(state, {signature: null, error: ok ? result.result : ["conflict", "missingRow", "targetChanged"].includes(result.error) ?
+      // A server error can follow the key that it could not record.
+      else if (status >= 500) Object.assign(state, {error: text().check, unsure: state.unsure || said});
+      else Object.assign(state, {signature: null, error: ok ? [result.result, result.unsure && text().check].filter(Boolean).join(". ") : ["conflict", "missingRow", "targetChanged"].includes(result.error) ?
         text().closed : words()[result.error] || words().saveFailed, unsure: state.unsure || (result.unsure ? said : "")});
     } catch {
       Object.assign(state, {error: text().retry, unsure: state.unsure || said});  // the same answer keeps its request ID
@@ -90,7 +94,7 @@ const boardAnswers = (() => {
     const t = text(), id = key(row);
     const submit = button("send:" + id, t.send, () => send(row, card, field.value.trim(), field.value.trim()), {class: "main", disabled: !state.body.trim()});
     const field = make("textarea", {rows: "1", maxlength: row.ask.token ? "2000" : "4000", placeholder: t.hint,
-      "aria-label": t.to(row.recipient || row.cells[2]), "data-key": "text:" + id, oninput: () => {
+      "aria-label": t.to(card.title), "data-key": "text:" + id, oninput: () => {
         state.body = field.value;
         submit.disabled = !field.value.trim();
       }, onkeydown: event => {
@@ -100,9 +104,9 @@ const boardAnswers = (() => {
       }});
     field.value = state.body;
     const fill = label => {  // what was typed stays; another choice replaces the one before
-      const typed = field.value.trim() && field.value !== state.filled ? field.value + "\n" : "";
-      field.value = state.body = typed + label;
-      state.filled = typed ? "" : label;
+      const own = state.filled && field.value.endsWith(state.filled) ? field.value.slice(0, -state.filled.length) : field.value.trim() && field.value + "\n";
+      field.value = state.body = own + label;
+      state.filled = label;
       submit.disabled = false;
       field.focus();
     };
@@ -114,7 +118,7 @@ const boardAnswers = (() => {
   function controls(row, card, {pane = false, open}) {
     const state = entry(row), {ask} = row, t = text(), id = key(row), what = kind(row);
     // A changed assignment draws the controls again, with the address that the server will accept.
-    const box = make("div", {class: "answer", "data-to": JSON.stringify([row.message?.replyTo, row.binding])});
+    const box = make("div", {class: "answer", role: "group", "aria-label": t.to(card.title), "data-to": JSON.stringify([row.message?.replyTo, row.binding])});
     if (state.sending) return add(box, report(card, t.sending(state.said), "said"));
     if (state.error) box.append(report(card, state.error, "refused"));
     const act = (name, label, answer, cls) => button(`${name}:${id}`, label, () => send(row, card, label, answer), {class: cls});
@@ -122,7 +126,7 @@ const boardAnswers = (() => {
     if (what === "danger") {
       if (!pane) return add(box, make("div", {class: "row"}, act("deny", t.deny, "n"), button("open:" + id, t.openToAllow, open, {class: "opens"})));
       const allow = button("allow:" + id, t.allow, () => send(row, card, t.allow, "y", {confirm: typed.value.trim()}));
-      const typed = make("input", {placeholder: words().typeAllow, "aria-label": words().typeAllow, "data-key": "confirm:" + id, autocomplete: "off",
+      const typed = make("input", {placeholder: words().typeAllow, "aria-label": words().typeAllow, "data-key": "confirm:" + id, autocomplete: "off", autocapitalize: "none",
         oninput: () => {
           state.confirm = typed.value;
           allow.disabled = !["허용", "allow"].includes(typed.value.trim());
@@ -222,15 +226,19 @@ const boardAnswers = (() => {
     const open = new Set(rows.map(key));
     for (const [id, state] of entries) {
       if (state.sending) continue;
-      if (open.has(id)) continue;
+      if (open.has(id)) {
+        state.seen = Date.now();
+        continue;
+      }
       if (!state.done && (state.error || state.body.trim())) lost(state);
       entries.delete(id);
     }
   }
 
-  // An answer that arrived but did not end the wait must not look settled for good.
+  // An answer that arrived but did not end the wait must not look settled for good. Only news from the server counts: a page that was
+  // hidden or offline still shows the question from before the answer.
   function overdue(rows) {
-    const late = rows.map(row => entries.get(key(row))).filter(state => state?.done && Date.now() - state.done > STILL_OPEN);
+    const late = rows.map(row => entries.get(key(row))).filter(state => state?.done && state.seen - state.done > STILL_OPEN);
     for (const state of late) Object.assign(state, {done: 0, signature: null, error: text().still, unsure: state.said});
     return late.length > 0;
   }
@@ -243,7 +251,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {key, kind, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said),
+  return {key, kind, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), sendingText: state => text().sending(state.said),
     missed: state => state.unsure ? text().unsure(state.unsure) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();

@@ -6,7 +6,7 @@ const board = (() => {
   const {add, make, button} = boardParts, answers = boardAnswers;
   const root = document.getElementById("board"), stage = document.getElementById("board-stage");
   const pane = document.getElementById("board-pane"), scrim = document.getElementById("board-scrim");
-  const skip = document.getElementById("board-skip"), news = document.getElementById("board-new"), history = document.getElementById("board-log");
+  const skip = document.getElementById("board-skip"), news = document.getElementById("board-new"), heard = document.getElementById("board-heard"), history = document.getElementById("board-log");
   const talk = document.getElementById("conversation"), talkHome = talk.previousElementSibling;
   const layout = document.getElementById("task-layout");
   const columns = ["backlog", "work", "mine", "review", "done"];
@@ -32,7 +32,7 @@ const board = (() => {
       results: ([done, total]) => `핵심 결과 ${done}/${total}`, left: n => n < 0 ? `${-n}일 지남` : n ? `${n}일 남음` : "오늘까지",
       workers: n => `일하는 에이전트 ${n}명`, resting: n => `일을 마치고 열려 있는 세션 ${n}개`, dispatcher: "디스패처",
       ask: {permission: "명령 실행을 허용할까요?", tool: name => `${name} 사용을 허용할까요?`, danger: "위험한 명령을 허용할까요?",
-        codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "회신으로 물었습니다. 내용은 대화에서 볼 수 있습니다.",
+        codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "답을 기다립니다. 질문은 대화에 있습니다.",
         run: via => via ? `${via}에서 실행 승인을 기다립니다.` : "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
       close: "대화 닫기", next: title => `다음 질문: ${title}`, fresh: n => `새 질문 ${n}개 보기`, few: n => `새 질문 ${n}개`, gone: "이 카드는 보드에서 내려갔습니다.",
       noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 세션이 끝나 쓰던 말을 보내지 않음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
@@ -40,8 +40,8 @@ const board = (() => {
       sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
       result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
         silent: "답한 뒤 소식이 없습니다. 오래 걸리는 명령이거나, 터미널에 확인 창이 남아 있을 수 있습니다."},
-      log: "기록", gave: (title, asked, said) => `${title}: "${asked}" ${said}`,
-      change: "답을 바꾸는 말 쓰기", changeText: (asked, said) => `"${asked}" ${said}. 이 답을 바꿉니다. `,
+      log: "기록", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
+      change: "답을 바꾸는 말 쓰기", changeText: (asked, line, said) => `${asked && `"${asked}"에 `}"${said}"라고 답했는데, 이 답을 바꿉니다. `,
       did: "했다고 쓰기", didText: title => `"${title}" 일은 제가 했습니다. 이어서 해 주세요.`, task: n => `할 일 #${n} 보기`,
       moved: (title, column) => `${title}: ${column} 칸으로 옮겨짐`, lost: (title, body) => `${title}: 질문이 닫혀 쓰던 답을 보내지 않음. "${body}"`,
     },
@@ -67,24 +67,24 @@ const board = (() => {
       workers: n => `${n} agent${n > 1 ? "s" : ""} working`, resting: n => `${n} open session${n > 1 ? "s" : ""} without work`, dispatcher: "Dispatcher",
       ask: {permission: "Allow this command?", tool: name => `Allow ${name}?`, danger: "Allow this risky command?",
         codex: "Codex is waiting for a confirmation.", tab: "Waiting for a confirmation in its terminal tab.",
-        reply: "It asked in a reply. Open the chat to read it.", run: via => `Waiting for run approval${via ? " in " + via : ""}.`,
+        reply: "It is waiting for your answer. The question is in the chat.", run: via => `Waiting for run approval${via ? " in " + via : ""}.`,
         decisions: n => `${n} decision${n > 1 ? "s" : ""} to make.`, chore: "It did not say what you need to do."},
-      close: "Close chat", next: title => `Next question: ${title}`, fresh: n => `Show ${n} new question${n > 1 ? "s" : ""}`, few: n => `${n} new`,
+      close: "Close chat", next: title => `Next question: ${title}`, fresh: n => `Show ${n} new question${n > 1 ? "s" : ""}`, few: n => `${n} new question${n > 1 ? "s" : ""}`,
       gone: "This card has left the board.", noTalk: "The chat of this session cannot be opened here.",
       unsaid: (title, body) => `${title}: the session ended, so your message was not sent. "${body}"`, nudge: "Ask it to continue",
       nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
       sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
       result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
         silent: "Nothing has happened since your answer. The command may take long, or the prompt may still be open in the terminal."},
-      log: "History", gave: (title, asked, said) => `${title}: "${asked}" ${said}`,
-      change: "Write to change the answer", changeText: (asked, said) => `"${asked}" ${said}. I want to change this answer. `,
+      log: "History", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
+      change: "Write to change the answer", changeText: (asked, line, said) => `I answered "${said}"${asked && ` to "${asked}"`}. I want to change this answer. `,
       did: "Write that you did this", didText: title => `I have done "${title}". Please continue.`,
       task: n => `Show task #${n}`, moved: (title, column) => `${title}: moved to ${column}`,
       lost: (title, body) => `${title}: the question closed, so your answer was not sent. "${body}"`,
     },
   };
   const text = () => labels[language];
-  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = 0, rolling, left = null;
+  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = 0, rolling, left = null, from = null;
   let places = new Map(), arrived = new Set();
   const unfolded = new Set();
   // Answering. Every question shows its buttons at once: nothing unfolds, so nothing moves under the pointer. said: cards answered here,
@@ -94,7 +94,7 @@ const board = (() => {
   let answered = false;  // something was answered here since the page opened
   const said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set(), log = [];
   const passed = new Set();  // the cards seen since the chat opened
-  const gave = new Map();  // the last answer to each agent, for as long as the page is open: [question, answer line]
+  const gave = new Map();  // the last answer to each agent, for as long as the page is open: [question, answer line, answer]
   let open = null, shown = null, told = "", answeredIn = false, coming = null, asking = 0;  // the chat next to the board; told: what became of the last answer, coming: the card that "next question" opens
   let talking = null, missed = false, stacked = false;  // the session whose conversation is shown; whether Back closes the chat
 
@@ -148,10 +148,26 @@ const board = (() => {
     if (!card) return paint(true);  // it left during the press
     if (chats(card)) return show(card.id);
     left = "card:" + id;
-    if (asked(card)) openView("responses", card.requests[0].id);
-    else if (card.status === "goal") element("show-goals").click();
-    else if (card.task) openView("tasks", String(card.task));
-    else openView("sessions", card.session || card.id);
+    if (card.status === "goal" && !asked(card)) return element("show-goals").click();
+    from = asked(card) ? ["responses", card.requests[0].id] : card.task ? ["tasks", String(card.task)] : ["sessions", card.session || card.id];
+    openView(...from);
+    if (!card.session) arrive(from);
+  }
+  // Without a conversation nothing there takes the focus, and a keyboard would begin at the top of the page.
+  function arrive(to, tries = 20) {
+    const at = document.activeElement, close = element("close");
+    if (from !== to || active !== to[0] || (at !== document.body && at.getClientRects().length)) return;
+    close.focus({preventScroll: true});
+    if (document.activeElement !== close && tries) setTimeout(() => arrive(to, tries - 1), 100);
+  }
+  // Closing what a card opened leads back to the card. After another choice on that page, closing stays there.
+  function backFrom(view, id) {
+    const here = from && from[0] === view && from[1] === id;
+    from = null;
+    if (!here) return false;
+    states[view].selected = null;
+    openView("board");
+    return true;
   }
 
   function status(card) {
@@ -175,7 +191,7 @@ const board = (() => {
     const about = [card.goals.map(name => "#" + name).join(" "), [agents[card.agent] || card.agent, card.lead && words.lead].filter(Boolean).join(", "),
       card.more && words.others(card.more.length)];
     if (card.column === "mine") {
-      const last = said.get(card.id), more = isNow(card) ? waiting(card).length : 0;
+      const last = said.get(card.id) || (!isNow(card) && flying.get(card.id)), more = isNow(card) ? waiting(card).length : 0;
       // The next question of the same agent does not take the place of the one just answered: the hand is still there.
       const row = more > 0 && !last?.sent && waiting(card)[0], shown = last?.sent ? last.row : row || first(card);
       const [says, command, detail] = shown ? question(shown, card.via) : [card.chores[0].text || words.ask.chore];
@@ -208,7 +224,7 @@ const board = (() => {
     const says = card.crew ? words.crew(card.crew) : card.note || (card.results && [words.results(card.results),
       card.workers && words.workers(card.workers)].filter(Boolean).join(", "));
     add(el, make("div", {class: "line", id}, make("span", {class: mark}, label), time), title,
-      says && make("p", {class: "now"}, says), card.answered && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]));
+      says && make("p", {class: "now"}, says), card.answered && !(card.answered === "refused" && card.sent) && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]));
     if (card.status === "goal") about[0] = "";
     foot(...about, ...(card.prs || []).map(([name, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": `pr:${card.id}:${href}`}, name + " ↗")));
     return el;
@@ -266,13 +282,13 @@ const board = (() => {
     if (column !== "mine") return cards;
     for (const {id, since} of cards) if (!rank.has(id)) rank.set(id, since || 0);
     const here = new Set(cards.map(card => card.id));
-    const others = new Map([...flying, ...[...said].map(([id, {card}]) => [id, card])]);
+    const others = new Map([...[...flying].map(([id, {card}]) => [id, card]), ...[...said].map(([id, {card}]) => [id, card])]);
     return [...cards, ...[...others.values()].filter(card => !here.has(card.id))]
       .sort((a, b) => rank.get(a.id) - rank.get(b.id) || (a.id < b.id ? -1 : 1));
   }
 
   function section(column, cards) {
-    const words = text(), chores = choresIn(column, cards), risky = riskyIn(column, cards), halted = haltedIn(column, cards);
+    const words = text(), chores = choresIn(column, cards), risky = riskyIn(column, cards);
     // A count alone does not say where: this may be the ninth card, out of sight.
     const find = (key, label, wanted) => button("find:" + key, label, () => {
       const card = cardsOf("mine").find(card => isNow(card) && wanted(card));
@@ -283,7 +299,7 @@ const board = (() => {
     return make("section", {class: "column " + column + (column === "mine" && cards.length ? calm(cards) ? " full calm" : " full" : ""), "data-column": column,
       "aria-labelledby": "board-name-" + column},
       make("div", {class: "name"}, make("h2", {id: "board-name-" + column, tabindex: "-1"}, words.columns[column]),
-        make("span", {}, String(tally(column, cards))), halted > 0 && make("small", {}, words.halted(halted)),
+        make("span", {}, String(tally(column, cards))),
         risky > 0 && find("risky", words.risky(risky), card => waiting(card).some(row => row.ask.danger)),
         chores > 0 && find("chores", words.chores(chores), card => card.chores?.length)),
       body(column, cards));
@@ -503,11 +519,11 @@ const board = (() => {
     const el = root.querySelector(`[data-card="${CSS.escape(card.id)}"]`), here = el?.contains(document.activeElement);
     if (state.sending) {
       tall.set(card.id, el?.getBoundingClientRect().height || 0);
-      flying.set(card.id, card);
+      flying.set(card.id, {card, text: answers.sendingText(state)});
     } else flying.delete(card.id);
     if (state.done) {
       const row = (card.requests || []).find(row => answers.key(row) === state.key), [asked, command] = row ? question(row) : [state.title];
-      gave.set(card.id, [command || asked, answers.saidText(state)]);
+      gave.set(card.id, [row?.ask.kind === "reply" && !row.questionLine && !row.ask.summary ? "" : command || asked, answers.saidText(state), state.said]);
       note(text().gave(name(card), ...gave.get(card.id)), "answer");
       keep(card, answers.saidText(state), true, row);
       answeredIn ||= open === card.id;
@@ -532,9 +548,7 @@ const board = (() => {
   // Answered cards that may go now. While the user is in the column, a card goes only from where nobody sees it: after 20 seconds of
   // reading with the mouse at rest, another agent's button came under it.
   function leaving() {
-    // An answer in words stays on its card until the agent has read it. Without it, the card looks like an open question with no buttons.
-    const held = card => card.column === "mine" && (card.requests || []).some(row => !row.ask.token && answers.done(row));
-    const idle = Date.now() - moved, ids = [...said.keys()].filter(id => !data.cards.some(card => card.id === id && held(card))), body = root.querySelector(".column.mine .body");
+    const idle = Date.now() - moved, ids = [...said.keys()], body = root.querySelector(".column.mine .body");
     if (calm(cardsOf("mine"))) return idle >= 1500 ? ids : [];
     const at = document.activeElement, typing = at.matches("textarea, input") && at.value && at.closest(".column.mine");
     const aims = pointer && document.elementFromPoint(...pointer)?.closest(".column.mine") || at.matches(":focus-visible") && at.closest(".column.mine");
@@ -581,7 +595,7 @@ const board = (() => {
     if (open !== id) {
       open = id;
       shown = null;
-      told = gave.get(id)?.join(" ") || "";
+      told = gave.get(id)?.slice(0, 2).filter(Boolean).join(" ") || "";
       answeredIn = false;
       coming = null;
       asks.replaceChildren();
@@ -630,6 +644,7 @@ const board = (() => {
     let row;
     try {
       const response = await fetch(`/api/linked/sessions/${encodeURIComponent(sid)}`, {headers: apiHeaders(), cache: "no-store"});
+      if (response.status >= 500) throw response;  // busy, which says nothing about the session
       row = response.ok && await response.json();
     } catch {
       missed = true;  // the next refresh tries again
@@ -672,7 +687,7 @@ const board = (() => {
     make("div", {class: "foot"}, [...shown.goals.map(goal => make("span", {}, "#" + goal)), shown.agent && make("span", {}, agents[shown.agent] || shown.agent),
       shown.repo && make("span", {}, shown.repo), ...(shown.prs || []).map(([pr, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "pane:" + href}, pr + " ↗")), task]),
     (shown.chores || []).map(item => make("p", {class: "chore"}, item.text || words.ask.chore)),
-    shown.answered && make("p", {class: "now"}, words.result[shown.answered]), shown.sent && make("p", {class: "now"}, words.sent[shown.sent.read]),
+    now?.answered && !(now.answered === "refused" && now.sent) && make("p", {class: "now"}, words.result[now.answered]), shown.sent && make("p", {class: "now"}, words.sent[shown.sent.read]),
     make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : quick("nudge", words.nudge, words.nudgeText)),
       shown.chores?.length && quick("did", words.did, words.didText(shown.chores[0].title)),
       gave.has(open) && !(now && waiting(now).length) && quick("change", words.change, words.changeText(...gave.get(open))),
@@ -738,6 +753,7 @@ const board = (() => {
       }
     }
     news.hidden = !unseen.size;
+    heard.textContent = unseen.size ? text().few(unseen.size) : "";
     news.textContent = unseen.size ? (limit === 1 ? text().few : text().fresh)(unseen.size) : "";
   }
   function reveal() {
@@ -764,7 +780,7 @@ const board = (() => {
   }
   history.addEventListener("toggle", () => { if (history.open) history.classList.remove("lost"); });
   document.addEventListener("click", event => {  // a press beside the open list closes it, and does nothing else
-    if (!history.open || history.contains(event.target)) return;
+    if (!history.open || history.contains(event.target) || !event.detail) return;  // no detail: a key pressed this button
     history.open = false;
     event.preventDefault();
     event.stopPropagation();
@@ -855,5 +871,5 @@ const board = (() => {
     if (at === document.body || !at.getClientRects().length) root.querySelector(`[data-key="${CSS.escape(left)}"]`)?.focus({preventScroll: true});
     left = null;
   }
-  return {render, home: remembered, unsent: answers.unsent, chatting: () => Boolean(open), refresh: () => missed && open ? load() : conversation.refresh()};
+  return {render, backFrom, home: remembered, unsent: answers.unsent, chatting: () => Boolean(open), refresh: () => missed && open ? load() : conversation.refresh()};
 })();

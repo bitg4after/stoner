@@ -119,9 +119,10 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         # The terminal can decline input while returning a normal, localized status message.
         answered = conn.execute("SELECT 1 FROM remote_ask WHERE token=? AND state='done' AND answered_at IS NOT NULL",
                                 (payload["token"],)).fetchone()
-        # A key press that was reported as failed may still have arrived: the terminal can answer too late (remote.press).
+        # A key or a text that was reported as failed may still have arrived: the terminal can answer too late (remote.press, type_in).
+        late = result in (remote.t("키 입력 실패"), remote.t("입력 못 함 (쓰던 글이나 확인 창이 있음)"))
         return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered),
-                **({"unsure": True} if not answered and result == remote.t("키 입력 실패") else {})}
+                **({"unsure": True} if late and not answered else {})}
 
     if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \
             or not all(isinstance(payload[key], str) for key in payload):
@@ -144,6 +145,8 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError
+        if remote.cut(row) and answer == "y":  # nobody has seen the rest of it
+            raise Rejected(403, "permissionAtTerminal")
         if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")
         result = remote._answer(conn, row, answer, now, source="web")[0]

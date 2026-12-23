@@ -29,8 +29,9 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 :is(#board, #board-pane) :is(h2, h3, p, ul, ol) { margin: 0; }
 #board ul { display: contents; list-style: none; padding: 0; }
 #board-stage :focus-visible { outline: 2px solid var(--strong); outline-offset: 2px; }
-#board-stage :is(h2, p):focus { outline: none; }
-#board .name { display: flex; align-items: baseline; gap: .5rem; min-height: 2.5rem; padding: .2rem 0 .5rem; }
+#board-stage :is(h2, p):focus:not(:focus-visible) { outline: none; }
+#board-heard { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#board .name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 .5rem; min-height: 2.5rem; padding: .2rem 0 .5rem; }
 #board .name h2 { font-size: 1rem; font-weight: 650; white-space: nowrap; }
 #board .name :is(span, small) { color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
 #board .name small, #board .find { font-size: var(--small); }
@@ -64,6 +65,7 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .card.on { border-color: var(--strong); box-shadow: 0 0 0 1px var(--strong); }
 #board h3 { font-size: 1rem; line-height: 1.4; font-weight: 600; min-width: 0; }
 #board .open { border: 0; padding: 0; background: none; font: inherit; color: inherit; text-align: start; overflow-wrap: anywhere; }
+#board h3 .open { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 #board .open::after { content: ""; position: absolute; inset: 0; border-radius: .5rem; }
 #board .open:focus-visible { outline: none; }
 #board .open:focus-visible::after { outline: 2px solid var(--strong); outline-offset: 1px; }
@@ -165,7 +167,7 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 /* The request reads the terminal screen by itself, in its own panel. */
 #board-pane:has(.request .tab-screen) #reply-preview, #board-pane .task-ask > .request-heading, #board-pane .task-ask:has(> .tab-screen) > p { display: none; }
 #board-pane .task-ask { margin: 0; padding: 0; border: 0; background: none; }
-#board-pane .request :is(.request-heading strong, [role="status"]) { color: var(--ink); }
+#board-pane .requests .request :is(strong, [role="status"]) { color: var(--ink); }
 #board-pane .tab-screen { display: flex; flex-flow: row wrap; align-items: center; gap: .45rem .7rem; }
 #board-pane .tab-screen > :is(pre, .task-ask-actions, [role="status"], .approval-summary, .approval-head, details) { flex: 1 1 100%; min-width: 0; margin: 0; box-sizing: border-box; }
 #board-pane .request .tab-screen button { min-height: 2.3rem; padding: .3rem .8rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }

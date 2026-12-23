@@ -2090,6 +2090,15 @@ def answer_reply(conn, thread_ref: str, reply_to_ext: str | None, text: str, now
     return _type_answer(conn, row, text, now)
 
 
+WEB_MAX = 4000  # top_web_data._text shows this much
+
+
+def cut(row: dict) -> bool:
+    """A permission whose end nobody can read on the web. Channels give no button for it either (post)."""
+    text = row.get("full_summary") or row.get("command") or row.get("summary") or ""
+    return row["kind"] == "permission" and (len(text) > WEB_MAX or bool(row.get("truncated") and not row.get("full_summary")))
+
+
 def _type_answer(conn, row: dict, text: str, now: float) -> str:
     if row["state"] not in ("sent", "forwarded") or now - row["created_at"] > QUESTION_TTL:
         return t("이미 처리됐거나 만료됨")
