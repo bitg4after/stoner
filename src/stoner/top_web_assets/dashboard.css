@@ -85,7 +85,7 @@ input, select {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .task-reason[data-urgent="false"] { color: var(--muted); }
-.task-reason[data-answered] { color: var(--done); }
+.task-reason[data-answered] { color: var(--fg); }
 #answered-news { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 #answered { margin: .85rem 1rem; display: grid; gap: .3rem; }
 #answered button {
@@ -96,6 +96,7 @@ input, select {
 #answered strong { grid-column: 2; font-size: .87rem; font-weight: 600; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #answered button > span:not(.answered-track) { grid-column: 2; grid-row: 2; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere; }
 #answered small { grid-column: 3; grid-row: 1; color: var(--muted); font-size: .8rem; }
+/* The dots carry the colour. --done and --wait are too weak for text in light palettes. */
 .answered-track { grid-row: 1 / span 2; display: flex; align-items: center; }
 .answered-track i {
   --off: color-mix(in srgb, var(--muted) 55%, transparent);
@@ -112,8 +113,6 @@ input, select {
 #answered :is([data-stage="working"], [data-stage="replied"], [data-stage="done"]) i { background: var(--done); border-color: var(--done); }
 #answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"], [data-stage="done"]) i:nth-child(2)::before,
 #answered :is([data-stage="working"], [data-stage="replied"], [data-stage="done"]) i:nth-child(3)::before { background-position: 0 0; }
-#answered :is([data-stage="working"], [data-stage="replied"], [data-stage="done"]) > span:not(.answered-track) { color: var(--done); }
-#answered :is([data-stage="late"], [data-stage="ended"]) > span:not(.answered-track) { color: var(--wait); }
 #answered :is([data-stage="late"], [data-stage="ended"]) i:first-child { background: var(--wait); border-color: var(--wait); }
 @media (prefers-reduced-motion: no-preference) {
   #answered [data-stage="sent"] i:nth-child(2), #answered [data-stage="read"] i:nth-child(3) { animation: answer-next 1.2s ease-in-out infinite alternate; }
