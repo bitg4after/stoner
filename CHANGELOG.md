@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.23] - 2026-12-24
+
 ### Added
 
 - A session that stoner started but that never began, for example because it is stuck choosing whether to use a new MCP server, is reported after 3 minutes with what its screen shows (a Codex session after about an hour, without its screen). `stoner log --msg` says so instead of "zero recipients". `stoner close --stale` lists it too. Until now nothing said so and the work handed to it just waited. Turn it off with `stoner config set watchdog_unstarted_sec 0`.

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.2.23] - 2026-12-24
+
 ### 추가
 
 - stoner 가 띄웠지만 시작하지 못한 세션(새 MCP 서버를 쓸지 고르는 창에 멈춤 등)을 3분 뒤 화면 내용과 함께 알림(Codex 세션은 약 한 시간 뒤, 화면 없이). `stoner log --msg` 도 '받는 이 0명' 대신 아직 시작하지 않았다고 알려 줌. `stoner close --stale` 에도 보임. 지금까지는 아무 알림 없이 맡긴 일이 멈춰 있었음. 끄려면 `stoner config set watchdog_unstarted_sec 0`
