@@ -30,6 +30,15 @@ def binding(conn, task):
     return bound
 
 
+def asked_since(conn, sid, bound):
+    """When the reply question that this answer is bound to started waiting. Sending the answer ends that wait."""
+    question = (bound or {}).get("question")
+    row = question and conn.execute(
+        "SELECT since FROM session_wait WHERE session_id=? AND cleared_at IS NULL AND reason=? AND reply_id=?",
+        (sid, lanes.REPLY_REASON, question)).fetchone()
+    return row[0] if row else None
+
+
 def live(conn, sid):
     return conn.execute(
         "SELECT agent FROM agent_session WHERE session_id=? AND ended_at IS NULL AND continued_in IS NULL", (sid,)

@@ -2271,6 +2271,79 @@ def test_needs_you_replies_to_the_waiting_message_and_rejects_stale_targets(brow
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_needs_you_follows_an_answer_until_the_worker_moves_again(browser_api, seeded, monkeypatch):
+    from stoner import adapters
+
+    conn, tid = seeded
+    now = time.time()
+    monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
+    working = [lanes.IDLE]
+    monkeypatch.setattr(lanes, "view_state", lambda *_: working[0])
+    hid, _ = _waiting_reply(conn, tid, now - 2400)
+    row, = _rows(browser_api, "responses")
+    status, result = _send_top(browser_api, {**row["message"], "binding": row["binding"], "body": "PRIVATE_ANSWER"})
+    assert status == 200
+
+    def answered(path="responses"):
+        raw = browser_api(f"/api/{path}")[2]
+        assert b"PRIVATE_ANSWER" not in raw and b"PRIVATE_REPLY" not in raw
+        return json.loads(raw)["answered"]
+
+    def task_row():
+        return next(row for row in _rows(browser_api) if row["id"] == str(tid))
+
+    item, = answered()
+    assert (item["stage"], item["title"], item["task"], item["stopped"]) == ("sent", "Visible task", str(tid), "40m")
+    assert task_row()["answered"] == "ok" and "not read yet" in task_row()["reason"] and not task_row()["quiet"]
+    with conn:
+        conn.execute("UPDATE message SET created_at=created_at-600 WHERE id=?", (result["id"],))
+    assert answered()[0]["stage"] == "late" and task_row()["answered"] == "late"
+    with conn:
+        conn.execute("UPDATE message SET created_at=created_at+600 WHERE id=?", (result["id"],))
+        mailbox.mark_delivered(conn, [result["id"]], "web-sid", "hook-inject", time.time())
+    assert answered()[0]["stage"] == "read"
+    working[0] = lanes.RUNNING
+    with conn:  # 새 턴의 hook 기록
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='web-sid'", (time.time(),))
+    assert answered()[0]["stage"] == "working" and "working again" in task_row()["reason"]
+    with conn:
+        mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp", reply_to=hid,
+                     body="PRIVATE_REPLY", now=time.time())
+    assert answered()[0]["stage"] == "replied"
+    with conn:  # 알림만 하는 메모와 오래된 답은 따라가지 않음
+        conn.execute("UPDATE message SET priority='normal' WHERE id=?", (result["id"],))
+    assert answered() == [] and "answered" not in task_row()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_answer_page_shows_the_stopped_work_moving_again(browser_api, seeded, dispatcher_page, monkeypatch):
+    from stoner import adapters
+
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
+    monkeypatch.setattr(lanes, "view_state", lambda *_: lanes.RUNNING)
+    _waiting_reply(conn, tid, time.time() - 2400)
+    page.goto(page.url.split("#")[0] + "?view=responses")
+    page.locator("#rows tr[data-id] .row-title").click()
+    page.locator("#reply-body").fill("Yes, start with 24")
+    page.locator("#reply-body").press("Enter")
+    row = page.locator("#answered button")
+    expect(row).to_have_attribute("data-stage", "sent")
+    expect(row).to_contain_text("Visible task")
+    page.reload()  # it does not depend on this page's memory
+    expect(row).to_have_attribute("data-stage", "sent")
+    mid, = conn.execute("SELECT id FROM message WHERE sender='user' AND to_value='web-sid' ORDER BY created_at DESC").fetchone()
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "web-sid", "hook-inject", time.time())
+    expect(row).to_contain_text("Moving again after waiting 40m")
+    expect(row).to_have_attribute("data-stage", "working")
+    row.click()
+    expect(page.locator("body")).to_have_attribute("data-page", "tasks")
+    assert page.locator("#answered").is_hidden()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_needs_you_commits_reply_and_wait_together(browser_api, seeded, monkeypatch):
     from stoner import adapters, top_web_write
 

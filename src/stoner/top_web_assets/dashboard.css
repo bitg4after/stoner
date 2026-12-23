@@ -85,6 +85,40 @@ input, select {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .task-reason[data-urgent="false"] { color: var(--muted); }
+.task-reason[data-answered] { color: var(--done); }
+#answered { margin: .85rem 1rem; display: grid; gap: .3rem; }
+#answered button {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: .8rem; width: 100%;
+  padding: .65rem .8rem; border: 0; border-radius: .5rem; background: var(--tint); text-align: start;
+}
+#answered button:not(:disabled):hover { background: var(--sunken); }
+#answered strong { grid-column: 2; font-size: .87rem; font-weight: 600; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#answered button > span:not(.answered-track) { grid-column: 2; grid-row: 2; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere; }
+#answered small { grid-column: 3; grid-row: 1; color: var(--muted); font-size: .8rem; }
+.answered-track { grid-row: 1 / span 2; display: flex; align-items: center; }
+.answered-track i {
+  --off: color-mix(in srgb, var(--muted) 55%, transparent);
+  width: .62rem; height: .62rem; border-radius: 50%; border: 2px solid var(--off); box-sizing: border-box;
+  transition: background .25s, border-color .25s;
+}
+.answered-track i + i { margin-inline-start: 1.15rem; position: relative; }
+.answered-track i + i::before {
+  content: ""; position: absolute; inset-inline-end: calc(100% + 2px); top: calc(50% - 1px); width: 1.15rem; height: 2px;
+  background: linear-gradient(to right, var(--done) 50%, var(--off) 50%) 100% 0 / 200% 100%; transition: background-position .45s;
+}
+#answered [data-stage] i:first-child,
+#answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"]) i:nth-child(-n+2),
+#answered :is([data-stage="working"], [data-stage="replied"]) i { background: var(--done); border-color: var(--done); }
+#answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"]) i:nth-child(2)::before,
+#answered :is([data-stage="working"], [data-stage="replied"]) i:nth-child(3)::before { background-position: 0 0; }
+#answered :is([data-stage="working"], [data-stage="replied"]) > span:not(.answered-track) { color: var(--done); }
+#answered [data-stage="late"] > span:not(.answered-track) { color: var(--wait); }
+#answered [data-stage="late"] i:first-child { background: var(--wait); border-color: var(--wait); }
+@media (prefers-reduced-motion: no-preference) {
+  #answered [data-stage="sent"] i:nth-child(2), #answered [data-stage="read"] i:nth-child(3) { animation: answer-next 1.2s ease-in-out infinite alternate; }
+}
+@media (prefers-reduced-motion: reduce) { .answered-track i, .answered-track i + i::before { transition: none; } }
+@keyframes answer-next { to { border-color: var(--done); } }
 .task-cell-line { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-status-note, .task-waiting-note { display: block; font-size: .8rem; color: var(--muted); }
 .task-waiting-note { margin-top: .2rem; }

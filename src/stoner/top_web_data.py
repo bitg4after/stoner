@@ -362,6 +362,45 @@ def _own_action_count(conn, now) -> int:
     return sum(_own_action(r) and not (r.task.owner and _open_asks(conn, r.task.owner, now)) for r in opened)
 
 
+def _answered(conn, now) -> list[dict]:
+    """방금 답한 일이 어디까지 갔는지 (내 응답 화면): 보냄 → 읽음 → 다시 일하는 중 → 회신.
+    답과 회신의 본문은 읽기 전용 화면에도 가는 자료라 넣지 않음."""
+    found, seen = [], set()
+    for mid, sid, sent, parent, title, role, since, cleared, read in conn.execute(
+        "SELECT m.id, m.to_value, m.created_at, m.reply_to, s.title, "
+        "(SELECT role FROM session_role WHERE session_id = s.session_id ORDER BY role LIMIT 1), w.since, w.cleared_at, "
+        "(SELECT MIN(d.delivered_at) FROM delivery d WHERE d.message_id = m.id AND d.session_id = m.to_value "
+        "AND d.status = 'delivered') FROM message m JOIN agent_session s ON s.session_id = m.to_value "
+        "LEFT JOIN session_wait w ON w.session_id = s.session_id "
+        "WHERE m.created_at >= ? AND m.kind = 'event' AND m.sender = 'user' AND m.to_type = 'session' AND m.priority = 'wake' "
+        "AND m.reply_to IS NOT NULL AND s.ended_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?) "
+        "ORDER BY m.created_at DESC, m.rowid DESC", (now - tasks.ANSWER_KEPT, now)):
+        task = conn.execute("SELECT id, title FROM task WHERE owner = ? AND handoff_id IN (?, (SELECT reply_to FROM message "
+                            "WHERE id = ?)) ORDER BY id DESC LIMIT 1", (sid, parent, parent)).fetchone()
+        key = (sid, task and task[0])
+        if key in seen:
+            continue
+        seen.add(key)  # 같은 일에 여러 번 답했으면 마지막 것만
+        if read is not None and now - sent > tasks.ANSWER_SHOWN:
+            continue
+        name = top.session_name(title, role)
+        item = {"id": mid, "title": _text(" ".join(task[1].split()) if task else name or sid[:8]), "name": _text(name),
+                "task": str(task[0]) if task else None, "session": sid, "sentAt": sent, "stage": "sent"}
+        if read is None and now - sent >= tasks.ANSWER_LATE:
+            item["stage"] = "late"
+        elif read is not None:
+            replied = conn.execute(
+                "SELECT 1 FROM message WHERE kind = 'reply' AND sender = ? AND created_at >= ? AND reply_to IN "
+                "(?, ?, (SELECT reply_to FROM message WHERE id = ?)) LIMIT 1", (sid, read, mid, parent, parent)).fetchone()
+            item["stage"] = "replied" if replied else "working" if lanes.view_state(conn, sid, now) == lanes.RUNNING else "read"
+        if since is not None and cleared is not None and since < sent <= cleared + 1:
+            item["stopped"] = tasks._dur(sent - since)
+        found.append(item)
+        if len(found) == 3:  # 답할 질문이 아래로 밀리지 않게
+            break
+    return found
+
+
 def _task_row(conn, r, now, jira_base, writable):
     task = r.task
     status = tasks.t(tasks.LABELS[r.shown_state])
@@ -373,6 +412,8 @@ def _task_row(conn, r, now, jira_base, writable):
                                when=tasks._dur(now - (r.wait_since or now))))
     if r.choices:
         reasons.append(r.choices.get("question") or reply_choices.heading())
+    if answered := tasks.answer_label(r, now):
+        reasons.append(answered)
     if r.quiet_since is not None:
         reasons.append(tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since)))
     active_at = r.active_at or task.updated_at
@@ -388,6 +429,8 @@ def _task_row(conn, r, now, jira_base, writable):
                facts=facts, links=[("sessions", task.owner, owner)])
     row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base),
                reason=_text(" · ".join(reasons)), quiet=r.quiet_since is not None)
+    if answered:
+        row["answered"] = "late" if answered.startswith("⚠") else "ok"
     if r.choices:
         _choice_hints(row, r.choices)
     if r.shown_state == "waiting-session":
@@ -1331,7 +1374,7 @@ def views(conn, view, now, root, processes, *, writable=False):
     badges = {"responseCount": len(results["responses"][1])} if "responses" in results else {}
     extras = {}
     if "responses" in results:  # 다른 화면을 읽을 때도 내 응답이 함께 저장됨
-        extras["responses"] = {"ownActions": _own_action_count(conn, now)}
+        extras["responses"] = {"ownActions": _own_action_count(conn, now), "answered": _answered(conn, now)}
     if view == "tasks":
         count, leads = goals.role_summary(conn)
         extras["tasks"] = {"goalCount": count}
