@@ -100,6 +100,15 @@ def test_locked_database_does_not_drop_alerts_already_recorded(env, monkeypatch)
     assert "둘째" in text
 
 
+def test_sender_is_told_how_to_hand_the_work_on_without_two_workers(env):
+    from stoner import tasks
+    with env["conn"] as conn:
+        number = tasks.add(conn, "차익 점검", 100.0, handoff_id=env["mid"])
+    (text,) = texts(env, 300.0)
+    (body,), = env["conn"].execute("SELECT body FROM message WHERE to_value = 'boss' AND sender = 'stoner'").fetchall()
+    assert body.startswith(text) and body.endswith(f"--supersedes {number}") and "--supersedes" not in text
+
+
 def test_each_line_says_what_to_do_and_close_explains(env):
     conn = env["conn"]
     line = unstarted.listing(conn, 300.0)[1]

@@ -17,10 +17,13 @@ _EN = {
     "프로세스 없음 — 시작하다 끝났거나 탭이 닫힘": "no process: it exited while starting, or the tab was closed",
     "화면을 못 읽음": "its screen could not be read",
     "프로세스를 찾지 못함 — 탭이 떠 있는지 직접 확인": "its process could not be looked up: check whether its tab is open",
-    "할 수 있는 것: 탭이 멈춰 있으면 그 탭에서 답하기 · 탭이 없으면 다른 세션에 넘기기":
-        "Options: answer in that tab if it is waiting · hand the work to another session if there is no tab",
-    "할 수 있는 것: 그 탭에서 골라 주면 이어서 시작함 · 다른 세션에 넘기기":
-        "Options: answer it in that tab and it goes on · hand the work to another session",
+    "할 수 있는 것: 탭이 멈춰 있으면 그 탭에서 답하기. 탭이 없으면 다른 세션에 넘기기":
+        "Options: answer in that tab if it is waiting. If there is no tab, hand the work to another session",
+    "할 수 있는 것 (하나만): 그 탭에서 골라 주면 이어서 시작함 · 다른 세션에 넘기고 그 탭은 답하지 말고 닫기":
+        "Options (pick one): answer it in that tab and it goes on · hand the work to another session and close that tab without answering",
+    "넘기려면 옛 할 일을 함께 닫을 것 (둘이 같은 일을 하지 않게): stoner send … --kind handoff --supersedes {task}":
+        "when handing it on, close the old one with it so that two sessions do not do the same work: "
+        "stoner send … --kind handoff --supersedes {task}",
     "할 수 있는 것: 다른 세션에 넘기기": "Options: hand the work to another session",
     "시작 못 함 ({n}개)": "not started ({n})",
     "그 탭에서 답하면 시작함": "begins once you answer in its tab",
@@ -127,15 +130,17 @@ def check(conn: sqlite3.Connection, now: float) -> list[watchdog.Alert]:
         lines = [t("⚠️ 띄운 세션이 {ago}째 시작하지 않음: {name}", ago=watchdog._ago(now - u.since), name=u.title),
                  t("맡긴 일: #{id}", id=u.handoff_id)]
         lines += [t("화면:"), *(f"> {x}" for x in u.screen)] if u.screen else [u.why]
-        lines.append(t("할 수 있는 것: 그 탭에서 골라 주면 이어서 시작함 · 다른 세션에 넘기기") if u.alive
+        lines.append(t("할 수 있는 것 (하나만): 그 탭에서 골라 주면 이어서 시작함 · 다른 세션에 넘기고 그 탭은 답하지 말고 닫기") if u.alive
                      else t("할 수 있는 것: 다른 세션에 넘기기") if u.alive is False
-                     else t("할 수 있는 것: 탭이 멈춰 있으면 그 탭에서 답하기 · 탭이 없으면 다른 세션에 넘기기"))
+                     else t("할 수 있는 것: 탭이 멈춰 있으면 그 탭에서 답하기. 탭이 없으면 다른 세션에 넘기기"))
         text = "\n".join(lines)
+        task = conn.execute("SELECT id FROM task WHERE handoff_id = ? ORDER BY id DESC LIMIT 1", (u.handoff_id,)).fetchone()
         try:
             with conn:
                 conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at, tried) VALUES (?, ?, ?, 0, ?, ?)",
                              (KIND, u.session_id, u.since, now, u.why))
-                watchdog._tell_senders(conn, [u.handoff_id], u.session_id, text, now)
+                watchdog._tell_senders(conn, [u.handoff_id], u.session_id, text + (("\n" + t(
+                    "넘기려면 옛 할 일을 함께 닫을 것 (둘이 같은 일을 하지 않게): stoner send … --kind handoff --supersedes {task}", task=task[0])) if task else ""), now)
         except sqlite3.OperationalError:  # DB 잠김: 이미 기록한 알림은 돌려주고 이것은 다음 회차에
             break
         alerts.append(watchdog.Alert(text, u.handoff_id))
