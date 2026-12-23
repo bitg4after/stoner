@@ -12,6 +12,7 @@ from stoner import lanes, store
 LATE = 5 * 60      # 이만큼 안 읽으면 알림
 SHOWN = 15 * 60    # 마지막으로 달라진 뒤(읽음·회신·끝남·세션 종료) 이만큼만 보임
 KEPT = 86400       # 안 읽은 답은 하루까지만
+FOLLOW = 3600      # 보낸 뒤 이만큼까지 생긴 변화만 새 소식 (몇 시간 뒤의 회신·새 프롬프트로 옛 답이 다시 나오지 않게)
 STOPPED_MIN = 60   # 이보다 짧게 기다린 것은 '멈춰 있던 일' 이 아님
 # 메시지 본문을 세션에 직접 보여 준 전달. 나머지(codex-queue·cmux·herdr)는 대기열·알림까지라 그 뒤 새 턴이 시작돼야 읽은 것
 SHOWS_BODY = ("hook-inject", "claude-rewake")
@@ -26,23 +27,23 @@ class Answer:
     read: float | None
     stage: str              # sent → read → working → replied·done, 안 읽으면 late, 읽기 전에 세션이 끝나면 ended
     stopped: float | None   # 답하기 전까지 기다린 시간(초)
-    fresh: bool = True      # SHOWN 이 지났으면 False: 새 소식은 아니지만 아직 그 턴이 도는 중
 
 
-def _working(conn, sid: str, adapter: str, delivered: float, seen: float, turn_ended: float | None, now: float) -> bool:
-    """답을 읽은 뒤 턴이 돌고 있는지. claude-rewake 로 깨어난 턴은 UserPromptSubmit 이 없어 view_state 가 모름
+def woken(conn, sid: str, now: float) -> bool:
+    """쉬던 Claude 를 메시지로 깨운 턴이 돌고 있는지. 이 턴에는 UserPromptSubmit 이 없어 lanes.view_state 는 쉬는 중으로 봄
     → 전달 뒤에 온 hook 으로 봄."""
-    if lanes.view_state(conn, sid, now) == lanes.RUNNING:
-        return True
-    if adapter != "claude-rewake" or (turn_ended or 0) >= delivered or seen <= delivered:
+    seen, ended = conn.execute("SELECT COALESCE(last_seen_at, 0), COALESCE(turn_ended_at, 0) FROM agent_session "
+                               "WHERE session_id = ? AND ended_at IS NULL", (sid,)).fetchone() or (0, 0)
+    if seen <= ended or now - seen >= lanes._num(conn, "lane_stuck_sec"):  # 턴이 끝난 뒤 hook 이 없으면 쉬는 중
         return False
-    waiting = conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
-    return not waiting and now - seen < lanes._num(conn, "lane_stuck_sec")
+    return conn.execute("SELECT 1 FROM delivery WHERE session_id = ? AND adapter = 'claude-rewake' AND status = 'delivered' "
+                        "AND delivered_at > ? AND delivered_at < ? LIMIT 1", (sid, ended, seen)).fetchone() is not None \
+        and not conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
 
 
-def recent(conn, now: float | None = None, *, running: bool = False) -> list[Answer]:
+def recent(conn, now: float | None = None, task_id: int | None = None) -> list[Answer]:
     """최근 답 (새것부터, 같은 세션의 같은 일은 마지막 답만). 다른 세션으로 넘어갔거나, 답을 읽고 마친 것이 아닌데 닫힌 일은 뺌.
-    running: 오래됐어도 답을 읽은 그 턴이 아직 도는 것까지 (할 일표가 '유휴' 로 바뀌지 않게)."""
+    task_id: 이 할 일의 답만."""
     from stoner import tasks
     now = time.time() if now is None else now
     found, seen = [], set()
@@ -53,8 +54,9 @@ def recent(conn, now: float | None = None, *, running: bool = False) -> list[Ans
         "FROM event_log e JOIN message m ON m.id = json_extract(e.payload, '$.id') AND m.created_at = e.ts "
         "JOIN agent_session s ON s.session_id = m.to_value "
         "LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = m.to_value AND d.status = 'delivered' "
-        "WHERE e.ts >= ? AND e.kind = 'top_message' AND json_extract(e.payload, '$.answered.since') IS NOT NULL "
-        "AND m.sender = 'user' AND m.to_type = 'session' ORDER BY e.ts DESC, e.rowid DESC", (now - KEPT,)):
+        "WHERE e.ts >= ?1 AND e.kind = 'top_message' AND json_extract(e.payload, '$.answered.since') IS NOT NULL "
+        "AND m.sender = 'user' AND m.to_type = 'session' AND (?2 IS NULL OR json_extract(e.payload, '$.answered.task') = ?2) "
+        "ORDER BY e.ts DESC, e.rowid DESC", (now - KEPT, task_id)):
         answered = json.loads(payload)["answered"]
         task = answered.get("task")
         if (sid, task) in seen:
@@ -73,22 +75,25 @@ def recent(conn, now: float | None = None, *, running: bool = False) -> list[Ans
         closed = task is not None and row[0] not in tasks.OPEN_STATES
         if closed and (read is None or finished and (row[3] or 0) < read):
             continue
+        if read is not None and now - sent > FOLLOW + SHOWN:
+            continue
         if read is None:
-            stage, base = "ended" if gone else "late" if now - sent >= LATE else "sent", ended or max(last_seen, sent) if gone else now
+            if gone and now - (ended or max(last_seen, sent)) > SHOWN:
+                continue
+            stage = "ended" if gone else "late" if now - sent >= LATE else "sent"
         else:
             handoff = row[2] if task is not None else None
             replied = conn.execute("SELECT MIN(created_at) FROM message WHERE kind = 'reply' AND sender = ? AND created_at >= ? "
                                    "AND reply_to IN (?, ?, ?)", (sid, read, mid, parent, handoff)).fetchone()[0]
             if not (finished or replied) and (gone or closed):
                 continue
-            stage = "done" if finished else "replied" if replied else \
-                "working" if _working(conn, sid, adapter, delivered, last_seen, turn_ended, now) else "read"
-            # 전달 뒤 아직 끝난 턴이 없으면 마지막 프롬프트가 답을 읽은 턴의 시작 (대기열에 있다가 늦게 시작할 수 있음)
+            # 대기열에 있다가 늦게 시작할 수 있음: 전달 뒤 아직 끝난 턴이 없으면 마지막 프롬프트가 답을 읽은 턴의 시작
             started = prompted if adapter not in SHOWS_BODY and (turn_ended or 0) < delivered else None
-            base = max(read, started or 0, replied or 0, row[3] or 0 if finished else 0)
-        fresh = now - base <= SHOWN
-        if not fresh and not (running and stage == "working"):
-            continue
+            changes = [at for at in (read, started, replied, row[3] if finished else None) if at and at <= sent + FOLLOW]
+            if not changes or now - max(changes) > SHOWN:
+                continue
+            stage = "done" if finished else "replied" if replied else \
+                "working" if lanes.view_state(conn, sid, now) == lanes.RUNNING or woken(conn, sid, now) else "read"
         stopped = sent - answered["since"]
-        found.append(Answer(mid, sid, task, sent, read, stage, stopped if stopped >= STOPPED_MIN else None, fresh))
+        found.append(Answer(mid, sid, task, sent, read, stage, stopped if stopped >= STOPPED_MIN else None))
     return found
