@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow and Deny from the web, Telegram and Slack no longer go to a different prompt that is on screen. When Claude calls several tools together, it shows one prompt at a time, and allowing the later command could approve the command shown first. Keys are now sent only when the command inside the open prompt is the requested one. Otherwise you are told that nothing was sent. Commands too long to fit on screen must be answered in the tab.
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed

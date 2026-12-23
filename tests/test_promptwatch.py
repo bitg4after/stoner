@@ -374,7 +374,7 @@ ROW = {"session_id": "w1", "tool_name": "Bash", "summary": "git push --force ori
 
 
 def test_card_denied_with_ctrl_x_d_and_verified(monkeypatch):
-    d = _Deny(monkeypatch, [REAL_AUTO_CARD, "⏺ 거부됨\n" + INPUT_BOX])
+    d = _Deny(monkeypatch, [REAL_AUTO_CARD, REAL_AUTO_CARD, "⏺ 거부됨\n" + INPUT_BOX])
     assert remote._deny_on_screen(None, ROW)
     assert d.calls == [("send-key", "--force", "--surface", "S1", "ctrl+x"), ("send-key", "--force", "--surface", "S1", "d")]
 
@@ -391,25 +391,33 @@ def test_card_on_herdr_is_not_pressed(monkeypatch):
 
 
 def test_old_prompt_still_denied_with_escape(monkeypatch):
-    d = _Deny(monkeypatch, ["Bash(git push --force origin main)\nDo you want to proceed?\n❯ 1. Yes\n  2. No"])
+    d = _Deny(monkeypatch, ["╭────╮\n│ Bash command │\n│ git push --force origin main │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯"])
     assert remote._deny_on_screen(None, ROW)
     assert d.calls == [("send-key", "--force", "--surface", "S1", "escape")]
 
 
 def test_card_deny_unreadable_screen_after_is_not_denied(monkeypatch):
     """다시 읽은 화면이 빈 문자열(읽기 실패)이면 닫혔는지 모름 → 거부함으로 알리지 않음."""
-    d = _Deny(monkeypatch, [REAL_AUTO_CARD, ""])
+    d = _Deny(monkeypatch, [REAL_AUTO_CARD, REAL_AUTO_CARD, ""])
     assert not remote._deny_on_screen(None, ROW)
     assert len(d.calls) == 2
 
 
 def test_card_deny_removes_stray_d_when_ctrl_x_missed(monkeypatch):
-    d = _Deny(monkeypatch, [REAL_AUTO_CARD, REAL_AUTO_CARD.replace("❯ \n", "❯ d\n")])
+    d = _Deny(monkeypatch, [REAL_AUTO_CARD, REAL_AUTO_CARD, REAL_AUTO_CARD.replace("❯ \n", "❯ d\n")])
     assert not remote._deny_on_screen(None, ROW)
     assert d.calls[-1] == ("send-key", "--force", "--surface", "S1", "backspace")
     d = _Deny(monkeypatch, [REAL_AUTO_CARD])  # 입력창이 그대로면 지우지 않음
     assert not remote._deny_on_screen(None, ROW)
     assert len(d.calls) == 2
+
+
+@pytest.mark.parametrize("second", ["git push origin main", None])
+def test_deny_does_not_close_another_dialog(monkeypatch, second):
+    """다른 명령의 창이거나, 확인하는 사이 창이 바뀌면 거부 키도 넣지 않음."""
+    other = REAL_AUTO_CARD.replace("git push --force origin main", second or "rm -rf dist")
+    d = _Deny(monkeypatch, [other] if second else [REAL_AUTO_CARD, other])
+    assert not remote._deny_on_screen(None, ROW) and d.calls == []
 
 
 class Cmux:

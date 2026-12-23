@@ -195,7 +195,7 @@ def test_different_dialog_on_screen_gets_no_key(env):
     flush(conn, ch)
     calls["screen"] = dialog("rm -rf /")
     r = say(conn, ch, f"/run {code_of(ch)}")
-    assert "기록한 명령과 다름" in r.reply and calls["keys"] == [] and state(conn, token)[0] == "stale"
+    assert "확인하지 못해 보내지 않음" in r.reply and calls["keys"] == [] and state(conn, token)[0] == "done"
 
 
 def test_expired_code_is_dropped_and_message_edited(env):

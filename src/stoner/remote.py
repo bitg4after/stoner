@@ -98,7 +98,8 @@ _EN = {
     "명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요": "Too long to show in full — please answer on the computer",
     "에이전트 설명: {desc}": "Agent's description: {desc}",
     "긴 명령": "long command", "허용 목록 밖": "not on the allow list",
-    "화면의 확인 창이 기록한 명령과 다름": "The dialog on screen is not the recorded command",
+    "화면의 확인 창이 이 요청인지 확인하지 못해 보내지 않음 — 탭에서 확인하세요":
+        "Not sent: could not confirm that the dialog on screen is for this request — check it in the tab",
     "삭제": "delete", "push·merge": "push·merge", "강제": "force", "권한·시스템": "privilege·system",
     "비밀값": "secret", "원격 실행": "remote exec", "종료": "kill",
     "권한 확인": "permission", "질문": "question", "입력 대기": "input wait",
@@ -1729,7 +1730,7 @@ def _deny_on_screen(conn, row: dict) -> bool:
     if not surface or _moved_on(conn, row):
         return False
     screen = _screen(surface)
-    if not _shows(row, screen, any_format=True):
+    if not _shows(row, screen, any_format=True) or _same_target(conn, row) or not _shows(row, _screen(surface), any_format=True):
         return False
     if not card_shown(screen):
         return press(surface, "permission", "n")
@@ -1752,17 +1753,22 @@ def _norm_screen(text: str) -> str:
 
 
 def _shows(row: dict, screen: str, any_format: bool = False) -> bool:
-    """화면에 기록한 그 확인 창이 떠 있는지. 확인 창 문구는 일반 문구라 다른 확인 창과 헷갈리지 않게 명령·파일 이름도 봄.
-    Bash 는 명령 첫 줄 앞 60자(공백·테두리·줄바꿈 무시), 파일 도구는 파일 이름. 그 밖의 도구는 확인 창 문구만.
-    (화면 글자라 그 창이 채널에 보낸 바로 그 요청이라는 보장은 없음 → '같은 종류 허용' 은 이 길로 주지 않음, _grantable)"""
-    if not any(m in screen for m in DIALOG_MARKS) and not (any_format and dialog_shown(screen)):
+    """지금 떠 있는 확인 창이 기록한 그 요청의 창인지 (창 안의 명령·파일이 기록과 같을 때만, claude_dialog).
+    any_format: 새 단축키 줄 창(card_shown)도 봄 — 거부만 쓰고 허용은 안 씀."""
+    from stoner import claude_dialog
+    dialog = claude_dialog.read(screen)
+    return dialog is not None and (any_format or not dialog.card) and claude_dialog.matches(row, dialog)
+
+
+def _same_target(conn, row: dict) -> bool:
+    """같은 파일을 고치는 다른 요청이 같은 대기에 남아 있는지. 창에는 파일 이름과 바뀌는 줄만 보여 어느 요청인지 가릴 수 없음."""
+    if row["tool_name"] not in SAFE_EDIT_TOOLS:
         return False
-    tool, summary = row.get("tool_name"), (row.get("summary") or "").strip()
-    if tool == "Bash" and summary:
-        return _norm_screen(summary.splitlines()[0][:60]) in _norm_screen(screen)
-    if tool in SAFE_EDIT_TOOLS + ("Read",) and summary:
-        return os.path.basename(summary) in screen
-    return True
+    return conn.execute(
+        "SELECT 1 FROM remote_ask WHERE session_id = ?1 AND token <> ?2 AND kind = 'permission' AND summary = ?3 "
+        "AND wait_key IS NOT ?4 AND answered_at IS NULL AND state NOT IN ('reissued', 'stale') AND created_at >= COALESCE("
+        "(SELECT since FROM session_wait WHERE session_id = ?1 AND cleared_at IS NULL), ?5) - ?6 LIMIT 1",
+        (row["session_id"], row["token"], row["summary"], row.get("wait_key"), row["created_at"], STALE_SLACK)).fetchone() is not None
 
 
 def _open_on_screen(conn, row: dict) -> bool:
@@ -1801,13 +1807,14 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
         raise Closed(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
     new = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at, origin_at, "
-                 "forwarded_at, ask_msg, grant_kind, wait_key, choice_author, thread_ref, choice_request) "
-                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "forwarded_at, ask_msg, grant_kind, wait_key, choice_author, thread_ref, choice_request, command, cwd) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (new, row["session_id"], row["kind"], row["tool_name"], row["summary"], row["options"], state, now,
                   row.get("origin_at") or row["created_at"], now, ask_msg,
                   None,  # grant_kind: 다시 발급하는 것은 터미널 모드뿐이라 '같은 종류 허용' 버튼 없음 (_grantable)
                   row.get("wait_key"),
-                  row["choice_author"], row["thread_ref"] if row["choice_author"] else None, row["choice_request"]))
+                  row["choice_author"], row["thread_ref"] if row["choice_author"] else None, row["choice_request"],
+                  row.get("command"), row.get("cwd")))
     _ledger(conn, now, token, new)
     return new
 
@@ -2017,12 +2024,14 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
     if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
         return t("이미 처리됐거나 만료됨"), None
     screen = _screen(surface)
-    visible = _on_screen(row, screen) if row["kind"] == "choice" else any(m in screen for m in DIALOG_MARKS)
+    visible = _on_screen(row, screen) if row["kind"] == "choice" else dialog_shown(screen)
     if not visible:
         text = "화면에서 같은 질문과 보기를 확인할 수 없음 — 컴퓨터에서 답해 주세요" if row["kind"] == "choice" else "화면에 확인 창이 없음"
         return close("stale", t(text))
-    if row["kind"] == "permission" and not _shows(row, screen):
-        return close("stale", t("화면의 확인 창이 기록한 명령과 다름"))
+    # 누르기 직전에 한 번 더 읽음: 확인하는 사이 컴퓨터에서 답해 다음 창으로 바뀌었을 수 있음.
+    # 요청은 닫지 않음 — 앞 창이 먼저 떠 있을 뿐이면 그 창이 끝난 뒤 다시 답할 수 있음
+    if row["kind"] == "permission" and (not _shows(row, screen) or _same_target(conn, row) or not _shows(row, _screen(surface))):
+        return _unanswered(conn, row, choice, source, t("화면의 확인 창이 이 요청인지 확인하지 못해 보내지 않음 — 탭에서 확인하세요"), now), None
     if durable_choice:
         # Recheck turn ownership after reading the terminal and before claiming the keypress.
         if not conn.in_transaction:

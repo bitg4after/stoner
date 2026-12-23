@@ -1622,6 +1622,35 @@ def test_web_needs_you_reply_choices_become_buttons(browser_api, seeded):
     assert row["reason"].count("어느 쪽?") == 1
 
 
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_allow_never_reaches_another_prompt_on_screen(browser_api, seeded, monkeypatch):
+    from stoner import adapters, remote
+    from tests.test_claude_dialog import SCREENS
+
+    conn, _ = seeded
+    now = time.time()
+    screen, keys = [SCREENS["parallel"]], []
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "s:1"))
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen[0])
+    monkeypatch.setattr(remote, "_cmux", lambda *args: keys.append(args[-1]) or True)
+    with conn:
+        _claude_session(conn, "lone-sid", now, title="Two commands")
+        _open_wait(conn, "lone-sid", now - 5, tool_use_id="k2")
+        for n, name in enumerate(("one", "two"), 1):
+            conn.execute("INSERT INTO remote_ask(token, session_id, kind, tool_name, summary, command, state, created_at, wait_key) "
+                         "VALUES(?, 'lone-sid', 'permission', 'Bash', ?1, ?1, 'recorded', ?, ?)".replace("?1", f"'touch {name}.txt'"),
+                         (f"par{n}", now - 5, f"k{n}"))
+
+    def allow(token):
+        status, _, raw = browser_api("/api/sessions/lone-sid/answer", method="POST", same_origin=True, payload={"token": token, "answer": "y"})
+        assert status == 200
+        return json.loads(raw)["result"]
+    assert "could not confirm" in allow("par2") and keys == []
+    assert allow("par1") == "✅ Allowed" and keys == ["1"]
+    screen[0] = SCREENS["parallel-second"]
+    assert allow("par2") == "✅ Allowed" and keys == ["1", "1"]
+
+
 @pytest.mark.parametrize("browser_api", [False, True], indirect=True)
 def test_web_needs_you_lists_prompts_of_sessions_without_tasks(browser_api, seeded, monkeypatch):
     """할 일이 declined 등으로 닫힌 세션의 확인창도 '내 답 필요' 와 세션 탭에 '할 일 없음' 으로 보임."""
@@ -1793,7 +1822,7 @@ def test_answer_result_is_announced_to_the_session_and_dispatcher(monkeypatch):
     monkeypatch.setattr(remote, "live_dispatcher", lambda conn, live=None: "disp")
     monkeypatch.setattr(remote, "_moved_on", lambda conn, row: False)
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "s:1"))
-    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: "Do you want to proceed?\n make test\n❯ 1. Yes")
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: "╭────╮\n│ Bash command │\n│ make test │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n╰────╯")
     monkeypatch.setattr(remote, "press", lambda term, kind, choice: True)
     with conn:
         row = remote._rows(conn, "token = 'a1'")[0]
