@@ -78,7 +78,7 @@ _EN = {
     "⚠ 위험 확인 ({name})": "⚠ Risky ({name})", "그 세션 탭에서 확인": "check that session's tab",
     "그림 파일을 만들지 못함: {err}": "Could not write the diagram file: {err}",
     "번호": "No.", "맡은 세션": "Owner", "표시": "Flags", "다음·회신": "Next / reply",
-    "할 일 진행 {open} · 내 답 필요 {wait} · 유휴 {idle}": "tasks open {open} · needs you {wait} · idle {idle}",
+    "할 일 진행 {open} · 내 답 필요 {wait} · 멈춤 {idle}": "tasks open {open} · needs you {wait} · stopped {idle}",
     "할 일": "Tasks", "내 답 필요": "needs you",
     "할 일 #{ref}": "Task #{ref}",
     "#{id}  {state}  ·  채널 {channel}": "#{id}  {state}  ·  channel {channel}",
@@ -873,10 +873,8 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 flag = tasks.t("⚠ 세션 끝남")
             elif said := tasks.answer_label(r, now):
                 flag = said
-            elif r.quiet_since is not None:
-                flag = tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since))
             else:
-                flag = ""
+                flag = tasks.quiet_label(r, now)
             nxt = tasks.t("다음: {text}", text=task.next_step) if task.next_step else \
                 tasks.t("회신: {text}", text=task.note) if task.note else ""
             done = state == "done"
@@ -1065,7 +1063,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
     ] + ([("🎁 " + update, "warn")] if (update := updates.notice(conn)) else []))
     board = task_section(conn, now, task_filter, task_tag)
-    summary.cells.insert(1, (t("할 일 진행 {open} · 내 답 필요 {wait} · 유휴 {idle}", open=board.meta["open"],
+    summary.cells.insert(1, (t("할 일 진행 {open} · 내 답 필요 {wait} · 멈춤 {idle}", open=board.meta["open"],
                                wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),
                              "warn" if board.meta["waiting"] else ""))
     grants, grants_expired = live_grants(conn, now)

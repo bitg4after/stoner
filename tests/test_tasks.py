@@ -236,7 +236,7 @@ def test_board_groups_waiting_stale_and_done(conn):
     lines = text.splitlines()
     assert lines[0] == "요청 할 일 3건 진행 중 · 최근 완료 1건"
     assert lines[1] == "[내 답 필요] 1" and f"#{a} 권한 확인 기다림 ({WORK[:8]})" in lines[2] and "권한 확인 대기 3분" in lines[2]
-    assert "⚠ 2시간 조용" in text and "다음: 테스트 돌리기" in text
+    assert "⚠ 2시간째 소식 없음" in text and "다음: 테스트 돌리기" in text
     assert f"✓ #{d} 끝난 일" in text and "오래전" not in text
     data = json.loads(tasks.as_json(conn, NOW))
     assert [x["id"] for x in data["open"]] == [a, b, c] and data["open"][0]["shown_state"] == "waiting-user"
@@ -268,6 +268,27 @@ def test_ended_owner_is_grouped_apart_from_saved_state(conn):
     assert section.meta["waiting"] == 1 and len(section.items) == 1
 
 
+def test_a_stopped_task_says_why(conn):
+    """새 눈은 '유휴·조용' 만 보고 끝난 일인지 막힌 일인지 몰라 하나씩 열어 봤음. 아는 것만 적고 끝났다고 단정하지 않음."""
+    task_id = handoff(conn, channel_request(conn)) and only(conn).id
+
+    def line(started, ended, seen):
+        with conn:
+            conn.execute("UPDATE task SET state = 'working', updated_at = ? WHERE id = ?", (started, task_id))
+            conn.execute("UPDATE agent_session SET last_prompt_at = ?, turn_ended_at = ?, last_seen_at = ? WHERE session_id = ?", (started, ended, seen, WORK))
+        row = tasks.detail(conn, task_id, NOW)
+        return row.shown_state, tasks.quiet_label(row, NOW)
+
+    assert line(NOW - 900, NOW - 600, NOW - 600) == (tasks.IDLE, "턴을 끝내고 10분째 멈춤 · 회신 없음")
+    assert line(NOW - 9000, NOW - 7200, NOW - 7200) == (tasks.IDLE, "⚠ 턴을 끝내고 2시간째 멈춤 · 회신 없음")
+    request = only(conn).handoff_id
+    with conn:
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, body="다 했습니다", reply_to=request, now=NOW - 660)
+    assert line(NOW - 900, NOW - 600, NOW - 600) == (tasks.IDLE, "턴을 끝내고 10분째 멈춤 · 11분 전에 회신함 · 완료 표시 없음")
+    assert line(NOW - 7200, NOW - 9000, NOW - 7200) == (tasks.IDLE, "⚠ 턴을 안 끝낸 채 2시간째 소식 없음 (오래 도는 명령일 수 있음)")
+    assert line(NOW - 60, NOW - 900, NOW - 30) == ("working", "")
+
+
 def test_saved_waiting_user_gets_quiet_mark(conn):
     # 권한·질문 창 없이 저장 상태만 waiting-user 인 줄도 오래 조용하면 표시, 창이 떠 있으면 안 함
     with conn:
@@ -275,7 +296,7 @@ def test_saved_waiting_user_gets_quiet_mark(conn):
         conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (NOW - 7200, WORK))
     row = tasks.detail(conn, tid, NOW)
     assert (row.shown_state, row.quiet_since) == ("waiting-user", NOW - 7200)
-    assert "조용" in tasks.render(conn, NOW)
+    assert "소식 없음" in tasks.render(conn, NOW)
     with conn:
         conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')",
                      (WORK, NOW - 60))

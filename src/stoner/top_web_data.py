@@ -474,11 +474,12 @@ def _task_row(conn, r, now, jira_base, writable):
         reasons.append(r.choices.get("question") or reply_choices.heading())
     if answered := tasks.answer_label(r, now):
         reasons.append(answered)
-    if r.quiet_since is not None:
-        reasons.append(tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since)))
+    mine = _own_action(r) and r.wait_since  # 사용자가 할 일은 소식이 없는 것이 아니라 사용자를 기다린 것
+    if not mine and (why := tasks.quiet_label(r, now)) and not (answered and r.quiet_since is None):
+        reasons.append(why)
     active_at = r.active_at or task.updated_at
-    if _own_action(r) and r.quiet_since is None and r.wait_since:  # 맡은 세션이 바빠도 얼마나 미뤄졌는지 보이게
-        reasons.append(tasks.t("{reason} 대기 {when}", reason=t("내 액션"), when=tasks._dur(now - r.wait_since)))
+    if mine:  # 맡은 세션이 바빠도 얼마나 미뤄졌는지 보이게
+        reasons.append(("⚠ " if r.quiet_since is not None else "") + tasks.t("{reason} 대기 {when}", reason=t("내 액션"), when=tasks._dur(now - r.wait_since)))
     if r.owner_ended and task.state == "waiting-user" and task.next_step:  # 탭이 닫혀도 사용자가 할 일은 남음
         reasons.append(_text(task.next_step))
     facts = [(t("시각"), _when(task.created_at)), (t("마지막 활동"), _when(active_at)), (t("태그"), tasks._tag_label(r))]

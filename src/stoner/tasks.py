@@ -11,7 +11,7 @@
     `stoner task set` (MCP task) 으로 상태·다음 할 일 직접 지정
   - 선택 대기: 주인 세션에 권한 확인·질문 창이 떠 있거나 질문으로 끝난 글·회신이면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임.
     답이 들어가 주인 세션의 새 턴이 시작되면 풀려서 다시 진행 중 (lanes.ask_replies, 감시기 회차가 기록)
-  - 유휴: 진행 중(working)인데 주인 세션의 턴이 끝나고 조용하면 (lanes.view_state) 보일 때 idle 로 바꿔 보임 — 일은 안 끝났는데 멈춘 세션
+  - 멈춤: 진행 중(working)인데 주인 세션의 턴이 끝나고 조용하면 (lanes.view_state) 보일 때 idle 로 바꿔 보임 — 일은 안 끝났는데 멈춘 세션
   - 세션 끝남 · 확인 필요: 주인 세션이 끝났는데 안 닫힌 줄 (저장 상태와 따로 묶어 보임)
   - 오래 조용함: 할 일표도 주인 세션 hook 활동도 N분(task_stale_min) 없으면 표시 (권한·질문 창이 떠 있을 때만 빼고)
   - 보충: 업데이트 뒤 한 번, 줄이 안 생긴 최근 dispatcher handoff 를 채움 (backfill_handoffs)
@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from stoner import i18n, lanes, reply_choices, store, waittab
 
 _EN = {
-    "진행 중": "running", "리뷰": "review", "내 답 필요": "needs you", "유휴": "idle", "다른 세션 대기": "waiting for session",
+    "진행 중": "running", "리뷰": "review", "내 답 필요": "needs you", "멈춤": "stopped", "다른 세션 대기": "waiting for session",
     "완료": "done", "실패": "failed", "거절됨": "declined",
     "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
     "{days}일째 대기": "waiting for {days} days",
@@ -61,7 +61,10 @@ _EN = {
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
     "답 보냄 · 읽기를 기다리는 중": "answer sent · not read yet", "⚠ 답을 {when}째 안 읽음": "⚠ answer unread for {when}",
     "답 읽음": "answer read", "답 읽음 · 다시 시작함": "answer read · working again",
-    "⚠ {when} 조용": "⚠ quiet {when}", "⚠ 세션 끝남": "⚠ session ended",
+    "{when}째 소식 없음": "no news for {when}", "턴을 안 끝낸 채 {when}째 소식 없음 (오래 도는 명령일 수 있음)":
+        "no news for {when} with its turn still open (a command may take long)",
+    "거부한 뒤 {when}째 멈춤": "stopped {when} ago, after you denied it", "턴을 끝내고 {when}째 멈춤": "finished its turn {when} ago",
+    "{when} 전에 회신함 · 완료 표시 없음": "it replied {when} ago · not marked done", "회신 없음": "no reply yet", "⚠ 세션 끝남": "⚠ session ended",
     "세션 끝남 · 확인 필요": "session ended · check",
     "handoff {id} 없음": "handoff {id} not found",
     "이미 할 일 #{id} 가 그 handoff({handoff})를 맡고 있음": "task #{id} already tracks that handoff ({handoff})",
@@ -90,7 +93,7 @@ VIEW_STATES = ("waiting-user", OWNER_ENDED, IDLE, "working", "review", "waiting-
 DONE_STATES = ("done", "failed", "declined")
 STATES = OPEN_STATES + DONE_STATES
 # 작업 세션 상태 이름(lanes.LABELS)과 맞춤. 사용자가 답할 일은 웹과 같은 말로 (탭 레인 이름은 선택 대기)
-LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "내 답 필요", IDLE: "유휴", "waiting-session": "다른 세션 대기",
+LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "내 답 필요", IDLE: "멈춤", "waiting-session": "다른 세션 대기",
           OWNER_ENDED: "세션 끝남 · 확인 필요",
           "done": "완료", "failed": "실패", "declined": "거절됨"}
 DONE_MARK = {"done": "✓", "failed": "✗", "declined": "–"}
@@ -664,6 +667,15 @@ def backfill_handoffs(conn: sqlite3.Connection, now: float) -> int:
 # ---------- 보기 ----------
 
 @dataclass
+class Stop:
+    """왜 멈춰 보이는지. 목록에 '멈춤' 만 있으면 끝난 일인지 막힌 일인지 하나씩 열어 봐야 했음."""
+    ended: float | None = None    # 턴을 끝낸 시각 (None 이면 턴을 안 끝냄. 오래 조용하면 그래도 '멈춤' 으로 봄, lanes.judge)
+    refused: bool = False         # 사용자가 권한 확인을 거부해서 멈춤
+    asked: bool = False           # 누가 맡긴 일이라 회신이 있을 일
+    replied: float | None = None  # 그 요청에 마지막으로 회신한 시각
+
+
+@dataclass
 class Row:
     task: Task
     shown_state: str          # 주인 세션이 사용자 응답을 기다리면 waiting-user, 끝났으면 owner-ended
@@ -677,6 +689,7 @@ class Row:
     tags: list[str] = field(default_factory=list)  # 할 일 태그 (task_tag)
     choices: dict | None = None
     answer: object | None = None  # 이 일의 질문에 사용자가 마지막으로 보낸 답 (answers.Answer)
+    stopped: "Stop | None" = None  # shown_state 가 IDLE 일 때, 또는 턴이 도는데 조용할 때
     active_at: float | None = None  # 열린 할 일의 마지막 활동 (할 일 변경·맡은 세션 활동 중 늦은 쪽). 조용 판정과 같은 시각
 
     @property
@@ -816,6 +829,34 @@ def approval_since(conn, sid, now: float) -> float | None:
         "AND expires_at > ?2)", (sid, now)).fetchone()[0]
 
 
+def quiet_label(row: "Row", now: float) -> str:
+    """멈췄거나 오래 소식이 없는 까닭 한 줄. 아는 것만 적음: 끝난 일인지는 완료 표시가 없으면 모름."""
+    stop, mark = row.stopped, "⚠ " if row.quiet_since is not None else ""
+    if row.shown_state == IDLE and stop and stop.ended:
+        said = [t("거부한 뒤 {when}째 멈춤" if stop.refused else "턴을 끝내고 {when}째 멈춤", when=_dur(now - stop.ended))]
+        if stop.replied:
+            said.append(t("{when} 전에 회신함 · 완료 표시 없음", when=_dur(now - stop.replied)))
+        elif stop.asked and not stop.refused:
+            said.append(t("회신 없음"))
+        return mark + " · ".join(said)
+    if stop and row.active_at and (mark or row.shown_state == IDLE):
+        return mark + t("턴을 안 끝낸 채 {when}째 소식 없음 (오래 도는 명령일 수 있음)", when=_dur(now - row.active_at))
+    return mark and mark + t("{when}째 소식 없음", when=_dur(now - row.quiet_since))
+
+
+def _stop(conn, task: Task, state: str, given, now: float) -> Stop | None:
+    if state not in ("working", IDLE):
+        return None
+    refused = bool(given and given["refused"])
+    began, ended, _ = lanes._turn(conn, task.owner)
+    if not refused and (not began or began > (ended or 0)):  # 턴 기록이 없는 세션은 도는지 모름
+        return Stop() if began else None
+    asked = task.handoff_id or task.source_id
+    replied = conn.execute("SELECT MAX(created_at) FROM message WHERE kind = 'reply' AND reply_to = ? AND sender = ?",
+                           (asked, task.owner)).fetchone()[0] if asked else None
+    return Stop(given["at"] if refused else ended, refused, bool(asked), replied)
+
+
 def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True, answer=None) -> Row:
     task, done_by = _effective_task(conn, record)
     reply = _reply(conn, task) if include_reply else None
@@ -835,7 +876,7 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     ended = ended is not None or pid_dead
     if ended:
         reason = since = None
-        shown = OWNER_ENDED
+        shown, given = OWNER_ENDED, None
     else:
         # An answered prompt keeps its wait until the tool ends. Refused with Esc: the agent stopped there.
         given = reason in ("permission", "question") and waittab.answered(conn, task.owner)
@@ -855,10 +896,11 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     # 안 읽은 답이 있으면 조용한 시간 대신 답이 어디까지 갔는지 보임 (answer_label)
     unread = answer is not None and answer.read is None
     quiet = last if not reason and not ended and not unread and now - last >= quiet_after else None
+    stopped = _stop(conn, task, shown, given, now) if shown == IDLE or quiet else None
     choices = None
     if shown == "waiting-user" and record[len(COLUMNS)] in lanes.OPEN_STATES:
         choices = _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, web=not include_reply)
-    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, answer=answer, active_at=last)
+    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, answer=answer, stopped=stopped, active_at=last)
 
 
 def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply: bool = True) -> Row | None:
@@ -928,8 +970,8 @@ def _line(row: Row, now: float) -> str:
         parts.append(report.ago(row.active_at or task.updated_at, now))
     if said := answer_label(row, now):
         parts.append(said)
-    if row.quiet_since is not None:
-        parts.append(t("⚠ {when} 조용", when=_dur(now - row.quiet_since)))
+    if (why := quiet_label(row, now)) and not (said and row.quiet_since is None):
+        parts.append(why)
     if row.choices:
         labels = " / ".join(reply_choices.option_lines(row.choices, compact=True))
         parts.append(f"{reply_choices.heading()} {labels}")
