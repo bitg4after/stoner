@@ -100,6 +100,20 @@ _EN = {
         "not run — listen restarted and the code is gone → register again (not needed if the user gets it again with `/run again` first)",
     "승인됨 · 차례 대기": "approved · waiting its turn",
     "#{id} 처리됨": "#{id} handled",
+    "listen 이 다시 시작됐지만 스크립트는 계속 돌고 있음 → 다시 등록하지 말고 기다릴 것. 끝나면 알려 줌":
+        "listen restarted, but the script is still running → do not register it again; wait. You will be told when it ends",
+    "🔄 #{id}: listen 이 다시 시작됨. 스크립트는 계속 돌고 있음 → 끝나면 알림. 중단: `/run stop`":
+        "🔄 #{id}: listen restarted. The script is still running → you will be told when it ends. Stop it: `/run stop`",
+    "제한 시간을 넘어 중단됨. 출력: {log}": "stopped at the time limit. Output: {log}",
+    "⏱ #{id} 제한 시간을 넘어 중단함": "⏱ #{id} stopped at the time limit",
+    "사용자가 중단함. 출력: {log}": "stopped by the user. Output: {log}",
+    "⏹ #{id} 중단함": "⏹ #{id} stopped",
+    "끝났지만 결과를 모름: 도는 사이 listen 이 다시 시작됨 → 다시 등록하지 말고 실제 상태를 먼저 확인할 것. 재시작 전까지의 출력: {log}":
+        "it ended, but the result is unknown: listen restarted while it ran → do not register it again; check the actual state first. "
+        "Output up to the restart: {log}",
+    "⚠️ #{id}: 끝났지만 도는 사이 listen 이 다시 시작돼 종료 코드를 모름 → 실제로 됐는지 확인. 재시작 전까지의 출력: {log}":
+        "⚠️ #{id}: it ended, but listen restarted while it ran, so the exit code is unknown → check whether it worked. Output up to the "
+        "restart: {log}",
     "출력은 올리지 않음: {why}": "output not posted: {why}",
     "사용자가 승인해 실행함: {result}\n(출력은 이 세션에 보내지 않음: --no-output 으로 등록함)":
         "run after the user's approval: {result}\n(output is not sent to this session: registered with --no-output)",
@@ -164,8 +178,9 @@ _EN = {
     "실행 안 됨 — 취소: {why}": "not run — cancelled: {why}",
     "사용자가 승인해 실행함: {result}\n출력 끝부분:\n{tail}\n전체 출력: {log}":
         "run after the user's approval: {result}\nend of output:\n{tail}\nfull output: {log}",
-    "실행 결과를 확인하지 못함 (listen 이 다시 시작됨). 출력: {log}":
-        "result unknown (listen restarted). output: {log}",
+    "실행 결과를 모름: listen 이 다시 시작됨. 아직 돌고 있을 수 있음 → 다시 등록하지 말고 출력과 실제 상태를 먼저 확인할 것. 출력: {log}":
+        "the result is unknown: listen restarted. The script may still be running → do not register it again; check its output and the "
+        "actual state first. Output: {log}",
     "⚠️ #{id}: listen 이 다시 시작돼 실행 결과를 확인하지 못함. 실행 중이었으면 계속 돌고 있을 수 있음. 출력: {log}":
         "⚠️ #{id}: listen restarted, so the run's result is unknown. It may still be running. Output: {log}",
     "거부: {why}": "refused: {why}",
@@ -415,8 +430,9 @@ class _Slot:
     id: str
     reserved: float                     # time.monotonic()
     started: bool = False
-    proc: subprocess.Popen | None = None
+    proc: "subprocess.Popen | _Adopted | None" = None
     stopped: bool = False
+    late: bool = False                 # 이어받은 실행이 제한 시간을 넘김
 
 
 BOOT = uuid.uuid4().hex                 # 이 프로세스 (listen 이 다시 뜨면 바뀜 → 옛 코드는 무효)
@@ -1129,24 +1145,84 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
 
 
 def _sweep_lost(conn: sqlite3.Connection, ch, now: float, log) -> None:
-    """이전 listen 이 실행하다 끝난 요청: 결과를 모르므로 다시 실행하지 않고 'lost' 로 닫고 알림. 프로세스마다 한 번."""
-    global _swept
+    """이전 listen 이 띄운 실행. 프로세스마다 한 번. 아직 돌고 있으면 자리를 이어받아 (다른 실행이 겹치지 않고 /run stop 이 닿게)
+    끝날 때까지 지켜보고, 아니면 결과를 모르므로 다시 실행하지 않고 'lost' 로 닫고 알림."""
+    global _swept, _slot
     if _swept:
         return
     _swept = True
     for row in _rows(conn, "state = 'running' AND (boot IS NULL OR boot != ?)", (BOOT,)):
+        alive = _still_running(row, now)
+        with _lock:
+            adopt = _slot is None and alive
+            if adopt:
+                _slot = _Slot(row["id"], time.monotonic(), started=True, proc=_Adopted(int(row["pid"])))
+        if not adopt:
+            _lose(conn, ch, row, now, log)
+            continue
         with conn:
-            conn.execute("UPDATE user_run SET state = 'lost', finished_at = ? WHERE id = ? AND state = 'running'", (now, row["id"]))
-            _event(conn, now, row["id"], "lost")
             _tell(conn, row["requester"], row["id"],
-                  t("실행 결과를 확인하지 못함 (listen 이 다시 시작됨). 출력: {log}", log=row["output_path"] or "-"), now, wake=True)
-        log(f"run #{row['id']} → lost")
+                  t("listen 이 다시 시작됐지만 스크립트는 계속 돌고 있음 → 다시 등록하지 말고 기다릴 것. 끝나면 알려 줌"), now)
+        log(f"run #{row['id']} 이어서 지켜봄 (pid {row['pid']})")
         if row["thread_ref"]:
-            try:
-                ch.reply(row["thread_ref"], t("⚠️ #{id}: listen 이 다시 시작돼 실행 결과를 확인하지 못함. 실행 중이었으면 계속 돌고 "
-                                              "있을 수 있음. 출력: {log}", id=row["id"], log=row["output_path"] or "-"), None)
-            except ChannelError as e:
-                log(f"run #{row['id']}: {e}")
+            _say(ch, row, t(
+                "🔄 #{id}: listen 이 다시 시작됨. 스크립트는 계속 돌고 있음 → 끝나면 알림. 중단: `/run stop`", id=row["id"]), log)
+
+
+def _say(ch, row: dict, text: str, log) -> None:
+    try:
+        ch.reply(row["thread_ref"], f"{text}\n`{_plain(_clean(Path(row['path']).name, 60))}`", None)  # 무엇의 결과인지
+    except ChannelError as e:
+        log(f"run #{row['id']}: {e}")
+
+
+def _lose(conn: sqlite3.Connection, ch, row: dict, now: float, log, state: str = "lost") -> None:
+    """이전 listen 이 띄운 실행을 닫음: 종료 코드를 모름 ('lost'), 사용자가 중단함 ('stopped'), 제한 시간 넘김 ('timeout')."""
+    where = row["output_path"] or "-"
+    if state != "lost":
+        told = t("사용자가 중단함. 출력: {log}", log=where) if state == "stopped" else t("제한 시간을 넘어 중단됨. 출력: {log}", log=where)
+        said = t("⏹ #{id} 중단함", id=row["id"]) if state == "stopped" else t("⏱ #{id} 제한 시간을 넘어 중단함", id=row["id"])
+    elif row["pid"]:
+        told = t("끝났지만 결과를 모름: 도는 사이 listen 이 다시 시작됨 → 다시 등록하지 말고 실제 상태를 먼저 확인할 것. 재시작 전까지의 출력: {log}", log=where)
+        said = t("⚠️ #{id}: 끝났지만 도는 사이 listen 이 다시 시작돼 종료 코드를 모름 → 실제로 됐는지 확인. 재시작 전까지의 출력: {log}",
+                 id=row["id"], log=where)
+    else:  # 막 띄우는 순간 listen 이 끝나 번호가 안 남음: 도는지도 모름
+        told = t("실행 결과를 모름: listen 이 다시 시작됨. 아직 돌고 있을 수 있음 → 다시 등록하지 말고 출력과 실제 상태를 먼저 확인할 것. 출력: {log}", log=where)
+        said = t("⚠️ #{id}: listen 이 다시 시작돼 실행 결과를 확인하지 못함. 실행 중이었으면 계속 돌고 있을 수 있음. 출력: {log}",
+                 id=row["id"], log=where)
+    with conn:
+        if conn.execute("UPDATE user_run SET state = ?, finished_at = ? WHERE id = ? AND state = 'running'",
+                        (state, now, row["id"])).rowcount != 1:
+            return
+        _event(conn, now, row["id"], state)
+        _tell(conn, reader(conn, row["requester"]), row["id"], told, now, wake=True)
+    log(f"run #{row['id']} → {state}")
+    if row["thread_ref"]:
+        _say(ch, row, said, log)
+
+
+def _watch_adopted(conn: sqlite3.Connection, ch, now: float, log) -> None:
+    """이어받은 실행이 끝났는지. 제한 시간은 처음 시작한 때부터 세고, 도는 사이 원격 실행을 꺼도(/run off) 그대로 적용함."""
+    global _slot
+    with _lock:
+        slot = _slot
+    if slot is None or not isinstance(slot.proc, _Adopted):
+        return
+    rows = _rows(conn, "id = ?", (slot.id,))
+    if slot.proc.poll() is None:
+        limit = _num(conn, TIMEOUT_KEY, TIMEOUT, TIMEOUT_MIN, TIMEOUT_MAX)
+        over = now - (rows[0]["started_at"] or now) - limit if rows else 0
+        if over > 0:
+            slot.late = True
+            _kill(slot.proc, signal.SIGKILL if over > KILL_WAIT else signal.SIGTERM)
+        return
+    with _lock:
+        if _slot is slot:
+            _slot = None
+    if slot.stopped or slot.late:
+        _kill(slot.proc, signal.SIGKILL)  # 멈추게 한 실행은 남은 자식까지
+    if rows:
+        _lose(conn, ch, rows[0], now, log, "stopped" if slot.stopped else "timeout" if slot.late else "lost")
 
 
 def _sweep_unstarted(conn: sqlite3.Connection, ch, now: float, log) -> None:
@@ -1182,6 +1258,7 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
     실행은 하지 않음 (실행은 channel_command 가 받은 코드로만)."""
     cfg, why = load(conn, ch.name)
     _sweep_lost(conn, ch, now, log)
+    _watch_adopted(conn, ch, now, log)
     _sweep_unstarted(conn, ch, now, log)
     marks = ",".join("?" * len(OPEN))
     rows = _rows(conn, f"state IN ({marks}) ORDER BY created_at", OPEN)
@@ -1582,6 +1659,13 @@ def pending_text(conn: sqlite3.Connection) -> str:
                       *scope.lines(time.time())]) or t("열린 실행 요청 없음")
 
 
+def busy() -> bool:
+    """실행 중이거나 승인돼 차례를 기다리는 스크립트가 있는지 (자동 업그레이드 재시작을 미룸)."""
+    from stoner import batch
+    with _lock:
+        return _slot is not None or bool(batch.queued())
+
+
 def stop() -> str:
     """실행 중인 스크립트(프로세스 묶음)에 종료 신호. 이미 보냈는데 안 멈췄으면 강제 종료."""
     with _lock:
@@ -1595,7 +1679,7 @@ def stop() -> str:
 
 # ---------- 실행 (listen 프로세스 안, 코드를 받은 뒤) ----------
 
-def _kill(proc: subprocess.Popen, sig: int) -> None:
+def _kill(proc: "subprocess.Popen | _Adopted", sig: int) -> None:
     try:
         os.killpg(proc.pid, sig)  # start_new_session 으로 띄워 pid = 프로세스 묶음
     except (ProcessLookupError, PermissionError):
@@ -1661,28 +1745,39 @@ def _finish(conn: sqlite3.Connection, pin: Pin, state: str, now: float, exit_cod
 
 
 class _Output:
-    """실행 출력: 실행한 프로세스 묶음만 쓰는 파이프를 listen 이 읽어 기록 파일에 쓰고 끝부분은 메모리에 둠 (재리뷰 2026-11-27 F).
-    기록 파일은 같은 사용자 권한으로 경로로 열어 덧붙일 수 있어서 결과 글의 출력은 파일에서 읽지 않음."""
+    """실행 출력: 스크립트가 쓰는 이름 없는 임시 파일을 listen 이 따라 읽어 기록 파일에 옮기고 끝부분은 메모리에 둠.
+    - 파이프가 아님: listen 이 다시 뜨면 파이프의 읽는 쪽이 닫혀, 돌던 스크립트가 다음 출력에서 죽었음 (배포가 중간에 멈춤)
+    - 이름이 없음: 기록 파일은 같은 사용자 권한으로 경로로 열어 덧붙일 수 있어서 결과 글의 출력은 파일에서 읽지 않음
+      (재리뷰 2026-11-27 F). 이 임시 파일은 만들자마자 이름을 지워 스크립트와 listen 만 쥠"""
 
-    def __init__(self, src: int, dst: int):
-        self.src, self.dst = src, dst
+    def __init__(self, src: int, dst: int, pid: int):
+        self.src, self.dst, self.pid = src, dst, pid
         self.end = bytearray()
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self._pump, daemon=True)
         self.thread.start()
 
     def _pump(self) -> None:
+        at = 0
         try:
-            while chunk := os.read(self.src, 65536):
-                with self.lock:
-                    self.end += chunk
-                    del self.end[:-TAIL_BYTES]
-                view = memoryview(chunk)
-                while view:
-                    try:
-                        view = view[os.write(self.dst, view):]
-                    except OSError:  # 기록 파일에 못 써도 결과 글의 출력은 그대로
-                        break
+            while True:
+                last = not _group_alive(self.pid)  # 먼저 보고 그다음 끝까지 읽음 (마지막 출력을 놓치지 않게)
+                if os.fstat(self.src).st_size < at:
+                    at = 0  # 스크립트가 출력을 비움 (> /dev/stdout)
+                while chunk := os.pread(self.src, 65536, at):
+                    at += len(chunk)
+                    with self.lock:
+                        self.end += chunk
+                        del self.end[:-TAIL_BYTES]
+                    view = memoryview(chunk)
+                    while view:
+                        try:
+                            view = view[os.write(self.dst, view):]
+                        except OSError:  # 기록 파일에 못 써도 결과 글의 출력은 그대로
+                            break
+                if last:
+                    return
+                time.sleep(0.1)
         except OSError:
             pass
         finally:
@@ -1690,10 +1785,62 @@ class _Output:
             os.close(self.dst)
 
     def tail(self, wait: float) -> bytes:
-        """지금까지 받은 끝부분. 실행이 끝난 뒤 남은 출력을 wait 초까지 기다림 (백그라운드로 남은 자식이 파이프를 쥐고 있을 수 있음)."""
+        """지금까지 받은 끝부분. 실행이 끝난 뒤 남은 출력을 wait 초까지 기다림 (백그라운드로 남은 자식이 더 쓸 수 있음)."""
         self.thread.join(wait)
         with self.lock:
             return bytes(self.end)
+
+
+def _spool(folder: Path) -> int:
+    """이름 없는 임시 파일 (스크립트의 stdout·stderr). 덧붙이기로 열어 여러 자식이 써도 겹치지 않음."""
+    fd, path = _new_file(folder, "spool")
+    os.close(fd)
+    try:
+        return os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+    finally:
+        os.unlink(path)
+
+
+def _group_alive(pid: int) -> bool:
+    try:
+        os.killpg(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):  # macOS 는 끝난 것만 남은 묶음에 PermissionError
+        return False
+
+
+class _Adopted:
+    """이전 listen 이 띄워 아직 도는 실행. 자식이 아니라 종료 코드는 알 수 없고, 살아 있는지와 중단만 다룸."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+
+    def poll(self) -> int | None:
+        """묶음이 아니라 스크립트 자신을 봄: 뒤에 남긴 자식(서버 등)까지 기다리면 자리가 안 비고 제한 시간에 그 자식을 죽임."""
+        try:
+            os.kill(self.pid, 0)
+            return None
+        except (ProcessLookupError, PermissionError):
+            return -1
+
+
+def _still_running(row: dict, now: float) -> bool:
+    """DB 에 적힌 pid 가 정말 그 실행인지: 묶음의 우두머리이고 시작 시각이 맞음 (번호를 물려받은 다른 프로세스를 잡지 않게).
+    명령은 안 봄: 스크립트가 exec 로 바꿀 수 있음."""
+    if not row["pid"] or not row["started_at"]:
+        return False
+    try:
+        out = subprocess.run(["/bin/ps", "-o", "pgid=,etime=", "-p", str(int(row["pid"]))], capture_output=True, text=True,
+                             timeout=5).stdout.split()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if len(out) != 2 or out[0] != str(row["pid"]):
+        return False
+    days, _, clock = out[1].rpartition("-")
+    age = int(days or 0) * 86400
+    for unit, part in zip((1, 60, 3600), reversed(clock.split(":"))):
+        age += unit * int(part)
+    return abs(now - age - row["started_at"]) < 60
 
 
 def _feed(fd: int, data: bytes) -> None:
@@ -1765,16 +1912,16 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
             log(f"run #{pin.id} → refused: {e}")
             return "refused"
         started = clock()
-        script_r = feed_w = out_r = out_w = None
+        script_r = feed_w = spool = None
         try:
             out_fd, output = _new_file(folder, "output.log")
             script_r, feed_w = os.pipe()
-            out_r, out_w = os.pipe()
+            spool = _spool(folder)
             proc = subprocess.Popen([*argv, f"/dev/fd/{script_r}"], pass_fds=(script_r,), cwd=str(Path(pin.path).parent),
-                                    env=child_env(pin, staging), stdin=subprocess.DEVNULL, stdout=out_w, stderr=subprocess.STDOUT,
+                                    env=child_env(pin, staging), stdin=subprocess.DEVNULL, stdout=spool, stderr=subprocess.STDOUT,
                                     start_new_session=True)
         except OSError as e:
-            for fd in (script_r, feed_w, out_r, out_w):
+            for fd in (script_r, feed_w, spool):
                 if fd is not None:
                     os.close(fd)
             _finish(conn, pin, "error", clock(), error=str(e), output=output)
@@ -1783,9 +1930,8 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
             log(f"run #{pin.id} → error: {e}")
             return "error"
         os.close(script_r)
-        os.close(out_w)
         threading.Thread(target=_feed, args=(feed_w, pin.content), daemon=True).start()
-        captured = _Output(out_r, os.dup(out_fd))
+        captured = _Output(spool, os.dup(out_fd), proc.pid)
         with _lock:
             slot.proc = proc
         with conn:
@@ -1815,7 +1961,7 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
         else:
             state, line = "failed", t("❌ #{id} 실패 · 종료 코드 {code} · {sec}", id=pin.id, code=code, sec=sec)
         _finish(conn, pin, state, clock(), exit_code=code, output=output)
-        # 출력은 listen 이 파이프에서 받은 것 (기록 파일은 다른 프로세스가 덧붙일 수 있어 다시 읽지 않음)
+        # 출력은 listen 이 이름 없는 임시 파일에서 읽은 것 (기록 파일은 다른 프로세스가 덧붙일 수 있어 다시 읽지 않음)
         shown = tail_text(captured.tail(OUTPUT_WAIT)) or t("(출력 없음)")
         where = t("전체 출력: `{log}`", log=_plain(str(output)))
         try:
