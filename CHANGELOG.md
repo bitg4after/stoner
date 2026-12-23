@@ -33,6 +33,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - What happened to a run reaches both sides even when the network drops. A result that could not be sent is sent again later and `/run` lists recent runs. A request that could not be posted is tried for about ten minutes and can then be asked for again. The session that registered it is woken when you refuse, and a message about a run that did not happen says whether to register again. Requests canceled by several wrong codes can be asked for again. Pressing [Run] twice on a high-risk script says that nothing has run yet.
 - Data that another process writes to the database can no longer make `stoner listen` overwrite the script content of a request that is waiting for approval.
 
+### Fixed
+
+- A new worker is no longer recorded as started when the terminal tool (herdr or cmux) is off. `stoner send --to new` fails with the reason and how to switch tools, and leaves no message or task behind. Starting a dispatcher and reassigning a task check too. It used to look like a success although no tab opened, so the work just stopped.
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed

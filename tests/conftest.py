@@ -132,6 +132,15 @@ def _no_detached_deliver(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_launcher_probe(monkeypatch):
+    """새 세션을 띄우기 전에 이 맥의 실제 cmux·herdr 에 묻지 않게. 확인 자체는 tests/test_launch_probe.py 가 되살려 봄."""
+    from stoner import ingress
+    real = ingress.require_launcher
+    monkeypatch.setattr(ingress, "require_launcher", lambda template: None)
+    return real
+
+
+@pytest.fixture(autouse=True)
 def _no_native_procs(monkeypatch):
     """설치된 Rust stoner-procs 가 있어도 가짜 ps·lsof 출력을 쓰는 테스트가 실제 프로세스를 읽지 않게.
     stoner-procs 경로는 tests/test_native_procs.py 가 직접 되살려 봄."""
