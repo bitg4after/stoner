@@ -28,8 +28,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Opening a choice in the web puts the cursor on the question. It used to go to the reply box, where a typed answer left as a message and the question stayed open. After an answer from the keyboard, the focus no longer drops to the top of the page.
 - The web keeps Allow, Deny and the choices for as long as the prompt is open. They used to go away without a word ten minutes after the request, and the open page went back to the list. The page also stays on the same request when the hook of a worker stops waiting and the normal prompt opens. Channel buttons still expire.
 - The web asks you to type `allow` for a command with hidden parts (`token=[hidden]`), as it does for a risky one, because the hidden part can hold another command.
-- During a remote approval session, a risky command whose text had to be partly hidden, such as `token=[hidden]`, still got an Allow button in the channel. The hidden part can hold another command. It now gets no button and says to check on the computer.
-- Reading a tab screen in the web dashboard needs a connected browser. The access token alone could show commands that the lists hide because they may hold secrets.
 - A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
 - A question that an agent asked in plain text takes one answer. A second window could answer it again.
 - A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. It also survives a reload in the same tab, and closing the page asks first.
@@ -55,6 +53,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- During a remote approval session, a risky command whose text had to be partly hidden, such as `token=[hidden]`, still got an Allow button in the channel. The hidden part can hold another command. It now gets no button and says to check on the computer.
+- Reading a tab screen in the web dashboard needs a connected browser. The access token alone could show commands that the lists hide because they may hold secrets.
 - In a writable dashboard, answering a request, typing into a tab, sending a message, changing a setting and applying a cleanup now need a connected browser (the one that opened first, or one linked with **More → Connect another browser**). The access token alone, which worker sessions on the same account can read, was enough before. A browser that is not connected no longer receives the means to answer or commands that may hold secrets, and says how to connect.
 - Allow and Deny from the web, Telegram and Slack no longer go to a different prompt that is on screen. When Claude calls several tools together, it shows one prompt at a time, and allowing the later command could approve the command shown first. Keys are now sent only when the command inside the open prompt is the requested one. Otherwise you are told that nothing was sent. Tools whose prompt stoner does not recognize, such as `Skill`, must be answered in the tab.
 - When several tools are called together, the button you get is for the prompt that is open now. Requests in the middle can be answered too.
