@@ -2482,6 +2482,47 @@ def test_docs_tab_follows_language(db, tmp_path, monkeypatch):
         ("(intro)", "# stoner\nintro"), ("Install", "```\n## not a heading\n```")]
 
 
+def test_details_open_linked_work_task_and_session(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="sess-1", to_type="session", to_value="sess-1", subject="묶음",
+                           body="본문", now=now)
+        tid = top.tasks.add(conn, "연결된 할 일", now, owner="sess-1")
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (mid, tid))
+        conn.execute("UPDATE message SET ticket_key='DP-1' WHERE id=?", (mid,))
+        noted = top.memo.add(conn, "연결된 메모", now=now, ticket="DP-1", notify=False)
+        loose = top.memo.add(conn, "혼자 있는 메모", now=now, notify=False)
+        gone = mailbox.send(conn, kind="event", sender="missing-session", to_type="session", to_value="sess-1", body="x", now=now)
+
+        conn.execute("UPDATE message SET ticket_key='NOPE-9' WHERE id=?", (gone,))
+
+    def links(kind, ref):
+        return {line.kind: line.ref for line in top.detail(conn, kind, str(ref), now, "/r")[1]
+                if isinstance(line, top.Item) and str(line.kind).startswith("open_")}
+
+    assert links("message", mid) == {"open_session": "sess-1", "open_task": str(tid), "open_unit": "DP-1"}
+    assert links("memo", noted) == {"open_unit": "DP-1"}
+    assert links("memo", loose) == {}  # 연결된 작업이 없으면 이동하지 않음
+    assert "open_unit" not in links("message", gone)  # 기록에 없는 티켓은 글자로만
+    with conn:
+        eid = conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source,work_unit_id) VALUES(?,'jira_status',?,'{}','sync','DP-1')",
+                           (now + 5, "아주 긴 이벤트 " * 12 + "끝")).lastrowid
+    event = next(line for line in top.detail(conn, "unit", "DP-1", now, "/r")[1] if getattr(line, "kind", None) == "event")
+    assert event.ref == str(eid)
+    assert "끝" in "".join(getattr(x, "text", x) for x in top.detail(conn, "event", event.ref, now, "/r", cols=40)[1])
+    assert links("event", eid) == {"open_unit": "DP-1"}
+    app = top.App("/r", 5)
+    app.reload()
+    app.open_detail("message", mid)
+    for kind, expected in (("open_task", "task"), ("open_unit", "unit"), ("open_session", "session")):
+        app.dcursor = here = next(i for i, line in enumerate(app.detail[1]) if getattr(line, "kind", None) == kind)
+        app.handle(10, 40)
+        assert app.detail[2] == expected
+        app.handle(27, 40)
+        assert app.detail[2:] == ("message", mid) and app.dcursor == here
+
+
 def test_docs_render_markdown_for_the_terminal():
     from stoner import top_docs
 

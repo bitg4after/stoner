@@ -162,7 +162,7 @@ _EN = {
         "none — stoner memo '<text>' or ask an agent to note it",
     "이 세션이 남긴 메모 {n}": "memos left by this session {n}", "메모 #{ref}": "memo #{ref}",
     "끝남 {ago}": "done {ago}", "열림": "open", "#{id}  {state}  ·  남김 {ago}  — e 고치기 · x 끝냄·되돌림":
-        "#{id}  {state}  ·  left {ago}  — e edit · x done·reopen", "작업        {unit}": "work        {unit}",
+        "#{id}  {state}  ·  left {ago}  — e edit · x done·reopen",
     "worktree    {path}": "worktree    {path}", "남긴 세션   {sid}  (Enter 로 열기)": "left by     {sid}  (Enter to open)",
     "메모 #{id} 끝냄": "memo #{id} done", "메모 #{id} 되돌림": "memo #{id} reopened",
     "Enter 메모 열기": "Enter open memo", "＋ 새 메모  — Enter 또는 n": "＋ new memo  — Enter or n",
@@ -201,8 +201,7 @@ _EN = {
     "메시지 (받음·보냄)  — Enter 로 이 세션에 보내기": "Messages (received·sent)  — Enter to send to this session",
     "보냄": "sent", "받음({adapter})": "received({adapter})", "  없음": "  none",
     "세션 {ref} · {agent}": "Session {ref} · {agent}", "메시지 #{ref}": "Message #{ref}",
-    "보낸 쪽 {sender}  →  {to}": "From {sender}  →  {to}",
-    "티켓 {ticket}  ·  답장 대상 {reply}": "Ticket {ticket}  ·  reply to {reply}",
+    "답장 대상": "Reply to", "(Enter 로 열기)": "(Enter to open)",
     "생성 {created}  ·  만료 {expires}": "Created {created}  ·  expires {expires}", "제목: {subject}": "Subject: {subject}",
     "  확인 {ago}": "  acked {ago}", "  미확인": "  not acked", "  아직 전달 안 됨": "  not delivered yet",
     # 동작 결과
@@ -1499,6 +1498,27 @@ def memo_source(m, titles: dict[str, str]) -> str:
     return f"{name} → {t('사용자')}" if m.for_user else name
 
 
+def _field(name: str, value: str) -> str:
+    """상세의 '이름  값' 줄. 값이 같은 칸에서 시작하게 (한글은 두 칸)."""
+    return name + " " * max(2, 12 - width(name)) + value
+
+
+def _unit_line(name: str, shown: str, unit: str | None):
+    """작업·티켓 줄. 기록된 작업이면 Enter 로 작업 상세를 엶."""
+    return Item(_field(name, f"{shown}  " + t("(Enter 로 열기)")), "open_unit", unit) if unit else _field(name, shown)
+
+
+def _party_line(conn, name: str, value: str | None, to_type: str | None = None):
+    """메시지의 보낸 쪽·받는 쪽. 아는 세션이면 역할·제목과 ID 앞 8자를 보이고 Enter 로 세션 상세를 엶."""
+    if to_type in (None, "session") and value:
+        row = conn.execute("SELECT title, (SELECT role FROM session_role WHERE session_id = s.session_id ORDER BY role LIMIT 1) "
+                           "FROM agent_session s WHERE session_id = ?", (value,)).fetchone()
+        if row:
+            return Item(_field(name, f"{session_name(*row) or '-'} ({value[:8]})"), "open_session", value)
+    raw = to_type + (f":{value}" if value else "") if to_type else mailbox.display_sender(value)
+    return _field(name, raw)
+
+
 def _memo_unit(m, root: str) -> str:
     return (m.unit or "-").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/")
 
@@ -1607,11 +1627,11 @@ def _unit_detail(conn, ref: str, now: float, root: str, expanded: frozenset = fr
     memos = memo.find(conn, unit=ref, limit=20)
     lines += ["", heading(t("메모 {n}  — Enter 로 이 작업에 새 메모", n=len(memos)), "memo_new", ref)] + memo_lines(memos, now)
     lines += ["", heading(t("최근 이벤트"))]
-    events = conn.execute("SELECT ts, summary FROM event_log WHERE work_unit_id = ? ORDER BY ts DESC LIMIT 50",
+    events = conn.execute("SELECT id, ts, summary FROM event_log WHERE work_unit_id = ? ORDER BY ts DESC LIMIT 50",
                           (ref,)).fetchall()
-    for ts, summary in events:
+    for eid, ts, summary in events:
         cells = [("", ""), (time.strftime('%m-%d %H:%M', time.localtime(ts)), "time"), (i18n.tr(summary), "")]
-        lines.append(Item("  ".join(c for c, _ in cells if c), cells=cells))
+        lines.append(Item("  ".join(c for c, _ in cells if c), "event", str(eid), cells=cells))  # Enter 로 전문
     if not events:
         lines.append(t("  없음"))
     return t("작업 {ref}", ref=name), lines
@@ -1757,15 +1777,23 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         mkind, state, sender, to_type, to_value, ticket, subject, body, refs, reply_to, priority, created, expires = row
         lines = [
             f"#{ref}  {mkind}/{state}  priority {priority}",
-            t("보낸 쪽 {sender}  →  {to}", sender=sender, to=to_type + (':' + to_value if to_value else '')),
+            _party_line(conn, t("보낸 쪽"), sender),
+            _party_line(conn, t("받는 쪽"), to_value, to_type),
         ]
+        for tid, title in conn.execute("SELECT id, title FROM task WHERE handoff_id = ? OR source_id = ? ORDER BY id LIMIT 5",
+                                       (ref, ref)):
+            lines.append(Item(_field(t("할 일 #{ref}", ref=tid), title), "open_task", str(tid)))
 
         def known(mid: str | None) -> bool:  # 이 DB 에 있는 메시지면 Enter 로 따라감
             return bool(mid) and conn.execute("SELECT 1 FROM message WHERE id = ?", (mid,)).fetchone() is not None
 
-        reply_line = t("티켓 {ticket}  ·  답장 대상 {reply}", ticket=ticket or "-", reply=reply_to or "-")
+        if ticket:
+            unit = conn.execute("SELECT id FROM work_unit WHERE ticket_key = ? OR id = ? LIMIT 1", (ticket, ticket)).fetchone()
+            lines.append(_unit_line(t("티켓"), ticket, unit and unit[0]))
+        if reply_to:
+            reply_line = _field(t("답장 대상"), f"#{reply_to}")
+            lines.append(Item(reply_line, "message", reply_to) if known(reply_to) else reply_line)
         lines += [
-            Item(reply_line, "message", reply_to) if known(reply_to) else reply_line,
             t("생성 {created}  ·  만료 {expires}", created=time.strftime('%m-%d %H:%M', time.localtime(created)),
               expires=time.strftime('%m-%d %H:%M', time.localtime(expires)) if expires else '-'),
             "", t("제목: {subject}", subject=subject or "-"), "",
@@ -1806,7 +1834,8 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
             else:
                 date = time.strftime("%Y-%m-%d %H:%M", time.localtime(m.until))
                 lines.append(t("만료됨 {date}" if m.expired(now) else "만료 시각 {date}", date=date))
-        lines += [t("작업        {unit}", unit=_memo_unit(m, root)),
+        unit = m.unit and conn.execute("SELECT id FROM work_unit WHERE id = ?", (m.unit,)).fetchone()
+        lines += [_unit_line(t("작업"), _memo_unit(m, root), unit and unit[0]),
                   t("worktree    {path}", path=(m.path or "-").removeprefix(root))]
         if m.author:
             lines.append(Item(t("남긴 세션   {sid}  (Enter 로 열기)", sid=m.author), "open_session", m.author))
@@ -3009,7 +3038,7 @@ class App:
                 self.open_detail(line.kind, line.ref, push=True)
             elif key == ord("t") and (target := self.lineage_target(line)):
                 self.open_detail(*target, push=True)
-            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("open_session", "open_unit"):
+            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("open_session", "open_unit", "open_task"):
                 self.open_detail(line.kind.removeprefix("open_"), line.ref, push=True)
             elif key in (10, 13, curses.KEY_ENTER) and line and line.kind == "mermaid":
                 try:
@@ -3273,7 +3302,7 @@ class App:
             line = self.detail_line()
             extra = {"pr": [t("Enter/g PR 열기"), t("c PR 링크 복사")],
                      "session": [t("Enter/g 세션 이동"), t("m 메시지"), t("c ID 복사")],
-                     "open_unit": [t("→/Enter 작업 상세")], "goal": [t("→/Enter 상세")],
+                     "open_unit": [t("→/Enter 작업 상세")], "open_task": [t("→/Enter 상세")], "goal": [t("→/Enter 상세")],
                      "open_session": [t("→/Enter 상세"), t("g pane 이동"), t("c ID 복사")],
                      "compose": [t("Enter 보내기")], "fold": [t("Enter/→ 펼치기·접기")],
                      "prod": [t("Enter 전체 ↔ 운영 PR 만")], "memo": [t("Enter 메모 열기"), t("e 고치기"), t("x 끝냄·되돌림")],
