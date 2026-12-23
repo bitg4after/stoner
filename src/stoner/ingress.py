@@ -2598,6 +2598,8 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     decides = threading.Thread(target=hookdecide.serve, args=(stop, _log), daemon=True)  # 훅 ↔ 채널·웹 답
     backoff = 1
     heartbeat_at = None
+    from stoner import distribution
+    distribution.remember_python()  # 업그레이드가 이 설치본의 Python 을 지운 뒤에도 실행을 전달할 수 있게
     upgraded = _upgrade_watch()  # brew upgrade 뒤 옛 코드로 계속 돌지 않게 (받은 말은 커서와 함께 적재된 뒤라 잃지 않음)
     try:
         worker.start()
