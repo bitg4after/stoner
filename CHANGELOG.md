@@ -10,6 +10,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Telegram replies, buttons and approval cards go out faster: `stoner listen` keeps its connection to Telegram open instead of connecting again for every call. Six calls in a row took 2.2 s instead of 4.8 s on one Mac. A message that was fully sent but got no answer is not repeated on the spot, and proxy setups work as before.
 
+### Fixed
+
+- `stoner listen` finds the tabs of sessions that stoner started, so it can read their screens and wake them. It could not find any of them, so it reported sessions running a long command as "idle with no waiter" and could not wake the ones that were idle. `stoner log --msg` now says when a working session will get the message and when a session is stopped at a prompt, and no longer lists stoner's own alerts as replies or unrelated records as a dispatcher incident.
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed

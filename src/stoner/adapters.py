@@ -337,13 +337,35 @@ def cmux_surface_of(pid: int | None, surfaces=None) -> str | None:
     for surface in tabs:
         if surface.get("tty") == tty and surface.get("id"):
             return surface["id"]
-    # `cmux new-workspace --command` 로 띄운 탭(dispatcher 등)은 cmux tree 에 tty 가 없음.
-    # 그때만 프로세스 환경의 CMUX_SURFACE_ID 를 씀. tty 가 있는 탭이면 쓰지 않음 — herdr 안 세션은
-    # 바깥 탭(셸이라 tty 있음)의 값을 물려받기 때문
+    return cmux_surface_by_env(pid, tabs)
+
+
+def cmux_surface_by_env(pid: int, tabs: list[dict]) -> str | None:
+    """`cmux new-workspace --command` 로 띄운 탭(stoner 가 띄운 작업 세션·dispatcher)은 cmux tree 에 tty 가 없음.
+    그때만 프로세스 환경의 CMUX_SURFACE_ID 를 씀. tty 가 있는 탭이면 쓰지 않음 — herdr 안 세션은
+    바깥 탭(셸이라 tty 있음)의 값을 물려받기 때문. 그 탭 안의 tmux·script 등에서 뜬 세션도 값을 물려받으므로, cmux 가 그 탭에
+    직접 띄운 터미널에서 도는 프로세스일 때만 씀 (남의 탭에 글을 넣지 않게)."""
     env_surface = _process_env(pid).get("CMUX_SURFACE_ID")
-    if env_surface and any(x.get("id") == env_surface and not x.get("tty") for x in tabs):
+    if env_surface and any(x.get("id") == env_surface and not x.get("tty") for x in tabs) and _started_by_cmux(pid):
         return env_surface
     return None
+
+
+def _started_by_cmux(pid: int) -> bool:
+    """조상을 거슬러 갈 때 같은 tty 가 이어지다 바로 cmux 앱이 나오는지 (실측: claude ← zsh ← login ← cmux).
+    중간에 tmux 서버나 다른 tty 가 끼면 그 탭의 터미널이 아님. 확인하지 못하면 False.
+    하나씩 읽음: 전체 목록은 한 번에 200ms, 하나는 4ms (실측)."""
+    tty = None
+    for _ in range(12):
+        parts = (run(["ps", "-o", "ppid=,tty=,comm=", "-p", str(pid)], timeout=2) or "").split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            return False
+        if tty is None:
+            tty = parts[1]
+        elif parts[1] != tty:
+            return "?" in parts[1] and os.path.basename(parts[2].strip()).startswith("cmux")
+        pid = int(parts[0])
+    return False
 
 
 def _process_env(pid: int) -> dict[str, str]:

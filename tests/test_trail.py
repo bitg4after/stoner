@@ -41,11 +41,40 @@ def test_delivered_and_acked_message_shows_adapter_lag_ack_and_reply(conn):
     assert f"답장  #{reply}" in out and f"넘김  #{passed}" in out
 
 
+def test_working_receiver_is_not_shown_as_missing_a_waiter(conn, monkeypatch):
+    """긴 도구가 도는 세션은 대기자가 없는 것이 정상. 언제 받는지를 알려 줌."""
+    monkeypatch.setattr(trail, "_alive", lambda *_: True)
+    mid = _send(conn, "session", WORK)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = ?, turn_ended_at = ?, last_seen_at = ?, waiter_token = NULL "
+                     "WHERE session_id = ?", (NOW - 400, NOW - 900, NOW - 300, WORK))
+    out = trail.message(conn, f"#{mid}", NOW)
+    assert "작업 중 — 지금 도는 도구나 턴이 끝나면 메시지를 받음" in out and "대기자 없음" not in out
+
+
 def test_legacy_missing_session_warns_only_when_no_delivery(conn):
     mid = _send(conn, "session", "unknown-session")
     assert "받는 이 0명" in trail.message(conn, mid, NOW)
     known = _send(conn, "session", WORK)
     assert "받는 이 0명" not in trail.message(conn, known, NOW)
+
+
+def test_session_stopped_at_a_prompt_is_not_called_working(conn, monkeypatch):
+    """확인 창에서 멈춘 세션은 기다린다고 풀리지 않음 → 답해야 받는다고 적음. 이 메시지와 무관한 감시 기록과 stoner 가 보낸
+    알림을 '디스패처 사건'·'답장' 으로 보여 주지 않음."""
+    mid = _send(conn, "session", WORK, at=NOW - 360)
+    monkeypatch.setattr(trail, "_alive", lambda *_: True)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = ?, turn_ended_at = ?, last_seen_at = ? "
+                     "WHERE session_id = ?", (NOW - 400, NOW - 900, NOW - 300, WORK))
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')", (WORK, NOW - 300))
+        conn.executemany("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES (?, ?, ?, 0, ?)",
+                         [("approval-wait", WORK, NOW - 360, NOW - 100), ("codex-app-wake", WORK, NOW - 360, None)])
+    alert = _send(conn, "session", WORK, at=NOW - 90, kind="event", sender="stoner", reply_to=mid)
+    out = trail.message(conn, mid, NOW)
+    assert "이유: 확인 창에서 멈춤 — 그 탭에서 답하면 메시지를 받음" in out and "작업 중" not in out
+    assert out.count("감시  ") == 1 and "확인 창에서 멈춘 것을 알림" in out
+    assert f"알림  #{alert}" in out and "답장  #" not in out
 
 
 def test_undelivered_message_explains_why_and_shows_wake_attempts(conn):
@@ -55,7 +84,7 @@ def test_undelivered_message_explains_why_and_shows_wake_attempts(conn):
                      "VALUES ('wake', ?, ?, 2, ?, ?, 'cmux 알림')", (WORK, NOW - 120, NOW - 100, NOW - 80))
     out = trail.message(conn, mid, NOW)
     assert "아직 안 가져감 (2분째)" in out and "이유: 세션 종료됨" in out      # 테스트에서는 프로세스가 없어 종료로 봄
-    assert "깨우기 2회" in out and "한 일: cmux 알림" in out and "사용자에게 알림" in out
+    assert "깨우기 2회" in out and "한 일: cmux 알림" in out and "못 깨웠다고 알림" in out
     # 대기자가 살아 있으면 그렇게 보임
     with conn:
         conn.execute("UPDATE agent_session SET waiter_token = 't', waiter_until = ? WHERE session_id = ?", (NOW + 3600, WORK))

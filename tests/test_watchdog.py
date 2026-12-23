@@ -82,6 +82,108 @@ def test_check_reuses_surface_lookups_only_within_one_round(monkeypatch):
     assert screen_calls == notices == ["s1", "s2", "s1", "s2"]
 
 
+@pytest.mark.parametrize("scr, notified", [
+    ("✻ Baking… (1h 3m 59s · ↓ 121k tokens)\n  esc to interrupt", []),
+    ("✻ Baked for 5s · done\n❯ ", ["SURF"]),
+])
+def test_tab_started_by_command_has_no_tty_but_is_still_read_and_woken(monkeypatch, scr, notified):
+    """stoner 가 띄운 탭은 cmux 목록에 tty 가 없음 (2026-12-24: 11개 세션 모두 못 찾아, 1분 넘게 도는 도구를 '쉬는 중' 으로
+    세 번 잘못 알리고 정말 쉬는 세션은 못 깨웠음)."""
+    notices = []
+    monkeypatch.setattr(watchdog, "cmux_surfaces", lambda: [{"tty": None, "id": "SURF"}, {"tty": "ttys009", "id": "SHELL"}])
+    monkeypatch.setattr(watchdog, "tty_of", lambda pid: "ttys001")
+    monkeypatch.setattr(adapters, "_process_env", lambda pid: {"CMUX_SURFACE_ID": "SURF"})
+    monkeypatch.setattr(adapters, "_started_by_cmux", lambda pid: True)
+    monkeypatch.setattr(watchdog, "screen", lambda surface: scr if surface == "SURF" else None)
+    monkeypatch.setattr(adapters, "cmux_message", lambda surface, _: notices.append(surface) or True)
+    monkeypatch.setattr(watchdog, "cmux_paste", lambda *_: True)
+    conn = store.connect()
+    with conn:
+        store.insert_session(conn, "s1", "claude", None, "cmux", "/tmp", 101, 10.0)
+    send(conn, "s1", 100.0)
+    watchdog.check(conn, 105.0, live=agents.LiveSessions({"s1": 101}, {"claude"}))
+    assert notices == notified
+
+
+@pytest.mark.parametrize("tabs, env, found", [
+    ([{"tty": "ttys001", "id": "MINE"}, {"tty": None, "id": "ENV"}], "ENV", "MINE"),       # tty 가 먼저
+    ([{"tty": "ttys009", "id": "ENV"}], "ENV", None),                                       # 물려받은 바깥 셸 탭
+    ([{"tty": "ttys001", "id": "A"}, {"tty": "ttys001", "id": "B"}, {"tty": None, "id": "ENV"}], "ENV", None),  # 못 고르면 모름
+    ([{"tty": None, "id": "OTHER"}], "ENV", None),                                          # 닫힌 탭
+])
+def test_tab_lookup_trusts_the_environment_only_without_a_tty_match(monkeypatch, tabs, env, found):
+    monkeypatch.setattr(watchdog, "tty_of", lambda pid: "ttys001")
+    monkeypatch.setattr(adapters, "_process_env", lambda pid: {"CMUX_SURFACE_ID": env})
+    monkeypatch.setattr(adapters, "_started_by_cmux", lambda pid: True)
+    s = watchdog.Session("s1", "claude", 101, None, "제목", 0.0, None, None, None, None)
+    assert watchdog.locate_surface(s, surfaces=lambda: tabs) == found
+
+
+CMUX_APP = "/Applications/cmux.app/Contents/MacOS/cmux"
+
+
+@pytest.mark.parametrize("procs, found", [
+    ({101: (90, "ttys001", "claude"), 90: (80, "ttys001", "-/bin/zsh"), 80: (70, "ttys001", "login"), 70: (1, "??", CMUX_APP)}, "ENV"),
+    # 그 탭 안의 tmux 에서 뜬 다른 세션: 환경값은 물려받지만 터미널은 tmux 서버의 것
+    ({101: (90, "ttys007", "claude"), 90: (60, "ttys007", "zsh"), 60: (1, "??", "tmux")}, None),
+    # 그 탭 안에서 다른 pty 로 띄운 세션 (script 등): 조상에 바깥 탭의 tty 가 먼저 나옴
+    ({101: (90, "ttys007", "claude"), 90: (80, "ttys001", "script"), 80: (70, "ttys001", "zsh"), 70: (1, "??", CMUX_APP)}, None),
+    ({}, None),  # 확인하지 못하면 모름
+])
+def test_inherited_tab_id_is_not_used_to_type_into_another_sessions_tab(monkeypatch, procs, found):
+    def ps(cmd, timeout=None, **_):
+        assert cmd[0] == "ps"
+        row = procs.get(int(cmd[-1]))
+        return f"{row[0]:>5} {row[1]:<8} {row[2]}\n" if row else None
+    monkeypatch.setattr(watchdog, "tty_of", lambda pid: "ttys007")
+    monkeypatch.setattr(adapters, "_process_env", lambda pid: {"CMUX_SURFACE_ID": "ENV"})
+    monkeypatch.setattr(adapters, "run", ps)
+    s = watchdog.Session("s1", "claude", 101, None, "제목", 0.0, None, None, None, None)
+    assert watchdog.locate_surface(s, surfaces=lambda: [{"tty": None, "id": "ENV"}]) == found
+
+
+@pytest.mark.parametrize("status, attempts", [("idle", 1), ("working", None)])
+def test_herdr_idle_is_believed_over_a_turn_without_an_end(conn, calls, monkeypatch, status, attempts):
+    """Esc 로 멈춘 턴은 끝 기록이 없음. herdr 가 쉬는 중이라고 하면 10분을 기다리지 않음."""
+    session(conn, "s1")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = 90, turn_ended_at = 50, last_seen_at = 95 WHERE session_id = 's1'")
+    monkeypatch.setattr(store, "session_in_herdr", lambda *_: True)
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {"s1": {"agent_status": status, "pane_id": "p"}})
+    send(conn, "s1", 100.0)
+    check(conn, 200.0)
+    row = conn.execute("SELECT attempts FROM watchdog WHERE kind = 'wake' AND ref = 's1'").fetchone()
+    assert (row[0] if row else None) == attempts
+
+
+def test_open_turn_with_an_unreadable_screen_is_working_until_the_stuck_limit(conn, calls):
+    """화면을 못 읽는 세션(데스크톱 앱 등)의 긴 도구: 10분까지 기다리고, 그 뒤에도 '쉬는 중' 이라고 단정하지 않음."""
+    session(conn, "disp")
+    session(conn, "s1")
+    ingress.assign(conn, "disp", 10.0)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = 90, turn_ended_at = 50, last_seen_at = 95 WHERE session_id = 's1'")
+    send(conn, "s1", 100.0)
+    for now in (200.0, 400.0, 690.0):
+        assert check(conn, now) == []
+    assert conn.execute("SELECT COUNT(*) FROM watchdog").fetchone()[0] == 0
+    texts = []
+    for now in (700.0, 706.0, 720.0, 1100.0):
+        texts += [a.text for a in check(conn, now)]
+    texts += [r[0] for r in conn.execute("SELECT body FROM message WHERE sender = 'stoner'")]
+    assert sum("턴이 끝났다는 기록 없음" in x for x in texts) >= 2  # dispatcher 에 깨워 달라는 글과 사용자 알림 모두
+    assert not any("쉬는 중" in x for x in texts)
+
+
+def test_ended_turn_with_an_unreadable_screen_is_still_idle(conn, calls):
+    session(conn, "s1")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = 50, turn_ended_at = 90, last_seen_at = 90 WHERE session_id = 's1'")
+    send(conn, "s1", 100.0)
+    check(conn, 200.0)
+    assert conn.execute("SELECT attempts FROM watchdog WHERE kind = 'wake' AND ref = 's1'").fetchone() == (1,)
+
+
 def test_waiter_clears_its_mark_when_time_runs_out(conn):
     session(conn, "s1")
     assert adapters.wait_and_wake("s1", timeout_sec=adapters.WAIT_MARGIN_SEC, poll=0.01) == 0
@@ -120,7 +222,7 @@ def test_idle_session_without_waiter_is_woken_twice_then_alerted_once(conn, call
     assert check(conn, 119.0) == []
     (alert,) = check(conn, 120.0)
     assert alert.message_id == mid
-    assert "Airflow PR (s1)" in alert.text and "깨울 대기자 없음" in alert.text and f"#{mid}" in alert.text
+    assert "Airflow PR (s1)" in alert.text and "쉬는 중이고 자동으로 못 깨움" in alert.text and f"#{mid}" in alert.text
     assert "wake_terminal on (꺼 둔 자동 입력 다시 켜기)" in alert.text and calls["paste"] == []
     told = conn.execute("SELECT kind, sender, priority, body FROM message WHERE to_value = 'disp'").fetchall()
     assert len(told) == 1 and told[0][:3] == ("event", "stoner", "normal") and "세션 무응답" in told[0][3]
@@ -518,7 +620,7 @@ def test_codex_running_approved_command_is_not_reported_as_approval_wait(conn, c
     assert alert.message_id == mid and "승인 대기" not in alert.text and "작업 중" in alert.text
     assert not alert.managed_approval
     if not delivered:
-        assert "hook-inject" in alert.text
+        assert "다음 도구 호출 때 받음" in alert.text
     assert calls["cmux"] == [] and calls["paste"] == []
     assert watchdog.check(conn, 2001.0, live=live) == []
 
@@ -743,7 +845,7 @@ def test_claude_dialog_wait_defers_instead_of_wake(conn, calls):
     mid = send(conn, "s1", 100.0)
     waittab.mark(conn, "s1", "question", 99.0, move=False)
     (alert,) = check(conn, 2000.0)
-    assert alert.message_id == mid and "확인 창 대기" in alert.text and "무응답" not in alert.text
+    assert alert.message_id == mid and "확인 창에서 멈춤" in alert.text and "무응답" not in alert.text
     assert calls["cmux"] == [] and calls["paste"] == [] and not alert.managed_approval
     assert check(conn, 2001.0) == []
     (payload,) = conn.execute("SELECT payload FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone()
@@ -783,7 +885,7 @@ def test_claude_dialog_on_screen_defers_wake(conn, calls, reason, shown):
     send(conn, "s1", 100.0)
     waittab.mark(conn, "s1", reason, 99.0, move=False)
     (alert,) = check(conn, 2000.0)
-    assert "확인 창 대기" in alert.text and calls["cmux"] == [] and calls["paste"] == []
+    assert "확인 창에서 멈춤" in alert.text and calls["cmux"] == [] and calls["paste"] == []
 
 
 def test_claude_dialog_closed_without_hook_is_woken(conn, calls):
@@ -834,7 +936,7 @@ def test_claude_dialog_in_herdr_reads_its_pane(conn, calls, monkeypatch):
     waittab.mark(conn, "s1", "question", 99.0, move=False)
     send(conn, "s1", 100.0)
     (alert,) = check(conn, 2000.0)
-    assert "확인 창 대기" in alert.text
+    assert "확인 창에서 멈춤" in alert.text
 
 
 def test_question_shown_ignores_past_question():
