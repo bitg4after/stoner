@@ -624,11 +624,15 @@ function daysPast(date) {
 
 // Goals that the user opened or closed. An overdue goal starts open, because what is left matters most there.
 const goalOpen = new Map();
-const goalPlans = () => states.dispatcher.data?.goals || {};  // the operator's browser only
+// Only the operator's browser has these. Other pages show the heading without a button.
+const goalResults = name => {
+  const plans = states.dispatcher?.data?.goals;
+  return plans && Object.hasOwn(plans, name) ? plans[name] : null;
+};
 const goalIsOpen = goal => goalOpen.get(goal.name) ?? daysPast(goal.due) > 0;
 
 function goalPlan(goal) {
-  const {aim, results} = goalPlans()[goal.name];
+  const {aim, results} = goalResults(goal.name);
   const box = node("div");
   box.className = "goal-plan";
   box.id = "goal-plan-" + goal.name;
@@ -674,14 +678,14 @@ function groupSessions(state, rows, built) {
     if (!members.length && (state.filter || !matches(goal))) continue;
     const {tr, line: title} = heading("#" + goal.name);
     tr.dataset.goal = goal.name;
-    const planned = Boolean(goalPlans()[goal.name]);
+    const planned = Boolean(goalResults(goal.name));
     const line = planned ? node("button") : title;
     if (planned) {
       line.type = "button";
       line.className = "goal-toggle";
       const open = goalIsOpen(goal);
       line.setAttribute("aria-expanded", String(open));
-      line.setAttribute("aria-controls", "goal-plan-" + goal.name);
+      if (open) line.setAttribute("aria-controls", "goal-plan-" + goal.name);
       line.onclick = () => {
         goalOpen.set(goal.name, !open);
         renderRows(state);

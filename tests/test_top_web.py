@@ -3907,6 +3907,39 @@ def test_goal_opens_to_show_what_is_left(browser_api, seeded, dispatcher_page):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_goal_headings_without_the_operator_key(browser_api, seeded, dispatcher_page):
+    """운영자 키 없이 토큰만 있는 화면(읽기 전용 화면과 같은 코드): 목표 줄과 세션은 그대로 보이고 목표의 글과 여는 버튼은 없음."""
+    from stoner import goals
+    page, expect = dispatcher_page
+    server = browser_api.server
+    with seeded[0] as conn:
+        goals.add(conn, "constructor", "PRIVATE_AIM", "2020-01-01", ["PRIVATE_RESULT"], time.time())
+    with closing(page.context.browser.new_context()) as context:
+        shared = context.new_page()
+        shared.goto(f"{server.origin}/#{server.token}")
+        shared.locator('[data-view="sessions"]').click()
+        expect(shared.locator('.goal-heading[data-goal="constructor"]')).to_contain_text("#constructor")
+        expect(shared.locator("#rows tr[data-id]").first).to_be_visible()
+        expect(shared.locator(".goal-toggle")).to_have_count(0)
+        assert "PRIVATE_" not in shared.content()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_long_goal_results_keep_their_evidence_readable_on_a_phone(browser_api, seeded, dispatcher_page):
+    from stoner import goals
+    page, expect = dispatcher_page
+    with seeded[0] as conn:
+        goals.add(conn, "late", "Aim", "2020-01-01", ["Check on a real phone that the keyboard does not hide the message box " * 2], time.time())
+        goals.check(conn, "late", 1, "https://github.com/example/repository/pull/12345 checked on a phone", time.time())
+    page.set_viewport_size({"width": 390, "height": 800})
+    page.goto(page.url.split("#")[0] + "?view=sessions")
+    note = page.locator(".goal-plan small")
+    expect(note).to_be_visible()
+    box = note.bounding_box()
+    assert box["width"] > 200 and box["height"] < 80
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_message_titles_keep_their_width_next_to_details(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
     page.set_viewport_size({"width": 1001, "height": 800})

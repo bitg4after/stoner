@@ -231,10 +231,10 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal-plan { margin: .35rem 0 .3rem 1.2rem; font-size: .87rem; }
 .goal-plan p { margin: 0 0 .35rem; color: var(--muted); }
 .goal-plan ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .22rem; }
-.goal-plan li { display: grid; grid-template-columns: 2.6rem minmax(0, auto) minmax(0, 1fr); gap: .6rem; align-items: baseline; }
+.goal-plan li { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr); column-gap: .6rem; align-items: baseline; }
 .goal-plan li b { font-weight: 650; }
 .goal-plan li[data-done="true"] :is(b, span) { font-weight: 400; color: var(--muted); }
-.goal-plan li small { color: var(--muted); overflow-wrap: anywhere; }
+.goal-plan li small { grid-column: 2; color: var(--muted); overflow-wrap: anywhere; }
 .goal-heading strong { font-size: .94rem; color: var(--fg); }
 .goal-heading[data-goal] strong { color: var(--accent); }
 .goal-heading span { display: inline-flex; align-items: center; gap: .5rem; }
