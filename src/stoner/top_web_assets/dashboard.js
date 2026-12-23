@@ -241,6 +241,8 @@ function pageState() {
 function tellServer(state = pageState()) {
   return fetch("/api/dashboard-instance", {headers: {"X-Stoner-Token": token, "X-Stoner-Page": state}, keepalive: true}).catch(() => null);
 }
+// Answers and messages that were being written live only in this page. The dispatcher keeps its own draft.
+addEventListener("beforeunload", event => { if (conversation.unsent() || board.unsent()) event.preventDefault(); });
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".
 addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });
 addEventListener("pageshow", () => { leaving = false; });

@@ -33,7 +33,9 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .name { display: flex; align-items: baseline; gap: .5rem; min-height: 2.5rem; padding: .2rem 0 .5rem; }
 #board .name h2 { font-size: 1rem; font-weight: 650; white-space: nowrap; }
 #board .name :is(span, small) { color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
-#board .name small { font-size: var(--small); }
+#board .name small, #board .find { font-size: var(--small); }
+#board .find { padding: .15rem .1rem; border: 0; background: none; color: var(--soft); font-weight: 400; white-space: nowrap; text-decoration: underline; text-underline-offset: .2em; }
+#board .find:hover { color: var(--ink); }
 #board .mine > .name :is(h2, span) { font-size: 1.16rem; font-weight: 700; color: var(--ink); }
 #board .column.full h2::before { content: ""; display: inline-block; width: .6rem; height: .6rem; margin-inline-end: .5rem; border-radius: 50%; background: var(--wait); vertical-align: .06em; }
 #board .column.full .body { margin: 0; padding: .7rem; border-radius: .6rem; background: var(--tray); box-shadow: inset 0 2px var(--wait); }
@@ -163,6 +165,7 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 /* The request reads the terminal screen by itself, in its own panel. */
 #board-pane:has(.request .tab-screen) #reply-preview, #board-pane .task-ask > .request-heading, #board-pane .task-ask:has(> .tab-screen) > p { display: none; }
 #board-pane .task-ask { margin: 0; padding: 0; border: 0; background: none; }
+#board-pane .request :is(.request-heading strong, [role="status"]) { color: var(--ink); }
 #board-pane .tab-screen { display: flex; flex-flow: row wrap; align-items: center; gap: .45rem .7rem; }
 #board-pane .tab-screen > :is(pre, .task-ask-actions, [role="status"], .approval-summary, .approval-head, details) { flex: 1 1 100%; min-width: 0; margin: 0; box-sizing: border-box; }
 #board-pane .request .tab-screen button { min-height: 2.3rem; padding: .3rem .8rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }

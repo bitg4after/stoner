@@ -951,6 +951,104 @@ def test_an_answer_in_words_stays_until_the_agent_has_read_it(dispatcher_page, s
     expect(card).to_have_count(0, timeout=5000)
 
 
+def test_nothing_moves_under_a_mouse_at_rest(dispatcher_page, seeded, delivered):
+    """After 20 seconds of reading with the mouse at rest, the answered card left and another agent's button came under it."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    for n, sid in enumerate("abc"):
+        _ask(conn, sid, f"{sid}-1", 90 - n, summary=f"command {sid}")
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    _button(_card(page, "session:b"), "Allow").hover()
+    was = _card(page, "session:b").bounding_box()
+    page.evaluate("() => { const now = Date.now; Date.now = () => now() + 120000; }")
+    page.wait_for_timeout(1500)
+    _refresh(page)
+    assert _card(page, "session:b").bounding_box() == was
+    page.mouse.move(5, 5)  # out of the column: now it may go
+    page.evaluate("() => { const now = Date.now; Date.now = () => now() + 120000; }")
+    expect(_card(page, "session:a", "work")).to_be_visible(timeout=4000)
+
+
+def test_the_next_question_stays_the_one_on_the_button(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    for n, sid in enumerate("abc"):
+        _ask(conn, sid, f"{sid}-1", 90 - n, summary=f"command {sid}")
+    _open(page)
+    _card(page, "session:b").locator(".open").click()
+    pane = page.locator("#board-pane")
+    expect(_button(pane, "Next question: Work of c")).to_be_visible()
+    page.wait_for_timeout(QUIET)
+    _button(pane, "Allow").click()
+    page.mouse.move(5, 5)
+    expect(_card(page, "session:b", "work")).to_be_visible(timeout=8000)
+    expect(_button(pane, "Next question: Work of c")).to_be_visible()  # not back to the first one
+
+
+def test_the_counts_lead_to_their_card(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    for n in range(8):
+        _ask(conn, f"s{n}", f"t{n}", 90 - n, summary=f"command {n}")
+    _ask(conn, "risky", "r-1", 5, summary="git push --force", danger="force push")
+    _open(page)
+    card = _card(page, "session:risky")
+    expect(card).not_to_be_in_viewport(ratio=.9)
+    _button(page.locator("#board"), "1 risky").click()
+    expect(card).to_be_in_viewport(ratio=.9)
+    expect(card.locator(".ask")).to_be_focused()
+
+
+def test_a_reload_asks_before_it_loses_what_was_written(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", kind="question", summary="Which name?")
+    asked = []
+
+    def stay(dialog):
+        asked.append(dialog.type)
+        dialog.dismiss()
+    page.on("dialog", stay)
+    _open(page)
+    card = _card(page, "session:a")
+    card.locator("textarea").fill("half an answer")
+    page.evaluate("() => setTimeout(() => location.reload())")
+    page.wait_for_timeout(500)
+    assert asked == ["beforeunload"]
+    expect(card.locator("textarea")).to_have_value("half an answer")
+    card.locator("textarea").fill("")
+    page.evaluate("() => { window.old = true; setTimeout(() => location.reload()); }")
+    page.wait_for_function("() => !window.old && document.querySelector('#board .card')")
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize("answer, lane", [("y", "working"), ("n", tasks.IDLE)])
+def test_the_list_agrees_with_the_board_about_an_answer(browser_api, seeded, answer, lane):
+    """The board said "working again" while the list still said "needs you", until the allowed command ended."""
+    from tests.test_top_web import _rows
+    conn, _ = seeded
+    now = time.time()
+    _ask(conn, "a", "a-1", 90, summary="pytest -q")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at=? WHERE session_id='a'", (now - 600,))
+
+    def shown():
+        rows, _ = tasks.board(conn, now)
+        session = next(row for row in _rows(browser_api, "sessions") if row["id"] == "a")
+        return next(row for row in rows if row.task.owner == "a").shown_state, "permission" in json.dumps(session)
+    assert shown() == ("waiting-user", True)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answer=?, answered_at=?", (answer, now))
+    assert shown() == (lane, False)
+    _ask(conn, "a", "a-2", 85, summary="ls")  # asked together, still open
+    with conn:
+        conn.execute("UPDATE session_wait SET tool_use_id='a-1', since=?", (now - 90,))
+    assert shown()[0] == "waiting-user"
+
+
 def test_the_last_answer_can_be_looked_up_and_changed(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded

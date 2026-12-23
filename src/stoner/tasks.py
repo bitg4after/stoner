@@ -20,7 +20,7 @@ import json
 import sqlite3
 from dataclasses import asdict, dataclass, field
 
-from stoner import i18n, lanes, reply_choices, store
+from stoner import i18n, lanes, reply_choices, store, waittab
 
 _EN = {
     "진행 중": "running", "리뷰": "review", "선택 대기": "waiting", "유휴": "idle", "다른 세션 대기": "waiting for session",
@@ -810,7 +810,11 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
         reason = since = None
         shown = OWNER_ENDED
     else:
-        shown = "waiting-user" if reason else task.state
+        # An answered prompt keeps its wait until the tool ends. Refused with Esc: the agent stopped there.
+        answer = reason in ("permission", "question") and waittab.answered(conn, task.owner)
+        if answer:
+            reason = since = None
+        shown = "waiting-user" if reason else IDLE if answer and answer["refused"] and task.state == "working" else task.state
         if not reason and shown == "waiting-user":
             since = record[-1] or task.created_at  # manual_state_at
         if shown == "working" and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE):

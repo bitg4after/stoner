@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import classify, digest, goals, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write
+from stoner import classify, digest, goals, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write, waittab
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
@@ -315,26 +315,6 @@ def _first_ask(conn, row, sid, now):
     return None
 
 
-def answered_wait(conn, sid) -> dict | None:
-    """The answer to the open wait (at, refused: the agent stopped there), when it came from outside its tab.
-    The wait stays open until the tool ends, which can take long: without this, an allowed command looks like a new question.
-    An answer to another prompt of the same turn does not count, and another prompt that is still recorded keeps the wait."""
-    from stoner import remote
-    row = conn.execute(
-        "SELECT r.answered_at, r.answer, r.mode, r.kind FROM session_wait w JOIN remote_ask r ON r.session_id = w.session_id "
-        "WHERE w.session_id = ? AND w.cleared_at IS NULL AND w.reason IN ('permission', 'question') AND r.state = 'done' "
-        "AND r.kind IN ('permission', 'choice') AND r.answered_at >= w.since "
-        "AND CASE WHEN w.tool_use_id IS NULL OR r.wait_key IS NULL THEN r.created_at >= w.since - ? ELSE r.wait_key = w.tool_use_id END "
-        "AND NOT EXISTS (SELECT 1 FROM remote_ask o WHERE o.session_id = w.session_id AND o.state = 'recorded' AND o.mode IS NULL "
-        "AND o.kind IN ('permission', 'choice') AND o.created_at >= w.since - ?) "
-        "ORDER BY r.answered_at DESC LIMIT 1", (sid, remote.STALE_SLACK, remote.STALE_SLACK)).fetchone()
-    if not row:
-        return None
-    at, answer, mode, kind = row
-    # Esc ends the turn. A hook hands the decision to the agent, which goes on.
-    return {"at": at, "refused": kind == "permission" and answer == "n" and mode not in (remote.HOOK, "away")}
-
-
 def _tab_ask(conn, session_id, now):
     """채널로 보내지 않은 확인창 (열린 권한·보기 대기). Claude 확인창은 PermissionRequest 때 remote_ask 에 recorded 로
     남고 Notification 이 채널 세션일 때만 queued→sent 로 넘어감 → 컴퓨터에서 연 탭의 창은 recorded 에 머묾.
@@ -349,7 +329,7 @@ def _tab_ask(conn, session_id, now):
     ).fetchone()
     if not wait or wait[0] not in ("permission", "question"):
         return None  # 턴 끝 질문(ask-text·ask-reply)은 할 일 회신 보기·메시지로 답함
-    if answered_wait(conn, session_id):
+    if waittab.answered(conn, session_id):
         return None
     reason, since, tool_key, agent = wait
     blank = {"kind": "permission" if reason == "permission" else "choice", "tool": "", "summary": "", "options": []}
@@ -482,7 +462,7 @@ def _taskless_waits(conn, now, writable):
     ):
         if agent != "codex" and pid and not store._alive(pid):  # tasks._view_row 과 같은 종료 판정
             continue
-        if tasks.has_open_for_session(conn, sid):
+        if tasks.has_open_for_session(conn, sid) or waittab.answered(conn, sid):
             continue
         name = title or sid[:8]
         status = tasks.t(tasks.LABELS["waiting-user"])
@@ -533,6 +513,8 @@ def _session_now(conn, sid, now):
         f"SELECT id, title FROM task WHERE owner = ? AND state IN ({marks}) ORDER BY updated_at DESC, id DESC",
         (sid, *tasks.OPEN_STATES),
     ).fetchall()
+    if wait and (answer := waittab.answered(conn, sid)):
+        return (t("유휴"), "", open_tasks) if answer["refused"] else (t("진행 중"), "ok", open_tasks)
     if wait:
         reason, since = wait
         detail = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(reason, reason)),

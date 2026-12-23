@@ -12,7 +12,7 @@ const board = (() => {
   const columns = ["backlog", "work", "mine", "review", "done"];
   const wide = {backlog: 1, work: 1.15, mine: 1.75, review: 1, done: .85};
   const layoutKey = "stoner-top-task-layout";
-  const LIMIT = 8, STALE = 3 * 86400, COPYING = 10000, SETTLE = 4000, AIMING = 20000, ROLLS = 200;
+  const LIMIT = 8, STALE = 3 * 86400, COPYING = 10000, SETTLE = 4000, ROLLS = 200;
   const labels = {
     ko: {
       list: "목록", board: "보드", layout: "보는 방법", loading: "불러오는 중입니다.",
@@ -95,7 +95,7 @@ const board = (() => {
   const said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set(), log = [];
   const passed = new Set();  // the cards seen since the chat opened
   const gave = new Map();  // the last answer to each agent, for as long as the page is open: [question, answer line]
-  let open = null, shown = null, told = "", answeredIn = false, asking = 0;  // the chat next to the board; told: what became of the last answer
+  let open = null, shown = null, told = "", answeredIn = false, coming = null, asking = 0;  // the chat next to the board; told: what became of the last answer, coming: the card that "next question" opens
   let talking = null, missed = false, stacked = false;  // the session whose conversation is shown; whether Back closes the chat
 
   // A command keeps its own scroll position, like a column.
@@ -272,11 +272,20 @@ const board = (() => {
   }
 
   function section(column, cards) {
-    const words = text(), chores = choresIn(column, cards), risky = riskyIn(column, cards);
+    const words = text(), chores = choresIn(column, cards), risky = riskyIn(column, cards), halted = haltedIn(column, cards);
+    // A count alone does not say where: this may be the ninth card, out of sight.
+    const find = (key, label, wanted) => button("find:" + key, label, () => {
+      const card = cardsOf("mine").find(card => isNow(card) && wanted(card));
+      const el = card && root.querySelector(`[data-key="${CSS.escape("ask:" + card.id)}"]`);
+      el?.closest(".card").scrollIntoView({block: "center"});
+      el?.focus({preventScroll: true});
+    }, {class: "find"});
     return make("section", {class: "column " + column + (column === "mine" && cards.length ? calm(cards) ? " full calm" : " full" : ""), "data-column": column,
       "aria-labelledby": "board-name-" + column},
       make("div", {class: "name"}, make("h2", {id: "board-name-" + column, tabindex: "-1"}, words.columns[column]),
-        make("span", {}, String(tally(column, cards))), risky > 0 && make("small", {}, words.risky(risky)), chores > 0 && make("small", {}, words.chores(chores))),
+        make("span", {}, String(tally(column, cards))), halted > 0 && make("small", {}, words.halted(halted)),
+        risky > 0 && find("risky", words.risky(risky), card => waiting(card).some(row => row.ask.danger)),
+        chores > 0 && find("chores", words.chores(chores), card => card.chores?.length)),
       body(column, cards));
   }
 
@@ -520,7 +529,8 @@ const board = (() => {
   }
   document.documentElement.addEventListener("pointerleave", () => { pointer = null; });
   root.addEventListener("scroll", event => { if (event.target.dataset?.scroll === "mine") moved = Date.now(); }, {capture: true, passive: true});
-  // Answered cards that may go now. While the user is in the column, a card goes only from where nobody sees it.
+  // Answered cards that may go now. While the user is in the column, a card goes only from where nobody sees it: after 20 seconds of
+  // reading with the mouse at rest, another agent's button came under it.
   function leaving() {
     // An answer in words stays on its card until the agent has read it. Without it, the card looks like an open question with no buttons.
     const held = card => card.column === "mine" && (card.requests || []).some(row => !row.ask.token && answers.done(row));
@@ -528,8 +538,8 @@ const board = (() => {
     if (calm(cardsOf("mine"))) return idle >= 1500 ? ids : [];
     const at = document.activeElement, typing = at.matches("textarea, input") && at.value && at.closest(".column.mine");
     const aims = pointer && document.elementFromPoint(...pointer)?.closest(".column.mine") || at.matches(":focus-visible") && at.closest(".column.mine");
-    const stays = body && !layered() && (touch || typing);  // a finger does not show where it aims
-    if (!stays && idle >= (aims ? AIMING : SETTLE)) return ids;
+    const stays = body && !layered() && (touch || typing || aims);  // a finger does not show where it aims
+    if (!stays && idle >= SETTLE) return ids;
     if (!body || idle < 1000) return [];
     const box = body.getBoundingClientRect(), top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
     return ids.filter(id => {
@@ -573,6 +583,7 @@ const board = (() => {
       shown = null;
       told = gave.get(id)?.join(" ") || "";
       answeredIn = false;
+      coming = null;
       asks.replaceChildren();
       answers.forget();
     }
@@ -649,7 +660,9 @@ const board = (() => {
     // On from this card in the order of the board, and each card once before one that was skipped comes back.
     const all = groups("mine", cardsOf("mine")).flatMap(([, cards]) => cards), here = all.findIndex(card => card.id === open) + 1;
     const others = [...all.slice(here), ...all.slice(0, here)].filter(card => card.id !== open && isNow(card) && waiting(card).length && chats(card));
-    const next = (answeredIn || now?.column === "mine") && (others.find(card => !passed.has(card.id)) || others[0]), rest = answeredIn && !(now && waiting(now).length);
+    // What the button said stays true: the answered card leaves the column, and with it the place to go on from.
+    if (!others.some(card => card.id === coming)) coming = (others.find(card => !passed.has(card.id)) || others[0])?.id;
+    const next = (answeredIn || now?.column === "mine") && others.find(card => card.id === coming), rest = answeredIn && !(now && waiting(now).length);
     const quick = (key, label, says) => button("quick:" + key, label, () => conversation.suggest(says), {class: "quick", hidden: true});
     const task = shown.task && button("task", words.task(shown.task), () => openView("tasks", String(shown.task)), {class: "link"});
     const view = [make("div", {class: "top"}, make("h2", {id: "board-pane-title", tabindex: "-1"}, name(shown)),

@@ -91,6 +91,27 @@ def codex_approval_wait(conn, session_id: str) -> bool:
     ).fetchone() is not None
 
 
+def answered(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
+    """The answer to the open wait (at, refused: the agent stopped there), when it came from outside its tab.
+    The wait stays open until the tool ends, which can take long: without this, an allowed command looks like a new question.
+    An answer to another prompt of the same turn does not count, and another prompt that is still open keeps the wait."""
+    from stoner import remote
+    row = conn.execute(
+        "SELECT r.answered_at, r.answer, r.mode, r.kind FROM session_wait w JOIN remote_ask r ON r.session_id = w.session_id "
+        "WHERE w.session_id = ? AND w.cleared_at IS NULL AND w.reason IN ('permission', 'question') AND r.state = 'done' "
+        "AND r.kind IN ('permission', 'choice') AND r.answered_at >= w.since "
+        "AND CASE WHEN w.tool_use_id IS NULL OR r.wait_key IS NULL THEN r.created_at >= w.since - ? ELSE r.wait_key = w.tool_use_id END "
+        "AND NOT EXISTS (SELECT 1 FROM remote_ask o WHERE o.session_id = w.session_id AND o.kind IN ('permission', 'choice') "
+        "AND o.answered_at IS NULL AND (o.state IN ('recorded', 'queued', 'posting', 'sent', 'forwarded', 'sending') "
+        "OR o.state = 'done' AND o.danger IS NOT NULL) AND o.created_at >= w.since - ?) "
+        "ORDER BY r.answered_at DESC LIMIT 1", (session_id, remote.STALE_SLACK, remote.STALE_SLACK)).fetchone()
+    if not row:
+        return None
+    at, answer, mode, kind = row
+    # Esc ends the turn. A hook hands the decision to the agent, which goes on.
+    return {"at": at, "refused": kind == "permission" and answer == "n" and mode not in (remote.HOOK, "away")}
+
+
 # ---------- 기록·풂 ----------
 
 LATE_SEC = 10        # 푼 뒤 이 안에 온 Notification 은 이미 답한 창의 늦은 알림으로 봄 (async hook 순서 경쟁)
