@@ -52,14 +52,11 @@ def test_handoff_is_not_recorded_when_the_terminal_tool_is_off(tool, disp):
     assert len(spawned) == 1 and conn.execute("SELECT 1 FROM message WHERE id = ?", (msg_id,)).fetchone()
 
 
-def test_dispatcher_and_reassigned_workers_are_checked_too(tool, disp):
-    from stoner import lease_failover
+def test_dispatcher_launch_is_checked_too(tool, disp):
     conn, spawned = disp
     tool("herdr", OFF)
     with pytest.raises(OSError, match="no herdr server"):
         ingress.spawn_dispatcher(conn, ingress.DISPATCHER_TEMPLATES["herdr"], "s", "/tmp", "hi", 1.0, ingress.DEFAULT_LAUNCH, ())
-    with pytest.raises(OSError, match="no herdr server"):
-        lease_failover._launch_worker(conn, "s", "/tmp", "일", 1, ingress.WORK_TEMPLATES["herdr"], ingress.DEFAULT_LAUNCH)
     assert spawned == []
 
 
@@ -81,6 +78,14 @@ def test_only_a_clear_refusal_stops_the_launch(tool, monkeypatch, name, body, er
     assert tool.calls.exists() == (name != "tmux")
 
 
+def test_handoff_asks_before_it_locks_the_database(disp, monkeypatch):
+    conn, _ = disp
+    asked = []
+    monkeypatch.setattr(ingress, "require_launcher", lambda template: asked.append(conn.in_transaction))
+    ingress.handoff_new(conn, "disp", "", "일", time.time(), sender_verified=True)
+    assert asked == [False]
+
+
 def test_missing_tool_is_named(tool):
-    with pytest.raises(OSError, match="herdr 실행 파일을 찾을 수 없음"):
+    with pytest.raises(OSError, match="herdr 실행 파일을 찾을 수 없음.*preset:"):
         ingress.require_launcher(ingress.WORK_TEMPLATES["herdr"])

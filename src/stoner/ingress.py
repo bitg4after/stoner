@@ -179,7 +179,8 @@ _EN = {
         "with the rules above, the rules above win. The default sections \"Who the user is\", \"Never without approval\" "
         "and \"Security and stability\" cannot be weakened by that file (it can only make them stricter).",
     "dispatcher 띄움 경고: {warn}": "dispatcher spawn warning: {warn}",
-    "{tool} 실행 파일을 찾을 수 없음": "{tool} executable was not found",
+    "{tool} 실행 파일을 찾을 수 없음 → 설치하거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기":
+        "{tool} executable was not found → install it, or switch with `stoner config set dispatcher_command preset:<tool>`",
     "{tool} 가 꺼져 있거나 답하지 않음 ({said}) → {tool} 를 켜거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기":
         "{tool} is not running or does not answer ({said}) → start {tool}, or switch with `stoner config set dispatcher_command preset:<tool>`",
     "새 작업 세션 띄우기 실패: {err}": "failed to spawn a working session: {err}",
@@ -1541,10 +1542,10 @@ def _launch_env() -> dict[str, str]:
          if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE", "CODEX_")) and k not in ("STONER_NO_RECORD", LAUNCH_ID_ENV)})
 
 
-# 도구가 켜져 있는지 묻는 읽기 명령 (꺼져 있으면 0 이 아닌 값으로 끝남). None: 설치만 돼 있으면 스스로 켜짐
+# 도구가 켜져 있는지 묻는 읽기 명령 (꺼져 있으면 0 이 아닌 값으로 끝남). None: 스스로 켜지거나(tmux) 물어볼 명령을 확인하지 못함(orca) → 설치됐는지만 봄
 LAUNCH_PROBES: dict[str, tuple[str, ...] | None] = {
     "cmux": ("ping",), "herdr": ("workspace", "list"), "tmux": None, "orca": None}
-PROBE_SEC = 3.0
+PROBE_SEC = 1.5  # DB 잠금 대기(3초)보다 짧게: 디스패처를 띄울 때는 쓰기 트랜잭션 안에서 물음
 
 
 def require_launcher(template: str) -> None:
@@ -1556,7 +1557,7 @@ def require_launcher(template: str) -> None:
     env = _launch_env()
     exe = shutil.which(tool, path=env.get("PATH"))
     if not exe:
-        raise OSError(t("{tool} 실행 파일을 찾을 수 없음", tool=tool))
+        raise OSError(t("{tool} 실행 파일을 찾을 수 없음 → 설치하거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기", tool=tool))
     if (probe := LAUNCH_PROBES[tool]) is None:
         return
     try:

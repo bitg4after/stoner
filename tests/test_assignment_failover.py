@@ -739,6 +739,31 @@ def test_failed_replacements_keep_owner_and_stop_after_three_attempts(conn, monk
     assert any("reassignment candidates" in body and "3" in body for body in events_to(conn, DISP))
 
 
+def test_terminal_tool_that_is_off_does_not_use_up_the_attempts(conn, monkeypatch):
+    """꺼진 동안 세 번을 다 써 버려, 도구를 다시 켜도 아무 일도 이어지지 않았음. 이유도 dispatcher 에 안 갔음."""
+    enable(conn)
+    tid, _ = assigned(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (NOW + 1, WORK))
+    monkeypatch.setattr(ingress, "work_template", lambda _conn: ingress.WORK_TEMPLATES["herdr"])
+    launches = []
+    monkeypatch.setattr(ingress, "spawn", lambda *args, **kw: launches.append(args))
+    asked = []
+
+    def off(template):
+        asked.append(conn.in_transaction)
+        raise OSError("herdr is off")
+    monkeypatch.setattr(ingress, "require_launcher", off)
+    for offset in (2, 3700, 7400, 11100, 14800):
+        lease_failover.check(conn, NOW + offset, alive=lambda sid: False)
+    assert launches == [] and conn.execute("SELECT count(*) FROM assignment_launch_attempt").fetchone() == (0,)
+    assert asked and not any(asked)                                # 묻는 동안 DB 를 잠그지 않음
+    assert any("herdr is off" in body for body in events_to(conn, DISP))
+    monkeypatch.setattr(ingress, "require_launcher", lambda template: None)
+    lease_failover.check(conn, NOW + 18500, alive=lambda sid: False)
+    assert len(launches) == 1
+
+
 def test_cause_change_notifies_even_after_the_off_candidate(conn, monkeypatch):
     tid, _ = assigned(conn)
     with conn:
