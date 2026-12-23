@@ -1362,7 +1362,8 @@ def test_output_is_kept_when_the_network_is_down_as_the_run_ends(env):
     assert "stock-is-12" in env.ch.sent[-1][1] and "출력은 올리지 않음" not in env.ch.sent[-1][1]
 
 
-def test_dead_request_post_is_corrected_once_the_network_is_back(benv, env):
+def test_dead_request_post_is_corrected_once_the_network_is_back(benv, env, monkeypatch):
+    monkeypatch.setattr(userrun, "EDIT_RETRY", 0.0)
     run_id = register(env, script(env))
     announce(env)
     edit, env.ch.edit_message = env.ch.edit_message, lambda *a, **k: (_ for _ in ()).throw(ChannelError("down"))
