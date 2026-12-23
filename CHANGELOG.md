@@ -9,7 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - The web "Needs you" page lists requests that wait for approval in the run approval conversation (`stoner run` and one-time approvals). It shows the request number and when it expires. You still approve or deny them only in that conversation.
-- A read-only `/api/board` returns one card per agent with the column it belongs in, for the upcoming agent board ([spec, in Korean](docs/spec/agent-board.md)).
+- The web **Tasks** page has a **Board** layout next to the list. It shows one card per agent in the column its recorded state puts it in: backlog, working, needs you, review or merge, finished. Cards move by themselves when that state changes. Opening a card goes to the page that has the question, task or goal. Columns that do not fit fold to their name and count, and phones show one column at a time. The browser remembers the last layout; the list is the default. The board only reads for now ([spec, in Korean](docs/spec/agent-board.md)).
 
 ## [0.2.22] - 2026-12-23
 
