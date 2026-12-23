@@ -523,6 +523,7 @@ def close_done(conn: sqlite3.Connection, ch, now: float, live=None, log=None) ->
     """--to new 로 띄운 작업 세션 가운데 일을 끝내고 work_close_sec 넘게 쉬는 세션의 탭을 닫음 (tabs.close_done). 닫은 세션 ID.
     처음 한 번은 spawned_work 가 없던 버전에서 띄운 세션 기록을 채워 넣음 (tabs.backfill_work)."""
     from stoner import remote, tabs
+    tabs.check_due_pr(conn, now)
     wait = setting(conn, "work_close_sec")
     if wait <= 0:
         return []
