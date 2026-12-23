@@ -204,7 +204,7 @@ Telegram: 봇과 나만 있는 그룹을 만들어 승인 전용 대화로 쓴�
 ## 상태
 
 `requested` → `announced` → `running` → `done`(종료 코드 0) · `failed`(0 아님) · `timeout` · `stopped` · `error`(시작 못 함)
-그 밖: `refused`(파일이 바뀜·검사 실패·대화에 다른 사람·알림 실패) · `expired` · `canceled`(취소·기능 꺼짐·listen 재시작) · `lost`(실행 중 listen 재시작으로 종료 코드 모름)
+그 밖: `refused`(파일이 바뀜·검사 실패·대화에 다른 사람·알림 실패) · `expired` · `canceled`(취소·기능 꺼짐·listen 재시작) · `lost`(실행 중 listen 이 다시 떴거나 전달 프로세스가 죽어 종료 코드 모름)
 
 ## 기록
 
