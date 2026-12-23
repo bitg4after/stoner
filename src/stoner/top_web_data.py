@@ -269,7 +269,9 @@ def _ask_fields(kind, tool, summary, options, danger, command):
     ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
            "options": [_text(str(option)) for option in (json.loads(options) if options else [])]}
     if danger:
-        ask["danger"] = _text(danger)
+        from stoner import remote
+        ask["danger"] = _text(remote.t(danger) if danger != "?" else remote.t("내용 모름"))
+        ask["secret"] = danger == remote.SECRET or remote.SECRET in remote.dangers(summary or "", command)
     return ask
 
 
@@ -298,9 +300,10 @@ def _open_asks(conn, sid, now):
         # A non-secret row identifier also works in read-only mode. Never put a decision token in an URL.
         ref, = conn.execute("SELECT rowid FROM remote_ask WHERE token=?", (row["token"],)).fetchone()
         found.append((f"request:{ref}", ask, row["created_at"]))
-    if not found and (ask := _tab_ask(conn, sid, now)):
+    # 글 질문은 답이 와도 한동안 남음. 그것만 있으면 지금 떠 있는 확인창을 가리지 않게 앞에 둠
+    if all(ask["kind"] == "question" for _, ask, _ in found) and (ask := _tab_ask(conn, sid, now)):
         since, = conn.execute("SELECT since FROM session_wait WHERE session_id=?", (sid,)).fetchone()
-        found.append((f"tab:{sid}:{since}", ask, since))
+        found.insert(0, (f"tab:{sid}:{since}", ask, since))
     return found
 
 
@@ -311,6 +314,20 @@ def _first_ask(conn, row, sid, now):
         row["requestRef"] = entries[0][0]
         return entries[0][1]
     return None
+
+
+def _closed_request(conn, session_id, reason, since, key) -> list[dict]:
+    """채널 버튼으로는 더 답할 수 없지만 아직 열려 있는 창의 기록 (없거나 어느 것인지 모르면 빈 목록). 내용만 보임.
+    다른 창의 명령을 보이면 안 됨: 대기에 키(도구·입력)가 있으면 그 키의 최근 기록만, 없으면 그 대기의 기록이 상태와 관계없이 하나일 때만."""
+    from stoner import remote
+    kind = "permission" if reason == "permission" else "choice"
+    where, value = ("wait_key = ?", key) if key else ("created_at >= ?", (since or 0) - remote.STALE_SLACK)
+    rows = remote._rows(conn, f"session_id = ? AND state <> 'reissued' AND kind IN ('permission', 'choice') AND {where} "
+                        "ORDER BY created_at DESC, rowid DESC LIMIT 2", (session_id, value))
+    if not rows or not key and len(rows) > 1:
+        return []
+    row = rows[0]
+    return [row] if row["kind"] == kind and row["mode"] in (None, "hook") and row["answered_at"] is None else []
 
 
 def _tab_ask(conn, session_id, now):
@@ -336,21 +353,14 @@ def _tab_ask(conn, session_id, now):
         "AND (created_at >= ? OR wait_key = ?) ORDER BY created_at DESC, rowid DESC LIMIT 2",
         (session_id, (since or 0) - remote.STALE_SLACK, tool_key))
     closed = not rows
-    if closed:  # 채널 버튼은 만료됐지만 창은 아직 열려 있음 → 이 대기의 창이 하나로 정해질 때만 내용과 위험 표시를 남김
-        rows = remote._rows(
-            conn, f"session_id = ? AND (state = 'expired' OR {_PENDING}) AND answered_at IS NULL "
-            "AND kind IN ('permission', 'choice') AND COALESCE(mode, 'hook') = 'hook' AND (created_at >= ? OR wait_key = ?) "
-            "ORDER BY created_at DESC, rowid DESC LIMIT 2",
-            (session_id, (since or 0) - remote.STALE_SLACK, tool_key))
-        rows = rows if len(rows) == 1 else []
+    if closed:
+        rows = _closed_request(conn, session_id, reason, since, tool_key)
     # 보기 질문의 _moved_on 은 채널 원문까지 읽음 (웹 연결은 못 읽게 막혀 있음) → 이 대기 뒤 기록인지만 봄
     if not rows or rows[0]["kind"] == "permission" and remote._moved_on(conn, rows[0]):
         return {**blank, "note": "tab"}
     row = rows[0]
     ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
     if closed:
-        if row["danger"] == "비밀값":  # 가림 규칙이 못 잡는 모양이 있어 명령은 그 탭에서만 봄 (top.waiting_for 와 같게)
-            ask["summary"] = ""
         return {**ask, "note": "tab"}
     # 화면 확인(remote._shows)이 그 창을 가려낼 수 있을 때만 웹 답: 같은 대기에 기록된 창이 하나이고 Bash 명령·파일 이름이
     # 있는 도구. 그 밖의 도구(MCP·WebFetch 등)는 확인 창 문구만 보므로 다른 창에 y 가 들어갈 수 있음 → 탭에서
@@ -446,18 +456,21 @@ def _attach_ask(row, ask, writable, sid=None):
         ask["screen"] = f"/api/sessions/{sid}/screen"
         ask["keys"] = f"/api/sessions/{sid}/keys"
     row["ask"] = ask  # 제목 아래 이유 줄에도 무엇을 확인해야 하는지 (내용이 없으면 어디서 답하는지)
-    said = ask["summary"][:100]
-    note = ask.get("note")
+    if not writable:
+        ask.pop("token", None)
+        ask.pop("reissued", None)
+    # 가림 규칙이 못 잡는 비밀값 모양이 있어, 그 명령은 답하는 창에만 보이고 목록과 답할 수 없는 화면에는 넣지 않음
+    secret = ask.pop("secret", False)
+    if secret and not ask.get("token"):
+        ask["summary"] = ""
+    said = "" if secret else ask["summary"][:100]
+    note = ask.get("note") or ("tab" if secret else None)
     # 회신 대기는 이유 줄에 이미 대기·질문이 있으면 그대로 (없을 때만 '사용자 답 대기')
     if not said and note in ASK_NOTES and (note != "reply" or not row["reason"]):
         said = t("Codex 화면에서 확인") if writable and note == "codex" else t(ASK_NOTES[note])
     if ask.get("danger"):
-        from stoner import remote
-        said = " · ".join(filter(None, (top.t("⚠ 위험 확인 ({name})", name=remote.t(ask["danger"])), said)))
+        said = " · ".join(filter(None, (top.t("⚠ 위험 확인 ({name})", name=ask["danger"]), said)))
     row["reason"] = _text(" · ".join(filter(None, (row["reason"], said))))
-    if not writable:
-        ask.pop("token", None)
-        ask.pop("reissued", None)
 
 
 def _taskless_waits(conn, now, writable):

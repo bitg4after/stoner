@@ -1221,7 +1221,7 @@ def test_web_answers_risky_permission_after_channel_notice(browser_api, seeded, 
         return status, json.loads(raw)
 
     ask = task_ask()
-    assert ask["token"] == token and ask["danger"] == row["danger"] and ask["summary"].startswith("cat ~/.ssh/id_rsa")
+    assert ask["token"] == token and ask["danger"] == remote.t(row["danger"]) and ask["summary"].startswith("cat ~/.ssh/id_rsa")
     picked = []
 
     def fake_answer(conn, row, choice, now, **_):
@@ -1575,35 +1575,130 @@ def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded,
     assert "Answer in the tab" in row["reason"]
 
 
-@pytest.mark.parametrize("state", ["sent", "expired"])
-def test_risky_command_stays_visible_after_its_channel_button_expires(browser_api, seeded, state):
-    """채널 버튼이 만료돼도 창은 열려 있음: 무엇을 허락하는지와 위험 표시가 웹에서 사라지면 안 됨. 답은 탭에서만."""
-    from stoner import remote
+def _closed_prompt(conn, now, **changes):
+    """10분이 지나 채널 버튼으로 답할 수 없는데 아직 열려 있는 Bash 확인창."""
+    asked = now - 660
+    row = {"token": "old1", "session_id": "tab-sid", "kind": "permission", "tool_name": "Bash", "summary": "clean",
+           "danger": "삭제", "command": "rm -rf build/ && make", "state": "done", "created_at": asked, "wait_key": "key-1", **changes}
+    conn.execute(f"INSERT INTO remote_ask({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
 
+
+@pytest.fixture
+def closed_prompt(browser_api, seeded):
     conn, _ = seeded
     now = time.time()
-    asked = now - remote.ttl(conn) - 60
     with conn:
         _claude_session(conn, "tab-sid", now)
-        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (asked,))
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - 660,))
         task_id = tasks.add(conn, "Tab task", now, owner="tab-sid")
-        _open_wait(conn, "tab-sid", asked)
-        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, command, state, created_at) "
-                     "VALUES ('old1', 'tab-sid', 'permission', 'Bash', 'clean', 'rm -rf', 'rm -rf build/ && make', ?, ?)", (state, asked))
+        _open_wait(conn, "tab-sid", now - 660, tool_use_id="key-1")
 
     def row():
         return next(row for row in _rows(browser_api) if row["id"] == str(task_id))
+    return conn, now, row
 
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+@pytest.mark.parametrize("state", ["sent", "expired", "done", "skipped"])
+def test_risky_command_stays_visible_after_its_channel_button_expires(closed_prompt, state):
+    """무엇을 허락하는지와 위험 표시가 웹에서 사라지면 안 됨. 답은 탭에서만."""
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, state=state)
     ask = row()["ask"]
-    assert (ask["summary"], ask["danger"], ask["note"]) == ("rm -rf build/ && make", "rm -rf", "tab") and "token" not in ask
-    assert "⚠" in row()["reason"] and "rm -rf build/" in row()["reason"]
-    with conn:  # 비밀값은 가림 규칙이 못 잡는 모양이 있어 명령을 보이지 않음
-        conn.execute("UPDATE remote_ask SET danger = '비밀값' WHERE token = 'old1'")
-    assert row()["ask"]["summary"] == "" and row()["ask"]["danger"] and "rm -rf" not in row()["reason"]
-    with conn:  # 같은 대기에 만료된 창이 둘이면 어느 것인지 몰라 내용을 보이지 않음
-        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
-                     "VALUES ('old2', 'tab-sid', 'permission', 'Bash', 'ls', ?, ?)", (state, asked + 1))
+    assert (ask["summary"], ask["danger"], ask["note"]) == ("rm -rf build/ && make", "delete", "tab")
+    assert "token" not in ask and "secret" not in ask
+    assert "Risky (delete)" in row()["reason"] and "rm -rf build/" in row()["reason"]
+    with conn:  # 같은 명령을 전에도 물었음
+        _closed_prompt(conn, now, token="old0", created_at=now - 7200)
+    assert row()["ask"]["summary"] == "rm -rf build/ && make"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("newer", ["skipped", "stale", "queued", "failed"])
+@pytest.mark.parametrize("kind", ["permission", "choice"])
+def test_closed_prompt_never_shows_the_command_of_another_prompt(closed_prompt, newer, kind):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, kind=kind, state="expired")
+        _closed_prompt(conn, now, token="new1", danger=None, command=None, summary="mv dist /tmp/old", state=newer,
+                       created_at=now - 640, wait_key="key-2")
+        conn.execute("UPDATE session_wait SET tool_use_id = 'key-2'")
+    assert row()["ask"]["summary"] == "mv dist /tmp/old" and "danger" not in row()["ask"]
+    with conn:  # 지금 창의 기록이 없음
+        conn.execute("UPDATE session_wait SET tool_use_id = 'key-3'")
     assert row()["ask"]["summary"] == "" and row()["ask"]["note"] == "tab"
+    with conn:  # 어느 창의 대기인지 모르고 기록이 둘
+        conn.execute("UPDATE session_wait SET tool_use_id = NULL")
+    assert row()["ask"]["summary"] == ""
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("changes", [{"answered_at": 1.0}, {"mode": "away"}, {"created_at": 5.0, "wait_key": None}])
+def test_closed_prompt_ignores_records_that_are_not_the_open_prompt(closed_prompt, changes):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, **changes)
+        if changes.get("wait_key", "") is None:
+            conn.execute("UPDATE session_wait SET tool_use_id = NULL")
+    assert row()["ask"]["summary"] == ""
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+def test_closed_prompt_is_gone_once_the_session_moved_on(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, wait_key=None)
+        conn.execute("UPDATE session_wait SET tool_use_id = NULL")
+    assert row()["ask"]["summary"]
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now,))
+    assert row()["ask"]["summary"] == ""
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+@pytest.mark.parametrize("command", ["mysql -u root --password hunter2", "rm -rf dist && mysql -u root --password hunter2 shop"])
+def test_commands_with_secrets_reach_only_the_prompt_that_can_answer_them(browser_api, closed_prompt, command):
+    """가림 규칙이 못 잡는 비밀값: 답할 수 있는 창에는 보이고, 목록·읽기 전용·만료된 창에는 안 보임."""
+    from stoner import remote
+
+    conn, now, row = closed_prompt
+    writable = browser_api.server.dashboard.writable
+    with conn:
+        _closed_prompt(conn, now, command=command, danger=remote.dangers(command, command)[0], state="sent", created_at=now - 60)
+        conn.execute("UPDATE session_wait SET since = ?", (now - 60,))
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - 60,))
+    live = row()
+    assert "hunter2" not in live["reason"] and "Risky" in live["reason"]
+    assert ("hunter2" in json.dumps(live)) == writable == ("token" in live["ask"])
+    for state, age in (("done", 700), ("expired", 700), ("recorded", 700)):
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = ?, created_at = ?", (state, now - age))
+            conn.execute("UPDATE session_wait SET since = ?", (now - age,))
+            conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - age,))
+        assert "hunter2" not in json.dumps(row()) and row()["ask"]["danger"], state
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_old_text_question_does_not_hide_the_open_prompt(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token, session_id, kind, summary, state, created_at) "
+                     "VALUES('ask1', 'tab-sid', 'question', 'Shall I go on?', 'sent', ?)", (now - 1500,))
+        _closed_prompt(conn, now)
+    assert row()["ask"]["summary"] == "rm -rf build/ && make" and row()["pending"] == 2
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_answer_panel_warns_about_a_closed_risky_prompt(closed_prompt, dispatcher_page):
+    conn, now, _ = closed_prompt
+    with conn:
+        _closed_prompt(conn, now)
+    page, expect = dispatcher_page
+    page.goto(page.url.split("#")[0] + "?view=responses")
+    page.locator("#rows tr[data-id]", has_text="Tab task").locator(".row-title").click()
+    expect(page.locator(".task-ask-danger")).to_have_text("⚠ Risky action (delete)")
+    expect(page.locator(".task-ask")).to_contain_text("rm -rf build/ && make")
 
 
 def test_web_needs_you_explains_codex_prompts_and_plain_waits(browser_api, seeded):

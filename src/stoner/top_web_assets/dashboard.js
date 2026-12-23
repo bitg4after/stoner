@@ -2005,7 +2005,8 @@ function askPanel(row) {
   if (ask.note) {
     // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)
     if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
-    if (ask.note !== "reply" || !said) box.append(node("p", words().askNotes[ask.note] || ask.note));
+    const elsewhere = ask.note === "tab" && !ask.screen;  // read-only: there is no tab screen to open here
+    if (ask.note !== "reply" || !said) box.append(node("p", elsewhere ? words().askElsewhere : words().askNotes[ask.note] || ask.note));
     const reply = ask.note === "reply" && writable && row.message?.to ? row.message : null;
     ask.options.forEach((label, index) => {
       if (!reply) {
@@ -2020,6 +2021,7 @@ function askPanel(row) {
       if (hint?.impact) box.append(node("small", hint.impact));
     });
   } else if (!writable || !ask.token) {
+    if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
     box.append(node("p", words().askElsewhere));
   } else if (ask.kind === "permission") {
     // 권한: 허용·거부. 위험 확인은 명령 원문을 보여 주고 '허용' 을 입력해야 허용
