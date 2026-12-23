@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- Web dashboards from an earlier version no longer keep running after a Homebrew upgrade. When you open `stoner top` again, the old dashboard finishes text you were writing and reports in progress, then stops on its own, and its page points to the new window. Dashboards opened from a source worktree are left alone. Those opened by 0.2.21 or earlier are only counted; stop them with `stoner top --web-stop`. When the web page loses its connection, it now shows how to open it again and reconnect another browser.
+
 ## [0.2.21] - 2026-12-23
 
 ### Added

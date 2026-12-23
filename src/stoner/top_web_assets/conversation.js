@@ -625,5 +625,6 @@ const conversation = (() => {
     }
   });
   const catchingUp = () => current?.draft.until > Date.now();
-  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft};
+  const unsent = () => [...drafts.values()].some(draft => draft.sending || draft.body.trim());
+  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft, unsent};
 })();
