@@ -104,7 +104,7 @@ def _odd_reply(**message):
 
 
 @pytest.mark.parametrize("odd", [
-    _odd_reply(id=["m1"]), _odd_reply(id={"a": 1}), _odd_reply(id=5), _odd_reply(model={"name": A}), _odd_reply(model=5),
+    _odd_reply(id=["m1"]), _odd_reply(id={"a": 1}), _odd_reply(id=5), _odd_reply(model={"name": A}), _odd_reply(model=5), _odd_reply(model="x\ud800"),
     _odd_reply(usage={"input_tokens": "7"}), _odd_reply(usage={"output_tokens": [7]}), _odd_reply(usage={"input_tokens": -7}),
     _odd_reply(usage={"input_tokens": 1.5}), _odd_reply(usage={"input_tokens": float("nan")}), _odd_reply(usage={"input_tokens": True}),
     _odd_reply(usage={"input_tokens": 10 ** 400}), _odd_reply(id="m1", usage={"output_tokens": "x"}),
@@ -119,7 +119,7 @@ def test_one_odd_line_is_skipped_and_the_rest_still_counts(tmp_path, odd):
     rows = token_usage.summarize(token_usage.read(tmp_path))
 
     assert [(r["model"], r["responses"], r["prompts"], r["total"]["output"]) for r in rows] == [(A, 1, 1, 10), (B, 1, 1, 20)]
-    assert token_usage.report(rows)
+    assert token_usage.report(rows).encode()
 
 
 def test_deeply_nested_line_is_skipped(tmp_path):
@@ -130,6 +130,12 @@ def test_deeply_nested_line_is_skipped(tmp_path):
     assert sum(r["output"] for r in token_usage.read(tmp_path)) == 15
 
 
+def test_repeated_line_without_a_date_still_raises_the_count(tmp_path):
+    _write(tmp_path, "s1.jsonl", [_reply("m1", A, (1, 0, 0, 0)), _reply("m1", A, (1, 50, 0, 0), None)])
+
+    assert [r["output"] for r in token_usage.read(tmp_path)] == [50]
+
+
 def test_missing_token_fields_count_as_zero(tmp_path):
     _write(tmp_path, "s1.jsonl", [_odd_reply(usage={"output_tokens": 3, "input_tokens": None})])
 
@@ -137,7 +143,7 @@ def test_missing_token_fields_count_as_zero(tmp_path):
     assert [row[k] for k in token_usage.FIELDS] == [0, 3, 0, 0]
 
 
-@pytest.mark.parametrize("uid", [None, ["u"], {"u": 1}])
+@pytest.mark.parametrize("uid", [None, "", ["u"], {"u": 1}])
 def test_prompts_without_a_usable_id_each_count(tmp_path, uid):
     _write(tmp_path, "s1.jsonl", [_prompt(uid), _reply("m1", A, (1, 10, 0, 0)), _prompt(uid), _reply("m2", A, (1, 10, 0, 0))])
 

@@ -90,22 +90,24 @@ def _rows(path: Path):
         return
 
 
-def _response(row: dict) -> tuple[str, str, str, dict] | None:
-    """응답 줄의 ID·모델·날짜·토큰. API 응답이 아니거나 한 항목이라도 형식이 다르면 None."""
+def _response(row: dict) -> tuple[str, str, str | None, dict] | None:
+    """응답 줄의 ID·모델·날짜·토큰. API 응답이 아니거나 형식이 다르면 None. 날짜만 못 읽으면 날짜가 None."""
     msg = row.get("message")
     if row.get("type") != "assistant" or not isinstance(msg, dict) or not isinstance(usage := msg.get("usage"), dict):
         return None
     mid, model = msg.get("id"), msg.get("model") or "?"
     if not mid or not isinstance(mid, str) or not isinstance(model, str) or model == "<synthetic>":  # API 를 부르지 않은 안내 문구
         return None
+    if not model.isprintable():  # 짝 없는 대리 문자는 출력할 때 멈춤
+        return None
     tokens = {k: 0 if usage.get(f) is None else usage[f] for k, f in FIELDS.items()}
     if any(type(v) is not int or not 0 <= v < 2 ** 53 for v in tokens.values()):
         return None
     try:
-        day = datetime.fromisoformat(str(row.get("timestamp")).replace("Z", "+00:00")).astimezone().date()
+        day = datetime.fromisoformat(str(row.get("timestamp")).replace("Z", "+00:00")).astimezone().date().isoformat()
     except (ValueError, OverflowError, OSError):
-        return None
-    return mid, model, day.isoformat(), tokens
+        day = None
+    return mid, model, day, tokens
 
 
 def read(root: Path) -> list[dict]:
@@ -120,7 +122,7 @@ def read(root: Path) -> list[dict]:
         for row in _rows(path):
             if not sub and _is_prompt(row):
                 uid = row.get("uuid")
-                if not isinstance(uid, str):  # ID 가 없으면 복사본인지 알 수 없음 → 하나씩 셈
+                if not uid or not isinstance(uid, str):  # ID 가 없으면 복사본인지 알 수 없음 → 하나씩 셈
                     waiting += 1
                 elif uid not in prompts:
                     prompts.add(uid)
@@ -130,6 +132,8 @@ def read(root: Path) -> list[dict]:
                 continue
             mid, model, day, tokens = found
             if (hit := seen.get(mid)) is None:
+                if day is None:
+                    continue
                 hit = seen[mid] = {"model": model, "session": session, "day": day,
                                    "thread": "sub" if sub else "main", "prompts": 0, **tokens}
             else:
