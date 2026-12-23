@@ -9,7 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - **Needs you** in the `stoner top` web view now shows the question a worker asked in its reply above the answer box (personal browser only). It used to say only "Waiting for your reply", so you had to open the chat to read the question. Rows are titled with the task being decided instead of the session name, and the waiting reason in **Tasks** ends with the question.
-- The "Last" column of web tasks shows the last activity, not the last edit to the task. One row used to say both "quiet for 55 minutes" and "2 hours ago". Tasks waiting for another session no longer count as "Needs you", and the "Needs you" page says how many tasks you have to do yourself without a prompt to answer.
+- The "Last" column of web tasks shows the last activity, not the last edit to the task. One row used to say both "quiet for 55 minutes" and "2 hours ago". The terminal task list and `stoner status` use the same time, and open tasks are sorted by it. Tasks waiting for another session no longer count as "Needs you", and the "Needs you" page says how many tasks you have to do yourself without a prompt to answer.
 
 ## [0.2.20] - 2026-12-23
 
