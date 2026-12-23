@@ -44,7 +44,7 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .card.sent :is(.ask, code) { color: var(--soft); font-weight: 400; }
 #board .said .live { margin-inline-start: .9rem; color: var(--soft); font-weight: 400; white-space: nowrap; }
 #board-stage .ok::before { content: "✓"; margin-inline-end: .4rem; color: var(--done); font-weight: 800; }
-#board .clear { padding: .5rem .2rem; font-size: 1.16rem; font-weight: 650; }
+#board .clear { position: sticky; bottom: -.7rem; z-index: 2; margin-bottom: -.7rem; background: inherit; padding: .5rem .2rem .8rem; font-size: 1.16rem; font-weight: 650; }
 #board .clear span { display: block; color: var(--soft); font-size: 1rem; font-weight: 400; }
 #board .ghost { position: fixed; z-index: 3; margin: 0; overflow: hidden; pointer-events: none; list-style: none; background: var(--surface); }
 #board .skip { position: absolute; z-index: 6; padding: .5rem .9rem; border: 1px solid var(--strong); border-radius: .4rem; background: var(--surface); color: var(--ink); }
@@ -99,6 +99,9 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board-stage .answer button:disabled { background: var(--sunken); border-color: var(--line); color: var(--soft); cursor: default; }
 #board-stage .answer > .option { display: grid; gap: .1rem; padding: .5rem .75rem; border-color: color-mix(in srgb, var(--wait) 50%, var(--muted)); text-align: start; }
 #board-stage .answer > .option:hover { background: var(--tray); }
+/* Short options share a line; a long one takes its own. */
+.answer:has(> .option):not(:has(.write)) { display: flex; flex-wrap: wrap; }
+.answer > .option { flex: 1 1 auto; }
 .option small { color: var(--soft); font-size: var(--small); }
 .write { display: flex; gap: .45rem; align-items: end; }
 .write textarea, .answer input { box-sizing: border-box; min-width: 0; min-height: 2.35rem; padding: .4rem .65rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: inherit; font: inherit; }
@@ -120,7 +123,7 @@ body[data-page="board"] main > header { flex-wrap: wrap; }
 body[data-page="board"] #controls { margin-inline-start: auto; }
 
 /* The chat next to the board. */
-#board-pane { flex: none; width: clamp(24rem, 32vw, 36rem); box-sizing: border-box; min-height: 0; margin-inline-start: 1rem; padding: 0; display: flex; flex-direction: column; overflow: auto; border: 1px solid var(--line); border-bottom: 0; border-radius: .6rem .6rem 0 0; background: var(--surface); }
+#board-pane { flex: none; width: clamp(24rem, 32vw, 36rem); box-sizing: border-box; min-height: 0; margin-inline-start: 1rem; padding: 0; display: flex; flex-direction: column; overflow: auto; container: chat / size; border: 1px solid var(--line); border-bottom: 0; border-radius: .6rem .6rem 0 0; background: var(--surface); }
 #board-pane > header { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; padding: 1rem 1.2rem .8rem; border-bottom: 1px solid var(--line); }
 #board-pane .top { display: flex; gap: .5rem; align-items: start; }
 #board-pane h2 { flex: 1; min-width: 0; font-size: 1.16rem; line-height: 1.38; }
@@ -128,8 +131,8 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 #board-pane .foot { margin: 0; }
 #board-pane .chore { font-weight: 600; }
 #board-pane .row:empty { display: none; }
-#board-pane .requests { order: 1; flex: 0 1 auto; min-height: 9rem; max-height: 72%; margin-top: auto; overflow: auto; box-sizing: border-box; padding: .9rem 1.2rem 1rem; background: var(--tray); box-shadow: inset 0 2px var(--wait); }
-#board-pane .requests:not(:has(.request)) { min-height: 0; background: none; box-shadow: inset 0 1px var(--line); }  /* nothing waits: only the last answer */
+#board-pane .requests { order: 1; flex: 0 1 auto; min-height: 0; max-height: 72%; margin-top: auto; overflow: auto; box-sizing: border-box; padding: .9rem 1.2rem 1rem; background: var(--tray); box-shadow: inset 0 2px var(--wait); }
+#board-pane .requests:not(:has(.request)) { background: none; box-shadow: inset 0 1px var(--line); }  /* nothing waits: only the last answer */
 #board-pane .requests .said { margin: 0; }
 #board-pane .request + .request, #board-pane .said + .request { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
 #board-pane .ask { display: block; font-size: 1.08rem; }
@@ -139,7 +142,7 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 /* The conversation, the request and the message box read from top to bottom as one chat. */
 #board-pane #conversation { --muted: var(--soft); --accent: var(--strong); }
 #board-pane #conversation:not([hidden]) { display: contents; }
-#board-pane.loading::after { content: ""; order: 2; flex: none; height: 5.1rem; }
+#board-pane.loading::after { content: ""; order: 2; flex: none; height: 5.45rem; }
 /* The message box is one row here: the title above already says whom it goes to, and the request needs the room. */
 #board-pane #reply-compose { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .45rem; align-items: end; }
 #board-pane :is(.reply-to, .reply-footer) { display: contents; }
@@ -161,7 +164,15 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 #board-pane #reply-compose { order: 2; flex: none; margin: .7rem 1.2rem .9rem; }
 #board-pane :is(#reply-status, #reply-move) { order: 2; flex: none; margin: 0 1.2rem .7rem; }
 #board-pane #reply-status:empty { display: none; }
+#board-pane #reply-body::placeholder { white-space: nowrap; }
 #board-pane #reply-body { min-height: 2.3rem; margin: 0; height: auto; field-sizing: content; max-height: 20dvh; }
+/* A low window or large text: the request comes first, then the message box. The conversation follows by scrolling. */
+@container chat (max-height: 43rem) {
+  #board-pane .requests { order: 0; margin-top: 0; flex: none; max-height: none; }
+  #board-pane #reply-compose, #board-pane.loading::after { order: 1; }
+  #board-pane :is(#history-tools, #reply-history) { order: 2; }
+  #board-pane #reply-history { flex: none; max-height: 20rem; }
+}
 #board-scrim { position: fixed; inset: 0; z-index: 11; background: rgb(8 10 20 / .5); }
 @media (max-width: 1199px), (max-height: 600px) {
   #board-pane { position: fixed; z-index: 12; inset: 0 0 0 auto; width: min(34rem, 100%); margin: 0; border-block: 0; border-radius: 0; box-shadow: -12px 0 32px rgb(0 0 0 / .28); }
@@ -193,7 +204,6 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 @media (max-height: 600px) {
   body[data-page="board"] { display: block; height: auto; }
   body[data-page="board"] main, #board-stage, #board, #board .columns, #board .column { display: block; height: auto; }
-  #board-pane .requests { flex: none; max-height: none; overflow: visible; }
   #board .columns { display: grid; }
   #board .body { overflow: visible; }
 }

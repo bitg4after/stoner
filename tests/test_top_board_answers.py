@@ -208,6 +208,7 @@ def test_a_message_to_the_agent_is_never_its_answer(dispatcher_page, seeded, del
     expect(answer).to_have_value("")
     expect(message).to_have_value("just a remark")
     expect(message).to_be_focused()
+    expect(message).to_have_attribute("placeholder", "Something else to tell it")  # nobody should answer here
     expect(_card(page, "session:web-sid").locator(".answer")).to_have_count(0)  # answered in one place only
     message.press("Enter")
     expect(message).to_have_value("")
@@ -444,7 +445,8 @@ def test_a_button_that_has_just_moved_takes_no_press(dispatcher_page, seeded, de
     page, expect = dispatcher_page
     conn, _ = seeded
     now = time.time()
-    options = ["one", "Keep", "three", "four", "five", "six"]  # wherever Keep goes, another option takes its place
+    # Long options take a line each. Wherever Keep goes, another one takes its place.
+    options = [f"{name} the table, with every row and index that it has now" for name in ("Erase", "Keep", "Move", "Copy", "Split", "Rename")]
     _ask(conn, "above", "above-1", 500, summary="command above")
     _ask(conn, "a", "a-1", 90, kind="choice", summary="How many?", options=options)
     with conn:
@@ -461,7 +463,7 @@ def test_a_button_that_has_just_moved_takes_no_press(dispatcher_page, seeded, de
         page.route("**/api/board**", lambda route: route.abort())
         _refresh(page)
         expect(page.locator("#status")).to_be_visible()
-    keep = _button(scope, "Keep")
+    keep = _button(scope, options[1])
     was = _aim(page, keep)
     if what == "header":  # another card moves, and the line about it appears above the board
         with conn:
@@ -762,3 +764,98 @@ def test_an_enter_held_since_before_never_sends_text(dispatcher_page, seeded, de
     assert delivered == []
     page.keyboard.press("Enter")
     expect(card).to_contain_text("You answered: blue")
+
+
+def test_the_last_answer_sends_the_agents_back_to_work_in_front_of_the_user(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    for n, sid in enumerate("ab"):
+        _ask(conn, sid, f"{sid}-1", 90 - n, summary=f"command {sid}")
+        with conn:
+            _turn(conn, sid, time.time() - 600)
+    _open(page)
+    working = page.locator('[data-column="work"] .name span')
+    before = int(working.inner_text())
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Allow").click()
+    first = _card(page, "session:a", "mine")
+    expect(first).to_contain_text("You answered: Allow")
+    expect(first).to_contain_text("Working again")
+    expect(working).to_have_text(str(before + 1))
+    expect(page.locator("#board .clear")).to_have_count(0)
+    _button(_card(page, "session:b"), "Allow").click()
+    expect(page.locator("#board .clear")).to_contain_text("All answered. 2 agents are working.")
+    expect(page.locator("#board .clear")).to_be_in_viewport()
+    expect(working).to_have_text(str(before + 2))
+    for sid in "ab":  # they leave soon, since nothing is left to answer
+        expect(_card(page, f"session:{sid}", "work")).to_be_visible(timeout=3500)
+    expect(page.locator("#board .ghost")).to_have_count(0)  # the copies that travelled are gone
+    expect(page.locator("#board .clear")).to_be_visible()
+    assert delivered == [("a-1", "y"), ("b-1", "y")]
+
+
+def test_the_keyboard_reaches_and_answers_the_questions_first(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    for n, sid in enumerate("ab"):
+        _ask(conn, sid, f"{sid}-1", 90 - n, summary=f"command {sid}")
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    page.locator('#task-layout [data-layout="board"]').focus()
+    for _ in range(6):
+        page.keyboard.press("Tab")
+        if page.evaluate("document.activeElement.className") == "skip":
+            break
+    expect(page.locator("#board .skip")).to_have_text("Go to the 2 that need you")
+    page.keyboard.press("Enter")
+    expect(_card(page, "session:a").locator(".ask")).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(_button(_card(page, "session:a"), "Allow")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(_card(page, "session:a").locator(".said")).to_be_focused()
+    page.keyboard.press("Tab")
+    page.keyboard.press("Tab")
+    expect(_button(_card(page, "session:b"), "Allow")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(_card(page, "session:b")).to_contain_text("You answered: Allow")
+    assert delivered == [("a-1", "y"), ("b-1", "y")]
+
+
+def test_two_windows_answer_the_same_question_once(browser_api, dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    server = browser_api.server
+    _ask(conn, "a", "a-1", 90, kind="choice", summary="How many?", options=["24", "48"])
+    _ask(conn, "b", "b-1", 30, kind="choice", summary="How many?", options=["24", "48"])
+    other = page.context.browser.new_page(viewport={"width": 1440, "height": 900})
+    other.route("**/api/board**", lambda route: route.continue_())
+    other.goto(f"{server.origin}/#{server.token}.{server.operator}")
+    _open(page)
+    _open(other)
+    other.unroute("**/api/board**")
+    other.route("**/api/board**", lambda route: route.abort())  # this window does not hear of the answer in the other one
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "24").click()
+    expect(_card(page, "session:a", "mine")).to_contain_text("You answered: 24")
+    _button(_card(other, "session:a"), "48").click()
+    other.wait_for_timeout(300)
+    expect(_card(other, "session:a")).to_contain_text("The question closed or changed in the meantime.")
+    expect(_card(other, "session:a")).not_to_contain_text("You answered")
+    assert delivered == [("a-1", "1")]
+
+
+def test_an_expired_question_says_that_the_answer_did_not_arrive(dispatcher_page, seeded, delivered, monkeypatch):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90)
+
+    def expired(conn, row, answer, now, **_):
+        _close(conn, row["token"], "expired")
+        return "Expired", None
+
+    monkeypatch.setattr(remote, "_answer", expired)
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a", "mine")).to_contain_text("Not delivered: Allow. Expired")
+    expect(page.locator("#board")).not_to_contain_text("You answered")

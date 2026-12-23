@@ -178,6 +178,7 @@ const boardAnswers = (() => {
       if (was && was.reads === at.reads && performance.now() - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, at))) return;
       event.preventDefault();
       event.stopImmediatePropagation();
+      el.animate([{opacity: .35}, {opacity: 1}], {duration: QUIET, easing: "ease-in"});  // seen, but not taken
     }, true);
     area.addEventListener("keydown", event => {
       if (event.repeat && event.key === "Enter" && event.target.closest(".answer button")) event.preventDefault();

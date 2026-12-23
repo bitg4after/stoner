@@ -110,7 +110,9 @@ const board = (() => {
   const waiting = card => (card.requests || []).filter(row => !answers.done(row));
   const first = card => waiting(card)[0] || card.requests?.[0];
   const isNow = card => data.cards.some(item => item === card);
-  const tally = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.length;
+  // A card answered here still stands in "needs you", but it counts where its agent is now: the numbers move with each answer.
+  const back = column => [...said.keys()].filter(id => data.cards.some(card => card.id === id && card.column === column)).length;
+  const tally = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.length + back(column);
   const name = card => card.dispatcher ? text().dispatcher : card.title;
 
   function question(row) {
@@ -222,7 +224,7 @@ const board = (() => {
     if (column === "mine" && calm(cards)) {
       const n = data.cards.filter(card => card.status === "running").length;
       el.append(make("p", {class: answered ? "clear" : "none"}, answered ? words.clear : words.empty.mine, n > 0 && make("span", {}, " " + words.busy(n))));
-    } else if (!cards.length) el.append(make("p", {class: "none"}, words.empty[column]));
+    } else if (!cards.length && !(column !== "mine" && back(column))) el.append(make("p", {class: "none"}, words.empty[column]));
     if (column === "done" && data.resting) el.append(button("resting", words.resting(data.resting), () => openView("sessions"), {class: "link"}));
     return el;
   }
@@ -270,11 +272,11 @@ const board = (() => {
     }
     grid.style.gridTemplateColumns = limit === 1 ? "minmax(0, 1fr)" : columns.map(column => open.includes(column) ? `minmax(0, ${wide[column]}fr)` : "2.7rem").join(" ");
     // For the keyboard: the questions come first, however many cards the other columns have.
-    const need = tally("mine", of("mine")), skip = need > 0 && button("skip", words.skip(need), () => {
+    const need = tally("mine", of("mine")), skip = button("skip", words.skip(need), () => {
       if (limit === 1) tab = "mine";
       paint(true);
       root.querySelector(".column.mine .answer")?.closest(".card").querySelector(".ask").focus();
-    }, {class: "skip"});
+    }, {class: "skip", hidden: !need});  // always there: place() draws everything again when the number of parts changes
     const tabs = limit === 1 && make("div", {class: "tabs", role: "group"}, ["mine", "work", "review", "backlog", "done"].map(column => {
       const count = tally(column, of(column)), chores = choresIn(column, of(column));
       return add(button("tab:" + column, words.columns[column], () => {
@@ -437,7 +439,8 @@ const board = (() => {
   setInterval(() => {
     if (!data || root.hidden || busy()) return;
     const overdue = answers.overdue(data.cards.flatMap(card => card.requests || []));
-    const leave = said.size && Date.now() - moved >= SETTLE;
+    // With nothing left to answer there is nothing to protect: the cards go back to work while the user still looks.
+    const leave = said.size && Date.now() - moved >= (calm(cardsOf("mine")) ? 1500 : SETTLE);
     if (leave) {
       said.clear();
       tall.clear();
@@ -511,7 +514,7 @@ const board = (() => {
     }
     if (open !== id || turn !== asking) return;
     const field = document.getElementById("reply-body"), typed = talking && field.value.trim();
-    if (row) conversation.render({...row, ask: undefined, pending: 0});
+    if (row) conversation.render({...row, ask: undefined, pending: 0, aside: waiting(shown).length > 0});
     else conversation.render();
     talking = row ? sid : null;
     pane.classList.remove("loading");
