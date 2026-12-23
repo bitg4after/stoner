@@ -9,6 +9,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - The terminal `stoner top` task list keeps the waiting reason on narrow screens (less than 104 columns of content). Group names and reasons get their own lines, so `permission wait 47m` is no longer cut off at 48 or 80 columns, and the command or question in the prompt follows it when it was recorded. Task details show the same. `--once` prints the reason only. Below 72 columns the left tabs shrink to icons.
+- In the documents tab of the terminal `stoner top`, a table with too many columns for the screen is shown as `header: value` lines per row. Its right-hand columns used to be cut off at 60 and 90 columns. A literal `\|` inside a cell no longer splits it, in the terminal and on the web.
+- If the documents tab cannot write a mermaid diagram file, for example on a full disk, `stoner top` says why instead of exiting. Diagram pages run only the bundled script, and pages older than a week are removed when a new one is drawn.
+- The documents tab no longer hangs on a very long run of spaces below a table header.
 
 ## [0.2.20] - 2026-12-23
 
