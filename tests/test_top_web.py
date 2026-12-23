@@ -5005,7 +5005,7 @@ def test_browser_can_queue_dashboard_assets_for_two_tabs():
     from contextlib import ExitStack
 
     paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-inbox.js",
-             "/dispatch-history.js", "/conversation.js", "/clean.js"]
+             "/dispatch-history.js", "/conversation.js", "/clean.js", "/board.js", "/board.css"]
     with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
         clients = []
         for path in paths * 2:
