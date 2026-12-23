@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- The terminal `stoner top` task list keeps the waiting reason on narrow screens (less than 104 columns of content). Group names and reasons get their own lines, so `permission wait 47m` is no longer cut off at 48 or 80 columns, and the command or question to check follows it. Task details show the same. Below 72 columns the left tabs shrink to icons.
+
 ## [0.2.20] - 2026-12-23
 
 **When upgrading:** once `stoner listen` restarts on 0.2.20 it checks local work every 5 minutes and, without any setting, also reads GitHub, Jira and Slack through integrations already in use on this machine. Changes go to the dispatcher inbox. Set `STONER_WATCH=local` in the listen environment to keep the checks local, or `STONER_WATCH=off` to turn them off.

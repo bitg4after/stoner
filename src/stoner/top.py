@@ -74,6 +74,7 @@ _EN = {
     # 할 일표
     "할 일 {n}": "Tasks {n}", "요청 할 일 {n}": "Requested tasks {n}", " · 거름: {state}": " · filter: {state}",
     "이 상태 할 일 없음 — f 로 거르기 바꾸기": "no tasks in this state — f to change filter",
+    "⚠ 위험 확인 ({name})": "⚠ Risky ({name})", "그 세션 탭에서 확인": "check that session's tab", "외 {n}건": "+{n} more",
     "번호": "No.", "맡은 세션": "Owner", "표시": "Flags", "다음·회신": "Next / reply",
     "할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}": "tasks open {open} · waiting {wait} · idle {idle}",
     "할 일": "Tasks", "선택 대기": "waiting",
@@ -543,6 +544,7 @@ class Item:
     cells: list[tuple[str, str]] | None = None  # (글자, 역할) 열 목록. 스타일마다 색·정렬을 다르게 그림
     sub: str | None = None  # 바로 아래 '└ ' 줄로 붙는 이어지는 말 (할 일의 회신·다음 단계)
     sep: str = " "  # cells 사이에 넣는 글자 (문서 본문은 조각을 붙여 그려서 "")
+    group: tuple[str, str] | None = None  # 좁은 할 일 목록에서 묶음 위에 그리는 (이름, 역할)
 
 
 def cell_item(cells: list[tuple[str, str]], kind=None, ref=None, bold=False) -> Item:
@@ -748,6 +750,26 @@ TASK_FILTERS = (None, *tasks.VIEW_STATES, "done")  # f 로 도는 순서 (None =
 TASK_ROLE = {"waiting-user": "warn", tasks.OWNER_ENDED: "warn", tasks.IDLE: "warn", "working": "ok", "review": "badge", "waiting-session": "muted", "done": "muted"}
 
 
+def waiting_for(conn, sid: str, now: float) -> str:
+    """확인창을 기다리는 세션이 무엇을 묻는지 한 줄 (도구 · 명령이나 질문). 기록이 없으면 답할 곳."""
+    from stoner import top_web_data  # 웹 '내 응답' 과 같은 요청·가림 규칙
+    asks = top_web_data._open_asks(conn, sid, now)
+    if not asks:
+        return ""
+    ask = asks[0][1]
+    said = " · ".join(" ".join(part.split()) for part in (ask["tool"], ask["summary"]) if part.strip())
+    if ask.get("danger"):
+        said = t("⚠ 위험 확인 ({name})", name=ask["danger"]) + " · " + said
+    elif ask.get("note") and not ask["summary"]:
+        said = " · ".join(filter(None, (said, t("그 세션 탭에서 확인"))))
+    return said + (" " + t("외 {n}건", n=len(asks) - 1) if len(asks) > 1 else "")
+
+
+def wait_label(row, now: float) -> str:
+    return tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(row.wait_reason, row.wait_reason)),
+                   when=tasks._dur(now - (row.wait_since or now)))
+
+
 def task_tags(conn, now: float) -> list[str]:
     """할 일 탭 t 로 도는 태그: 지금 보드 줄에 붙은 태그"""
     open_rows, done_rows = tasks.board(conn, now)
@@ -767,8 +789,7 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
         for i, r in enumerate(rows):
             task = r.task
             if r.wait_reason:
-                flag = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(r.wait_reason, r.wait_reason)),
-                               when=tasks._dur(now - (r.wait_since or now)))
+                flag = wait_label(r, now)
             elif r.owner_ended:
                 flag = tasks.t("⚠ 세션 끝남")
             elif r.quiet_since is not None:
@@ -777,6 +798,8 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 flag = ""
             nxt = tasks.t("다음: {text}", text=task.next_step) if task.next_step else \
                 tasks.t("회신: {text}", text=task.note) if task.note else ""
+            if r.wait_reason in ("permission", "question") and (asked := waiting_for(conn, task.owner, now)):
+                nxt = asked  # 지금 답할 내용이 지난 회신보다 먼저
             done = state == "done"
             owner = r.owner_title or (task.owner or "-")[:8]
             if not done and not r.owner_ended and task.owner in leads:
@@ -789,7 +812,8 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 (tasks.completion_label(r, now) if done else report.ago(task.updated_at, now), "time"),
                 (flag, "warn" if flag else ""),
             ], "task", str(task.id), bold=state == "waiting-user")
-            item.sub = nxt.replace("\n", " ") or None  # 회신·다음 단계는 그 할 일 바로 아래 '└' 줄로
+            item.sub = nxt.replace("\n", " ") or None  # 확인할 내용·회신·다음 단계는 그 할 일 바로 아래 '└' 줄로
+            item.group = (f"{label} {len(rows)}", TASK_ROLE[state])
             items.append(item)
     if not items:
         items = [Item(t("이 상태 할 일 없음 — f 로 거르기 바꾸기") if state_filter else t("없음"))]
@@ -1753,9 +1777,15 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     task = row.task
     state = row.shown_state
     owner_title = row.owner_title
+    waits = []
+    if row.wait_reason:
+        asked = waiting_for(conn, task.owner, now) if row.wait_reason in ("permission", "question") else ""
+        waits = ["", heading(wait_label(row, now))]
 
     def body(text: str) -> list[str]:
         return [x for raw in text.splitlines() for x in (memo.wrap("  " + raw, cols, "    ") if cols else ["  " + raw])]
+    if waits:
+        waits += body(asked) if asked else []
     lines = [t("#{id}  {state}  ·  채널 {channel}", id=task.id, state=tasks.t(tasks.LABELS[state]), channel=task.channel or "-"),
              t("만듦 {created}  ·  마지막 변경 {updated}  ·  끝남 {done}", created=report.ago(task.created_at, now),
                updated=report.ago(task.updated_at, now), done=tasks.completion_label(row, now))]
@@ -1767,6 +1797,7 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     lines.append(t("다음 할 일  {text}", text=task.next_step or "-"))
     if row.tags:
         lines.append(t("태그        {tags}", tags=tasks._tag_label(row)))
+    lines += waits
     req = tasks._channel_request(conn, task.source_id) if task.source_id else None
     origin = req[2] if req else next(iter(conn.execute(
         "SELECT body FROM message WHERE id IN (?, ?) ORDER BY created_at LIMIT 1", (task.source_id, task.handoff_id))), [None])[0]
@@ -1967,6 +1998,45 @@ def priority_widths(section: Section, style: str, w: int) -> list[int] | None:
         trailing.append(size)
         preview -= size + 1
     return [lead, preview, *trailing]
+
+
+BOARD_WIDE = 104  # 할 일 목록이 이보다 좁으면 묶음 이름과 대기 이유를 따로 한 줄씩 그림
+
+
+def board_widths(items: list[Item], headers: list[str] | None, style: str, w: int) -> list[int] | None:
+    """넓은 할 일 목록: 대기 이유까지 다 보이게 두고 남는 폭을 제목에."""
+    widths = col_widths(items, headers, style, w)
+    if not widths or len(widths) < 6:
+        return widths
+    flag = max((cell_width(*it.cells[5], style) for it in items if it.cells), default=0)
+    widths[5] = min(32, max(flag, width(headers[5]) if headers else 0))
+    widths[2] = max(1, w - sum(widths) + widths[2] - 5)
+    return widths
+
+
+def narrow_board(items: list[Item], w: int) -> tuple[list[Item], list[str]]:
+    """좁은 할 일 목록: 한 줄은 번호·제목·마지막, 아랫줄은 대기 이유부터. 담당 세션은 상세에 있음 (목표 담당 표시만 남김)."""
+    result = []
+    for it in items:
+        if not it.cells:
+            result.append(it)
+            continue
+        _, number, title, owner, last, flag = it.cells
+        lead = owner[0].split(" · ")[0] if owner[0].startswith("◆") else ""
+        cells = [number, title] + ([last] if w >= 48 else [])
+        result.append(Item(it.text, it.kind, it.ref, it.bold, cells, " · ".join(filter(None, (flag[0], lead, it.sub))) or None,
+                           it.sep, it.group))
+    return result, [t("번호"), t("제목")] + ([t("마지막")] if w >= 48 else [])
+
+
+def narrow_widths(items: list[Item], headers: list[str], style: str, w: int) -> list[int] | None:
+    rows = [it.cells for it in items if it.cells]
+    if not rows:
+        return None
+    sizes = [max(width(headers[i]) if style == "table" else 0, *(cell_width(*row[i], style) for row in rows))
+             for i in range(len(headers))]
+    sizes[1] = max(1, w - sum(sizes) + sizes[1] - len(sizes) + 1)
+    return sizes
 
 
 def put_cells(stdscr, y, x, w, cells, style, widths=None, sep=" ", base=0, plain=False) -> None:
@@ -3208,7 +3278,8 @@ class App:
         else:
             stdscr.erase()
         rows, cols = stdscr.getmaxyx()
-        side = max(width(sec.tab) for sec in self.sections[1:]) + 6  # 막대·아이콘·여백
+        # 막대·아이콘·여백. 화면이 좁으면 탭은 아이콘만 두고 본문에 폭을 줌 (이름은 본문 제목에 있음)
+        side = 4 if cols < self.ICON_TABS_W else max(width(sec.tab) for sec in self.sections[1:]) + 6
         panel = self.style == "panel"
         if panel:
             box(stdscr, 0, 0, 4, cols)
@@ -3274,6 +3345,7 @@ class App:
 
     # 목록 칸이 이만큼 넓으면 메시지 탭 오른쪽에 계보 미리보기. 목록에 '누가 → 누구에게' 열이 남을 만큼 넓을 때만
     PREVIEW_MIN_W = 120
+    ICON_TABS_W = 72
 
     def draw_preview(self, stdscr, y0, x0, h, w) -> None:
         """메시지 탭 오른쪽 창: 선택한 메시지의 계보. → 로 들어오면 고른 줄을 강조하고 그 줄이 보이게 내림."""
@@ -3328,27 +3400,43 @@ class App:
             pw = min(64, w * 2 // 5)
             (self.draw_preview if self.preview_shown else self.draw_stream)(stdscr, y0, x0 + w - pw, h, pw)
             w -= pw + 3
-        widths = (priority_widths(sec, self.style, w) if sec.priority_columns else
-                  col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w,
-                             goal_titles=bool(sec.meta.get("goals"))))
-        if self.style == "table" and sec.headers and widths:
-            put_cells(stdscr, y0, x0, w, [(hd, "muted") for hd in sec.headers], "table", widths, base=curses.A_BOLD)
+        items, headers, sub_col = sec.items, sec.headers, sec.meta.get("sub_col")
+        narrow = bool(sec.meta.get("board")) and w < BOARD_WIDE
+        if narrow:
+            items, headers = narrow_board(items, w)
+            sub_col = 1
+            widths = narrow_widths(items, headers, self.style, w)
+        elif sec.meta.get("board"):
+            widths = board_widths(items, headers if self.style == "table" else None, self.style, w)
+        else:
+            widths = (priority_widths(sec, self.style, w) if sec.priority_columns else
+                      col_widths(items, headers if self.style == "table" else None, self.style, w,
+                                 goal_titles=bool(sec.meta.get("goals"))))
+        if self.style == "table" and headers and widths:
+            put_cells(stdscr, y0, x0, w, [(hd, "muted") for hd in headers], "table", widths, base=curses.A_BOLD)
             put(stdscr, y0 + 1, x0, "─" * w, role_attr("muted"), w)
             y0, h = y0 + 2, h - 2
         cur = self.cursor[self.active]
         # 항목마다 1줄, 이어지는 말(sub)이 있으면 2줄. 고른 항목이 화면 맨 아래에 오도록 위로 거슬러 첫 항목을 정함
-        rows_of = [2 if it.sub else 1 for it in sec.items]
-        first, used = min(cur, max(0, len(sec.items) - 1)), 0
-        if sec.items:
+        # 좁은 할 일 목록은 묶음이 시작되는 항목과 맨 위에 그린 항목 위에 묶음 이름 한 줄이 더 붙음
+        opens = [narrow and bool(it.group) and (j == 0 or items[j - 1].group != it.group) for j, it in enumerate(items)]
+        rows_of = [1 + bool(it.sub) + opens[j] for j, it in enumerate(items)]
+        top_line = lambda j: int(narrow and bool(items[j].group) and not opens[j])  # noqa: E731
+        first, used = min(cur, max(0, len(items) - 1)), 0
+        if items:
             used = rows_of[first]
-            while first > 0 and used + rows_of[first - 1] <= h:
+            while first > 0 and used + rows_of[first - 1] + top_line(first - 1) <= h:
                 first -= 1
                 used += rows_of[first]
         sub_x = x0
-        if widths and sec.meta.get("sub_col"):
-            sub_x += sum(widths[:sec.meta["sub_col"]]) + sec.meta["sub_col"]
+        if widths and sub_col:
+            sub_x += sum(widths[:sub_col]) + sub_col
         y, drawn = y0, 0
-        for j, item in enumerate(sec.items[first:], first):
+        for j, item in enumerate(items[first:], first):
+            room = y0 + h - y - 1 - (bool(item.sub) if j == cur else 0)  # 고른 항목은 묶음 이름보다 이유 줄이 먼저
+            if narrow and item.group and (opens[j] or j == first) and room > 0:
+                put(stdscr, y, x0, item.group[0], curses.A_BOLD | role_attr(item.group[1]), w)
+                y += 1
             if y >= y0 + h:
                 break
             selected = sec.selectable and j == cur and not self.on_tabs

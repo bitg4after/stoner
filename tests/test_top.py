@@ -844,6 +844,72 @@ def test_open_goals_group_live_sessions_without_guessing_from_titles(db):
     assert all("워커" not in i.text for i in sessions().items)
 
 
+def _board_app(conn, now):
+    from stoner import tasks
+    with conn:
+        conn.execute("UPDATE agent_session SET title='Release worker', pid=? WHERE session_id='sess-1'", (os.getpid(),))
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('sess-1',?,'permission')", (now - 2820,))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
+                     "VALUES('t','sess-1','permission','Bash','git push origin feature/a','sent',?)", (now - 60,))
+        waiting = tasks.add(conn, "배포 전에 재시도 상한을 설정으로 빼기", now, owner="sess-1")
+        for i in range(12):
+            tasks.add(conn, f"Plain {i}", now - i, next_step="Write tests" if i % 2 else None)
+    app = top.App("/r", 5)
+    app.reload()
+    app.cursor[1] = 0
+    return app, waiting
+
+
+@pytest.mark.parametrize("cols", [48, 80, 132, 170])
+def test_task_list_keeps_the_wait_reason_at_every_width(db, cols):
+    conn, _ = db
+    app, waiting = _board_app(conn, time.time())
+    screen = FakeScreen(40, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(40)]
+    row = next(i for i, line in enumerate(lines) if f"#{waiting} " in line)
+    shown = "".join(lines[row:row + 2])
+    assert "배포 전에 재시도" in lines[row] and "권한 확인 대기 47분" in shown
+    if cols >= 80:
+        assert "Bash · git push" in shown
+    if cols < app.ICON_TABS_W:
+        assert "메모 0" not in "".join(lines) and any("✎" in line for line in lines)
+
+
+@pytest.mark.parametrize("rows", [9, 12, 16])
+def test_narrow_task_list_always_shows_the_selected_row_and_its_group(db, rows):
+    conn, _ = db
+    app, _ = _board_app(conn, time.time())
+    items = app.sections[1].items
+    for cursor in range(len(items)):
+        app.cursor[1] = cursor
+        screen = FakeScreen(rows, 80)
+        app.draw(screen)
+        body = [screen.line(y).split("│", 1)[-1] for y in range(rows)]
+        at = next(i for i, line in enumerate(body) if "▎" in line and f"#{items[cursor].ref} " in line)
+        if items[cursor].sub:
+            assert "└" in body[at + 1]
+        assert rows == 9 or any(items[cursor].group[0] in line for line in body[:at])
+
+
+def test_task_detail_says_what_the_session_waits_for(db):
+    conn, _ = db
+    now = time.time()
+    _, waiting = _board_app(conn, now)
+    _, lines = top.detail(conn, "task", str(waiting), now, "/r")
+    text = [line.text if isinstance(line, top.Item) else line for line in lines]
+    at = text.index(next(line for line in text if "권한 확인 대기 47분" in line))
+    assert text[at + 1].strip() == "Bash · git push origin feature/a"
+    assert at < next(i for i, line in enumerate(text) if "원 요청" in line)
+    with conn:
+        conn.execute("UPDATE remote_ask SET danger='rm -rf', command='rm -rf build', summary='hidden'")
+    assert top.waiting_for(conn, "sess-1", now) == "⚠ 위험 확인 (rm -rf) · Bash · rm -rf build"
+    with conn:
+        conn.execute("DELETE FROM remote_ask")
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='sess-1'")
+    assert top.waiting_for(conn, "sess-1", now) == "Codex · 그 세션 탭에서 확인"
+
+
 def test_goal_worker_needs_an_open_tagged_task_or_current_verified_delegation(db):
     from stoner import goals, tags, tasks
     conn, _ = db
