@@ -451,6 +451,9 @@ def replace(conn: sqlite3.Connection, d: Diagnosis, now: float, root: str, profi
     return new
 
 
+AUTO_DENY_ROWS = 10
+
+
 def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
     """디스패처의 권한 확인 창이 deny_sec 넘게 열려 있으면 거부(Esc, 새 단축키 줄 카드는 ctrl+x d 후 창이 사라졌는지 확인).
     기록한 그 창이 화면에 떠 있고 그 뒤 활동이 없을 때만 (remote._deny_on_screen). 거부하면 채널과 디스패처에 알림. 했으면 True."""
@@ -462,9 +465,9 @@ def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
     rows = remote._rows(conn, f"session_id = ? AND kind = 'permission' AND {OPEN_ASK_SQL} "
                               "AND mode IS NOT ? AND created_at <= ? AND created_at > ? ORDER BY created_at DESC",
                         (role.session_id, remote.CODEX_WORKER, now - deny_sec, now - watchdog.WINDOW))
-    for row in rows[:1]:  # 열려 있을 수 있는 창은 마지막 것 하나
+    for row in rows[:AUTO_DENY_ROWS]:  # 함께 부른 도구는 창이 하나씩 떠서 마지막 요청의 창이 아닐 수 있음 → 화면과 맞는 것
         if not remote._deny_on_screen(conn, row):
-            return False
+            continue
         what = f"{row.get('tool_name') or ''} {(row.get('summary') or '').splitlines()[0][:80]}".strip()
         ago = watchdog._ago(now - row["created_at"])
         with conn:

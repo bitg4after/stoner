@@ -1096,6 +1096,22 @@ def test_open_prompt_is_auto_denied_after_deny_sec(env, monkeypatch):
     assert run(env, T0 + 11 * MIN) == "ok"  # 창이 닫혀 이상 아님
 
 
+def test_auto_deny_finds_the_prompt_on_screen_among_parallel_ones(env, monkeypatch):
+    """함께 부른 명령 둘: 떠 있는 창은 먼저 부른 것. 다른 하나의 창으로 보고 그만두지 않음."""
+    from stoner import adapters, remote
+    from tests.test_claude_dialog import SCREENS
+    conn, keys = env["conn"], []
+    monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: SCREENS["parallel"])
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
+    dispatcher(conn)
+    for i, name in enumerate(("one", "two")):
+        remote.handle_hook("claude", {"session_id": "disp", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                      "tool_input": {"command": f"touch {name}.txt"}, "cwd": "/lab/proj"}, T0 + i / 10)
+    assert failover.auto_deny(conn, env["ch"], T0 + 10 * MIN, log=lambda *_: None) and keys == ["escape"]
+    assert conn.execute("SELECT command FROM remote_ask WHERE answer = 'n'").fetchall() == [("touch one.txt",)]
+
+
 def test_auto_deny_still_works_after_listen_expired_the_buttons(env, monkeypatch):
     """listen 이 버튼 만료(state expired)를 감시기보다 먼저 해도 창은 열려 있으므로 자동 거부함."""
     from stoner import remote

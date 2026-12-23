@@ -64,7 +64,9 @@ def read(screen: str) -> Dialog | None:
         return None
     lines = [line.rstrip() for line in screen.splitlines()]
     if remote.card_shown(screen):
-        end = next(i for i in range(len(lines) - 1, -1, -1) if _CARD_END.match(lines[i].strip("│┃ ")))
+        end = next((i for i in range(len(lines) - 1, -1, -1) if _CARD_END.match(lines[i].strip("│┃ "))), None)
+        if end is None:
+            return None
         top = next((i for i in range(end - 1, -1, -1) if _CARD.match(lines[i])), None)
         body = _text(lines[top + 1:end]) if top is not None else _text(lines[:end])[-1:]
         return Dialog("", [], body, card=True)
@@ -84,7 +86,9 @@ def read(screen: str) -> Dialog | None:
     marks = [i for i, line in enumerate(block) if _DASHES.match(line)]
     if marks and len(marks) != 2:
         return None
-    title, *head = _text(block[:marks[0]] if marks else block)
+    title, *head = _text(block[:marks[0]] if marks else block) or [""]
+    if not title:
+        return None  # 머리글이 없는 모양은 모름
     if not marks:
         return Dialog(title, head, [], question)
     body = [line[3:] if line.startswith(" │ ") else "" if line == " │" else line[1:] for line in block[marks[0] + 1:marks[1]]]
@@ -141,7 +145,10 @@ def _path(shown: str, row: dict) -> bool:
     cwd, name = row.get("cwd") or "", os.path.expanduser(shown)
     if not name or not (cwd or os.path.isabs(name)):
         return False
-    here = [os.path.realpath(os.path.join(cwd, x)) for x in (name, os.path.expanduser((row.get("summary") or "").strip()))]
+    try:
+        here = [os.path.realpath(os.path.join(cwd, x)) for x in (name, os.path.expanduser((row.get("summary") or "").strip()))]
+    except ValueError:  # 이름에 NUL
+        return False
     return here[0] == here[1]
 
 

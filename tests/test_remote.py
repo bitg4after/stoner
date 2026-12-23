@@ -60,7 +60,7 @@ def dialog(command: str) -> str:
 def env(monkeypatch):
     monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
     calls = {"screen": dialog("uv run pytest -q"), "keys": [], "paste": [], "ok": True, "surface": "SURF"}
-    monkeypatch.setattr(remote, "_screen", lambda s: calls["screen"])
+    monkeypatch.setattr(remote, "_screen", lambda s, lines=40: calls["screen"])
     monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: calls["surface"])  # 프로세스 tty 로 찾은 탭
 
     def cmux(*args):
@@ -1439,10 +1439,10 @@ def _finish(at, tool, data):
                            "tool_response": {}, "tool_use_id": "t", "cwd": "/tmp"}, at)
 
 
-def _request(at, tool, data):
+def _request(at, tool, data, cwd="/lab/proj"):
     before = _queued_or_recorded()
     remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": tool,
-                                  "tool_input": data, "cwd": "/lab/proj"}, at)
+                                  "tool_input": data, "cwd": cwd}, at)
     return _new_token(before)
 
 
@@ -1625,12 +1625,8 @@ def test_a_long_command_waiting_behind_does_not_block_the_open_one(env):
 
 def test_the_same_command_in_another_folder_is_another_request(env):
     conn, calls = env
-    token = _request(100.0, "Bash", {"command": "touch one.txt"})
-    with conn:
-        conn.execute("UPDATE remote_ask SET cwd = '/lab/other', wait_key = 'same'")
+    token = _request(100.0, "Bash", {"command": "touch one.txt"}, "/lab/other")
     second = _request(100.1, "Bash", {"command": "touch one.txt"})
-    with conn:
-        conn.execute("UPDATE remote_ask SET wait_key = 'same'")
     assert not remote._is_open(conn, _row(conn, token), SCREENS["parallel"])
     assert not remote._is_open(conn, _row(conn, second), SCREENS["parallel"])
 
@@ -1650,6 +1646,103 @@ def test_pending_renews_the_deny_button_of_an_unknown_dialog(env):
     calls["screen"] = SCREENS["parallel"].replace(" Bash command", " Use skill")
     token = _request(100.0, "Skill", {"skill": "x"})
     assert "Skill" in command(conn, 1, "/pending", 120.0) and state(conn, token) == "reissued"
+
+
+def _two_edits():
+    return [_request(100.0 + i / 10, "Edit", {"file_path": "/lab/proj/a.py", "old_string": old, "new_string": "y"}) for i, old in enumerate("xz")]
+
+
+def _tell(conn, token, choice, now):
+    with conn:
+        return remote._answer(conn, _row(conn, token), choice, now, "web")[0]
+
+
+SUBAGENT_EDIT = EDIT.replace(" Edit file", " Edit file · from the general-purpose agent")
+
+
+@pytest.mark.parametrize("closed", ["unreadable", "expired", "skipped", "stale"])
+def test_a_request_closed_without_a_key_still_counts_as_open(env, closed):
+    """답이 들어가지 않은 채 닫힌 요청의 창은 그대로 떠 있음 → 같은 파일을 고치는 다른 요청의 허용이 그 창에 들어가지 않게."""
+    conn, calls = env
+    first, second = _two_edits()
+    now = 102.0
+    if closed == "unreadable":  # 화면을 못 읽어 '창이 없음' 으로 닫힘
+        calls["screen"] = ""
+        _tell(conn, first, "y", 101.0)
+    elif closed == "expired":
+        calls["screen"], now = EDIT, 800.0
+        _tell(conn, first, "n", 799.0)
+        with conn:
+            conn.execute("UPDATE remote_ask SET created_at = 799 WHERE token = ?", (second,))
+    elif closed == "skipped":  # 그때 터미널을 몰랐음
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (first,))
+        calls["surface"] = None
+        remote.flush(conn, ButtonChannel(), 101.0, CHAT)
+        calls["surface"] = "SURF"
+    else:  # 본 대화의 Stop 뒤에도 하위 에이전트의 창은 떠 있음
+        hook.handle("claude", {"session_id": "s1", "hook_event_name": "Stop", "cwd": "/lab/proj"}, 110.0)
+        calls["screen"] = SUBAGENT_EDIT
+        _tell(conn, first, "n", 111.0)
+        hook.handle("claude", {"session_id": "s1", "hook_event_name": "UserPromptSubmit", "cwd": "/lab/proj", "prompt": "x"}, 112.0)
+        now = 114.0
+        with conn:
+            conn.execute("UPDATE remote_ask SET created_at = 113 WHERE token = ?", (second,))
+    assert state(conn, first) == {"unreadable": "stale"}.get(closed, closed)
+    calls["screen"] = SUBAGENT_EDIT if closed == "stale" else EDIT
+    assert "다른 요청이 열려 있어" in _tell(conn, second, "y", now) and calls["keys"] == []
+
+
+def test_a_rival_recorded_without_a_folder_still_counts(env):
+    conn, calls = env
+    first, second = _two_edits()
+    with conn:
+        conn.execute("UPDATE remote_ask SET cwd = NULL WHERE token = ?", (first,))
+    calls["screen"] = EDIT
+    assert "다른 요청이 열려 있어" in _tell(conn, second, "y", 102.0) and calls["keys"] == []
+
+
+def test_a_skipped_request_that_finished_does_not_block_the_next_edit(env):
+    conn, calls = env
+    first, second = _two_edits()
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (first,))
+    _finish(105.0, "Edit", {"file_path": "/lab/proj/a.py", "old_string": "x", "new_string": "y"})
+    calls["screen"] = EDIT
+    assert "허용함" in _tell(conn, second, "y", 106.0)
+
+
+def test_a_new_plan_can_be_allowed_after_keep_planning(env):
+    conn, calls = env
+    _request(100.0, "ExitPlanMode", {"plan": "# v1"})
+    second = _request(160.0, "ExitPlanMode", {"plan": "# v2"})
+    calls["screen"] = SCREENS["plan"]
+    assert "허용함" in _tell(conn, second, "y", 161.0) and calls["keys"][-1][-1] == "1"
+
+
+def test_a_finished_tool_closes_the_request_of_its_own_folder(env):
+    conn, calls = env
+    first, second = (_request(100.0 + i / 10, "Bash", {"command": "touch one.txt"}, cwd) for i, cwd in enumerate(("/lab/proj", "/lab/other")))
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": "/lab/other",
+                           "tool_input": {"command": "touch one.txt"}, "tool_response": {}, "tool_use_id": "t"}, 110.0)
+    assert _row(conn, first)["closed_at"] is None and _row(conn, second)["closed_at"] == 110.0
+
+
+def test_an_odd_dialog_does_not_stop_the_listener(env):
+    """화면 글자는 작업 세션이 만들 수 있음: 머리글이 없는 모양에도 flush·/pending·답이 끊기지 않게."""
+    conn, calls = env
+    ch = ButtonChannel()
+    token = _request(100.0, "Bash", {"command": "touch x"})
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'queued'")
+    remote.flush(conn, ch, 101.0, CHAT)
+    line = "─" * 100 + "\n" + "╌" * 100
+    calls["screen"] = f"{line}\n touch x\n{'╌' * 100}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No"
+    assert "보내지 않음" in _tell(conn, token, "y", 110.0) and calls["keys"] == []
+    remote.flush(conn, ch, 900.0, CHAT)
+    with conn:
+        remote.pending(conn, 901.0, CHAT)
+    assert state(conn, token) == "expired"
 
 
 def test_away_does_not_say_denied_when_the_dialog_stays_open(env):

@@ -192,3 +192,17 @@ def test_a_rival_may_differ_in_what_the_screen_cannot_show(other):
     dialog = claude_dialog.read(SCREENS["invisible"])
     assert not claude_dialog.matches(bash(other), dialog) and claude_dialog.could_be(bash(other), dialog)
     assert not claude_dialog.could_be(bash("echo start"), dialog)
+
+
+def test_reading_any_mix_of_dialog_lines_never_fails():
+    import random
+    rng = random.Random(1)
+    parts = [line for screen in SCREENS.values() for line in screen.splitlines()] + CARD.splitlines() + BOX.splitlines() + ["", " ", "│", "╭"]
+    rows = [row for _, row in SAME] + [{"tool_name": "Skill", "summary": "{}"}, file("Edit", "a\0b")]
+    marks = [" Do you want to proceed?", " ❯ 1. Yes", "─" * 100, "╌" * 100]
+    for _ in range(3000):
+        screen = "\n".join(rng.choice(marks if rng.random() < .5 else parts) for _ in range(rng.randint(1, 14)))
+        dialog = claude_dialog.read(screen)
+        if dialog:
+            for row in rows:
+                claude_dialog.could_be(row, dialog)

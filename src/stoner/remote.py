@@ -573,10 +573,12 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
     컴퓨터에서 이미 답한 지난 창이라 합치지 않음 (옛 created_at 이면 _moved_on 이 새 창을 바로 stale 로 만듦)."""
     from stoner import waittab
     key = waittab.tool_key(payload)
+    real_tool, cwd = str(payload.get("tool_name") or ""), payload.get("cwd")
+    cwd = cwd if isinstance(cwd, str) and cwd else None
     if key:
         prev = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND wait_key = ? AND kind = 'permission' "
-                            "AND state = 'recorded' AND mode IS NULL AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
-                            (sid, key, now - GUARD_MERGE_SEC)).fetchone()
+                            "AND state = 'recorded' AND mode IS NULL AND created_at >= ? AND cwd IS ? ORDER BY created_at DESC LIMIT 1",
+                            (sid, key, now - GUARD_MERGE_SEC, cwd)).fetchone()
         if prev and not mode:
             return prev[0]
         if prev:
@@ -594,8 +596,6 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
     elif tool == "ExitPlanMode":
         tool = t("계획 승인")
     command = data.get("command") if tool == "Bash" and isinstance(data.get("command"), str) else None
-    real_tool, cwd = str(payload.get("tool_name") or ""), payload.get("cwd")
-    cwd = cwd if isinstance(cwd, str) and cwd else None
     # 길이는 승인 대상(Bash 는 명령)만 셈: 에이전트 설명은 승인 대상이 아니라 잘려도 됨 (명령이 앞이라 잘라도 명령은 남음)
     core = (command if command is not None else summary).strip()
     truncated = len(core) > SUMMARY_MAX
@@ -1815,17 +1815,23 @@ def _is_open(conn, row: dict, screen: str, deny: bool = False) -> bool:
 def _rivals(conn, row: dict, screen: str) -> bool:
     """떠 있는 창의 것일 수도 있는 다른 열린 요청이 있는지 (같은 파일을 고치는 요청 둘, 빈칸만 다른 명령 등).
     마지막 프롬프트 뒤에 기록한 것을 모두 봄: 대기(session_wait)는 Stop 이나 새 창으로 바뀌어도 앞 창이 떠 있을 수 있음.
-    하위 에이전트의 창(머리글 ' · from the … agent')은 프롬프트를 넘겨서도 떠 있을 수 있어 더 옛것까지 봄."""
-    from stoner import claude_dialog
+    하위 에이전트의 창(머리글 ' · from the … agent')은 프롬프트를 넘겨서도 떠 있을 수 있어 더 옛것까지 봄.
+    빼는 것은 답이 실제로 들어간 것(done + answered_at — 키 입력에 실패하면 done 이 안 됨)과 끝난 것뿐: 만료·넘어감·건너뜀으로
+    닫은 요청의 창은 그대로 떠 있을 수 있음."""
+    from stoner import claude_dialog, waittab
     if conn is None:
         return False
     dialog = claude_dialog.read(screen)
     older = dialog is not None and " · from the " in dialog.title
     others = _rows(conn, "session_id = ?1 AND token <> ?2 AND kind = 'permission' AND (wait_key IS NOT ?3 OR cwd IS NOT ?4) "
-                   "AND answered_at IS NULL AND closed_at IS NULL AND state NOT IN ('reissued', 'skipped') AND (?5 OR created_at >= "
+                   "AND NOT (state = 'done' AND answered_at IS NOT NULL) AND closed_at IS NULL AND state <> 'reissued' AND (?5 OR created_at >= "
                    "COALESCE((SELECT last_prompt_at FROM agent_session WHERE session_id = ?1), 0) - ?6)",
                    (row["session_id"], row["token"], row.get("wait_key"), row.get("cwd"), older, STALE_SLACK))
-    return any(dialog is None or claude_dialog.could_be(other, dialog) for other in others)
+    if row["tool_name"] in ("계획 승인", _EN["계획 승인"]) and not older:
+        # 계획 창은 본 대화만 하나씩 띄움 → 새 계획이 왔으면 앞 계획의 창은 닫힌 것 ('계속 계획' 은 끝남 기록이 없음)
+        others = [x for x in others if x["tool_name"] != row["tool_name"] or x["created_at"] > row["created_at"] - waittab.TOGETHER_SEC]
+    # cwd 를 모르는 옛 기록은 같은 폴더로 봄
+    return any(dialog is None or claude_dialog.could_be({**x, "cwd": x.get("cwd") or row.get("cwd")}, dialog) for x in others)
 
 
 def _confirmed(conn, row: dict, term: adapters.Term, deny: bool = False) -> tuple[bool, str]:
