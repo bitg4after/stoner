@@ -6,13 +6,13 @@ const board = (() => {
   const {add, make, button} = boardParts, answers = boardAnswers;
   const root = document.getElementById("board"), stage = document.getElementById("board-stage");
   const pane = document.getElementById("board-pane"), scrim = document.getElementById("board-scrim");
-  const news = document.getElementById("board-new"), history = document.getElementById("board-log");
+  const skip = document.getElementById("board-skip"), news = document.getElementById("board-new"), history = document.getElementById("board-log");
   const talk = document.getElementById("conversation"), talkHome = talk.previousElementSibling;
   const layout = document.getElementById("task-layout");
   const columns = ["backlog", "work", "mine", "review", "done"];
   const wide = {backlog: 1, work: 1.15, mine: 1.75, review: 1, done: .85};
   const layoutKey = "stoner-top-task-layout";
-  const LIMIT = 8, STALE = 3 * 86400, COPYING = 10000, SETTLE = 4000;
+  const LIMIT = 8, STALE = 3 * 86400, COPYING = 10000, SETTLE = 4000, AIMING = 20000;
   const labels = {
     ko: {
       list: "목록", board: "보드", layout: "보는 방법", loading: "불러오는 중입니다.",
@@ -20,23 +20,26 @@ const board = (() => {
       empty: {backlog: "맡길 일이 없습니다.", work: "일하는 에이전트가 없습니다.", mine: "나를 기다리는 에이전트가 없습니다.",
         review: "열린 PR이 없습니다.", done: "하루 안에 끝난 일이 없습니다."},
       now: "방금", unit: ["일", "시간", "분"], during: span => span + "째", ago: span => span + " 전",
-      status: {running: "일하는 중", starting: "시작하는 중", stopped: "멈춤", waiting: "기다리는 중", crew: "기다리는 중",
+      status: {running: "일하는 중", starting: "시작하는 중", stopped: "멈춤", unread: "보낸 말을 읽기 전", waiting: "기다리는 중", crew: "기다리는 중",
         review: "검토 기다리는 중", ended: "맡았던 에이전트가 끝남", dispatcher: "디스패처가 맡고 있음", unassigned: "맡은 에이전트 없음",
         goal: "담당 없음", done: "끝냄", failed: "실패", declined: "하지 않음"},
       back: "다시 일하는 중", clear: "다 답했습니다.", busy: n => `에이전트 ${n}명이 일하고 있습니다.`, skip: n => `내 답 필요 ${n}건으로 가기`,
-      groups: {elsewhere: "다른 곳에서 답할 것", chores: "직접 해 줘야 하는 일", stopped: "멈춤", going: "일하는 중", stale: "3일 넘게 멈춤",
+      groups: {elsewhere: "다른 곳에서 답할 것", chores: "직접 해 줘야 하는 일", stopped: "멈춤", going: "일하는 중", waits: "기다리는 중", stale: "3일 넘게 멈춤",
         again: "다시 맡길 일", goals: "담당 없는 목표"},
-      open: n => n > 1 ? `열린 PR ${n}개` : "열린 PR", chores: n => `직접 할 일 ${n}`, more: n => `${n}개 더 보기`, show: n => `${n}개 보기`, less: "줄이기",
+      open: n => n > 1 ? `열린 PR ${n}개` : "열린 PR", chores: n => `직접 할 일 ${n}`, risky: n => `위험한 명령 ${n}`, more: n => `${n}개 더 보기`, show: n => `${n}개 보기`, less: "줄이기",
       rail: (name, n) => `${name} ${n}건, 펴기`, others: n => `다른 일 ${n}개`, asks: n => `질문 ${n}개 더`, lead: "목표 담당",
       crew: ({total, asking}) => asking ? `맡긴 일 ${total}개 중 ${asking}개가 내 답을 기다립니다.` : `맡긴 일 ${total}개의 결과를 기다립니다.`,
       results: ([done, total]) => `핵심 결과 ${done}/${total}`, left: n => n < 0 ? `${-n}일 지남` : n ? `${n}일 남음` : "오늘까지",
       workers: n => `일하는 에이전트 ${n}명`, resting: n => `일을 마치고 열려 있는 세션 ${n}개`, dispatcher: "디스패처",
       ask: {permission: "명령 실행을 허용할까요?", tool: name => `${name} 사용을 허용할까요?`, danger: "위험한 명령을 허용할까요?",
         codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "회신으로 물었습니다. 내용은 대화에서 볼 수 있습니다.",
-        run: "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
+        run: via => via ? `${via}에서 실행 승인을 기다립니다.` : "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
       close: "대화 닫기", next: title => `다음 질문: ${title}`, fresh: n => `새 질문 ${n}개 보기`, gone: "이 카드는 보드에서 내려갔습니다.",
       noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 세션이 끝나 쓰던 말을 보내지 않음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
-      did: "했다고 알리기", didText: title => `"${title}" 일은 제가 했습니다. 이어서 해 주세요.`, task: n => `할 일 #${n} 보기`,
+      sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
+      log: "기록", gave: (title, asked, said) => `${title}: "${asked}" ${said}`,
+      change: "답을 바꾸는 말 쓰기", changeText: (asked, said) => `"${asked}" ${said}. 이 답을 바꿉니다. `,
+      did: "했다고 쓰기", didText: title => `"${title}" 일은 제가 했습니다. 이어서 해 주세요.`, task: n => `할 일 #${n} 보기`,
       moved: (title, column) => `${title}: ${column} 칸으로 옮겨짐`, lost: (title, body) => `${title}: 질문이 닫혀 쓰던 답을 보내지 않음. "${body}"`,
     },
     en: {
@@ -45,13 +48,13 @@ const board = (() => {
       empty: {backlog: "Nothing to hand out.", work: "No agent is working.", mine: "No agent is waiting for you.",
         review: "No open pull requests.", done: "Nothing finished in the last day."},
       now: "just now", unit: ["d", "h", "m"], during: span => "for " + span, ago: span => span + " ago",
-      status: {running: "Working", starting: "Starting", stopped: "Stopped", waiting: "Waiting", crew: "Waiting",
+      status: {running: "Working", starting: "Starting", stopped: "Stopped", unread: "Has not read your message", waiting: "Waiting", crew: "Waiting",
         review: "Waiting for review", ended: "Its agent ended", dispatcher: "With the dispatcher", unassigned: "No agent",
         goal: "No lead", done: "Done", failed: "Failed", declined: "Not done"},
       back: "Working again", clear: "All answered.", busy: n => `${n} agent${n > 1 ? "s are" : " is"} working.`, skip: n => `Go to the ${n} that need${n > 1 ? "" : "s"} you`,
-      groups: {elsewhere: "Answer elsewhere", chores: "For you to do", stopped: "Stopped", going: "Working", stale: "Stopped for over 3 days",
+      groups: {elsewhere: "Answer elsewhere", chores: "For you to do", stopped: "Stopped", going: "Working", waits: "Waiting", stale: "Stopped for over 3 days",
         again: "Hand out again", goals: "Goals without a lead"},
-      open: n => n > 1 ? `${n} open pull requests` : "Open pull request", chores: n => `${n} to do`, more: n => `Show ${n} more`, show: n => `Show ${n}`, less: "Show fewer",
+      open: n => n > 1 ? `${n} open pull requests` : "Open pull request", chores: n => `${n} to do`, risky: n => `${n} risky`, more: n => `Show ${n} more`, show: n => `Show ${n}`, less: "Show fewer",
       rail: (name, n) => `Open ${name}, ${n}`, others: n => `${n} other task${n > 1 ? "s" : ""}`, asks: n => `${n} more question${n > 1 ? "s" : ""}`,
       lead: "goal lead",
       crew: ({total, asking}) => asking ? `${asking} of its ${total} agents need${asking > 1 ? "" : "s"} you.` :
@@ -61,12 +64,16 @@ const board = (() => {
       workers: n => `${n} agent${n > 1 ? "s" : ""} working`, resting: n => `${n} open session${n > 1 ? "s" : ""} without work`, dispatcher: "Dispatcher",
       ask: {permission: "Allow this command?", tool: name => `Allow ${name}?`, danger: "Allow this risky command?",
         codex: "Codex is waiting for a confirmation.", tab: "Waiting for a confirmation in its terminal tab.",
-        reply: "It asked in a reply. Open the chat to read it.", run: "Waiting for run approval.",
+        reply: "It asked in a reply. Open the chat to read it.", run: via => `Waiting for run approval${via ? " in " + via : ""}.`,
         decisions: n => `${n} decision${n > 1 ? "s" : ""} to make.`, chore: "It did not say what you need to do."},
       close: "Close chat", next: title => `Next question: ${title}`, fresh: n => `Show ${n} new question${n > 1 ? "s" : ""}`,
       gone: "This card has left the board.", noTalk: "The chat of this session cannot be opened here.",
       unsaid: (title, body) => `${title}: the session ended, so your message was not sent. "${body}"`, nudge: "Ask it to continue",
-      nudgeText: "Please continue with your work.", did: "Tell it you did this", didText: title => `I have done "${title}". Please continue.`,
+      nudgeText: "Please continue with your work.",
+      sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
+      log: "History", gave: (title, asked, said) => `${title}: "${asked}" ${said}`,
+      change: "Write to change the answer", changeText: (asked, said) => `"${asked}" ${said}. I want to change this answer. `,
+      did: "Write that you did this", didText: title => `I have done "${title}". Please continue.`,
       task: n => `Show task #${n}`, moved: (title, column) => `${title}: moved to ${column}`,
       lost: (title, body) => `${title}: the question closed, so your answer was not sent. "${body}"`,
     },
@@ -80,6 +87,7 @@ const board = (() => {
   let composing = null, moved = 0;
   let answered = false;  // something was answered here since the page opened
   const said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set(), log = [];
+  const gave = new Map();  // the last answer to each agent, for as long as the page is open: [question, answer line]
   let open = null, shown = null, told = "", answeredIn = false, asking = 0;  // the chat next to the board; told: what became of the last answer
   let talking = null, missed = false, stacked = false;  // the session whose conversation is shown; whether Back closes the chat
 
@@ -115,10 +123,10 @@ const board = (() => {
   const tally = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.length + back(column);
   const name = card => card.dispatcher ? text().dispatcher : card.title;
 
-  function question(row) {
+  function question(row, via) {
     const {ask} = row, say = text().ask;
     if (row.decisions) return [say.decisions(row.decisions.length)];
-    if (ask.kind === "run") return [say.run, null, ask.summary];
+    if (ask.kind === "run") return [say.run(via), null, ask.summary];
     if (ask.kind === "permission") {
       if (!ask.summary) return [ask.note === "codex" ? say.codex : say.tab];
       return [ask.danger ? say.danger : !ask.tool || ask.tool === "Bash" ? say.permission : say.tool(ask.tool), ask.summary];
@@ -160,11 +168,13 @@ const board = (() => {
       card.more && words.others(card.more.length)];
     if (card.column === "mine") {
       const row = asked(card) && isNow(card) && waiting(card)[0], last = said.get(card.id);
-      const [says, command, detail] = asked(card) ? question(row || first(card)) : [card.chores[0].text || words.ask.chore];
+      const [says, command, detail] = asked(card) ? question(row || first(card), card.via) : [card.chores[0].text || words.ask.chore];
       add(el, make("div", {class: "line"}, title, clock(during, card.since)),
         make("p", {class: "ask", id, tabindex: "-1", "data-key": "ask:" + card.id}, says),
         row?.decisions ? make("ol", {}, row.decisions.map(item => make("li", {}, item))) : command && code(card.id, command),
         detail && make("p", {class: "now"}, detail),
+        row?.says && make("p", {class: "says"}, row.says),
+        !asked(card) && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]),
         // The answer has done its work: the agent goes on, and the card says so before it leaves. It stays as tall as it was.
         last && make("p", {class: last.sent ? "said ok" : "said", role: "status", tabindex: "-1", "data-key": "state:" + card.id}, last.text,
           rested(card) && data.cards.some(({id, status}) => id === card.id && status === "running") && make("span", {class: "live"}, words.back)));
@@ -182,7 +192,7 @@ const board = (() => {
     const says = card.crew ? words.crew(card.crew) : card.note || (card.results && [words.results(card.results),
       card.workers && words.workers(card.workers)].filter(Boolean).join(", "));
     add(el, make("div", {class: "line", id}, make("span", {class: mark}, label), time), title,
-      says && make("p", {class: "now"}, says));
+      says && make("p", {class: "now"}, says), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]));
     if (card.status === "goal") about[0] = "";
     foot(...about, ...(card.prs || []).map(([name, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": `pr:${card.id}:${href}`}, name + " ↗")));
     return el;
@@ -195,9 +205,9 @@ const board = (() => {
     if (column === "review") return [["", [...cards].reverse(), LIMIT]];
     if (column === "work") {
       const old = card => card.status === "stopped" && card.since != null && Date.now() / 1000 - card.since > STALE;
-      const stopped = is("stopped").filter(card => !old(card));
-      return [[words.stopped, stopped, 6], [stopped.length ? words.going : "", cards.filter(card => card.status !== "stopped"), LIMIT],
-        [words.stale, cards.filter(old), 0]];
+      const stopped = is("stopped").filter(card => !old(card)), waits = is("unread", "waiting", "crew");
+      return [[words.stopped, stopped, 6], [stopped.length || waits.length ? words.going : "", is("running", "starting"), LIMIT],
+        [words.waits, waits, 5], [words.stale, cards.filter(old), 0]];
     }
     if (column === "mine") {
       const here = card => !writable || answers.kind(first(card)) !== "elsewhere";
@@ -231,6 +241,7 @@ const board = (() => {
 
   const calm = cards => cards.every(card => rested(card));  // nothing in the column waits for the user any more
   const choresIn = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (card.chores?.length || 0), 0) : 0;
+  const riskyIn = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).filter(row => row.ask.danger).length : 0), 0) : 0;
 
   // A card answered here stays where it was. It is counted out at once, and leaves when the pointer rests.
   function cardsOf(column) {
@@ -243,11 +254,11 @@ const board = (() => {
   }
 
   function section(column, cards) {
-    const words = text(), chores = choresIn(column, cards);
+    const words = text(), chores = choresIn(column, cards), risky = riskyIn(column, cards);
     return make("section", {class: "column " + column + (column === "mine" && cards.length ? calm(cards) ? " full calm" : " full" : ""), "data-column": column,
       "aria-labelledby": "board-name-" + column},
       make("div", {class: "name"}, make("h2", {id: "board-name-" + column, tabindex: "-1"}, words.columns[column]),
-        make("span", {}, String(tally(column, cards))), chores > 0 && make("small", {}, words.chores(chores))),
+        make("span", {}, String(tally(column, cards))), risky > 0 && make("small", {}, words.risky(risky)), chores > 0 && make("small", {}, words.chores(chores))),
       body(column, cards));
   }
 
@@ -271,12 +282,9 @@ const board = (() => {
       el.append(make("span", {}, String(tally(column, of(column)))), make("b", {}, words.columns[column]));
     }
     grid.style.gridTemplateColumns = limit === 1 ? "minmax(0, 1fr)" : columns.map(column => open.includes(column) ? `minmax(0, ${wide[column]}fr)` : "2.7rem").join(" ");
-    // For the keyboard: the questions come first, however many cards the other columns have.
-    const need = tally("mine", of("mine")), skip = button("skip", words.skip(need), () => {
-      if (limit === 1) tab = "mine";
-      paint(true);
-      root.querySelector(".column.mine .answer")?.closest(".card").querySelector(".ask").focus();
-    }, {class: "skip", hidden: !need});  // always there: place() draws everything again when the number of parts changes
+    const need = tally("mine", of("mine"));
+    skip.hidden = !need;
+    skip.textContent = words.skip(need);
     const tabs = limit === 1 && make("div", {class: "tabs", role: "group"}, ["mine", "work", "review", "backlog", "done"].map(column => {
       const count = tally(column, of(column)), chores = choresIn(column, of(column));
       return add(button("tab:" + column, words.columns[column], () => {
@@ -285,7 +293,7 @@ const board = (() => {
       }, {class: column, "aria-current": tab === column && "true", "aria-label": [words.columns[column], count, chores > 0 && words.chores(chores)].filter(value => value !== false).join(" ")}),
       make("span", {}, count + (chores ? "+" + chores : "")));
     }));
-    return [skip, tabs, grid].filter(Boolean);
+    return [tabs, grid].filter(Boolean);
   }
 
   const parts = els => els.filter(el => !el.classList.contains("ghost")).flatMap(el => el.className === "columns" ? [...el.children] : [el]);
@@ -399,6 +407,12 @@ const board = (() => {
       resume();
     });
   }
+  // For the keyboard, first on the page: the questions, however many buttons and cards come before them.
+  skip.addEventListener("click", () => {
+    if (limit === 1) tab = "mine";
+    paint(true);
+    root.querySelector(".column.mine .answer")?.closest(".card").querySelector(".ask").focus();
+  });
   answers.protect(root);
   answers.protect(pane);
 
@@ -421,6 +435,9 @@ const board = (() => {
     const el = root.querySelector(`[data-card="${CSS.escape(card.id)}"]`), here = el?.contains(document.activeElement);
     if (state.sending) tall.set(card.id, el?.getBoundingClientRect().height || 0);
     if (state.done) {
+      const row = (card.requests || []).find(row => answers.key(row) === state.key), [asked, command] = row ? question(row) : [state.title];
+      gave.set(card.id, [command || asked, answers.saidText(state)]);
+      note(text().gave(name(card), ...gave.get(card.id)));
       keep(card, answers.saidText(state), true);
       answeredIn = open === card.id;
     }
@@ -433,6 +450,9 @@ const board = (() => {
       poll();
     }
   });
+  let pointer = null;  // where the mouse is; a finger is nowhere after it lifts
+  document.addEventListener("pointermove", event => { pointer = event.pointerType === "mouse" ? [event.clientX, event.clientY] : null; }, {passive: true});
+  document.documentElement.addEventListener("pointerleave", () => { pointer = null; });
   for (const what of ["pointermove", "input", "wheel"]) {
     root.addEventListener(what, event => { if (said.size && event.target.closest(".column.mine")) moved = Date.now(); }, {passive: true});
   }
@@ -440,7 +460,9 @@ const board = (() => {
     if (!data || root.hidden || busy()) return;
     const overdue = answers.overdue(data.cards.flatMap(card => card.requests || []));
     // With nothing left to answer there is nothing to protect: the cards go back to work while the user still looks.
-    const leave = said.size && Date.now() - moved >= (calm(cardsOf("mine")) ? 1500 : SETTLE);
+    // While the mouse is over the column, its user aims at something in it: then nothing leaves, for a while.
+    const aims = pointer && document.elementFromPoint(...pointer)?.closest(".column.mine");
+    const leave = said.size && Date.now() - moved >= (calm(cardsOf("mine")) ? 1500 : aims ? AIMING : SETTLE);
     if (leave) {
       said.clear();
       tall.clear();
@@ -453,7 +475,7 @@ const board = (() => {
   function shade() {
     const on = layered();
     scrim.hidden = !on;
-    for (const el of [root, document.querySelector(".shell"), document.querySelector("main > header"), document.getElementById("views"),
+    for (const el of [root, skip, document.querySelector(".shell"), document.querySelector("main > header"), document.getElementById("views"),
       document.getElementById("desk")]) el.inert = on;
   }
   const head = make("header"), asks = make("div", {class: "requests"});
@@ -462,7 +484,7 @@ const board = (() => {
     if (open !== id) {
       open = id;
       shown = null;
-      told = "";
+      told = gave.get(id)?.join(" ") || "";
       answeredIn = false;
       asks.replaceChildren();
       answers.forget();
@@ -544,9 +566,10 @@ const board = (() => {
     make("div", {class: "foot"}, [...shown.goals.map(goal => make("span", {}, "#" + goal)), shown.agent && make("span", {}, agents[shown.agent] || shown.agent),
       shown.repo && make("span", {}, shown.repo), ...(shown.prs || []).map(([pr, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "pane:" + href}, pr + " ↗")), task]),
     (shown.chores || []).map(item => make("p", {class: "chore"}, item.text || words.ask.chore)),
+    shown.sent && make("p", {class: "now"}, words.sent[shown.sent.read]),
     make("div", {class: "row"}, now?.status === "stopped" && quick("nudge", words.nudge, words.nudgeText),
       shown.chores?.length && quick("did", words.did, words.didText(shown.chores[0].title)),
-      next && button("next", words.next(name(next)), () => show(next.id), {class: "main"}),
+      gave.has(open) && !(now && waiting(now).length) && quick("change", words.change, words.changeText(...gave.get(open))),
       unseen.size > 0 && layered() && button("fresh", words.fresh(unseen.size), reveal)),
     make("p", {class: "no-talk", hidden: true}, words.noTalk)].flat().filter(Boolean);
     const loaded = [...head.querySelectorAll(".quick")].some(el => !el.hidden), without = head.querySelector(".no-talk")?.hidden === false;
@@ -561,16 +584,21 @@ const board = (() => {
       const sign = JSON.stringify([language, answers.look(row), row.ask, row.question, row.message, row.binding]);
       const old = was.find(el => el.dataset.sign === sign);
       if (old) return old;
-      const [says, command, detail] = question(row);
+      const [says, command, detail] = question(row, shown.via);
       const full = row.question || says;
       return make("section", {class: "request", "data-sign": sign}, make("p", {class: "ask", tabindex: "-1", "data-key": "ask:" + answers.key(row)}, full),
         row.decisions && make("ol", {}, row.decisions.map(item => make("li", {}, item))), command && make("code", {}, command),
-        detail && make("p", {class: "now"}, detail),
+        detail && make("p", {class: "now"}, detail), !row.question && row.says && make("p", {class: "says"}, row.says),
         answers.controls(row, shown, {pane: true}));
     });
     if (told) {
       blocks.unshift(was.find(el => el.dataset.sign === told) ||
         make("p", {class: "said", role: "status", tabindex: "-1", "data-key": "state:" + shown.id, "data-sign": told}, told));
+    }
+    // Where the answer was: the hand is there. It takes a press like an answer does, so a double click does not go on.
+    if (next) {
+      blocks.push(was.find(el => el.dataset.sign === "next:" + next.id) || make("div", {class: "answer", "data-sign": "next:" + next.id},
+        button("next", words.next(name(next)), () => show(next.id), {class: "main"})));
     }
     if (blocks.length !== was.length || blocks.some((el, i) => el !== was[i])) {
       asks.replaceChildren(...blocks);
@@ -627,7 +655,7 @@ const board = (() => {
     history.hidden = root.hidden || !log.length;
     if (!log.length) return;
     const [summary, list] = history.children;
-    summary.textContent = log[0][1];
+    summary.replaceChildren(make("span", {}, log[0][1]), make("b", {}, text().log));
     list.replaceChildren(...log.map(([at, line]) => make("li", {}, make("time", {}, new Date(at * 1000).toLocaleTimeString(language, {hour: "2-digit", minute: "2-digit"})), line)));
   }
 
@@ -657,15 +685,17 @@ const board = (() => {
       return "tasks";
     }
   };
+  function remember(view) {
+    try {
+      localStorage.setItem(layoutKey, view);
+    } catch {
+      // The choice then lasts until the page closes.
+    }
+  }
   for (const choice of layout.children) {
     choice.addEventListener("click", () => {
-      const view = choice.dataset.layout;
-      try {
-        localStorage.setItem(layoutKey, view);
-      } catch {
-        // The choice then lasts until the page closes.
-      }
-      if (active !== view) openView(view);
+      remember(choice.dataset.layout);
+      if (active !== choice.dataset.layout) openView(choice.dataset.layout);
     });
   }
 
@@ -680,9 +710,10 @@ const board = (() => {
     stage.hidden = root.hidden = !here;
     if (!here) {
       hide(false);
-      scrim.hidden = news.hidden = history.hidden = true;
+      scrim.hidden = news.hidden = history.hidden = skip.hidden = true;
       return;
     }
+    if (back) remember("board");  // opened from a link: "Tasks" comes back here as well
     root.setAttribute("aria-label", words.board);
     pane.setAttribute("aria-labelledby", "board-pane-title");
     if (!next) {

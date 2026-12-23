@@ -1,9 +1,11 @@
 import json
+import os
 import time
+from pathlib import Path
 
 import pytest
 
-from stoner import goals, lanes, mailbox, tags, tasks, top_board, waittab
+from stoner import goals, lanes, mailbox, tags, tasks, top_board, top_history, waittab
 from stoner.top_board import BACKLOG, DONE, MINE, REVIEW, WORK, Facts, place
 from tests.test_top_web import _claude_session, _open_wait, _rows, browser_api, seeded  # noqa: F401  (fixtures)
 
@@ -256,6 +258,68 @@ def test_question_text_reaches_only_the_operator_browser(browser_api, seeded):
     assert personal["question"] == "SECRET_QUESTION shall I continue?" and personal["reason"].startswith("SECRET_QUESTION")
     for _ in range(2):  # the shared cache never keeps the personal copy
         assert b"SECRET_QUESTION" not in browser_api("/api/board")[2]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_what_an_agent_said_before_it_asked_reaches_only_the_operator_browser(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "asking", now)
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
+                     "VALUES('t-1','asking','permission','Bash','git push','sent',?)", (now - 30,))
+    folder = Path(os.environ["HOME"]) / ".claude/projects/unit"
+    folder.mkdir(parents=True)
+    top_history._known_path.cache_clear()
+
+    def write(*rows):
+        (folder / "asking.jsonl").write_text("".join(json.dumps({
+            "sessionId": "asking", "timestamp": "2026-12-10T05:03:00Z", "type": role, "message": {"role": role, "content": text}}) + "\n"
+            for role, text in rows))
+
+    def says(**headers):
+        return _board(browser_api, **headers)[1]["session:asking"]["requests"][0].get("says")
+
+    key = {"X-Stoner-Operator": browser_api.server.operator}
+    write(("user", "Fix it"), ("assistant", "SECRET_WORDS I fixed it."))
+    assert says(**key) == "SECRET_WORDS I fixed it."
+    assert says() is None
+    write(("assistant", "About the work before."), ("user", "Now something else"))
+    assert says(**key) is None  # nothing said about this request yet
+    write(("assistant", "First sentence. " + "word " * 40 + "end. It cannot be undone."))
+    assert says(**key).startswith("… ") and says(**key).endswith("It cannot be undone.")  # the end is what matters
+    write(("assistant", "SECRET_WORDS again"))
+    with conn:
+        conn.execute("INSERT INTO session_guard(session_id,peer,since) VALUES('asking','x',?)", (now,))
+    assert says(**key) is None
+
+
+def test_a_stopped_agent_shows_whether_it_read_the_last_message(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "idle", now)
+        tasks.add(conn, "Idle work", now, owner="idle")
+        _turn(conn, "idle", now - 4000, now - 3600)
+
+    def card():
+        return _board(browser_api)[1]["session:idle"]
+
+    def message(ago, read=None):
+        with conn:
+            mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value="idle", body="Go on", now=now - ago)
+            if read:
+                conn.execute("INSERT INTO delivery(message_id,session_id,adapter,status,delivered_at) VALUES(?,'idle','x','delivered',?)", (mid, now))
+
+    assert card()["status"] == "stopped" and "sent" not in card()
+    message(5000)  # from before it stopped
+    assert "sent" not in card()
+    message(1200)
+    assert card()["status"] == "stopped" and card()["sent"]["read"] is False  # too long: the user has to look
+    message(60)
+    assert card()["status"] == "unread" and card()["since"] == pytest.approx(now - 60)
+    message(30, read=True)
+    assert card()["status"] == "stopped" and card()["sent"]["read"] is True
 
 
 def test_board_needs_the_token_and_changes_nothing(browser_api, seeded):

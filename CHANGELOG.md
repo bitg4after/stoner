@@ -10,11 +10,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - The web "Needs you" page lists requests that wait for approval in the run approval conversation (`stoner run` and one-time approvals). It shows the request number and when it expires. You still approve or deny them only in that conversation.
 - The web **Tasks** page has a **Board** layout next to the list. It shows one card per agent in the column its recorded state puts it in: backlog, working, needs you, review or merge, finished. Cards move by themselves when that state changes. Columns that do not fit fold to their name and count, and phones show one column at a time. The browser remembers the last layout; the list is the default ([spec, in Korean](docs/spec/agent-board.md)).
-- Answer permissions, choices and questions on a board card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat.
+- Answer permissions, choices and questions on a board card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press.
 
 ### Changed
 
 - Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
+
+### Fixed
+
+- When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
 
 ## [0.2.22] - 2026-12-23
 

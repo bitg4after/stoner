@@ -1,10 +1,12 @@
 """Answering on the board. The rules are in docs/spec/agent-board.md, "답하는 동안 지킬 것"."""
 import json
+import os
 import time
+from pathlib import Path
 
 import pytest
 
-from stoner import lanes, mailbox, remote, tasks, waittab
+from stoner import lanes, mailbox, remote, tasks, top_history, waittab
 from tests.test_top_board import _pr, _turn
 from tests.test_top_board_page import _card, _open, _refresh
 from tests.test_top_web import _claude_session, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
@@ -37,6 +39,15 @@ def _ask(conn, sid, token, ago=60, kind="permission", summary="ls", options=None
             tasks.add(conn, f"Work of {sid}", now, owner=sid)
         conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,options,danger,state,created_at) VALUES(?,?,?,?,?,?,?,'sent',?)",
                      (token, sid, kind, "Bash" if kind == "permission" else None, summary, json.dumps(options) if options else None, danger, now - ago))
+
+
+def _transcript(sid, rows):
+    top_history._known_path.cache_clear()
+    folder = Path(os.environ["HOME"]) / ".claude/projects/unit"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{sid}.jsonl").write_text("".join(json.dumps({
+        "sessionId": sid, "timestamp": f"2026-12-10T05:03:{n:02}Z", "type": role, "message": {"role": role, "content": text}}) + "\n"
+        for n, (role, text) in enumerate(rows)))
 
 
 def _close(conn, token, state="stale"):
@@ -120,10 +131,10 @@ def test_a_double_press_answers_one_card_which_keeps_its_place(dispatcher_page, 
     expect(page.locator('[data-column="mine"] .name span')).to_have_text("2")
     assert (first.bounding_box(), second.bounding_box()) == places
     assert delivered == [("a-1", "y")]
-    for step in range(10):  # the pointer still moves in the column: nothing leaves
-        page.mouse.move(places[1]["x"] + 20 + step, places[1]["y"] + 20)
-        page.wait_for_timeout(500)
+    page.wait_for_timeout(5500)  # the pointer rests on the next question: nothing leaves, so nothing moves under it
     expect(_card(page, "session:a", "mine")).to_be_visible()
+    assert (first.bounding_box(), second.bounding_box()) == places
+    page.mouse.move(5, 5)
     expect(_card(page, "session:a", "mine")).to_have_count(0, timeout=7000)
     expect(_card(page, "session:a", "work")).to_be_visible()  # it went on working
     assert delivered == [("a-1", "y")]
@@ -295,6 +306,7 @@ def test_a_risky_command_is_allowed_only_in_the_chat(dispatcher_page, seeded, de
     allow.click()
     expect(pane.locator(".said")).to_be_visible()
     assert delivered == [("a-1", "y")]
+    page.wait_for_timeout(QUIET)
     _button(pane, "Next question: Work of b").click()  # stays until the chat closes
     expect(pane.locator("h2")).to_have_text("Work of b")
 
@@ -423,6 +435,7 @@ def test_a_terminal_that_moved_on_is_not_reported_as_answered(dispatcher_page, s
     expect(card).to_contain_text("Not delivered: 24. That session already moved on")
     expect(page.locator("#board")).not_to_contain_text("You answered")
     expect(page.locator("#board-log summary")).to_contain_text("Not delivered: 24")
+    page.mouse.move(5, 5)
     expect(card).to_have_count(0, timeout=7000)  # then it goes where the ledger puts it
     expect(_card(page, "session:a", "work")).to_be_visible()
 
@@ -787,9 +800,16 @@ def test_the_last_answer_sends_the_agents_back_to_work_in_front_of_the_user(disp
     expect(page.locator("#board .clear")).to_contain_text("All answered. 2 agents are working.")
     expect(page.locator("#board .clear")).to_be_in_viewport()
     expect(working).to_have_text(str(before + 2))
+    # The copies travel above the board. Once they took up room in it, and every column was cut short on the way.
+    page.evaluate("""() => { window.lowest = innerHeight; window.travelled = 0; const look = () => {
+        window.travelled = Math.max(window.travelled, document.querySelectorAll("#board .ghost").length);
+        window.lowest = Math.min(window.lowest, document.querySelector('#board [data-column="mine"]').getBoundingClientRect().height);
+        requestAnimationFrame(look); }; look(); }""")
+    height = page.locator('#board [data-column="mine"]').bounding_box()["height"]
     for sid in "ab":  # they leave soon, since nothing is left to answer
         expect(_card(page, f"session:{sid}", "work")).to_be_visible(timeout=3500)
     expect(page.locator("#board .ghost")).to_have_count(0)  # the copies that travelled are gone
+    assert page.evaluate("[window.travelled, window.lowest]") == [2, height]
     expect(page.locator("#board .clear")).to_be_visible()
     assert delivered == [("a-1", "y"), ("b-1", "y")]
 
@@ -801,12 +821,10 @@ def test_the_keyboard_reaches_and_answers_the_questions_first(dispatcher_page, s
         _ask(conn, sid, f"{sid}-1", 90 - n, summary=f"command {sid}")
     _open(page)
     page.wait_for_timeout(QUIET)
-    page.locator('#task-layout [data-layout="board"]').focus()
-    for _ in range(6):
-        page.keyboard.press("Tab")
-        if page.evaluate("document.activeElement.className") == "skip":
-            break
-    expect(page.locator("#board .skip")).to_have_text("Go to the 2 that need you")
+    page.locator("#stone").focus()  # it was the first stop of the page
+    page.keyboard.press("Shift+Tab")
+    expect(page.locator("#board-skip")).to_be_focused()
+    expect(page.locator("#board-skip")).to_have_text("Go to the 2 that need you")
     page.keyboard.press("Enter")
     expect(_card(page, "session:a").locator(".ask")).to_be_focused()
     page.keyboard.press("Tab")
@@ -859,3 +877,52 @@ def test_an_expired_question_says_that_the_answer_did_not_arrive(dispatcher_page
     _button(_card(page, "session:a"), "Allow").click()
     expect(_card(page, "session:a", "mine")).to_contain_text("Not delivered: Allow. Expired")
     expect(page.locator("#board")).not_to_contain_text("You answered")
+
+
+def test_a_card_shows_what_the_question_depends_on(dispatcher_page, seeded, delivered):
+    """The question alone led a first-time user to a wrong answer: the line before it was only in the chat."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    _ask(conn, "a", "a-1", 90, kind="choice", summary="How many partitions?", options=["24", "48"])
+    _transcript("a", [("user", "Orders arrive late."), ("assistant", "One partition gets all the orders. The number is hard to reduce later.")])
+    with conn:
+        _claude_session(conn, "b", now, "b")
+        handoff = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="b", body="Name the levels", now=now - 60)
+        task = tasks.add(conn, "Name the levels", now, owner="b", handoff_id=handoff)
+        conn.execute("INSERT INTO assignment(task_id,epoch,session_id,handoff_id,assigned_at,verified_dispatcher_handoff_id) VALUES(?,1,'b',?,?,?) "
+                     "ON CONFLICT DO UPDATE SET handoff_id=excluded.handoff_id, verified_dispatcher_handoff_id=excluded.verified_dispatcher_handoff_id",
+                     (task, handoff, now - 60, handoff))
+        reply = mailbox.send(conn, kind="reply", sender="b", to_type="session", to_value="disp", reply_to=handoff, now=now - 20,
+                             body="Three of the four are set: sprout, stem, fruit.\n\nWhat shall we call the highest level?")
+    waittab.mark(conn, "b", lanes.REPLY_REASON, now - 20, move=False, reply_id=reply)
+    _open(page)
+    expect(_card(page, "session:a").locator(".says")).to_have_text("One partition gets all the orders. The number is hard to reduce later.")
+    expect(_card(page, "session:b").locator(".ask")).to_have_text("What shall we call the highest level?")
+    expect(_card(page, "session:b").locator(".says")).to_have_text("Three of the four are set: sprout, stem, fruit.")
+
+
+def test_the_last_answer_can_be_looked_up_and_changed(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, kind="choice", summary="How many?", options=["24", "48"])
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "24").click()
+    expect(page.locator("#board-log summary")).to_contain_text('Work of a: "How many?" You answered: 24')
+    page.mouse.move(5, 5)
+    _button(_card(page, "session:a", "work"), "Work of a").click()
+    pane = page.locator("#board-pane")
+    expect(pane.locator(".said")).to_have_text("How many? You answered: 24")
+    _button(pane, "Write to change the answer").click()
+    expect(page.locator("#reply-body")).to_have_value('"How many?" You answered: 24. I want to change this answer. ')
+    assert delivered == [("a-1", "24")] or delivered == [("a-1", "1")]
+
+
+def test_tasks_opens_the_layout_seen_last(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    _open(page)  # from a link, without a choice of the layout
+    page.locator('#views [data-view="messages"]').click()
+    expect(page.locator("#board")).to_be_hidden()
+    page.locator('#views [data-view="tasks"]').click()
+    expect(page.locator("#board")).to_be_visible()

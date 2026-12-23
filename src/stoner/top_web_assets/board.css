@@ -1,12 +1,12 @@
 /* The agent board (board.js). Orange marks only what the user has to do, and only as an area, a dot or a line:
    --wait is too weak for small text in most light palettes, so text uses mixes with --fg. */
-#board-stage, #task-layout, #board-new, #board-log {
+#board-stage, #task-layout, #board-new, #board-log, #board-skip {
   --ink: var(--fg); --strong: color-mix(in srgb, var(--accent) var(--lean, 65%), var(--ink)); --soft: color-mix(in srgb, var(--muted) 60%, var(--ink));
   --tray: color-mix(in srgb, var(--wait) 9%, var(--bg)); --rim: color-mix(in srgb, var(--muted) 75%, var(--line));
   --small: .88rem;
 }
 /* The text of these two is close to their background. */
-html:is([data-palette="rosédawn"], [data-palette="solarized"]) :is(#board-stage, #task-layout, #board-new, #board-log) { --lean: 40%; --ink: color-mix(in srgb, var(--fg) 72%, #000); }
+html:is([data-palette="rosédawn"], [data-palette="solarized"]) :is(#board-stage, #task-layout, #board-new, #board-log, #board-skip) { --lean: 40%; --ink: color-mix(in srgb, var(--fg) 72%, #000); }
 #task-layout { display: inline-flex; border: 1px solid var(--rim); border-radius: .45rem; overflow: hidden; margin-inline-end: auto; }
 #task-layout button { border: 0; background: none; padding: .3rem .85rem; min-height: 2.15rem; color: var(--soft); outline-offset: -3px; }
 #task-layout [aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); color: var(--ink); font-weight: 650; }
@@ -46,9 +46,9 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board-stage .ok::before { content: "✓"; margin-inline-end: .4rem; color: var(--done); font-weight: 800; }
 #board .clear { position: sticky; bottom: -.7rem; z-index: 2; margin-bottom: -.7rem; background: inherit; padding: .5rem .2rem .8rem; font-size: 1.16rem; font-weight: 650; }
 #board .clear span { display: block; color: var(--soft); font-size: 1rem; font-weight: 400; }
-#board .ghost { position: fixed; z-index: 3; margin: 0; overflow: hidden; pointer-events: none; list-style: none; background: var(--surface); }
-#board .skip { position: absolute; z-index: 6; padding: .5rem .9rem; border: 1px solid var(--strong); border-radius: .4rem; background: var(--surface); color: var(--ink); }
-#board .skip:not(:focus-visible) { width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
+#board .card.ghost { position: fixed; z-index: 3; margin: 0; overflow: hidden; pointer-events: none; list-style: none; background: var(--surface); }
+#board-skip { position: fixed; inset: .6rem auto auto .6rem; z-index: 20; padding: .5rem .9rem; border: 1px solid var(--strong); border-radius: .4rem; background: var(--surface); color: var(--ink); }
+#board-skip:not(:focus-visible) { width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 #board .group { margin-top: .7rem; color: var(--soft); font-size: var(--small); font-weight: 600; }
 #board .group:first-child { margin-top: .1rem; }
 #board .none { padding: .3rem .1rem; color: var(--soft); }
@@ -70,9 +70,10 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 :is(#board, #board-pane) time { white-space: nowrap; }
 :is(#board, #board-pane) .live::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-inline-end: .4rem; border-radius: 50%; background: var(--done); vertical-align: .05em; }
 :is(#board, #board-pane) .halt { color: var(--ink); font-weight: 600; }
-:is(#board, #board-pane) .halt::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-inline-end: .4rem; border: 2px solid var(--soft); vertical-align: .02em; }
+:is(#board, #board-pane) .halt::before { content: ""; display: inline-block; width: .14rem; height: .6rem; margin-inline-end: .4rem; border: solid var(--soft); border-width: 0 .17rem; vertical-align: -.03em; }
 :is(#board, #board-pane) .now { margin-top: .15rem; color: var(--soft); font-size: var(--small); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-:is(#board, #board-pane) .foot { display: flex; flex-wrap: wrap; gap: .05rem .75rem; margin-top: .3rem; color: var(--soft); font-size: var(--small); }
+:is(#board, #board-pane) .says { margin-top: .4rem; padding-inline-start: .65rem; border-inline-start: 2px solid var(--rim); color: var(--soft); font-size: var(--small); line-height: 1.5; }
+:is(#board, #board-pane) .foot { display: flex; flex-wrap: wrap; align-items: baseline; gap: .05rem .75rem; margin-top: .3rem; color: var(--soft); font-size: var(--small); }
 :is(#board, #board-pane) .foot:empty { display: none; }
 :is(#board, #board-pane) .foot a { position: relative; z-index: 1; color: var(--strong); text-underline-offset: .2em; }
 #board .failed { color: var(--ink); font-weight: 650; }
@@ -115,7 +116,9 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 /* The header line: new questions and recent moves. The list opens only when asked for. */
 #board-new { padding: .3rem .75rem; min-height: 2.15rem; border: 1px solid var(--wait); border-radius: .4rem; background: var(--tray); color: var(--ink); font-weight: 650; }
 #board-log { position: relative; flex: 1 1 10rem; min-width: 0; color: var(--soft); font-size: var(--small); }
-#board-log summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; padding: .4rem 0; }
+#board-log summary { display: flex; gap: .6rem; cursor: pointer; padding: .4rem 0; white-space: nowrap; }
+#board-log summary span { overflow: hidden; text-overflow: ellipsis; }
+#board-log summary b { color: var(--strong); font-weight: 400; text-decoration: underline; text-underline-offset: .2em; }
 #board-log ul { position: absolute; z-index: 5; inset: 100% auto auto 0; width: min(30rem, 86vw); max-height: 50dvh; overflow: auto; box-sizing: border-box; margin: 0; padding: .6rem .9rem; list-style: none; border: 1px solid var(--rim); border-radius: .5rem; background: var(--surface); color: var(--ink); }
 #board-log li { display: flex; gap: .7rem; padding: .25rem 0; overflow-wrap: anywhere; }
 #board-log time { flex: none; color: var(--soft); }
@@ -123,7 +126,7 @@ body[data-page="board"] main > header { flex-wrap: wrap; }
 body[data-page="board"] #controls { margin-inline-start: auto; }
 
 /* The chat next to the board. */
-#board-pane { flex: none; width: clamp(24rem, 32vw, 36rem); box-sizing: border-box; min-height: 0; margin-inline-start: 1rem; padding: 0; display: flex; flex-direction: column; overflow: auto; container: chat / size; border: 1px solid var(--line); border-bottom: 0; border-radius: .6rem .6rem 0 0; background: var(--surface); }
+#board-pane { flex: none; width: clamp(24rem, 32vw, 36rem); box-sizing: border-box; min-height: 0; margin-inline-start: 1rem; padding: 0; display: flex; flex-direction: column; overflow: auto; border: 1px solid var(--line); border-bottom: 0; border-radius: .6rem .6rem 0 0; background: var(--surface); }
 #board-pane > header { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; padding: 1rem 1.2rem .8rem; border-bottom: 1px solid var(--line); }
 #board-pane .top { display: flex; gap: .5rem; align-items: start; }
 #board-pane h2 { flex: 1; min-width: 0; font-size: 1.16rem; line-height: 1.38; }
@@ -134,8 +137,9 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 #board-pane .requests { order: 1; flex: 0 1 auto; min-height: 0; max-height: 72%; margin-top: auto; overflow: auto; box-sizing: border-box; padding: .9rem 1.2rem 1rem; background: var(--tray); box-shadow: inset 0 2px var(--wait); }
 #board-pane .requests:not(:has(.request)) { background: none; box-shadow: inset 0 1px var(--line); }  /* nothing waits: only the last answer */
 #board-pane .requests .said { margin: 0; }
+#board-pane .answer > .main { justify-self: start; }
 #board-pane .request + .request, #board-pane .said + .request { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
-#board-pane .ask { display: block; font-size: 1.08rem; }
+#board-pane .ask { display: block; font-size: 1.08rem; white-space: pre-line; }
 #board-pane .request .ask { max-height: 40vh; overflow: auto; }
 /* The field for the answer stays in view under a long question, so that nobody answers in the message box below it. */
 #board-pane .answer:has(.write) { position: sticky; bottom: -1rem; margin-bottom: -1rem; padding-block: .3rem 1rem; background: var(--tray); }
@@ -155,19 +159,20 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 /* The request reads the terminal screen by itself, in its own panel. */
 #board-pane:has(.request .tab-screen) #reply-preview, #board-pane .task-ask > .request-heading, #board-pane .task-ask:has(> .tab-screen) > p { display: none; }
 #board-pane .task-ask { margin: 0; padding: 0; border: 0; background: none; }
-#board-pane .tab-screen { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .7rem; }
-#board-pane .tab-screen > :is(pre, .task-ask-actions, [role="status"], .approval-summary, details) { flex: 1 0 100%; margin: 0; box-sizing: border-box; }
+#board-pane .tab-screen { display: flex; flex-flow: row wrap; align-items: center; gap: .45rem .7rem; }
+#board-pane .tab-screen > :is(pre, .task-ask-actions, [role="status"], .approval-summary, .approval-head, details) { flex: 1 1 100%; min-width: 0; margin: 0; box-sizing: border-box; }
 #board-pane .request .tab-screen button { min-height: 2.3rem; padding: .3rem .8rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }
-#board-pane #history-tools { flex: none; padding: .6rem 1.2rem 0; display: flex; justify-content: space-between; flex-wrap: wrap; gap: .45rem; }
+#board-pane #history-tools { flex: none; padding: .6rem 1.2rem 0; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .45rem; }
 #board-pane #reply-history { flex: 1 1 0; min-height: 3.4rem; max-height: none; margin: 0; padding: .3rem 1.2rem; overflow: auto; }
 #board-pane #reply-latest { order: 1; align-self: end; margin: .2rem 1.2rem; }
 #board-pane #reply-compose { order: 2; flex: none; margin: .7rem 1.2rem .9rem; }
 #board-pane :is(#reply-status, #reply-move) { order: 2; flex: none; margin: 0 1.2rem .7rem; }
 #board-pane #reply-status:empty { display: none; }
 #board-pane #reply-body::placeholder { white-space: nowrap; }
+#board-pane #reply-body:focus { outline: none; }  /* the frame around it shows the focus */
 #board-pane #reply-body { min-height: 2.3rem; margin: 0; height: auto; field-sizing: content; max-height: 20dvh; }
 /* A low window or large text: the request comes first, then the message box. The conversation follows by scrolling. */
-@container chat (max-height: 43rem) {
+@media (min-width: 1200px) and (max-height: 870px), (max-height: 645px) {
   #board-pane .requests { order: 0; margin-top: 0; flex: none; max-height: none; }
   #board-pane #reply-compose, #board-pane.loading::after { order: 1; }
   #board-pane :is(#history-tools, #reply-history) { order: 2; }
@@ -194,6 +199,8 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
   #task-layout button, #board-new, #board-stage :is(.link, .rail, .x, .answer button, .row > button) { min-height: 2.95rem; }
   .write textarea, .answer input { min-height: 2.95rem; font-size: 16px; }
   #board-pane { width: 100%; border: 0; box-shadow: none; }
+  #board-pane #reply-body { grid-column: 1 / -1; }
+  #board-pane #reply-mode { justify-self: start; }
   /* Next to the two buttons, where it takes no height: a line that appears must not push the cards down. */
   #board-log { order: 5; flex: 1 1 4rem; }
   #board-log ul { inset-inline: auto 0; }

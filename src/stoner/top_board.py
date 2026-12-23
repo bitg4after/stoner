@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from stoner import assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web
 
 BACKLOG, WORK, MINE, REVIEW, DONE = COLUMNS = ("backlog", "work", "mine", "review", "done")
+UNREAD = 600  # a message that is not read for longer than this needs the user again
 _GOAL_PREFIX = re.compile(r"^\s*\[(?:goal|목표)\s+#[^\]]*\]\s*", re.IGNORECASE)
 
 
@@ -188,12 +189,19 @@ def snapshot(conn, now, responses) -> dict:
             made["lead"] = web._text(leads[sid])
         if waits:
             made["requests"] = waits
+            if via := next((_channel(conn, row["id"]) for row in waits if row["ask"]["kind"] == "run"), ""):
+                made["via"] = via
         if chores:
             made["chores"] = chores
         if links:
             made["prs"] = web._related_urls([url for url, _ in links], [], "")
         if crew and crew["total"]:
             made["crew"] = crew
+        if status in ("stopped", "chore") and (sent := _sent(
+                conn, sid, now, chores[0]["since"] if status == "chore" else info.get("turn_ended") or 0)):
+            made["sent"] = sent
+            if status == "stopped" and not sent["read"] and now - sent["at"] < UNREAD:
+                made.update(status="unread", since=sent["at"])
         if status == "waiting":
             made["note"] = next((web._text(row.task.next_step) for row in rows if row.task.state == "waiting-session"), "")
         return made
@@ -254,6 +262,22 @@ def snapshot(conn, now, responses) -> dict:
         "goals": [web._text(group["name"]) for group in groups],
         "ownActions": len(own), "resting": len(resting),
     }
+
+
+def _channel(conn, request) -> str:
+    """The channel that holds the approval of a registered run."""
+    row = conn.execute("SELECT channel FROM user_run WHERE id = ?", (request.partition(":")[2],)).fetchone()
+    return web._text(row[0]).capitalize() if row and row[0] else ""
+
+
+def _sent(conn, sid, now, since):
+    """The user's last message to the agent after that time, and whether it reached the agent. Without it, an agent
+    that has just been answered or nudged looks as if nobody had done anything."""
+    row = conn.execute(
+        "SELECT m.created_at, d.delivered_at, m.expires_at FROM message m LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = ? "
+        "WHERE m.to_type || ':' || m.to_value = ? AND m.sender = 'user' AND m.created_at > ? ORDER BY m.created_at DESC LIMIT 1",
+        (sid, "session:" + sid, since)).fetchone()
+    return {"at": row[0], "read": row[1] is not None} if row and (row[1] or not row[2] or row[2] > now) else None
 
 
 def _past_task(conn, sid, at):
