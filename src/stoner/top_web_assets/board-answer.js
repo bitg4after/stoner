@@ -2,7 +2,7 @@
 
 const boardParts = (() => {
   function add(el, ...children) {
-    el.append(...children.flat().filter(child => child != null && child !== false && child !== ""));
+    el.append(...children.flat(Infinity).filter(child => child != null && child !== false && child !== ""));
     return el;
   }
   function make(tag, props = {}, ...children) {
@@ -69,15 +69,15 @@ const boardAnswers = (() => {
       {...row.message, mode: "send", body: answer, binding: row.binding, subject: ""};
     const signature = JSON.stringify(payload);
     if (state.signature !== signature) Object.assign(state, {signature, request: crypto.randomUUID()});
-    Object.assign(state, {sending: true, error: "", unsure: false, said, card});
+    Object.assign(state, {sending: true, error: "", said, card});  // unsure stays: a later refusal says nothing about the first answer
     changed(card, state);
     try {
       const {ok, result} = await postWrite(ask.token ? ask.path : "/api/messages", payload, state.request);
-      if (ok && result.answered !== false) Object.assign(state, {done: Date.now(), body: "", confirm: ""});
+      if (ok && result.answered !== false) Object.assign(state, {done: Date.now(), body: "", confirm: "", unsure: ""});
       else Object.assign(state, {signature: null, error: ok ? result.result : ["conflict", "missingRow", "targetChanged"].includes(result.error) ?
-        text().closed : words()[result.error] || words().saveFailed});
+        text().closed : words()[result.error] || words().saveFailed, unsure: state.unsure || (result.unsure ? said : "")});
     } catch {
-      Object.assign(state, {error: text().retry, unsure: true});  // the same answer keeps its request ID
+      Object.assign(state, {error: text().retry, unsure: state.unsure || said});  // the same answer keeps its request ID
     }
     state.sending = false;
     changed(card, state);
@@ -99,8 +99,10 @@ const boardAnswers = (() => {
         if (!event.repeat) submit.click();
       }});
     field.value = state.body;
-    const fill = label => {
-      field.value = state.body = label;
+    const fill = label => {  // what was typed stays; another choice replaces the one before
+      const typed = field.value.trim() && field.value !== state.filled ? field.value + "\n" : "";
+      field.value = state.body = typed + label;
+      state.filled = typed ? "" : label;
       submit.disabled = false;
       field.focus();
     };
@@ -143,39 +145,58 @@ const boardAnswers = (() => {
     return add(box, make("p", {class: "why"}, ask.danger ? words().permissionAtTerminal : words().askNotes[ask.note] || words().askElsewhere));
   }
 
-  // A button answers only after it has been in the same place, for the same question, for a moment. A press just after
-  // something moved or replaced it was meant for what was there before: another card, a line above, the chat that
-  // loaded, another terminal screen. The page looks at the buttons themselves, because any of these can move them.
+  // A button answers only after it could be pressed in the same place, for the same question, for a moment. A press just after
+  // something moved, replaced or uncovered it was meant for what was there before: another card, a line above, the chat that
+  // loaded or closed. The page looks at the buttons themselves, because any of these can move them.
+  let byHand = -Infinity;  // when the user last scrolled
+  for (const what of ["wheel", "touchmove"]) document.addEventListener(what, () => { byHand = performance.now(); }, {capture: true, passive: true});
+  document.addEventListener("keydown", event => {
+    if (["PageDown", "PageUp", "ArrowDown", "ArrowUp", "Home", "End", " "].includes(event.key)) byHand = performance.now();
+  }, true);
   function protect(area) {
-    let known = new Map();
+    let known = new Map(), press = null;
     const id = el => el.dataset.key ? el.dataset.key + "\n" + el.textContent : el;
     function look(el) {
-      const {x, y} = el.getBoundingClientRect(), at = {x, y, left: x, top: y, room: 0, reads: el.closest(".tab-screen")?.querySelector("pre")?.textContent};
+      const {x, y} = el.getBoundingClientRect(), at = {x, y, left: x, top: y};
       for (let up = el.parentElement; up; up = up.parentElement) {
         at.left += up.scrollLeft;
         at.top += up.scrollTop;
-        at.room += up.scrollHeight - up.clientHeight;
       }
       return at;
     }
     const far = (a, b) => Math.abs(a - b) > 3;
-    // Scrolling moves a button too, but the user did that. Then its place in the content and the room to scroll stay the same.
+    // Scrolling moves a button too. When the user did that, only a change of its place in the content counts.
+    // The page scrolls as well, for example to show a new message.
     const moved = (was, now) => (far(was.x, now.x) || far(was.y, now.y)) &&
-      (far(was.left, now.left) || far(was.top, now.top) || was.room !== now.room);
+      (far(was.left, now.left) || far(was.top, now.top) || performance.now() - byHand > 250);
     setInterval(() => {
-      if (document.hidden || !area.getClientRects().length) return;
+      // Hidden or under the chat: the time starts again when they can be pressed.
+      if (document.hidden || area.closest("[inert]") || !area.getClientRects().length) return known.clear();
       const now = performance.now(), next = new Map();
+      let scrolled = false;
       for (const el of area.querySelectorAll(".answer button:not(.opens)")) {
-        const at = look(el), was = known.get(id(el)), same = was && was.reads === at.reads;
-        next.set(id(el), {...at, born: same ? was.born : now, still: same && !moved(was, at) ? was.still : now});
+        const at = look(el), was = known.get(id(el)), still = was && !moved(was, at);
+        scrolled ||= still && (far(was.x, at.x) || far(was.y, at.y));
+        next.set(id(el), {...at, born: was ? was.born : now, still: still ? was.still : now});
       }
+      if (scrolled) byHand = now;  // it goes on by itself for a moment after the last touch
       known = next;
     }, 100);
+    const steady = (el, when, pointer) => {
+      const was = known.get(id(el));
+      return Boolean(was) && when - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, look(el)));
+    };
+    const answer = event => event.target.closest(".answer button:not(.opens)");
+    // A press counts from its beginning: the button may arrive while the finger is already down.
+    area.addEventListener("pointerdown", event => {
+      const el = answer(event);
+      press = {el: el && id(el), steady: Boolean(el) && steady(el, event.timeStamp, true)};
+    }, true);
     area.addEventListener("click", event => {
-      const el = event.target.closest(".answer button:not(.opens)");
+      const el = answer(event), pointer = event.detail > 0, began = pointer && press;  // the focus follows a button that moves
+      press = null;
       if (!event.isTrusted || !el) return;
-      const was = known.get(id(el)), at = look(el), pointer = event.detail > 0;  // the focus follows a button that moves
-      if (was && was.reads === at.reads && performance.now() - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, at))) return;
+      if (steady(el, event.timeStamp, pointer) && (!began || (began.el === id(el) && began.steady))) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       el.animate([{opacity: .35}, {opacity: 1}], {duration: QUIET, easing: "ease-in"});  // seen, but not taken
@@ -200,11 +221,11 @@ const boardAnswers = (() => {
   // An answer that arrived but did not end the wait must not look settled for good.
   function overdue(rows) {
     const late = rows.map(row => entries.get(key(row))).filter(state => state?.done && Date.now() - state.done > STILL_OPEN);
-    for (const state of late) Object.assign(state, {done: 0, signature: null, error: text().still});
+    for (const state of late) Object.assign(state, {done: 0, signature: null, error: text().still, unsure: state.said});
     return late.length > 0;
   }
 
-  const done = row => Boolean(entries.get(key(row))?.done);
+  const done = row => Boolean(entries.get(key(row))?.done), sending = row => Boolean(entries.get(key(row))?.sending);
   // Permission for a risky command is typed again each time the chat opens.
   const forget = () => { for (const state of entries.values()) state.confirm = ""; };
   const unsent = () => [...entries.values()].some(state => state.sending || state.body.trim());
@@ -212,7 +233,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {key, kind, done, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said),
-    missed: state => state.unsure ? text().unsure(state.said) : text().missed(state.said, state.error),
+  return {key, kind, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said),
+    missed: state => state.unsure ? text().unsure(state.unsure) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();

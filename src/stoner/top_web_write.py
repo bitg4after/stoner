@@ -119,7 +119,9 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         # The terminal can decline input while returning a normal, localized status message.
         answered = conn.execute("SELECT 1 FROM remote_ask WHERE token=? AND state='done' AND answered_at IS NOT NULL",
                                 (payload["token"],)).fetchone()
-        return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered)}
+        # A key press that was reported as failed may still have arrived: the terminal can answer too late (remote.press).
+        return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered),
+                **({"unsure": True} if not answered and result == remote.t("키 입력 실패") else {})}
 
     if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \
             or not all(isinstance(payload[key], str) for key in payload):

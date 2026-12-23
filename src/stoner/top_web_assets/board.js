@@ -37,6 +37,7 @@ const board = (() => {
       close: "대화 닫기", next: title => `다음 질문: ${title}`, fresh: n => `새 질문 ${n}개 보기`, gone: "이 카드는 보드에서 내려갔습니다.",
       noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 세션이 끝나 쓰던 말을 보내지 않음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
       sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
+      result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요."},
       log: "기록", gave: (title, asked, said) => `${title}: "${asked}" ${said}`,
       change: "답을 바꾸는 말 쓰기", changeText: (asked, said) => `"${asked}" ${said}. 이 답을 바꿉니다. `,
       did: "했다고 쓰기", didText: title => `"${title}" 일은 제가 했습니다. 이어서 해 주세요.`, task: n => `할 일 #${n} 보기`,
@@ -71,6 +72,7 @@ const board = (() => {
       unsaid: (title, body) => `${title}: the session ended, so your message was not sent. "${body}"`, nudge: "Ask it to continue",
       nudgeText: "Please continue with your work.",
       sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
+      result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next."},
       log: "History", gave: (title, asked, said) => `${title}: "${asked}" ${said}`,
       change: "Write to change the answer", changeText: (asked, said) => `"${asked}" ${said}. I want to change this answer. `,
       did: "Write that you did this", didText: title => `I have done "${title}". Please continue.`,
@@ -192,7 +194,7 @@ const board = (() => {
     const says = card.crew ? words.crew(card.crew) : card.note || (card.results && [words.results(card.results),
       card.workers && words.workers(card.workers)].filter(Boolean).join(", "));
     add(el, make("div", {class: "line", id}, make("span", {class: mark}, label), time), title,
-      says && make("p", {class: "now"}, says), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]));
+      says && make("p", {class: "now"}, says), card.answered && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]));
     if (card.status === "goal") about[0] = "";
     foot(...about, ...(card.prs || []).map(([name, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": `pr:${card.id}:${href}`}, name + " ↗")));
     return el;
@@ -426,7 +428,9 @@ const board = (() => {
   }
   // The question closed before the answer arrived. Say so on the card and in the log; nothing is sent anywhere else.
   function miss(state) {
-    const line = answers.missed(state);
+    const line = answers.missed(state), typed = state.body.trim();
+    if (typed && typed !== state.said) note(text().lost(state.title, typed));  // written after the answer that was refused
+    answered = false;
     note(`${state.title}: ${line}`);
     keep(state.card, line);
     Object.assign(state, {error: "", body: ""});
@@ -439,7 +443,7 @@ const board = (() => {
       gave.set(card.id, [command || asked, answers.saidText(state)]);
       note(text().gave(name(card), ...gave.get(card.id)));
       keep(card, answers.saidText(state), true);
-      answeredIn = open === card.id;
+      answeredIn ||= open === card.id;
     }
     if (state.error && !requestsOf(data.cards).some(([key]) => key === state.key)) miss(state);
     selected = 0;
@@ -477,6 +481,11 @@ const board = (() => {
     scrim.hidden = !on;
     for (const el of [root, skip, document.querySelector(".shell"), document.querySelector("main > header"), document.getElementById("views"),
       document.getElementById("desk")]) el.inert = on;
+    if (!open) return;
+    // Where the chat covers the board, Back closes it. The window may also become narrow while the chat is open.
+    const chat = window.history.state?.chat;
+    if (on && chat !== open) window.history[chat ? "replaceState" : "pushState"]({...window.history.state, chat: open}, "");
+    stacked = Boolean(window.history.state?.chat);
   }
   const head = make("header"), asks = make("div", {class: "requests"});
   pane.append(head, asks);
@@ -492,9 +501,6 @@ const board = (() => {
     pane.hidden = false;
     if (talk.parentElement !== pane) pane.append(talk);
     shade();
-    const chat = window.history.state?.chat;
-    if (layered() && chat !== id) window.history[chat ? "replaceState" : "pushState"]({...window.history.state, chat: id}, "");
-    stacked = Boolean(window.history.state?.chat);
     paint(true);
     load();
     (asks.querySelector(".ask") || head.querySelector("h2")).focus({preventScroll: true});
@@ -566,7 +572,7 @@ const board = (() => {
     make("div", {class: "foot"}, [...shown.goals.map(goal => make("span", {}, "#" + goal)), shown.agent && make("span", {}, agents[shown.agent] || shown.agent),
       shown.repo && make("span", {}, shown.repo), ...(shown.prs || []).map(([pr, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "pane:" + href}, pr + " ↗")), task]),
     (shown.chores || []).map(item => make("p", {class: "chore"}, item.text || words.ask.chore)),
-    shown.sent && make("p", {class: "now"}, words.sent[shown.sent.read]),
+    shown.answered && make("p", {class: "now"}, words.result[shown.answered]), shown.sent && make("p", {class: "now"}, words.sent[shown.sent.read]),
     make("div", {class: "row"}, now?.status === "stopped" && quick("nudge", words.nudge, words.nudgeText),
       shown.chores?.length && quick("did", words.did, words.didText(shown.chores[0].title)),
       gave.has(open) && !(now && waiting(now).length) && quick("change", words.change, words.changeText(...gave.get(open))),
@@ -661,11 +667,14 @@ const board = (() => {
 
   function update(next) {
     const now = new Map(next.cards.map(card => [card.id, card.column])), before = data && new Set(requestsOf(data.cards).map(([key]) => key));
+    const requests = requestsOf(next.cards), keys = new Set(requests.map(([key]) => key));
+    // A question that closed without an answer from here: "all answered" would not be true.
+    if (data && data.cards.some(card => waiting(card).some(row => !answers.sending(row) && !keys.has(answers.key(row))))) answered = false;
     arrived = new Set(data ? next.cards.filter(card => places.get(card.id) !== card.column).map(card => card.id) : []);
-    for (const card of next.cards) if (data && arrived.has(card.id) && places.has(card.id)) note(text().moved(name(card), text().columns[card.column]));
+    // The answer itself is already in the log, and says more than the move that it caused.
+    for (const card of next.cards) if (data && arrived.has(card.id) && places.has(card.id) && !said.has(card.id)) note(text().moved(name(card), text().columns[card.column]));
     places = now;
     data = next;
-    const requests = requestsOf(next.cards), keys = new Set(requests.map(([key]) => key));
     if (before) for (const key of keys) if (!before.has(key)) unseen.add(key);
     for (const key of unseen) if (!keys.has(key)) unseen.delete(key);
     answers.reconcile(next.cards.flatMap(card => card.requests || []), state => state.error ? miss(state) : note(text().lost(state.title, state.body.trim())));

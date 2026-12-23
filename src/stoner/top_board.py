@@ -159,8 +159,11 @@ def snapshot(conn, now, responses) -> dict:
         rows, info, waits = held.get(sid, []), live.get(sid) or _named(conn, sid), asks.get(sid, [])
         chores = [chore(row) for row in rows if row.task.id in own]
         links = prs.get(sid, [])
+        # An answered prompt keeps its wait until the tool ends. Allowed: it runs. Refused with Esc: the agent stopped there.
+        answered, refused = (None, False) if waits else web.answered_wait(conn, sid) or (None, False)
+        lane = lanes.view_state(conn, sid, now) if not answered else lanes.IDLE if refused else lanes.RUNNING
         placed = place(Facts(asks=bool(waits), chores=bool(chores), states=tuple(row.task.state for row in rows),
-                             lane=lanes.view_state(conn, sid, now), crew=crew["total"] if crew else 0, prs=len(links),
+                             lane=lane, crew=crew["total"] if crew else 0, prs=len(links),
                              lead=sid in leads, member=sid in members, gone=gone.get(sid, False)))
         if not placed:
             return None
@@ -171,7 +174,7 @@ def snapshot(conn, now, responses) -> dict:
         past = _past_task(conn, sid, links[-1][1]) if not rows and links and sid not in leads else ()
         since = {"ask": min((row["openedAt"] or now for row in waits), default=now),
                  "chore": min((item["since"] for item in chores), default=now),
-                 "running": info.get("prompt"), "review": links[-1][1] if links else info.get("turn_ended")}.get(status)
+                 "running": answered or info.get("prompt"), "stopped": answered, "review": links[-1][1] if links else info.get("turn_ended")}.get(status)
         made = card(f"session:{sid}", column, status, since or info.get("turn_ended") or info.get("seen") or
                     (rows[0].task.updated_at if rows else now), session=sid, agent=web._text(info.get("agent")),
                     repo=_repo(conn, sid), goals=goals_of([row.task.id for row in rows] if rows else past[:1], sid))
@@ -198,10 +201,12 @@ def snapshot(conn, now, responses) -> dict:
         if crew and crew["total"]:
             made["crew"] = crew
         if status in ("stopped", "chore") and (sent := _sent(
-                conn, sid, now, chores[0]["since"] if status == "chore" else info.get("turn_ended") or 0)):
+                conn, sid, now, chores[0]["since"] if status == "chore" else answered or info.get("turn_ended") or 0)):
             made["sent"] = sent
             if status == "stopped" and not sent["read"] and now - sent["at"] < UNREAD:
                 made.update(status="unread", since=sent["at"])
+        if answered and status in ("running", "stopped"):
+            made["answered"] = "refused" if refused else "given"
         if status == "waiting":
             made["note"] = next((web._text(row.task.next_step) for row in rows if row.task.state == "waiting-session"), "")
         return made
