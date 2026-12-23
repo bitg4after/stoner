@@ -6,11 +6,13 @@
 
 ## [Unreleased]
 
+## [0.2.21] - 2026-12-23
+
 ### 추가
 
 - `stoner usage tokens` 가 Claude 대화 기록에서 모델별 토큰 사용량을 지난 세션까지 집계함. 입력·출력·캐시 읽기·캐시 쓰기를 총량과 응답당·사용자 입력당 평균으로 표본 수와 함께 표시함. 서브에이전트는 따로 표시함. `--by session|day` 로 나누고 `--model`·`--session`·`--since` 로 거름. 숫자만 읽고 저장하지 않음. Codex 는 포함 안 함.
 - `send --to new --effort low|medium|high|xhigh`(MCP `effort`)로 새 작업 세션의 추론 강도를 지정. `xhigh` 는 명시했을 때만 쓰고 사용량 정책은 전처럼 `high` 까지만 고름. 엔진이 지원하지 않는 강도는 띄우기 전에 거부. 기동 보고와 일회 승인 카드에 강도가 표시됨
-- `--model` 에 전체 ID `claude-opus-5-6`·`claude-sonnet-5-6` 을 쓸 수 있음. `claude-opus-5-6` 은 기본값 `opus` 가 가리키는 모델이라 원본 요청에 `모델: <ID>` 줄이 없어도 됨
+- `--model` 에 전체 ID `claude-opus-5-6`·`claude-sonnet-5-6` 을 쓸 수 있음. stoner 는 `claude-opus-5-6` 을 기본 모델로 보므로 원본 요청에 `모델: <ID>` 줄이 없어도 됨
 
 ### 변경
 
