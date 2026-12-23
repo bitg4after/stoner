@@ -283,7 +283,7 @@ def test_a_command_that_may_hold_a_secret_is_shown_only_where_it_is_answered(dis
     from stoner import remote
     page, expect = dispatcher_page
     conn, _ = seeded
-    now, command = time.time(), "mysql -u root --password hunter2 shop"
+    now, command = time.time(), "./db-shell password hunter2 shop"
     with conn:
         _claude_session(conn, "tab-sid", now - 60, "Closed prompt")
         _open_wait(conn, "tab-sid", now - 60)

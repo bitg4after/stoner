@@ -1,5 +1,6 @@
 """권한 확인·질문 대기의 원격 해소 (docs/spec/remote-answer-v1.md)."""
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -2836,3 +2837,74 @@ def test_auto_close_rechecks_workspace_membership():
     assert remote.cmux_close_args(tree, "a", None)  # explicit close
     ws["title"] = "stoner-idle"
     assert remote.cmux_close_args(tree, "a", {"stoner-idle"})
+
+
+@pytest.mark.parametrize("command", [
+    "mysqldump -uroot -phunter2 shop",
+    "mysql -u root -phunter2",
+    "mysql --password hunter2 shop",
+    "mysqladmin --password=hunter2 ping",
+    "curl -u me:hunter2 https://x.y/z",
+    "curl --user me:hunter2 https://x.y",
+    "curl -ume:hunter2 https://x",
+    "docker login -u me -p hunter2 reg.io",
+    "sshpass -p hunter2 ssh h",
+    "sshpass -phunter2 ssh h",
+    "redis-cli -a hunter2 ping",
+    "PGPASSWORD=hunter2 psql",
+    "MYSQL_PWD=hunter2 mysql",
+    "psql postgres://u:hunter2@h/db",
+    "git clone https://me:hunter2@github.com/a/b",
+    "curl -H 'X-Api-Key: hunter2' https://x",
+    "curl -H 'Authorization: Token hunter2'",
+    "mongosh -u a -p hunter2",
+    "openssl enc -k hunter2",
+    "openssl rsa -passin pass:hunter2",
+    "zip -P hunter2 a.zip b",
+    "htpasswd -b f me hunter2",
+    "aws configure set aws_secret_access_key hunter2",
+    "GH_TOKEN=hunter2 gh pr list",
+    "export DB_PASS=hunter2",
+    "echo hunter2 | docker login --password-stdin",
+])
+def test_secrets_given_as_arguments_are_hidden_and_classified(command):
+    """이름이 비밀번호처럼 생기지 않은 인자(-p, -u 이름:값)는 가림도 위험 판정도 없어 채널에 원문이 갔음."""
+    from stoner import incident
+    assert "hunter2" not in incident.scrub_credentials(command)
+    assert remote.SECRET in remote.dangers(command, command)
+    assert remote.masks(command)
+
+
+@pytest.mark.parametrize("command", [
+    "mkdir -p src/app",
+    "cp -p a b",
+    "docker run -p 8080:80 nginx",
+    "grep -a foo",
+    "ssh -p 2222 host",
+    "python -u run.py",
+    "sort -u names",
+    "git push -u origin feat/x",
+    "curl -u me https://x",
+    "mysql -p shop",
+    "ps -u leon",
+    "tar -xpf a.tar",
+    "id -u",
+    "sudo -u www:www ls",
+    "docker run -u 1000:1000 img",
+    "PGPASSWORD=$(pass show db) psql",
+    "curl -u \"$USER:$PASS\" https://x",
+    "mysql -p\"$DB_PASS\" shop",
+    "cat a | docker login --password-stdin",
+    "PWD=/tmp ls",
+])
+def test_ordinary_flags_and_variables_are_not_taken_for_secrets(command):
+    from stoner import incident
+    assert incident.hide_arguments(command) == command
+
+
+def test_hiding_arguments_stays_fast_on_long_text():
+    from stoner import incident
+    for part in ("mysql ", "curl -u ", "a://", "A_", "--a-", "htpasswd -b "):
+        started = time.perf_counter()
+        incident.hide_arguments(part * (60000 // len(part)))
+        assert time.perf_counter() - started < 3, part

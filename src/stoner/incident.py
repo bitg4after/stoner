@@ -94,6 +94,29 @@ _TOKENS = (
     (re.compile(r"(?i)(?<![a-z0-9])((?:secret[_-]?access[_-]?key|access[_-]?key|api[_-]?key|private[_-]?key|password|passwd|"
                 r"pwd|secret|token|authorization|auth)[\"']?\s*[=:]\s*[\"']?)(?!\[)[^\s\"',;&]+"), r"\1[가림]"),
 )
+# 명령 인자로 준 비밀값. 이름이 비밀번호처럼 생기지 않아 (-p, -u 사용자:값) 위 모양으로는 못 잡음.
+# $변수는 값이 아니라 남김. 앞 토막 길이를 묶어 둔 것은 긴 글에서 느려지지 않게
+_VALUE = r"(?![\"']?[$\[])(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"|;&<>()]+)"
+_WITHIN = r"[^|;&\n]{0,400}?\s"
+_ARGS = tuple((re.compile(pattern), r"\1[가림]") for pattern in (
+    r"((?<![\w.-])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlsh|mariadb|mariadb-dump|7z|7za)\s(?:" + _WITHIN + r")?-p)" + _VALUE,
+    r"((?<![\w.-])sshpass\s(?:" + _WITHIN + r")?-p\s*)" + _VALUE,
+    r"((?<![\w.-])(?:docker|podman|nerdctl|oras|crane|skopeo|helm\s+registry)\s+login\s(?:" + _WITHIN + r")?-p[\s=]*)" + _VALUE,
+    r"((?<![\w.-])mongo(?:sh|dump|restore|export|import)?\s(?:" + _WITHIN + r")?-p\s*)" + _VALUE,
+    r"((?<![\w.-])redis-cli\s(?:" + _WITHIN + r")?-a\s*)" + _VALUE,
+    r"((?<![\w.-])(?:zip|unzip)\s(?:" + _WITHIN + r")?-P\s*)" + _VALUE,
+    r"((?<![\w.-])openssl\s(?:" + _WITHIN + r")?(?:-(?:k|K)\s+|pass:))" + _VALUE,
+    r"((?<![\w.-])htpasswd\s+(?:-\w+\s+)*-\w*b\w*\s+(?:-\w+\s+)*\S+\s+\S+\s+)" + _VALUE,
+    r"((?<![\w.-])aws\s+configure\s+set\s+\S*(?:secret|token|access_key)\S*\s+)" + _VALUE,
+    # curl -u 사용자:비밀번호. 비밀번호 없이 '키:' 만 쓰는 API 도 있어 그때는 앞쪽을 가림
+    r"((?<![\w.-])(?:curl|wget|http|https|xh)\s(?:" + _WITHIN + r")?(?:-[a-zA-Z]{0,8}[uU]|--(?:proxy-)?user|--auth)[\s=]*[\"']?(?![$\"'])[^\s:\"'$|;&]+:)[^\s\"'|;&]+",
+    r"((?<![\w.-])(?:curl|wget|http|https|xh)\s(?:" + _WITHIN + r")?(?:-[a-zA-Z]{0,8}[uU]|--(?:proxy-)?user|--auth)[\s=]*[\"']?)(?![$\"'\[])[^\s:\"'$|;&]+(?=:(?:[\s\"']|$))",
+    r"((?<![\w-])--(?:[a-z]+-)*(?:password|passwd|passphrase|pass|token|secret|api-key|access-key|secret-key)\s+)(?!-)" + _VALUE,
+    r"((?<![\w$])(?:[A-Z0-9]+_)*[A-Z0-9]*(?:PASSWORD|PASSWD|PASSPHRASE|PASS|_PWD|TOKEN|SECRET|APIKEY|API_KEY|ACCESS_KEY|SECRET_KEY)=)" + _VALUE,
+    r"((?i:authorization)[\"']?\s*[=:]\s*[\"']?[A-Za-z][\w-]{0,30}\s+)(?!\[)[^\s\"']+",
+    r"((?<![\w.-])(?:echo|printf)\s+(?:-n\s+)?)" + _VALUE + r"(?=\s*\|[^|;&\n]{0,400}--password-stdin)",
+    r"(\b[a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^\s:/@\"']{0,200}:)(?![$\[])[^\s@/\"']+(?=@)",
+))
 _SEG = r"[^\s'\"<>:,()\[\]{}]"
 _SEG_NS = r"[^\s'\"<>:,()\[\]{}/]"
 # 따옴표 안 절대 경로 (traceback 의 File "…" 등, 공백이 있어도 통째로)
@@ -141,8 +164,15 @@ def scrub_credentials(text: str, secrets: tuple[str, ...] = ()) -> str:
 
     for s in sorted((s for s in secrets if s and len(s) >= 6), key=len, reverse=True):
         text = text.replace(s, "[가림]")
-    text = redact(text)
+    text = hide_arguments(redact(text))
     for rx, rep in _TOKENS:
+        text = rx.sub(rep, text)
+    return text
+
+
+def hide_arguments(text: str) -> str:
+    """명령 인자·환경 변수·주소로 준 비밀번호 (mysql -p값, curl -u 이름:값, PGPASSWORD=값)."""
+    for rx, rep in _ARGS:
         text = rx.sub(rep, text)
     return text
 

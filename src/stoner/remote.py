@@ -486,7 +486,9 @@ def dangers(text: str, command: str | None = None) -> list[str]:
         # 셸·인터프리터가 실행하는 글은 따옴표를 벗겨서도 봄 (bash -c 'rm …', echo 'rm …' | sh)
         acts = "\n".join([ran.command_text, *(re.sub(r"['\"]", " ", x) for x in ran.exec_texts)])
         secret_text = f"{text}\n{command}"
-    return [name for name, pattern in DANGER if pattern.search(secret_text if name == SECRET else acts)]
+    from stoner import incident
+    return [name for name, pattern in DANGER if pattern.search(secret_text if name == SECRET else acts)
+            or name == SECRET and incident.hide_arguments(secret_text) != secret_text]
 
 
 def classify(tool: str, data: dict, cwd: str | None, work, display: str | None = None) -> str | None:
@@ -505,7 +507,7 @@ def classify(tool: str, data: dict, cwd: str | None, work, display: str | None =
 def _confined(tool: str, data: dict, summary: str, cwd: str | None, work) -> bool:
     from stoner import confine
     from stoner.channels import redact
-    if runask.has_secret(summary) or redact(summary) != summary:
+    if runask.has_secret(summary) or redact(summary) != summary or masks(summary):
         return False
     if tool in SAFE_EDIT_TOOLS:
         return confine.edit(tool, data, cwd, work)
