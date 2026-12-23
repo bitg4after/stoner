@@ -28,7 +28,10 @@ def browser_api(request):
     thread = threading.Thread(target=serve)
     thread.start()
 
-    def get(path, *, token=True, method="GET", payload=None, same_origin=False, **headers):
+    def get(path, *, token=True, method="GET", payload=None, same_origin=False, operator=True, **headers):
+        """operator=False: 운영자 키가 없는 브라우저 (제어 파일의 token 만 아는 쪽)."""
+        if operator and token is True and server.operator:
+            headers.setdefault("X-Stoner-Operator", server.operator)
         if token is not False:
             headers["X-Stoner-Token"] = server.token if token is True else token
         if same_origin:
@@ -1513,8 +1516,8 @@ def _open_wait(conn, sid, since, reason="permission", tool_use_id=None):
     conn.execute("INSERT INTO session_wait(session_id,since,reason,tool_use_id) VALUES(?,?,?,?)", (sid, since, reason, tool_use_id))
 
 
-def _rows(browser_api, view="tasks"):
-    status, _, raw = browser_api(f"/api/{view}")
+def _rows(browser_api, view="tasks", **options):
+    status, _, raw = browser_api(f"/api/{view}", **options)
     assert status == 200, raw
     assert b"abc_credential_that_must_be_masked" not in raw
     return json.loads(raw)["rows"]
@@ -2183,21 +2186,53 @@ def _ask_reply(conn, body, *, title="Partitions", verified=True, **extra):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_shared_token_alone_cannot_act_as_the_user(browser_api, closed_prompt, monkeypatch):
+    """token 은 제어 파일에 있어 작업 세션도 읽을 수 있음: 자기 확인창에 답하거나 사용자 이름으로 쓰지 못하게."""
+    from stoner import adapters, remote
+    conn, now, _ = closed_prompt
+    keys = []
+    monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "│ Bash command │\n│   mysql --password hunter2 shop │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │")
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a) or True)
+    with conn:
+        _closed_prompt(conn, now, created_at=now - 5, summary="mysql --password hunter2 shop", command="mysql --password hunter2 shop",
+                       danger=remote.SECRET)
+    ours, = [row["ask"] for row in _rows(browser_api, "responses") if row.get("ask", {}).get("token")]
+    assert "hunter2" in ours["summary"] and ours["keys"]
+    shown = [row["ask"] for row in _rows(browser_api, "responses", operator=False)]
+    assert [ask["note"] for ask in shown] == ["connect"] and not shown[0].keys() & {"token", "keys", "listed"}
+    for path in ("/api/responses", "/api/tasks", "/api/sessions", "/api/board", "/api/linked/sessions/tab-sid"):
+        raw = browser_api(path, operator=False)[2]
+        assert b"hunter2" not in raw and b"old1" not in raw and b"/keys" not in raw, path
+    answer = {"token": "old1", "answer": "n"}
+    for path, payload in ((ours["path"], answer), ("/api/sessions/tab-sid/answer", answer), ("/api/tasks/1/answer", answer),
+                          (ours["keys"], {"hash": "0" * 64, "key": "1"}), ("/api/clean/apply", {"ids": ["x"], "confirm": True}),
+                          ("/api/messages", {"to": "tab-sid", "subject": "", "body": "go"}),
+                          ("/api/settings", {"key": "lang", "value": "en", "version": "ko"}), ("/api/anything-new", {})):
+        status, _, raw = browser_api(path, method="POST", same_origin=True, operator=False, payload=payload)
+        assert (status, json.loads(raw)) == (403, {"error": "operatorRequired"}), path
+    assert keys == [] and conn.execute("SELECT answer FROM remote_ask").fetchone() == (None,)
+    status, _, _ = browser_api("/api/memos", method="POST", same_origin=True, operator=False,
+                               payload={"title": "note", "body": "", "kind": "note", "priority": "normal"})
+    assert status != 403
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_reply_question_is_readable_only_in_the_operator_browser(browser_api, seeded):
     conn, other = seeded
     _ask_reply(conn, "Two options.\n\n1. Start with 24?\n2. Keep 7 days? token=abc_credential_that_must_be_masked ok?")
     tid, = conn.execute("SELECT id FROM task WHERE title='Partitions'").fetchone()
-    shared, = _rows(browser_api, "responses")
+    shared, = _rows(browser_api, "responses", operator=False)
     # The session also owns another open task. The question decides which one is named.
     assert shared["cells"][1:3] == ["Partitions", "Web task"] and shared["taskNumber"] == tid != other
-    assert "question" not in shared and "Start with 24" not in json.dumps(_rows(browser_api))
+    assert "question" not in shared and "Start with 24" not in json.dumps(_rows(browser_api, operator=False))
     row, = _personal(browser_api, "/api/responses")[1]["rows"]
     assert row["question"].startswith("Two options.") and row["reason"] == "Start with 24?"
     assert "abc_credential" not in json.dumps(row)
     task = next(r for r in _personal(browser_api, "/api/tasks")[1]["rows"] if r["id"] == str(tid))
     assert task["reason"].endswith(" · Start with 24?")
     # The copy for the operator never reaches the cached rows.
-    assert "question" not in _rows(browser_api, "responses")[0]
+    assert "question" not in _rows(browser_api, "responses", operator=False)[0]
     with conn:
         conn.execute("INSERT INTO session_guard(session_id,peer,since) VALUES('web-sid','other',0)")
     assert "question" not in _personal(browser_api, "/api/responses")[1]["rows"][0]
@@ -3277,12 +3312,12 @@ def _dispatcher(conn, sid="desk"):
 def test_dispatcher_personal_roundtrip_and_two_related_workers(browser_api, seeded, _no_detached_deliver):
     conn, tid = seeded
     _dispatcher(conn)
-    assert browser_api("/api/dispatcher")[0] == 403
+    assert browser_api("/api/dispatcher", operator=False)[0] == 403
     status, snapshot = _personal(browser_api)
     assert status == 200 and snapshot["target"]["to"] == "desk"
     assert "PRIVATE" not in json.dumps(snapshot)
     draft = {"target": snapshot["target"], "topic": None, "focus": None, "body": "대화와 아이콘을 개선해 줘"}
-    assert browser_api("/api/dispatcher", method="POST", same_origin=True, payload=draft)[0] == 403
+    assert browser_api("/api/dispatcher", method="POST", same_origin=True, operator=False, payload=draft)[0] == 403
     status, saved = _personal(browser_api, data=draft)
     assert status == 200
     mid = saved["id"]
@@ -3292,6 +3327,7 @@ def test_dispatcher_personal_roundtrip_and_two_related_workers(browser_api, seed
             "/api/dispatcher",
             method="POST",
             same_origin=True,
+            operator=False,
             payload=draft,
             **{"X-Stoner-Request": "01234567-0000-0000-0000-000000000000"},
         )[0]
@@ -3383,7 +3419,7 @@ def test_worker_timeline_is_bound_to_one_session_and_never_copied_into_dispatche
     conn, tid = seeded
     _dispatcher(conn)
     path = "/api/sessions/web-sid/timeline"
-    assert browser_api(path)[0] == 403
+    assert browser_api(path, operator=False)[0] == 403
     assert _personal(browser_api, "/api/sessions/desk/timeline")[0] == 403
     assert _personal(browser_api, "/api/sessions/unknown/timeline")[0] == 404
     folder = Path(os.environ["HOME"]) / ".codex/sessions/2026/12/17"
@@ -3492,7 +3528,7 @@ def test_dispatcher_worker_progress_is_summarized_not_copied(browser_api, seeded
     task_id = str(group["workers"][0]["task"])
     assert tasks_view["previews"][task_id]["text"] == "WORKER_TEXT"
     assert "ASSIGNMENT_TEXT" not in str(tasks_view)
-    assert b"WORKER_TEXT" not in browser_api("/api/tasks")[2]
+    assert b"WORKER_TEXT" not in browser_api("/api/tasks", operator=False)[2]
     assert b"WORKER_TEXT" not in browser_api("/api/tasks", **{"X-Stoner-Operator": "unpaired"})[2]
     timeline = _personal(browser_api, "/api/sessions/web-sid/timeline")[1]
     assert "ASSIGNMENT_TEXT" in str(timeline) and "WORKER_TEXT" in str(timeline)
@@ -3536,7 +3572,7 @@ def test_dispatcher_worker_progress_is_summarized_not_copied(browser_api, seeded
     assert scoped[0] == 200 and "FOLLOW_UP_REPLY" in str(scoped[1])
     assert _personal(browser_api, "/api/sessions/web-sid/timeline?task=999999")[0] == 404
     assert _personal(browser_api, "/api/sessions/web-sid/timeline?task=1&task=2")[0] == 400
-    assert browser_api("/api/sessions/web-sid/timeline?task=" + task_id)[0] == 403
+    assert browser_api("/api/sessions/web-sid/timeline?task=" + task_id, operator=False)[0] == 403
     with conn:
         conn.execute("INSERT INTO session_guard VALUES ('web-sid','other',?)", (now,))
     assert _personal(browser_api, "/api/sessions/web-sid/timeline")[0] == 403
@@ -4063,7 +4099,7 @@ def test_task_preview_follows_verified_top_replies_only(browser_api, seeded):
     preview = _personal(browser_api, "/api/tasks")[1]["previews"][row["id"]]
     assert not preview["mine"] and preview["text"].startswith("First answer")
     assert len(preview["text"]) == 121 and preview["text"].endswith("…") and "abc_credential" not in preview["text"]
-    assert b"First answer" not in browser_api("/api/tasks")[2]
+    assert b"First answer" not in browser_api("/api/tasks", operator=False)[2]
     # A reply to a worker's question goes through that question, one hop
     # farther than an ordinary message sent directly to the assignment.
     with conn:
@@ -5146,7 +5182,7 @@ def test_dispatcher_history_finds_old_receipts_and_early_answers_without_public_
     live = _personal(browser_api)[1]
     assert not any(m["id"] == old for m in live["messages"])
     assert live["awaitingCount"] == 126
-    assert browser_api("/api/dispatcher/history", method="POST", same_origin=True, payload={})[0] == 403
+    assert browser_api("/api/dispatcher/history", method="POST", same_origin=True, operator=False, payload={})[0] == 403
     assert browser_api("/api/dispatcher/history", method="POST", token=False, same_origin=True, payload={})[0] == 401
     status, found = _desk_history(browser_api, query="original-item")
     assert status == 200 and len(found["rows"]) == 1
@@ -5157,7 +5193,7 @@ def test_dispatcher_history_finds_old_receipts_and_early_answers_without_public_
     assert status == 200 and [m["id"] for m in previews["rows"]] == [first]
     assert previews["rows"][0]["question"] == "the first question"
     assert previews["rows"][0]["text"] == row["hit"]["text"] and "abc_credential" not in str(previews)
-    assert browser_api("/api/dispatcher/history", method="POST", same_origin=True, payload={"replyIds": [first]})[0] == 403
+    assert browser_api("/api/dispatcher/history", method="POST", same_origin=True, operator=False, payload={"replyIds": [first]})[0] == 403
     assert not browser_api.server.saved_writes
     assert row["moreAnswers"] and row["answers"][-1]["text"] == "next23"
     older = _desk_history(browser_api, id=old, beforeAnswer=row["answers"][0]["id"])[1]["rows"][0]
@@ -5199,7 +5235,7 @@ def test_dispatcher_history_memo_is_explicit_normal_note_and_never_a_permission(
     data = {"question": q, "answer": a, "title": "Decision", "body": "Only share this excerpt."}
     before = conn.execute("SELECT count(*) FROM memo").fetchone()
     assert _desk_history(browser_api, status="saved")[1]["rows"] == []
-    assert browser_api(path, method="POST", same_origin=True, payload=data)[0] == 403
+    assert browser_api(path, method="POST", same_origin=True, operator=False, payload=data)[0] == 403
     for change in ({"question": other}, {"answer": fake}, {"answer": "msg"}):
         assert _personal(browser_api, path, {**data, **change})[0] == 409
     assert _personal(browser_api, path, {**data, "kind": "approved"})[0] == 400
@@ -5221,7 +5257,7 @@ def test_dispatcher_history_memo_is_explicit_normal_note_and_never_a_permission(
         for n in range(52):
             memo.add(conn, f"newer {n}", now=time.time() + n)
     url = f"/api/linked/memos/{mid}"
-    assert browser_api(url)[0] == 403
+    assert browser_api(url, operator=False)[0] == 403
     assert _personal(browser_api, f"/api/linked/memos/{mid + 1}")[0] == 404
     linked = _personal(browser_api, url)[1]
     assert linked["edit"]["title"] == "Decision" and linked["dispatchAnswer"] == a
@@ -5320,7 +5356,7 @@ def test_personal_pr_digest(browser_api, monkeypatch):
 
     path = "/api/pr-digest"
     data = {"repos": ["org/repo"]}
-    assert browser_api(path, same_origin=True, method="POST", payload=data)[0] == 403
+    assert browser_api(path, same_origin=True, operator=False, method="POST", payload=data)[0] == 403
     assert _personal(browser_api, path, {"repos": ["evil.example/org/repo"]})[0] == 400
     ready = threading.Event()
 
@@ -5349,7 +5385,7 @@ def test_personal_pr_digest(browser_api, monkeypatch):
 def _post(api, path, data, operator=None, **headers):
     if operator:
         headers["X-Stoner-Operator"] = operator
-    status, _, raw = api(path, same_origin=True, method="POST", payload=data, **headers)
+    status, _, raw = api(path, same_origin=True, operator=False, method="POST", payload=data, **headers)
     return status, json.loads(raw) if raw else {}
 
 
@@ -5427,10 +5463,10 @@ def test_finished_tabs_need_operator_and_confirm(browser_api, monkeypatch):
     row = {"session": "s1", "name": "일", "ok": True, "manual": True, "reason": None}
     monkeypatch.setattr(tabs, "done_tabs", lambda conn, now, live=None: [row])
     monkeypatch.setattr(tabs, "close_finished", lambda conn, sid, now, live=None: (closed.append(sid) or (True, "닫음")))
-    assert browser_api("/api/tabs/done")[0] == 403  # token 만으로는 안 됨
+    assert browser_api("/api/tabs/done", operator=False)[0] == 403  # token 만으로는 안 됨
     status, data = _personal(browser_api, "/api/tabs/done")
     assert status == 200 and data["tabs"] == [row]
-    status, _, _ = browser_api("/api/tabs/close", same_origin=True, method="POST", payload={"session": "s1", "confirm": True})
+    status, _, _ = browser_api("/api/tabs/close", same_origin=True, operator=False, method="POST", payload={"session": "s1", "confirm": True})
     assert status == 403 and closed == []
     for bad in ({"session": "s1"}, {"session": "s1", "all": True, "confirm": True}, {"confirm": True},
                 {"session": "../x", "confirm": True}):
