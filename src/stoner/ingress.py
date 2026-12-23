@@ -125,6 +125,8 @@ _EN = {
     "DB 잠김 → {sec}초 뒤 받은 {n}건 다시 적재: {err}": "database locked → storing the {n} received item(s) again in {sec}s: {err}",
     "회신 기록 실패(DB 잠김): {ext} {err}": "could not record the reply (database locked): {ext} {err}",
     "관리 스레드가 멈춤 → listen 종료 (launchd 가 다시 띄움)": "manage thread stopped → listen exits (launchd restarts it)",
+    "설치본이 바뀜 → 승인된 실행 {runs} 이 끝나면 listen 을 다시 시작함 (제한 시간까지만 기다림)":
+        "the install changed → listen restarts once the approved run {runs} ends (waits no longer than its time limit)",
     "설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)":
         "installed code changed ({old} → {new}) → listen exits (launchd restarts it on the new code)",
     "거부: {channel} user {uid} ({name}) {kind}": "rejected: {channel} user {uid} ({name}) {kind}",
@@ -179,6 +181,10 @@ _EN = {
         "with the rules above, the rules above win. The default sections \"Who the user is\", \"Never without approval\" "
         "and \"Security and stability\" cannot be weakened by that file (it can only make them stricter).",
     "dispatcher 띄움 경고: {warn}": "dispatcher spawn warning: {warn}",
+    "{tool} 실행 파일을 찾을 수 없음 → 설치하거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기":
+        "{tool} executable was not found → install it, or switch with `stoner config set dispatcher_command preset:<tool>`",
+    "{tool} 가 꺼져 있거나 답하지 않음 ({said}) → {tool} 를 켜거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기":
+        "{tool} is not running or does not answer ({said}) → start {tool}, or switch with `stoner config set dispatcher_command preset:<tool>`",
     "새 작업 세션 띄우기 실패: {err}": "failed to spawn a working session: {err}",
     "새 작업 세션 기동 요청 ({sid})": "working session launch requested ({sid})",
     "작업": "Task",
@@ -381,7 +387,7 @@ WORK_PROMPT = {
 - 일이 끝나면 회신한 뒤 반드시 `stoner ack <id> --state completed` (못 하게 됐으면 failed, 안 맡으면 declined)
 - dispatcher에게 단순 경과만 알릴 때는 본문을 `[progress] `로 시작한다. 질문·결정·긴급 보고에는 붙이지 않는다.
 - 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
-- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '선택 대기' 로 바뀌고, 답이 오면 다시 '진행 중'
+- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '내 답 필요'(사용자 답을 기다림)로 바뀌고, 답이 오면 다시 '진행 중'
 - 고를 보기가 여러 개면 `--choices` 에 question 과 순서대로 options 를 첨부. 각 보기의 label 필수, recommended·impact 선택
 - completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
@@ -395,7 +401,7 @@ WORK_PROMPT = {
 - When the work is done, reply and then always run `stoner ack <id> --state completed` (failed if you could not do it, declined if you do not take it)
 - Prefix routine progress to the dispatcher with `[progress] `. Never use it for questions, decisions or urgent reports.
 - If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
-- If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as waiting until the answer comes
+- If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as 'needs you' (waiting for the user) until the answer comes
 - If there are several options, attach `--choices` with a question and options in order. Each option takes a label and optional recommended and impact fields
 - Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
 }
@@ -417,7 +423,7 @@ WORK_PROMPT_CODEX = {
 - 질문·확인 요청은 터미널에만 쓰고 멈추지 말고 반드시 `send` 회신으로 (터미널 글은 dispatcher 가 못 봄)
 - dispatcher에게 단순 경과만 알릴 때는 본문을 `[progress] `로 시작한다. 질문·결정·긴급 보고에는 붙이지 않는다.
 - 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
-- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '선택 대기' 로 바뀌고, 답이 오면 다시 '진행 중'
+- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '내 답 필요'(사용자 답을 기다림)로 바뀌고, 답이 오면 다시 '진행 중'
 - 고를 보기가 여러 개면 send 인자(또는 routine 의 arguments)에 choices={question, options} 첨부. 보기 순서대로 label 필수, recommended·impact 선택
 - completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
@@ -433,7 +439,7 @@ WORK_PROMPT_CODEX = {
 - Ask questions and confirmations with a `send` reply, never only in the terminal and then stop (the dispatcher cannot see terminal text)
 - Prefix routine progress to the dispatcher with `[progress] `. Never use it for questions, decisions or urgent reports.
 - If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
-- If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as waiting until the answer comes
+- If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as 'needs you' (waiting for the user) until the answer comes
 - If there are several options, include choices={question, options} in send or routine's arguments. Keep options in order, each with a label and optional recommended and impact fields
 - Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
 }
@@ -737,17 +743,18 @@ def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float) 
 
 
 APPROVAL_COMMANDS = ("revoke", "approval")
+NO_SESSION_COMMANDS = (*APPROVAL_COMMANDS, "run")  # run: 승인 전용 대화에 쓸 말을 잘못 보낸 것이거나 끄기
 
 
 def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     """받은 말 하나를 처리. 허용 사용자가 1:1 대화로 직접 보낸 말이면 원격 승인 세션을 시작함 (approval_session.py,
-    이미 있으면 그대로). 세션을 끝내거나 보는 명령(/revoke·/approval) 자체는 시작하지 않음."""
+    이미 있으면 그대로). 세션을 끝내거나 보는 명령(/revoke·/approval)과 `/run` 은 시작하지 않음."""
     from stoner import approval_session
     r = _route(conn, m, now)
     cmd = COMMAND_RE.match(m.text.strip())
     if (r.status in ("routed", "memo", "command") and not m.callback_id and not m.peer and not m.forwarded
-            and m.text.strip() and not (cmd and cmd.group(1).lower() in APPROVAL_COMMANDS)
-            and is_dm(m.channel, m.home_ref or m.thread_ref) and not _relay(conn, m)):
+            and m.text.strip() and not (cmd and cmd.group(1).lower() in NO_SESSION_COMMANDS)
+            and m.private and is_dm(m.channel, m.home_ref or m.thread_ref) and not _relay(conn, m)):
         r.notice = approval_session.touch(conn, m.channel, m.author_id, now)
     return r
 
@@ -1073,11 +1080,11 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
     사용자가 [보내기] 를 누른 것(approved)만 relay 로 보냄 (peer.py). send_peer 가 있는 채널(Slack relay 모드)만.
     예외: 사용자가 승인한 요청을 받은 세션(guard)이 그 요청을 보낸 사람에게 하는 답장은 확인 없이 보냄.
     없는 채널이거나 확인받을 대화가 없으면 다시 해도 같으므로 바로 포기로 남김."""
-    from stoner import guard, peer
+    from stoner import guard, peer, userrun
     edit = getattr(ch, "edit_message", None)
 
     def edit_preview(thread_ref, preview, text):  # 내 DM 의 미리보기 글을 지금 상태로 (#258)
-        if edit and thread_ref and preview:
+        if edit and thread_ref and preview and not userrun.waiting_post(preview):
             try:
                 edit(thread_ref, preview, text)
             except ChannelError as e:
@@ -1530,16 +1537,53 @@ def spawn_command(template: str, session_id: str, cwd: str, prompt: str | None =
                   lambda match: agent if match[0] == "{agent_argv}" else shlex.quote(values[match[0]]), template)
 
 
+def _launch_env() -> dict[str, str]:
+    from stoner import adapters
+    return adapters.fix_cmux_socket(
+        {k: v for k, v in os.environ.items()
+         if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE", "CODEX_")) and k not in ("STONER_NO_RECORD", LAUNCH_ID_ENV)})
+
+
+# 도구가 켜져 있는지 묻는 읽기 명령 (꺼져 있으면 0 이 아닌 값으로 끝남). None: 스스로 켜지거나(tmux) 물어볼 명령을 확인하지 못함(orca) → 설치됐는지만 봄
+LAUNCH_PROBES: dict[str, tuple[str, ...] | None] = {
+    "cmux": ("ping",), "herdr": ("workspace", "list"), "tmux": None, "orca": None}
+PROBE_SEC = 1.5  # DB 잠금 대기(3초)보다 짧게. 부르는 쪽은 쓰기 트랜잭션을 시작하기 전에 물음
+
+
+def require_launcher(template: str) -> None:
+    """띄우는 명령은 끝을 기다리지 않아서, 도구가 꺼져 있으면 탭이 안 생겼는데도 띄운 것으로 기록됨 → 띄우기 전에 물어봄.
+    꺼져 있거나 없으면 OSError (부른 쪽이 기록을 되돌리고 알림). 답이 늦으면 모르는 것이므로 그냥 띄움."""
+    tool = next((k for k in LAUNCH_PROBES if template in (DISPATCHER_TEMPLATES[k], WORK_TEMPLATES[k])), None)
+    if tool is None:
+        return
+    env = _launch_env()
+    exe = shutil.which(tool, path=env.get("PATH"))
+    if not exe:
+        raise OSError(t("{tool} 실행 파일을 찾을 수 없음 → 설치하거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기", tool=tool))
+    if (probe := LAUNCH_PROBES[tool]) is None:
+        return
+    try:
+        done = subprocess.run([exe, *probe], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors="replace", timeout=PROBE_SEC)
+    except subprocess.TimeoutExpired:
+        return
+    if done.returncode:
+        said = (done.stdout.strip().splitlines() or [f"exit {done.returncode}"])[-1]
+        try:
+            said = json.loads(said)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise OSError(t("{tool} 가 꺼져 있거나 답하지 않음 ({said}) → {tool} 를 켜거나 `stoner config set dispatcher_command "
+                        "preset:<도구>` 로 바꾸기", tool=tool, said=str(said)[:200]))
+
+
 def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
           profile: LaunchProfile = DEFAULT_LAUNCH, workspace: str = "stoner-running") -> None:
     """Start the terminal launcher using a Stoner-controlled command line."""
     if template not in (*DISPATCHER_TEMPLATES.values(), *WORK_TEMPLATES.values()):
         raise OSError(t("관리 세션은 기본 실행 틀이 필요함 (dispatcher_command = preset:<도구>)"))
     prompt = dispatcher_prompt() if prompt is None else prompt
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE", "CODEX_")) and k not in ("STONER_NO_RECORD", LAUNCH_ID_ENV)}
-    from stoner import adapters
-    env = adapters.fix_cmux_socket(env)
+    env = _launch_env()
     script = None
     # Keep the stock cmux string compatible with existing settings. The terminal receives a
     # short script path because cmux passes --command through the shell's input line limit.
@@ -1753,6 +1797,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     if lineage is None and (reassign or supersedes):
         lineage = mailbox._ancestors(os.getpid())
     try:
+        require_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
         with conn:
             if bypass and not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
@@ -2051,6 +2096,7 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
     cwd, prompt, warn = dispatcher_start(conn)
     profile = dispatcher_launch_profile(conn, role.session_id if role else None)
     try:
+        require_launcher(template)  # 쓰기를 시작하기 전에: 도구가 멎으면 그동안 hook 이 모두 DB 를 기다렸음
         with conn:
             with timing.measure("db_spawn_begin"):
                 conn.execute("BEGIN IMMEDIATE")
@@ -2118,6 +2164,12 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
         incident.record_exc("lease-failover")
     if asked := watchdog.expired_asks(conn, now):  # 답 없이 만료된 질문 → dispatcher 에 '다시 물을지' (채널 알림 아님)
         log(asked.splitlines()[0])
+    try:  # 띄웠는데 시작 창(MCP 고르기 등)에 멈춰 기록도 없는 세션: 위 감시는 세션 기록이 있어야 봄
+        from stoner import unstarted
+        alerts += unstarted.check(conn, now)
+    except Exception:  # 실패해도 감시 회차는 계속
+        from stoner import incident
+        incident.record_exc("unstarted")
     for a in alerts:
         log(a.text.splitlines()[0])
     if any(a.managed_approval for a in alerts) and remote.live_dispatcher(conn, live):
@@ -2173,7 +2225,11 @@ def remote_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, *,
 def run_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
     """사용자 승인 원격 실행 (userrun.py): 새 요청을 승인 전용 대화에 알림, 만료·취소 정리. 실행은 하지 않음.
     상시 실행(listen)만 부름 — 코드가 이 프로세스 메모리에만 있어서 --once 로는 승인 요청을 올리지 않음."""
-    from stoner import userrun
+    from stoner import rerun, userrun
+    try:  # 만료된 요청 다시 받기: 다시 등록한 것이 이번 회차에 바로 올라가게 userrun.flush 앞에
+        rerun.flush(conn, ch, now, log)
+    except Exception as e:
+        log(f"run again error: {type(e).__name__}: {e}")
     try:
         userrun.flush(conn, ch, now, log)
     except Exception as e:  # 여기서 문제가 나도 회신·감시는 계속
@@ -2399,13 +2455,15 @@ def _launcher() -> str | None:
 def _upgrade_watch():
     """launchd(KeepAlive)로 도는 listen 이면 설치본이 바뀐 걸 알아채는 함수를 돌려줌, 아니면 None.
     손으로 띄운 listen 은 끝나면 다시 뜨지 않으므로 건드리지 않음."""
-    from stoner import install
+    from stoner import distribution, install
+    distribution.remember_python()  # 업그레이드가 이 설치본의 Python 을 지운 뒤에도 승인된 스크립트를 띄울 수 있게
     if os.environ.get("XPC_SERVICE_NAME") != install.LISTEN_LABEL:
         return None
     start = _launcher()
     if start is None:
         return None
     checked = [time.monotonic()]
+    waiting = set()  # 미룬다고 이미 적은 것
 
     def check() -> None:
         clock = time.monotonic()
@@ -2414,6 +2472,12 @@ def _upgrade_watch():
         checked[0] = clock
         now = _launcher()
         if now and now != start:
+            from stoner import userrun
+            if runs := userrun.busy():  # 도는 스크립트의 결과·출력을 잃지 않게, 승인한 차례를 버리지 않게 끝난 뒤에
+                if runs not in waiting:
+                    waiting.add(runs)
+                    _log(t("설치본이 바뀜 → 승인된 실행 {runs} 이 끝나면 listen 을 다시 시작함 (제한 시간까지만 기다림)", runs=runs))
+                return
             _log(t("설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)", old=start, new=now))
             raise SystemExit(0)
     return check

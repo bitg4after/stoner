@@ -30,6 +30,25 @@ def binding(conn, task):
     return bound
 
 
+def asked_since(conn, sid, bound):
+    """When the question that this answer is bound to started waiting. None when the answer cannot reach it.
+    A question asked in plain text names no task, so it counts only when the session has that one open task."""
+    if not bound:
+        return None
+    question = bound.get("question")
+    if not question:
+        marks = ",".join("?" * len(tasks.OPEN_STATES))
+        row = conn.execute(
+            "SELECT since FROM session_wait WHERE session_id=? AND cleared_at IS NULL AND reason=? "
+            f"AND (SELECT group_concat(id) FROM task WHERE owner=? AND state IN ({marks})) = CAST(? AS TEXT)",
+            (sid, lanes.ASK_REASON, sid, *tasks.OPEN_STATES, bound["task"])).fetchone()
+        return row[0] if row else None
+    row = question and quote_target(conn, question) == sid and conn.execute(
+        "SELECT since FROM session_wait WHERE session_id=? AND cleared_at IS NULL AND reason=? AND reply_id=?",
+        (sid, lanes.REPLY_REASON, question)).fetchone()
+    return row[0] if row else None
+
+
 def live(conn, sid):
     return conn.execute(
         "SELECT agent FROM agent_session WHERE session_id=? AND ended_at IS NULL AND continued_in IS NULL", (sid,)
@@ -146,7 +165,7 @@ def check(conn, sid, reply_to=None, bound=None, quote=None):
 
 
 def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None,
-         dispatch=None, wait_since=None):
+         dispatch=None, wait_since=None, aside=False):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
     assignment.begin(conn)
     agent = check(conn, sid, reply_to, bound, quote)
@@ -155,19 +174,25 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     if note and mailbox.is_dispatcher(conn, sid):  # the dispatcher always wakes on events
         raise StaleTarget
     question = (quote or bound.get("question")) if bound else None
+    # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
+    # aside: the board shows the question in its own box, and says that this text is not the answer.
+    implied = wait_since is None and not note and not aside and (not quote or quote == (bound or {}).get("question"))
+    if implied:
+        wait_since = asked_since(conn, sid, bound)
     parent = reply_to or quote
     reference = question
     if wait_since is not None:
         wait = conn.execute("SELECT reason,reply_id FROM session_wait WHERE session_id=? AND since=? AND cleared_at IS NULL",
                             (sid, wait_since)).fetchone()
-        if not wait or wait[0] not in lanes.ASK_REASONS or quote or note:
+        if not wait or wait[0] not in lanes.ASK_REASONS or quote and not implied or note:
             raise StaleTarget
         if wait[0] == lanes.REPLY_REASON:
             # The assignment was checked above. Thread this response under the question itself,
             # retaining the handoff as context. Never route to an external sender.
             if not question or question != wait[1] or quote_target(conn, question) != sid:
                 raise StaleTarget
-            parent, reference = question, reply_to
+            if not implied:
+                parent, reference = question, reply_to
         # Consume this wait atomically with the message: a second window, or this one after a reload, must not answer again.
         # waittab.clear would commit early.
         if not conn.execute(waittab.DEFER_RESTORE_SQL + " AND since=? AND reason=? AND reply_id IS ?",
@@ -188,6 +213,8 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     )
     request, digest = receipt or (mid, None)
     payload = {"id": mid, "digest": digest}
+    if wait_since is not None:  # what this message answered (answers.recent)
+        payload["answered"] = {"since": wait_since, "task": bound["task"] if bound else None}
     if dispatch is not None:
         payload["dispatch"] = {**dispatch, "to": sid, "topic": dispatch["topic"] or "d:" + mid}
     conn.execute(

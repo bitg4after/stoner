@@ -157,12 +157,16 @@ def session_prs(conn: sqlite3.Connection, now: float, fetch=gh_pr) -> dict[str, 
         "AND EXISTS (SELECT 1 FROM spawned_work sw "
         "WHERE sw.session_id = sp.session_id AND sw.closed_at IS NULL))",
         (now - SESSION_PR_DAYS * 86400, now - 86400)).fetchall()
+    # gh 조회(네트워크)를 먼저 다 하고 씀: 호출하는 쪽이 `with conn:` 으로 감싸므로 첫 INSERT 뒤에 조회하면 PR 수만큼
+    # 쓰기 잠금을 쥔 채 기다려 다른 프로세스가 'database is locked' 로 실패함 (2026-12-06)
+    return record_prs(conn, now, [(url, fetch(url)) for url, in rows])
+
+
+def record_prs(conn: sqlite3.Connection, now: float, fetched: list[tuple[str, dict | None]]) -> dict[str, int]:
+    """gh 로 읽은 PR 상태(gh_pr)를 pull_request 에 적고 바뀐 것만 이벤트로 남김. 못 읽은 것(None)은 건너뜀."""
     branch_unit = {(repo, branch): uid for repo, branch, uid in conn.execute(
         "SELECT repo, branch, work_unit_id FROM worktree WHERE branch IS NOT NULL AND is_base = 0")}
     counts: dict[str, int] = {}
-    # gh 조회(네트워크)를 먼저 다 하고 씀: 호출하는 쪽이 `with conn:` 으로 감싸므로 첫 INSERT 뒤에 조회하면 PR 수만큼
-    # 쓰기 잠금을 쥔 채 기다려 다른 프로세스가 'database is locked' 로 실패함 (2026-12-06)
-    fetched = [(url, fetch(url)) for url, in rows]
     if any(pr for _, pr in fetched) and not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")  # 아래 재확인과 쓰기를 한 잠금 안에서 (호출하는 쪽 `with conn:` 이 커밋)
     for url, pr in fetched:

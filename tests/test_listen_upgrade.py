@@ -40,6 +40,35 @@ def test_launchd_listen_exits_after_upgrade(launcher, monkeypatch):
     assert e.value.code == 0
 
 
+def test_upgrade_waits_for_a_running_script(launcher, monkeypatch):
+    from stoner import userrun
+    link, new, clock = launcher
+    monkeypatch.setenv("XPC_SERVICE_NAME", install.LISTEN_LABEL)
+    check = ingress._upgrade_watch()
+    _relink(link, new)
+    clock[0] += ingress.UPGRADE_CHECK_SEC
+    logged = []
+    monkeypatch.setattr(ingress, "_log", logged.append)
+    monkeypatch.setattr(userrun, "busy", lambda: "#abc123")
+    for _ in range(3):  # 스크립트가 도는 동안은 그대로, 무엇을 기다리는지는 한 번만 적음
+        check()
+        clock[0] += ingress.UPGRADE_CHECK_SEC
+    assert len(logged) == 1 and "#abc123" in logged[0]
+    monkeypatch.setattr(userrun, "busy", lambda: "")
+    clock[0] += ingress.UPGRADE_CHECK_SEC
+    with pytest.raises(SystemExit):
+        check()
+
+
+def test_listen_remembers_the_python_an_upgrade_leaves(monkeypatch):
+    """설치 폴더가 지워진 뒤에도 승인된 스크립트를 띄우려면 listen 이 뜰 때 새 Python 자리를 기억해 둬야 함."""
+    from stoner import distribution
+    called = []
+    monkeypatch.setattr(distribution, "remember_python", lambda: called.append(1))
+    monkeypatch.delenv("XPC_SERVICE_NAME", raising=False)
+    assert ingress._upgrade_watch() is None and called
+
+
 def test_missing_link_during_upgrade_is_not_a_change(launcher, monkeypatch):
     link, _, clock = launcher
     monkeypatch.setenv("XPC_SERVICE_NAME", install.LISTEN_LABEL)

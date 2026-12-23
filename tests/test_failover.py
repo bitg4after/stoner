@@ -402,7 +402,7 @@ def test_stuck_prompt_after_auto_deny_is_not_replaced(env, monkeypatch):
     """자동 거부가 먼저 돌아 창이 닫히면 교체하지 않음. 거부가 안 되면(화면에서 못 찾음) 교체."""
     from stoner import remote
     conn = env["conn"]
-    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: True)
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row, shared=False: True)
     dispatcher(conn)
     risky_ask(conn, "disp", T0)
     assert failover.auto_deny(conn, env["ch"], T0 + 10 * MIN, log=lambda *_: None)
@@ -424,7 +424,7 @@ def test_screen_not_yet_refreshed_after_auto_deny_does_not_replace(env, monkeypa
     """자동 거부(Esc) 직후 화면이 아직 확인 창 문구를 보여도 같은 회차에 교체하지 않음."""
     from stoner import remote
     conn = env["conn"]
-    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: True)
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row, shared=False: True)
     dispatcher(conn)
     risky_ask(conn, "disp", T0)
     env["screen"]["text"] = "Bash(gh api repos/x)\nDo you want to proceed?\n❯ 1. Yes"
@@ -1083,7 +1083,7 @@ def test_open_prompt_is_auto_denied_after_deny_sec(env, monkeypatch):
     from stoner import remote
     conn, ch = env["conn"], env["ch"]
     pressed = []
-    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: pressed.append(row["token"]) or True)
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row, shared=False: pressed.append(row["token"]) or True)
     dispatcher(conn)
     ask(conn, "disp", T0)
     assert not failover.auto_deny(conn, ch, T0 + 9 * MIN, log=lambda *_: None) and pressed == []
@@ -1096,11 +1096,48 @@ def test_open_prompt_is_auto_denied_after_deny_sec(env, monkeypatch):
     assert run(env, T0 + 11 * MIN) == "ok"  # 창이 닫혀 이상 아님
 
 
+def test_auto_deny_finds_the_prompt_on_screen_among_parallel_ones(env, monkeypatch):
+    """함께 부른 명령 둘: 떠 있는 창은 먼저 부른 것. 다른 하나의 창으로 보고 그만두지 않음."""
+    from stoner import adapters, remote
+    from tests.test_claude_dialog import SCREENS
+    conn, keys = env["conn"], []
+    monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: SCREENS["parallel"])
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
+    dispatcher(conn)
+    for i, name in enumerate(("one", "two")):
+        remote.handle_hook("claude", {"session_id": "disp", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                      "tool_input": {"command": f"touch {name}.txt"}, "cwd": "/lab/proj"}, T0 + i / 10)
+    with conn:  # 앞의 셋째 창에 방금 답함 → 이 창은 이제 막 뜸
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, closed_at) "
+                     "VALUES ('z', 'disp', 'permission', 'Bash', 'ls', 'recorded', ?, ?)", (T0 - 1, T0 + 9 * MIN))
+    assert not failover.auto_deny(conn, env["ch"], T0 + 11 * MIN, log=lambda *_: None) and keys == []
+    assert failover.auto_deny(conn, env["ch"], T0 + 20 * MIN, log=lambda *_: None) and keys == ["escape"]
+    assert conn.execute("SELECT command FROM remote_ask WHERE answer = 'n'").fetchall() == [("touch one.txt",)]
+
+
+def test_auto_deny_does_not_need_to_tell_two_edits_of_one_file_apart(env, monkeypatch):
+    """어느 요청의 창인지 몰라도 거부함 (디스패처가 계속 멈추지 않게). 허용은 그 뒤에도 안 됨."""
+    from stoner import adapters, remote
+    from tests.test_claude_dialog import SCREENS
+    conn, keys = env["conn"], []
+    monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: SCREENS["edit"])
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
+    dispatcher(conn)
+    for i, old in enumerate("xz"):
+        remote.handle_hook("claude", {"session_id": "disp", "hook_event_name": "PermissionRequest", "tool_name": "Edit", "cwd": "/lab/proj",
+                                      "tool_input": {"file_path": "/lab/proj/edit.txt", "old_string": old, "new_string": "y"}}, T0 + i / 10)
+    assert failover.auto_deny(conn, env["ch"], T0 + 11 * MIN, log=lambda *_: None) and keys == ["escape"]
+    left = remote._rows(conn, "answer IS NULL")[0]
+    assert not remote._is_open(conn, left, SCREENS["edit"])
+
+
 def test_auto_deny_still_works_after_listen_expired_the_buttons(env, monkeypatch):
     """listen 이 버튼 만료(state expired)를 감시기보다 먼저 해도 창은 열려 있으므로 자동 거부함."""
     from stoner import remote
     pressed = []
-    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: pressed.append(row["token"]) or True)
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row, shared=False: pressed.append(row["token"]) or True)
     dispatcher(env["conn"])
     ask(env["conn"], "disp", T0, state="expired")
     assert failover.auto_deny(env["conn"], env["ch"], T0 + 10 * MIN, log=lambda *_: None) and len(pressed) == 1
@@ -1132,7 +1169,7 @@ def test_reissued_prompt_keeps_original_open_time(env):
 def test_risky_prompt_is_auto_denied(env, monkeypatch):
     from stoner import remote
     pressed = []
-    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: pressed.append(row["token"]) or True)
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row, shared=False: pressed.append(row["token"]) or True)
     dispatcher(env["conn"])
     risky_ask(env["conn"], "disp", T0)
     assert failover.auto_deny(env["conn"], env["ch"], T0 + 10 * MIN, log=lambda *_: None) and len(pressed) == 1
@@ -1141,7 +1178,7 @@ def test_risky_prompt_is_auto_denied(env, monkeypatch):
 
 def test_auto_deny_skips_when_prompt_not_on_screen(env, monkeypatch):
     from stoner import remote
-    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: False)
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row, shared=False: False)
     dispatcher(env["conn"])
     ask(env["conn"], "disp", T0)
     assert not failover.auto_deny(env["conn"], env["ch"], T0 + 20 * MIN, log=lambda *_: None) and env["ch"].sent == []

@@ -204,7 +204,7 @@ def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> i
 
 
 def _message(conn, payload: dict, now: float, request_id=None):
-    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince"} != {"to", "subject", "body"}:
+    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "aside"} != {"to", "subject", "body"}:
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
     reply_to, bound, quote = payload.get("replyTo"), payload.get("binding"), payload.get("quote")
@@ -215,6 +215,8 @@ def _message(conn, payload: dict, now: float, request_id=None):
     if payload.get("mode", "send") not in ("send", "note") or quote is not None and (not isinstance(quote, str) or not quote):
         raise ValueError
     since = payload.get("waitSince")
+    if payload.get("aside", True) is not True or "aside" in payload and since is not None:
+        raise ValueError
     if "waitSince" in payload and (type(since) not in (int, float) or not 0 < since < 2**63
                                    or payload.get("mode", "send") != "send" or quote is not None):
         raise ValueError
@@ -224,7 +226,7 @@ def _message(conn, payload: dict, now: float, request_id=None):
         raise ValueError
     return _enqueue(conn, payload, now, request_id, lambda receipt: top_message.send(
         conn, recipient, body, now, subject=subject.strip() or None, reply_to=reply_to, bound=bound,
-        quote=quote, note=payload.get("mode") == "note", receipt=receipt, wait_since=since),
+        quote=quote, note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside="aside" in payload),
         bound is not None or since is not None)
 
 

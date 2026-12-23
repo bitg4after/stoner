@@ -578,7 +578,7 @@ const conversation = (() => {
     const payload = direct ? {token: row.ask.token, answer: field.value.trim()} :
       draft.mode === "answer" ? {token: row.ask.token, text: field.value.trim()} :
       {...row.message, mode: draft.mode, body:field.value.trim()};
-    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""});
+    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""}, row.aside && {aside: true});
     if (!direct && draft.quote) payload.quote = draft.quote.id;
     const signature = JSON.stringify(payload);
     const retry = signature === draft.signature;
@@ -616,7 +616,8 @@ const conversation = (() => {
         draft.feedback = row.managed ? text()[draft.mode === "answer" ? "decided" : draft.mode === "queue" ? "queued" : "waiting"] : `#${result.id} · ${text().saved}`;
         if (responding) {
           draft.answered = true;
-          responseNotice(draft.response.title + " · " + draft.feedback);
+          if (row.managed || payload.waitSince == null) responseNotice(draft.response.title + " · " + draft.feedback);
+          else answerSent(result.id, draft.response.title);
         }
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {

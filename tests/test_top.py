@@ -312,6 +312,52 @@ class FakeScreen:
         return "".join(t for (r, _), t in sorted(self.cells.items()) if r == y)
 
 
+def test_empty_screens_say_what_belongs_there(monkeypatch, tmp_path):
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "empty.db"))
+    app = top.App("/r", 5)
+    app.reload()
+    said = "\n".join(item.text for section in app.sections for item in section.items)
+    for text in ("dispatcher 나 세션에", "claude 나 codex", "stoner doctor", "worktree 에서 일하면", "세션끼리 보낸 메시지"):
+        assert text in said
+
+
+def test_an_empty_filter_names_the_key_that_changes_it(db):
+    conn, now = db[0], time.time()
+    assert "t 로 태그" in top.task_section(conn, now, None, "nope").items[0].text
+    both = top.task_section(conn, now, "review", "nope").items[0].text
+    assert "t 로 태그" in both and "f 로 상태" in both
+    assert "f 로 상태" in top.memo_section(conn, now, "/r/", 50, "done", "").items[-1].text
+    both = top.memo_section(conn, now, "/r/", 50, "done", "", "agent").items[-1].text
+    assert "Tab" in both and "f 로 상태" in both
+
+
+def test_keys_that_do_nothing_say_so(db):
+    app = top.App("/r", 5)
+    app.reload()
+    app.handle(ord("/"), 40)
+    assert "stoner search" in app.message
+    for tabs, said in (False, "이 화면에서 안 쓰는 키"), (True, "→ 로 목록에 들어간 뒤"):
+        app.on_tabs, app.message = tabs, ""
+        app.handle(ord("?"), 40)
+        scr = FakeScreen(20, 80)
+        app.draw(scr)
+        assert said in scr.line(19)
+    app.on_tabs, app.message = False, ""
+    app.handle(ord("j"), 40)
+    assert app.message == ""
+
+
+def test_a_new_version_notice_does_not_hide_the_keys(db, monkeypatch):
+    app = top.App("/r", 5)
+    app.reload()
+    monkeypatch.setattr(top.stale, "code_mtime", lambda: app.code_time + 10)
+    app.last_input = time.time()
+    assert not app.restart_due(time.time()) and "새 버전" in app.message
+    scr = FakeScreen(20, 80)
+    app.draw(scr)
+    assert "상세" in scr.line(19)
+
+
 def test_draw_left_tabs(db):
     app = top.App("/r", 5)
     app.reload()
@@ -1295,12 +1341,12 @@ def test_task_board_tab_filter_focus_and_detail(db, monkeypatch):
     assert app.active == 1 and sec.tab == "할 일 2" and sec.meta["waiting"] == 2
     rows = [(it.cells[0][0], it.cells[1][0], it.cells[2][0]) for it in sec.items]
     # 주인 세션에 권한 창이 떠 있으면 둘 다 응답 대기로 묶이고, 묶음 첫 줄에만 상태 이름
-    assert rows[0][0] == "선택 대기 2" and rows[1][0] == "" and rows[2] == ("최근 완료 1", f"✓ #{c}", "끝난 일")
+    assert rows[0][0] == "내 답 필요 2" and rows[1][0] == "" and rows[2] == ("최근 완료 1", f"✓ #{c}", "끝난 일")
     assert "권한 확인 대기 2분" in sec.items[0].text and "할 일 담당" in sec.items[0].text
-    assert "할 일 진행 2 · 선택 대기 2 · 유휴 0" in app.sections[0].items[0].text
-    # f: 상태 거르기 (전체 → 선택 대기 → 세션 끝남 → 유휴 → 진행 중 …)
+    assert "할 일 진행 2 · 내 답 필요 2 · 유휴 0" in app.sections[0].items[0].text
+    # f: 상태 거르기 (전체 → 내 답 필요 → 세션 끝남 → 유휴 → 진행 중 …)
     app.handle(ord("f"), 40)
-    assert app.task_filter == "waiting-user" and "거름: 선택 대기" in app.sections[1].title
+    assert app.task_filter == "waiting-user" and "거름: 내 답 필요" in app.sections[1].title
     app.handle(ord("f"), 40)
     assert app.task_filter == top.tasks.OWNER_ENDED and "거름: 세션 끝남 · 확인 필요" in app.sections[1].title
     app.handle(ord("f"), 40)
@@ -2511,6 +2557,49 @@ def test_refresh_keeps_the_chosen_event_task_and_work(db):
         event("또 새 이벤트", now + 10)
     app.handle(27, 40)
     assert app.detail[1][app.dcursor].ref == str(ids[1])  # 읽고 돌아와도 같은 이벤트
+
+
+def test_terminal_answer_ends_the_wait_and_shows_when_it_is_read(db, monkeypatch):
+    """터미널에서 회신 질문에 답하면 '선택 대기'가 바로 풀리고, 목록이 보냄 → 읽음 → 다시 시작을 보여 줌."""
+    from stoner import lanes
+    conn, _ = db
+    now = time.time()
+    monkeypatch.setattr(top.adapters, "push", lambda *a: None)
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value="sess-1", subject="파티션", body="정하기", now=now - 3000)
+        tid = top.tasks.add(conn, "파티션 수 정하기", now - 3000, owner="sess-1", handoff_id=hid)
+        asked = mailbox.send(conn, kind="reply", sender="sess-1", to_type="session", to_value="boss", reply_to=hid, body="24개로 할까요?", now=now - 2400)
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=? WHERE session_id='sess-1'", (now - 2500, now - 2400))
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,reply_id) VALUES('sess-1',?,?,?)", (now - 2400, lanes.REPLY_REASON, asked))
+
+    def shown(at=None):
+        row = top.tasks.detail(conn, tid, at or time.time())
+        return row.shown_state, row.quiet_since is not None, top.tasks.answer_label(row, at or time.time())
+
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 1
+    app.cursor[1] = next(i for i, it in enumerate(app.sections[1].items) if it.ref == str(tid))
+    assert shown()[0] == "waiting-user"
+    app.handle(ord("m"), 40)
+    app.compose["text"] = "네, 24개로 해 주세요"
+    app.send_compose()
+    assert app.message.startswith("답 보냄")
+    mid, parent = conn.execute("SELECT id, reply_to FROM message WHERE sender='user'").fetchone()
+    assert parent == hid and conn.execute("SELECT cleared_at IS NOT NULL FROM session_wait").fetchone() == (1,)
+    assert shown()[1:] == (False, "답 보냄 · 읽기를 기다리는 중")
+    app.reload()
+    app.draw(screen := FakeScreen(40, 132))
+    assert any("답 보냄" in screen.line(y) for y in range(40))
+    assert shown(time.time() + 600)[1:] == (False, "⚠ 답을 10분째 안 읽음")
+    with conn:  # 읽은 것만으로는 다시 일한다고 하지 않음
+        mailbox.mark_delivered(conn, [mid], "sess-1", "hook-inject", time.time())
+        conn.execute("UPDATE agent_session SET turn_ended_at=? WHERE session_id='sess-1'", (now - 2400,))
+    assert shown() == ("idle", False, "답 읽음")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=?, turn_ended_at=NULL WHERE session_id='sess-1'", (time.time(), time.time()))
+    assert shown() == ("working", False, "답 읽음 · 다시 시작함")
+    assert shown(time.time() + 3600)[2] == ""
 
 
 @pytest.mark.parametrize("cols", [48, 80, 132])

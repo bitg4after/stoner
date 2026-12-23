@@ -395,6 +395,21 @@ def _prepare_launch(conn, task_id: int, now: float):
         raise LaunchUnavailable(str(e)) from e
 
 
+def _check_launcher(conn, task_id: int, epoch: int, now: float) -> None:
+    """터미널 도구가 꺼져 있으면 시도 횟수를 쓰지 않고 다음 회차에 다시 봄 (켜지면 바로 이어감). 트랜잭션 밖에서, 띄울 차례일 때만 물음."""
+    from stoner import ingress
+    attempt = conn.execute("SELECT attempts, launch_id, retry_at FROM assignment_launch_attempt WHERE task_id = ? AND epoch = ?",
+                           (task_id, epoch)).fetchone()
+    if attempt and (attempt[0] >= MAX_ATTEMPTS or attempt[1] or now < attempt[2]):
+        return
+    try:
+        ingress.require_launcher(ingress.work_template(conn))
+    except ValueError:  # 띄울 도구가 정해지지 않음: _prepare_launch 가 다른 이유와 함께 판단함
+        return
+    except OSError as e:
+        raise LaunchUnavailable(str(e)) from e
+
+
 def _guarded_task(conn, task_id: int, now: float) -> bool:
     # The summary can quote progress from any earlier handoff, including guarded replies.
     guarded = conn.execute(
@@ -643,6 +658,8 @@ def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, l
     """Reserve one attempt for the current epoch, leaving its owner in place until the worker registers."""
     from stoner import tabs
     new = str(uuid.uuid4())
+    if launch is None:
+        _check_launcher(conn, task_id, epoch, now)
     with conn:
         assignment.begin(conn)
         last = assignment.latest(conn, task_id)

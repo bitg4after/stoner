@@ -1391,8 +1391,10 @@ def test_a_refusal_does_not_deny_an_earlier_answer(browser_api, dispatcher_page,
     assert delivered == [("a-1", "y")]
 
 
-def _real_terminal(monkeypatch, screen, pressed):
+def _real_terminal(monkeypatch, command, pressed):
     from stoner import adapters
+    from tests.test_remote import dialog
+    screen = dialog(command)
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "surface:9"))
     monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen)
     monkeypatch.setattr(remote, "press", pressed)
@@ -1402,7 +1404,7 @@ def test_a_key_that_may_have_arrived_is_not_called_undelivered(dispatcher_page, 
     page, expect = dispatcher_page
     conn, _ = seeded
     _ask(conn, "a", "a-1", summary="ls")
-    _real_terminal(monkeypatch, "Bash command\n  ls\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n", lambda *_: False)
+    _real_terminal(monkeypatch, "ls", lambda *_: False)
     _open(page)
     card = _card(page, "session:a")
     page.wait_for_timeout(QUIET)
@@ -1446,7 +1448,8 @@ def test_an_answer_leaves_the_other_prompt_in_the_tab_open(browser_api, seeded):
                                       "tool_input": {"command": command}}, now - 9.9 + n / 20)
     with conn:
         conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=? WHERE summary LIKE 'npm%'", (now,))
-    assert [row["ask"]["summary"] for row in _rows(browser_api, "responses")] == ["cat one"]
+    row, = _rows(browser_api, "responses")
+    assert row["ask"]["note"] == "tab" and "token" not in row["ask"]  # which prompt is on the screen is not known here
 
 
 @pytest.mark.parametrize("answer", ["Allow", "Deny"])
@@ -1458,7 +1461,7 @@ def test_an_answered_prompt_does_not_come_back_as_a_question(dispatcher_page, se
     _ask(conn, "a", "a-1", summary="pytest -q")
     with conn:
         _turn(conn, "a", now - 600)
-    _real_terminal(monkeypatch, "Bash command\n  pytest -q\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n", lambda *_: True)
+    _real_terminal(monkeypatch, "pytest -q", lambda *_: True)
     _open(page)
     page.wait_for_timeout(QUIET)
     _button(_card(page, "session:a"), answer).click()
@@ -1947,3 +1950,21 @@ def test_a_chore_shows_no_stray_zero(dispatcher_page, seeded):
         tasks.add(conn, "Log in", now, owner="chore", state="waiting-user", next_step="Save the test key.")
     _open(page)
     assert "0" not in _card(page, "session:chore").evaluate("el => [...el.childNodes].filter(node => node.nodeType === 3).map(node => node.data)")
+
+
+def test_words_beside_the_question_leave_it_open(dispatcher_page, seeded):
+    """The question has its own box in the chat. The field below it says that it is for something else."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, time.time() - 120, move=False)
+    _open(page)
+    _card(page, "session:web-sid", "mine").locator(".open").click()
+    field = page.locator("#reply-body")
+    expect(field).to_have_attribute("placeholder", "Something else to tell it")
+    field.fill("By the way, the tests are slow today.")
+    with page.expect_response("**/api/messages") as sent:
+        page.locator("#reply-send").click()
+    assert sent.value.status == 200 and sent.value.request.post_data_json["aside"] is True
+    _refresh(page)
+    assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id='web-sid'").fetchone() == (None,)
+    expect(_card(page, "session:web-sid", "mine")).to_be_visible()

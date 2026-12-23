@@ -43,7 +43,7 @@ const dispatcher = (() => {
   const statesKo = {
     pending:"전달 대기", delivered:"전달됨", acknowledged:"수신 확인", answered:"회신 도착", expired:"기한 만료",
     submitted:"배정 · 수락 대기", accepted:"수락", working:"작업 중", review:"검토 중", idle:"유휴",
-    "waiting-user":"내 응답 필요", "waiting-session":"세션 대기", "owner-ended":"세션 종료",
+    "waiting-user":"내 답 필요", "waiting-session":"세션 대기", "owner-ended":"세션 종료",
     completed:"완료", done:"완료", failed:"실패", declined:"거절", permission:"승인 필요", question:"질문 도착"
   };
   const statesEn = {
@@ -538,7 +538,9 @@ const dispatcher = (() => {
       if (!res.ok) throw new Error();
       const snapshot = res.status === 204 ? null : await res.json();
       const first = !data();
+      const plans = JSON.stringify(data()?.goals);
       if (snapshot) states.dispatcher.data = snapshot;
+      if (active === "sessions" && states.sessions.data && JSON.stringify(data()?.goals) !== plans) renderRows(states.sessions);
       const changed = lost || snapshot;
       lost = false;
       if (pending) {

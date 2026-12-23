@@ -10,7 +10,7 @@ session and response lists already show. The operator-only question text is adde
 import re
 from dataclasses import dataclass
 
-from stoner import assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
+from stoner import answers, assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
 
 BACKLOG, WORK, MINE, REVIEW, DONE = COLUMNS = ("backlog", "work", "mine", "review", "done")
 UNREAD = 600  # a message that is not read for longer than this needs the user again
@@ -162,7 +162,11 @@ def snapshot(conn, now, responses) -> dict:
         # An answered prompt keeps its wait until the tool ends. Allowed: it runs. Refused with Esc: the agent stopped there.
         done = None if waits else waittab.answered(conn, sid)
         answered, refused = (done["at"], done["refused"]) if done else (None, False)
-        lane = lanes.view_state(conn, sid, now) if not done else lanes.IDLE if refused else lanes.RUNNING
+        lane, began = lanes.view_state(conn, sid, now) if not done else lanes.IDLE if refused else lanes.RUNNING, answered or info.get("prompt")
+        if not done and lane != lanes.RUNNING and answers.woken(conn, sid, now):  # a message woke it: no prompt hook, so the lane says idle
+            lane = lanes.RUNNING
+            began = conn.execute("SELECT MIN(delivered_at) FROM delivery WHERE session_id = ? AND adapter = 'claude-rewake' "
+                                 "AND status = 'delivered' AND delivered_at > ?", (sid, info.get("turn_ended") or 0)).fetchone()[0]
         placed = place(Facts(asks=bool(waits), chores=bool(chores), states=tuple(row.task.state for row in rows),
                              lane=lane, crew=crew["total"] if crew else 0, prs=len(links),
                              lead=sid in leads, member=sid in members, gone=gone.get(sid, False)))
@@ -175,7 +179,7 @@ def snapshot(conn, now, responses) -> dict:
         past = _past_task(conn, sid, links[-1][1]) if not rows and links and sid not in leads else ()
         since = {"ask": min((row["openedAt"] or now for row in waits), default=now),
                  "chore": min((item["since"] for item in chores), default=now),
-                 "running": answered or info.get("prompt"), "stopped": answered, "review": links[-1][1] if links else info.get("turn_ended")}.get(status)
+                 "running": began, "stopped": answered, "review": links[-1][1] if links else info.get("turn_ended")}.get(status)
         made = card(f"session:{sid}", column, status, since or info.get("turn_ended") or info.get("seen") or
                     (rows[0].task.updated_at if rows else now), session=sid, agent=web._text(info.get("agent")),
                     repo=_repo(conn, sid), goals=goals_of([row.task.id for row in rows] if rows else past[:1], sid))

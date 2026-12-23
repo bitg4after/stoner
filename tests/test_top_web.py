@@ -1221,7 +1221,7 @@ def test_web_answers_risky_permission_after_channel_notice(browser_api, seeded, 
         return status, json.loads(raw)
 
     ask = task_ask()
-    assert ask["token"] == token and ask["danger"] == row["danger"] and ask["summary"].startswith("cat ~/.ssh/id_rsa")
+    assert ask["token"] == token and ask["danger"] == remote.t(row["danger"]) and ask["summary"].startswith("cat ~/.ssh/id_rsa")
     picked = []
 
     def fake_answer(conn, row, choice, now, **_):
@@ -1575,6 +1575,200 @@ def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded,
     assert "Answer in the tab" in row["reason"]
 
 
+def _closed_prompt(conn, now, **changes):
+    """10분이 지나 채널 버튼으로 답할 수 없는데 아직 열려 있는 Bash 확인창."""
+    asked = now - 660
+    row = {"token": "old1", "session_id": "tab-sid", "kind": "permission", "tool_name": "Bash", "summary": "clean",
+           "danger": "삭제", "command": "rm -rf build/ && make", "state": "done", "created_at": asked, "wait_key": "key-1", **changes}
+    conn.execute(f"INSERT INTO remote_ask({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+
+
+@pytest.fixture
+def closed_prompt(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "tab-sid", now)
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - 660,))
+        task_id = tasks.add(conn, "Tab task", now, owner="tab-sid")
+        _open_wait(conn, "tab-sid", now - 660, tool_use_id="key-1")
+
+    def row():
+        return next(row for row in _rows(browser_api) if row["id"] == str(task_id))
+    return conn, now, row
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+@pytest.mark.parametrize("state", ["sent", "expired", "done", "skipped"])
+def test_risky_command_stays_visible_after_its_channel_button_expires(closed_prompt, state):
+    """무엇을 허락하는지와 위험 표시가 웹에서 사라지면 안 됨. 답은 탭에서만."""
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, state=state)
+    ask = row()["ask"]
+    assert (ask["summary"], ask["danger"], ask["note"]) == ("rm -rf build/ && make", "delete", "tab")
+    assert "token" not in ask and "secret" not in ask
+    assert "Risky (delete)" in row()["reason"] and "rm -rf build/" in row()["reason"]
+    with conn:  # 같은 명령을 전에도 물었음
+        _closed_prompt(conn, now, token="old0", created_at=now - 7200)
+    assert row()["ask"]["summary"] == "rm -rf build/ && make"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("newer", ["skipped", "stale", "queued", "failed", "done"])
+@pytest.mark.parametrize(("kind", "older"), [("permission", "expired"), ("choice", "expired"), ("permission", "recorded")])
+def test_closed_prompt_never_shows_the_command_of_another_prompt(closed_prompt, newer, kind, older):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, kind=kind, state=older)
+        _closed_prompt(conn, now, token="new1", danger=None, command=None, summary="mv dist /tmp/old", state=newer,
+                       created_at=now - 640, wait_key="key-2")
+        conn.execute("UPDATE session_wait SET tool_use_id = 'key-2'")
+    assert row()["ask"]["summary"] == "mv dist /tmp/old" and "danger" not in row()["ask"]
+    assert row()["ask"]["note"] == "tabMany" and "token" not in row()["ask"]  # 화면에는 앞의 창이 있을 수도
+    with conn:  # 지금 창의 기록이 없음
+        conn.execute("UPDATE session_wait SET tool_use_id = 'key-3'")
+    assert row()["ask"]["summary"] == "" and row()["ask"]["note"] == "tab"
+    with conn:  # 어느 창의 대기인지 모르고 기록이 둘
+        conn.execute("UPDATE session_wait SET tool_use_id = NULL")
+        conn.execute("UPDATE remote_ask SET state = 'expired'")
+    assert row()["ask"]["summary"] == ""
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("changes", [{"answered_at": 1.0}, {"mode": "away"}, {"created_at": 5.0, "wait_key": None}])
+def test_closed_prompt_ignores_records_that_are_not_the_open_prompt(closed_prompt, changes):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, **changes)
+        if changes.get("wait_key", "") is None:
+            conn.execute("UPDATE session_wait SET tool_use_id = NULL")
+    assert row()["ask"]["summary"] == ""
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+def test_closed_prompt_is_gone_once_the_session_moved_on(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, wait_key=None)
+        conn.execute("UPDATE session_wait SET tool_use_id = NULL")
+    assert row()["ask"]["summary"]
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now,))
+    assert row()["ask"]["summary"] == ""
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+@pytest.mark.parametrize("command", ["mysql -u root --password hunter2", "rm -rf dist && mysql -u root --password hunter2 shop"])
+def test_commands_with_secrets_reach_only_the_prompt_that_can_answer_them(browser_api, closed_prompt, command):
+    """가림 규칙이 못 잡는 비밀값: 답할 수 있는 창에는 보이고, 목록·읽기 전용·만료된 창에는 안 보임."""
+    from stoner import remote
+
+    conn, now, row = closed_prompt
+    writable = browser_api.server.dashboard.writable
+    with conn:
+        _closed_prompt(conn, now, command=command, danger=remote.dangers(command, command)[0], state="sent", created_at=now - 60)
+        conn.execute("UPDATE session_wait SET since = ?", (now - 60,))
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - 60,))
+    live = row()
+    assert "hunter2" not in live["reason"] and "may contain a secret" in live["reason"]
+    assert ("hunter2" in json.dumps(live)) == writable == ("token" in live["ask"])
+    for state, age in (("done", 700), ("expired", 700), ("recorded", 700)):
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = ?, created_at = ?", (state, now - age))
+            conn.execute("UPDATE session_wait SET since = ?", (now - age,))
+            conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - age,))
+        assert "hunter2" not in json.dumps(row()) and row()["ask"]["danger"], state
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_old_text_question_does_not_hide_the_open_prompt(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token, session_id, kind, summary, state, created_at) "
+                     "VALUES('ask1', 'tab-sid', 'question', 'Shall I go on?', 'sent', ?)", (now - 1500,))
+        _closed_prompt(conn, now)
+    assert row()["ask"]["summary"] == "rm -rf build/ && make" and row()["pending"] == 2
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_question_that_opened_the_wait_is_still_answerable(closed_prompt):
+    """MCP 입력 요청: 대기와 질문 기록이 함께 생김. 그 질문이 곧 지금 창."""
+    conn, now, row = closed_prompt
+    with conn:
+        conn.execute("UPDATE session_wait SET reason = 'question', since = ?, tool_use_id = NULL", (now - 60,))
+        conn.execute("INSERT INTO remote_ask(token, session_id, kind, summary, state, created_at) "
+                     "VALUES('ask1', 'tab-sid', 'question', 'Which environment?', 'sent', ?)", (now - 60,))
+    assert row()["ask"]["token"] == "ask1" and row()["pending"] == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("other", ["recorded", "sent", "expired", "done"])
+def test_web_cannot_allow_a_command_while_another_prompt_may_be_on_screen(browser_api, closed_prompt, other):
+    """병렬 도구가 창을 둘 띄우면 대기는 뒤의 것을 가리키지만 화면에는 앞의 것이 있을 수 있음."""
+    conn, now, row = closed_prompt
+    with conn:
+        conn.execute("UPDATE session_wait SET since=?, tool_use_id='key-2'", (now - 60,))
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='tab-sid'", (now - 60,))
+        _closed_prompt(conn, now, state=other, created_at=now - 60)
+        _closed_prompt(conn, now, token="new1", danger=None, command=None, summary="make lint", state="recorded",
+                       created_at=now - 30, wait_key="key-2")
+    asks = [row()["ask"]] + [item["ask"] for item in _rows(browser_api, "responses") if item["cells"][1] == "Tab task"]
+    lint = [ask for ask in asks if ask["summary"] == "make lint"]
+    if other in ("sent", "done"):  # 앞의 요청이 아직 열려 있어 그것이 보임 (위험 명령은 done 이어도 탭 확인이 남음)
+        assert not lint and asks[0]["summary"] == "rm -rf build/ && make"
+    else:
+        assert lint and all("token" not in ask and ask["note"] == "tabMany" for ask in lint)
+    with conn:  # 앞의 창이 처리됨
+        conn.execute("UPDATE remote_ask SET state='stale' WHERE token='old1'")
+    assert row()["ask"]["token"] == "new1" and "note" not in row()["ask"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_same_command_asked_again_uses_its_newest_record(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, token="old0", state="recorded", created_at=now - 1500)
+        _closed_prompt(conn, now, state="expired")
+    assert row()["ask"]["summary"] == "rm -rf build/ && make" and row()["ask"]["note"] == "tab"
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='recorded', created_at=? WHERE token='old1'", (now - 60,))
+        conn.execute("UPDATE session_wait SET since=?", (now - 60,))
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='tab-sid'", (now - 60,))
+    assert row()["ask"]["token"] == "old1"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_risky_prompt_that_takes_over_a_question_is_shown_first(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token, session_id, kind, summary, state, created_at) "
+                     "VALUES('ask1', 'tab-sid', 'question', 'Which environment?', 'sent', ?)", (now - 660,))
+        conn.execute("UPDATE session_wait SET reason='question'")
+        _closed_prompt(conn, now, created_at=now - 650)
+    assert row()["ask"]["summary"] == "rm -rf build/ && make"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_secret_word_in_the_description_does_not_hide_the_command(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, summary="Clean build; no token or password is touched")
+    assert row()["ask"]["summary"] == "rm -rf build/ && make"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_answer_panel_warns_about_a_closed_risky_prompt(closed_prompt, dispatcher_page):
+    conn, now, _ = closed_prompt
+    with conn:
+        _closed_prompt(conn, now)
+    page, expect = dispatcher_page
+    page.goto(page.url.split("#")[0] + "?view=responses")
+    page.locator("#rows tr[data-id]", has_text="Tab task").locator(".row-title").click()
+    expect(page.locator(".task-ask-danger")).to_have_text("⚠ Risky action (delete)")
+    expect(page.locator(".task-ask")).to_contain_text("rm -rf build/ && make")
+
+
 def test_web_needs_you_explains_codex_prompts_and_plain_waits(browser_api, seeded):
     conn, task_id = seeded
     now = time.time()
@@ -1620,6 +1814,35 @@ def test_web_needs_you_reply_choices_become_buttons(browser_api, seeded):
     assert row["ask"] == {"kind": "reply", "tool": "", "summary": "", "options": ["A", "B"], "note": "reply"}
     assert row["message"] == {"to": "web-sid", "replyTo": handoff}  # 보기 버튼은 이 회신 경로로 보냄
     assert row["reason"].count("어느 쪽?") == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_allow_never_reaches_another_prompt_on_screen(browser_api, seeded, monkeypatch):
+    from stoner import adapters, remote
+    from tests.test_claude_dialog import SCREENS
+
+    conn, _ = seeded
+    now = time.time()
+    screen, keys = [SCREENS["parallel"]], []
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "s:1"))
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen[0])
+    monkeypatch.setattr(remote, "_cmux", lambda *args: keys.append(args[-1]) or True)
+    with conn:
+        _claude_session(conn, "lone-sid", now, title="Two commands")
+        _open_wait(conn, "lone-sid", now - 5, tool_use_id="k2")
+        for n, name in enumerate(("one", "two"), 1):
+            conn.execute("INSERT INTO remote_ask(token, session_id, kind, tool_name, summary, command, state, created_at, wait_key) "
+                         "VALUES(?, 'lone-sid', 'permission', 'Bash', ?1, ?1, 'recorded', ?, ?)".replace("?1", f"'touch {name}.txt'"),
+                         (f"par{n}", now - 5, f"k{n}"))
+
+    def allow(token):
+        status, _, raw = browser_api("/api/sessions/lone-sid/answer", method="POST", same_origin=True, payload={"token": token, "answer": "y"})
+        assert status == 200
+        return json.loads(raw)["result"]
+    assert "could not confirm" in allow("par2") and keys == []
+    assert allow("par1") == "✅ Allowed" and keys == ["1"]
+    screen[0] = SCREENS["parallel-second"]
+    assert allow("par2") == "✅ Allowed" and keys == ["1", "1"]
 
 
 @pytest.mark.parametrize("browser_api", [False, True], indirect=True)
@@ -1793,7 +2016,7 @@ def test_answer_result_is_announced_to_the_session_and_dispatcher(monkeypatch):
     monkeypatch.setattr(remote, "live_dispatcher", lambda conn, live=None: "disp")
     monkeypatch.setattr(remote, "_moved_on", lambda conn, row: False)
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "s:1"))
-    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: "Do you want to proceed?\n make test\n❯ 1. Yes")
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: "╭────╮\n│ Bash command │\n│ make test │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n╰────╯")
     monkeypatch.setattr(remote, "press", lambda term, kind, choice: True)
     with conn:
         row = remote._rows(conn, "token = 'a1'")[0]
@@ -2268,6 +2491,327 @@ def test_needs_you_replies_to_the_waiting_message_and_rejects_stale_targets(brow
     context = {"to": "web-sid", "replyTo": hid, "binding": {"task": tid, "epoch": 1}}
     assert _send_top(browser_api, {**context, "quote": follow})[0] == 200
     assert not conn.execute("SELECT 1 FROM outbound").fetchone()
+
+
+@pytest.fixture
+def answered(browser_api, seeded, monkeypatch):
+    """40분 기다린 회신 질문에 웹에서 답한 뒤. (질문한 일, 답 ID, 내 응답의 진행 목록, 할 일 줄)"""
+    from stoner import adapters
+
+    conn, tid = seeded
+    monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
+    now = time.time()
+    _waiting_reply(conn, tid, now - 2400)
+    _turn_state(conn, prompted=now - 2500, ended=now - 2400)
+    row, = _rows(browser_api, "responses")
+    status, result = _send_top(browser_api, {**row["message"], "binding": row["binding"], "body": "PRIVATE_ANSWER"})
+    assert status == 200
+
+    def progress():
+        raw = browser_api("/api/responses")[2]
+        assert b"PRIVATE_ANSWER" not in raw and b"PRIVATE_REPLY" not in raw
+        return json.loads(raw)["answered"]
+
+    def task_row(ref=tid):
+        return next(row for row in _rows(browser_api) if row["id"] == str(ref))
+    return conn, tid, result["id"], progress, task_row
+
+
+def _turn_state(conn, *, prompted, ended=None):
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=?, turn_ended_at=? WHERE session_id='web-sid'",
+                     (prompted, max(prompted, ended or 0), ended))
+
+
+def _deliver(conn, mid, adapter="hook-inject", at=None):
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "web-sid", adapter, at or time.time())
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_needs_you_follows_an_answer_until_the_worker_moves_again(answered):
+    conn, tid, mid, progress, task_row = answered
+    item, = progress()
+    assert (item["stage"], item["title"], item["task"], item["stopped"]) == ("sent", "Visible task", str(tid), "40m")
+    assert task_row()["answered"] == "ok" and "not read yet" in task_row()["reason"] and not task_row()["quiet"]
+    _deliver(conn, mid)
+    assert progress()[0]["stage"] == "read" and "working again" not in task_row()["reason"]
+    _turn_state(conn, prompted=time.time())
+    assert progress()[0]["stage"] == "working" and "working again" in task_row()["reason"]
+    with conn:
+        hid, = conn.execute("SELECT handoff_id FROM task WHERE id=?", (tid,)).fetchone()
+        mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp", reply_to=hid,
+                     body="PRIVATE_REPLY", now=time.time())
+    assert progress()[0]["stage"] == "replied"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("adapter", ["codex-queue", "cmux-message", "herdr-prompt"])
+def test_a_queued_answer_is_not_read_until_a_new_turn_starts(answered, adapter):
+    conn, _, mid, progress, task_row = answered
+    _deliver(conn, mid, adapter)
+    assert progress()[0]["stage"] == "sent" and "not read yet" in task_row()["reason"]
+    _turn_state(conn, prompted=time.time() + 1)
+    assert progress()[0]["stage"] == "working"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_woken_claude_worker_counts_as_working_after_its_first_tool(answered):
+    """쉬던 Claude 를 깨운 턴에는 UserPromptSubmit 이 없음: last_prompt_at 이 그대로."""
+    conn, _, mid, progress, task_row = answered
+    now = time.time()
+    _deliver(conn, mid, "claude-rewake", at=now - 120)
+    assert progress()[0]["stage"] == "read"
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='web-sid'", (now - 100,))
+    assert progress()[0]["stage"] == "working" and "working again" in task_row()["reason"]
+    with conn:
+        conn.execute("UPDATE agent_session SET turn_ended_at=? WHERE session_id='web-sid'", (now - 90,))
+    assert progress()[0]["stage"] == "read"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_later_prompt_does_not_bring_an_old_answer_back(answered):
+    conn, _, mid, progress, task_row = answered
+    _age_answer(conn, mid, 2400)
+    _deliver(conn, mid, "codex-queue", at=time.time() - 2390)
+    _turn_state(conn, prompted=time.time(), ended=time.time() - 2000)  # 답을 읽은 턴은 이미 끝남
+    assert progress() == [] and "answered" not in task_row()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_queued_answer_read_late_is_shown_from_then(answered):
+    conn, _, mid, progress, task_row = answered
+    _age_answer(conn, mid, 2400)
+    _deliver(conn, mid, "codex-queue", at=time.time() - 2390)
+    assert progress()[0]["stage"] == "late"
+    _turn_state(conn, prompted=time.time() - 60, ended=time.time() - 4000)
+    assert progress()[0]["stage"] == "working" and "working again" in task_row()["reason"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_answer_read_hours_later_still_says_so(answered):
+    conn, _, mid, progress, _ = answered
+    _age_answer(conn, mid, 2 * 3600)
+    assert progress()[0]["stage"] == "late"
+    _deliver(conn, mid)
+    assert progress()[0]["stage"] == "read"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_news_hours_later_does_not_bring_an_old_answer_back(answered):
+    """중단된 턴은 끝난 기록이 없어 다음 프롬프트가 답을 읽은 턴처럼 보임. 몇 시간 뒤의 회신도 새 소식이 아님."""
+    conn, _, mid, progress, task_row = answered
+    _age_answer(conn, mid, 6 * 3600)
+    _deliver(conn, mid, "codex-queue", at=time.time() - 6 * 3600 + 10)
+    _turn_state(conn, prompted=time.time(), ended=time.time() - 7 * 3600)
+    assert progress() == [] and "answered" not in task_row()
+    with conn:
+        mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp", reply_to=mid,
+                     body="PRIVATE_REPLY", now=time.time())
+    assert progress() == []
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_long_woken_turn_stays_working_in_the_task_list(answered):
+    conn, _, mid, progress, task_row = answered
+    _age_answer(conn, mid, 1200)
+    _deliver(conn, mid, "claude-rewake", at=time.time() - 1190)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='web-sid'", (time.time() - 2,))
+    assert progress() == [] and task_row()["state"] == "working" and "answered" not in task_row()
+    with conn:
+        mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp", reply_to=mid,
+                     body="PRIVATE_REPLY", now=time.time() - 10)
+    assert progress()[0]["stage"] == "replied" and task_row()["state"] == "working"  # 중간 회신 뒤에도 일하는 중
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("end", ["UPDATE agent_session SET ended_at=:now WHERE session_id='web-sid'",
+                                 "UPDATE task SET state='failed', done_at=:now"])
+def test_a_reply_after_the_answer_is_kept_when_the_work_ends(answered, end):
+    conn, _, mid, progress, _ = answered
+    _deliver(conn, mid)
+    with conn:
+        mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp", reply_to=mid,
+                     body="PRIVATE_REPLY", now=time.time() + 1)
+        conn.execute(end, {"now": time.time() + 2})
+    assert progress()[0]["stage"] == "replied"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_answer_to_finished_work_says_so(answered):
+    conn, tid, mid, progress, _ = answered
+    _deliver(conn, mid)
+    with conn:
+        conn.execute("UPDATE task SET state='done', done_at=? WHERE id=?", (time.time() + 1, tid))
+    assert progress()[0]["stage"] == "done"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_waited_time_uses_the_page_language(answered, monkeypatch):
+    from stoner import i18n
+
+    _, _, _, progress, _ = answered
+    monkeypatch.setattr(i18n, "_cache", dict.fromkeys(i18n._cache, "ko") | {str(store.db_path()): "ko"})  # 서버가 뜬 뒤 언어를 바꿈
+    monkeypatch.delenv("STONER_LANG", raising=False)
+    assert i18n.lang() == "ko"
+    assert progress()[0]["stopped"] == "40m"
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+def test_answers_from_the_terminal_are_followed(seeded, quoted):
+    from stoner import answers, top_message
+
+    conn, tid = seeded
+    now = time.time()
+    if quoted:  # 물은 회신을 인용해 답함
+        hid, qid = _waiting_reply(conn, tid, now - 120)
+        extra = {"quote": qid, "reply_to": hid}
+    else:  # 글로 물은 대기. 이 세션의 열린 일은 하나
+        waittab.mark(conn, "web-sid", lanes.ASK_REASON, now - 120, move=False)
+        extra = {}
+    bound = top_message.binding(conn, tasks.get(conn, tid))
+    with conn:
+        mid, _ = top_message.send(conn, "web-sid", "24", now, bound=bound, **extra)
+    answer, = answers.recent(conn, now)
+    assert (answer.id, answer.task, round(answer.stopped)) == (mid, tid, 120)
+    open_wait = conn.execute("SELECT 1 FROM session_wait WHERE session_id='web-sid' AND cleared_at IS NULL").fetchone()
+    assert open_wait is None  # 글 질문도 첫 답이 닫음: 다른 창에서 한 번 더 답할 수 없게
+
+
+def test_a_plain_question_is_not_tied_to_one_of_several_tasks(seeded):
+    from stoner import answers, top_message
+
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        tasks.add(conn, "Another", now, owner="web-sid")
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, now - 120, move=False)
+    with conn:
+        top_message.send(conn, "web-sid", "24", now, bound=top_message.binding(conn, tasks.get(conn, tid)))
+    assert answers.recent(conn, now) == []
+
+
+def _age_answer(conn, mid, seconds):
+    with conn:
+        conn.execute("UPDATE event_log SET ts=ts-? WHERE kind='top_message' AND json_extract(payload, '$.id')=?", (seconds, mid))
+        conn.execute("UPDATE message SET created_at=(SELECT ts FROM event_log WHERE json_extract(payload, '$.id')=message.id) WHERE id=?", (mid,))
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_unread_answer_warns_and_a_late_reading_still_shows(answered):
+    conn, _, mid, progress, task_row = answered
+    _age_answer(conn, mid, 1200)
+    assert progress()[0]["stage"] == "late" and task_row()["answered"] == "late" and "unread for 20m" in task_row()["reason"]
+    _deliver(conn, mid)
+    _turn_state(conn, prompted=time.time())
+    assert progress()[0]["stage"] == "working"
+    with conn:
+        conn.execute("UPDATE delivery SET delivered_at=delivered_at-1000 WHERE message_id=?", (mid,))
+    assert progress() == [] and "answered" not in task_row()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_answer_progress_stops_when_the_work_moves_on(answered):
+    conn, tid, mid, progress, _ = answered
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (time.time(),))
+    assert progress()[0]["stage"] == "ended"
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=NULL, agent='claude', pid=999999 WHERE session_id='web-sid'")
+    assert progress()[0]["stage"] == "ended"
+    _age_answer(conn, mid, 1200)  # 종료 기록 없이 죽은 세션도 계속 남지 않음
+    assert progress() == []
+    _age_answer(conn, mid, -1200)
+    with conn:
+        conn.execute("UPDATE task SET owner='other-sid' WHERE id=?", (tid,))
+    assert progress() == []
+    with conn:
+        conn.execute("UPDATE task SET owner='web-sid', state='done' WHERE id=?", (tid,))
+    assert progress() == []
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_only_the_answered_question_counts_as_stopped_work(answered, browser_api):
+    """같은 세션의 다른 일에 보낸 지시는 답이 아님: '멈춰 있던 일' 로도, '답 보냄' 으로도 보이지 않음."""
+    from stoner import assignment
+
+    conn, tid, _, progress, task_row = answered
+    now = time.time()
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid", body="x", now=now - 30)
+        other = tasks.add(conn, "Never asked", now - 30, owner="web-sid", handoff_id=hid)
+        assignment.sync(conn, other, now - 29, handoff_id=hid)
+    context = {"to": "web-sid", "replyTo": hid, "binding": {"task": other, "epoch": 1}, "body": "Also add a test"}
+    assert _send_top(browser_api, context)[0] == 200
+    assert [item["task"] for item in progress()] == [str(tid)]
+    assert "answered" not in task_row(other)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_answer_from_the_task_page_ends_the_wait_too(browser_api, seeded, monkeypatch):
+    from stoner import adapters
+
+    conn, tid = seeded
+    monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
+    _waiting_reply(conn, tid, time.time() - 20)
+    row = next(row for row in _rows(browser_api) if row["id"] == str(tid))
+    assert _send_top(browser_api, {**row["message"], "binding": row["binding"]})[0] == 200
+    item, = json.loads(browser_api("/api/responses")[2])["answered"]
+    assert item["task"] == str(tid) and "stopped" not in item  # twenty seconds is not stopped work
+    assert _rows(browser_api, "responses") == []
+
+
+@pytest.mark.parametrize("target", [("role", "dispatcher"), ("session", "disp")])
+def test_terminal_answer_still_reaches_a_question_addressed_to_a_role(seeded, target):
+    from stoner import top_message
+
+    conn, tid = seeded
+    now = time.time()
+    hid, qid = _waiting_reply(conn, tid, now)
+    with conn:
+        conn.execute("UPDATE message SET to_type=?, to_value=? WHERE id=?", (*target, qid))
+        mid, _ = top_message.send(conn, "web-sid", "24", now + 1, reply_to=hid, bound=top_message.binding(conn, tasks.get(conn, tid)))
+    assert conn.execute("SELECT reply_to FROM message WHERE id=?", (mid,)).fetchone()[0] in (hid, qid)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_answer_page_shows_the_stopped_work_moving_again(browser_api, seeded, dispatcher_page, monkeypatch):
+    from stoner import adapters
+
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
+    now = time.time()
+    _waiting_reply(conn, tid, now - 2400)
+    _turn_state(conn, prompted=now - 2500, ended=now - 2400)
+    page.goto(page.url.split("#")[0] + "?view=responses")
+    page.locator("#rows tr[data-id] .row-title").click()
+    page.locator("#reply-body").fill("Yes, start with 24")
+    page.locator("#reply-body").press("Enter")
+    row = page.locator("#answered button")
+    expect(page.locator("#answered-news")).to_contain_text("Waiting to be read")
+    expect(row).to_have_attribute("data-stage", "sent")
+    expect(row).to_contain_text("Visible task")
+    page.reload()  # it does not depend on this page's memory
+    expect(row).to_have_attribute("data-stage", "sent")
+    expect(page.locator("#answered-news")).to_be_empty()  # already there when the page opened
+    row.focus()
+    mid, = conn.execute("SELECT id FROM message WHERE sender='user' AND to_value='web-sid' ORDER BY created_at DESC").fetchone()
+    _deliver(conn, mid)
+    _turn_state(conn, prompted=time.time())
+    expect(row).to_contain_text("Moving again after waiting 40m")
+    expect(row).to_have_attribute("data-stage", "working")
+    expect(row).to_be_focused()
+    expect(page.locator("#answered-news")).to_have_text("Visible task. Moving again after waiting 40m")
+    row.click()
+    expect(page.locator("body")).to_have_attribute("data-page", "tasks")
+    assert page.locator("#answered").is_hidden()
+    expect(page.locator("#answered-news")).to_be_empty()
+    page.go_back()
+    expect(row).to_have_attribute("data-stage", "working")
+    expect(page.locator("#answered-news")).to_be_empty()  # not read out again
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -3871,6 +4415,100 @@ def test_goal_past_its_due_date_is_marked(browser_api, seeded, dispatcher_page):
     expect(late).to_have_class("goal-overdue")
     for name in ("today", "ahead"):
         expect(page.locator(f'.goal-heading[data-goal="{name}"] time')).not_to_contain_text("overdue")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_goal_opens_to_show_what_is_left(browser_api, seeded, dispatcher_page):
+    from stoner import goals
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    day = lambda n: time.strftime("%Y-%m-%d", time.localtime(now + n * 86400))  # noqa: E731
+    with conn:
+        goals.add(conn, "late", "Ship the page", day(-2), ["Phone check", "Screenshots", "token=abc_credential_that_must_be_masked"], now - 9 * 86400)
+        goals.add(conn, "ahead", "Later", day(9), ["First step"], now - 9 * 86400)
+        goals.check(conn, "late", 1, "PR #7", now)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.locator("#show-goals").click()
+    late, ahead = (page.locator(f'.goal-heading[data-goal="{name}"]') for name in ("late", "ahead"))
+    expect(late.locator(".goal-toggle")).to_have_attribute("aria-expanded", "true")  # overdue: what is left, without a click
+    expect(late.locator(".goal-plan p")).to_have_text("Ship the page")
+    expect(late.locator("li").first).to_have_text("LeftScreenshots")
+    expect(late.locator("li").last).to_have_text("DonePhone checkPR #7")
+    expect(late).not_to_contain_text("abc_credential")
+    expect(ahead.locator(".goal-plan")).to_have_count(0)
+    ahead.locator(".goal-toggle").click()
+    expect(ahead.locator(".goal-plan")).to_contain_text("LeftFirst step")
+    expect(ahead.locator(".goal-toggle")).to_be_focused()
+    late.locator(".goal-toggle").press("Enter")
+    expect(late.locator(".goal-plan")).to_have_count(0)
+    with conn:
+        goals.check(conn, "late", 2, "PR #8", now)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(late).to_contain_text("2/3")  # a refresh keeps the choice and the focus
+    expect(late.locator(".goal-plan")).to_have_count(0)
+    expect(late.locator(".goal-toggle")).to_be_focused()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_goal_headings_without_the_operator_key(browser_api, seeded, dispatcher_page):
+    """운영자 키 없이 토큰만 있는 화면(읽기 전용 화면과 같은 코드): 목표 줄과 세션은 그대로 보이고 목표의 글과 여는 버튼은 없음."""
+    from stoner import goals
+    page, expect = dispatcher_page
+    server = browser_api.server
+    with seeded[0] as conn:
+        goals.add(conn, "constructor", "PRIVATE_AIM", "2020-01-01", ["PRIVATE_RESULT"], time.time())
+    with closing(page.context.browser.new_context()) as context:
+        shared = context.new_page()
+        shared.goto(f"{server.origin}/#{server.token}")
+        shared.locator('[data-view="sessions"]').click()
+        expect(shared.locator('.goal-heading[data-goal="constructor"]')).to_contain_text("#constructor")
+        expect(shared.locator("#rows tr[data-id]").first).to_be_visible()
+        expect(shared.locator(".goal-toggle")).to_have_count(0)
+        assert "PRIVATE_" not in shared.content()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_long_goal_results_keep_their_evidence_readable_on_a_phone(browser_api, seeded, dispatcher_page):
+    from stoner import goals
+    page, expect = dispatcher_page
+    with seeded[0] as conn:
+        goals.add(conn, "late", "Aim", "2020-01-01", ["Check on a real phone that the keyboard does not hide the message box " * 2], time.time())
+        goals.check(conn, "late", 1, "https://github.com/example/repository/pull/12345 checked on a phone", time.time())
+    page.set_viewport_size({"width": 390, "height": 800})
+    page.goto(page.url.split("#")[0] + "?view=sessions")
+    note = page.locator(".goal-plan small")
+    expect(note).to_be_visible()
+    box = note.bounding_box()
+    assert box["width"] > 200 and box["height"] < 80
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_empty_lists_say_what_belongs_there_or_clear_the_filter(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    with seeded[0] as conn:
+        conn.execute("DELETE FROM memo")
+    empty = page.locator("#empty")
+    page.goto(page.url.split("#")[0] + "?view=memos")
+    expect(empty).to_contain_text("No memos")
+    expect(empty.locator("button")).to_have_count(0)
+    page.goto(page.url.split("?")[0] + "?view=tasks")
+    expect(page.locator("#rows tr[data-id]").first).to_be_visible()
+    page.locator("#search").fill("nothing has this name")
+    expect(empty).to_contain_text("Nothing matches")
+    expect(page.locator("#empty-news")).to_have_text("Nothing matches")  # 화면 읽기 프로그램에 알림
+    empty.locator("button").click()
+    expect(page.locator("#empty-news")).to_be_empty()
+    expect(page.locator("#rows tr[data-id]").first).to_be_visible()
+    expect(empty).to_be_hidden()
+    expect(page.locator("#search")).to_have_value("")
+    expect(page.locator("#search")).to_be_focused()
+    with seeded[0] as conn:  # 디스패처만 켜져 있으면 목록에는 없지만 켜진 세션이 없는 것은 아님
+        conn.execute("UPDATE agent_session SET ended_at = 1 WHERE session_id NOT IN (SELECT session_id FROM session_role WHERE role = 'dispatcher')")
+    page.goto(page.url.split("?")[0] + "?view=sessions")
+    expect(empty).to_contain_text("Only the dispatcher is running")
+    page.goto(page.url.split("?")[0] + "?view=tasks&qa=all&question=nosuchid")
+    expect(page.get_by_text("This question was not found.")).to_be_visible()
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

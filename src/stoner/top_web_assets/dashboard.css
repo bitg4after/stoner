@@ -85,6 +85,40 @@ input, select {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .task-reason[data-urgent="false"] { color: var(--muted); }
+.task-reason[data-answered] { color: var(--fg); }
+#answered-news { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#answered { margin: .85rem 1rem; display: grid; gap: .3rem; }
+#answered button {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: .8rem; width: 100%;
+  padding: .65rem .8rem; border: 0; border-radius: .5rem; background: var(--tint); text-align: start;
+}
+#answered button:not(:disabled):hover { background: var(--sunken); }
+#answered strong { grid-column: 2; font-size: .87rem; font-weight: 600; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#answered button > span:not(.answered-track) { grid-column: 2; grid-row: 2; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere; }
+#answered small { grid-column: 3; grid-row: 1; color: var(--muted); font-size: .8rem; }
+/* The dots carry the colour. --done and --wait are too weak for text in light palettes. */
+.answered-track { grid-row: 1 / span 2; display: flex; align-items: center; }
+.answered-track i {
+  --off: color-mix(in srgb, var(--muted) 55%, transparent);
+  width: .62rem; height: .62rem; border-radius: 50%; border: 2px solid var(--off); box-sizing: border-box;
+  transition: background .25s, border-color .25s;
+}
+.answered-track i + i { margin-inline-start: 1.15rem; position: relative; }
+.answered-track i + i::before {
+  content: ""; position: absolute; inset-inline-end: calc(100% + 2px); top: calc(50% - 1px); width: 1.15rem; height: 2px;
+  background: linear-gradient(to right, var(--done) 50%, var(--off) 50%) 100% 0 / 200% 100%; transition: background-position .45s;
+}
+#answered [data-stage] i:first-child,
+#answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"], [data-stage="done"]) i:nth-child(-n+2),
+#answered :is([data-stage="working"], [data-stage="replied"], [data-stage="done"]) i { background: var(--done); border-color: var(--done); }
+#answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"], [data-stage="done"]) i:nth-child(2)::before,
+#answered :is([data-stage="working"], [data-stage="replied"], [data-stage="done"]) i:nth-child(3)::before { background-position: 0 0; }
+#answered :is([data-stage="late"], [data-stage="ended"]) i:first-child { background: var(--wait); border-color: var(--wait); }
+@media (prefers-reduced-motion: no-preference) {
+  #answered [data-stage="sent"] i:nth-child(2), #answered [data-stage="read"] i:nth-child(3) { animation: answer-next 1.2s ease-in-out infinite alternate; }
+}
+@media (prefers-reduced-motion: reduce) { .answered-track i, .answered-track i + i::before { transition: none; } }
+@keyframes answer-next { to { border-color: var(--done); } }
 .task-cell-line { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-status-note, .task-waiting-note { display: block; font-size: .8rem; color: var(--muted); }
 .task-waiting-note { margin-top: .2rem; }
@@ -123,7 +157,11 @@ td[data-tone="accent"] { border-inline-start: 3px solid var(--accent); }
 #report dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); gap: .8rem; }
 #report dl div { border-top: 1px solid var(--line); padding-top: .6rem; }
 #report dd { font: 700 1.55rem ui-monospace, monospace; margin-bottom: .2rem; }
-#empty { margin: 0; padding: 1.5rem .75rem; color: var(--muted); }
+#empty { margin: 0; padding: 2rem .75rem; color: var(--muted); }
+#empty strong { display: block; margin-bottom: .35rem; color: var(--fg); font-size: 1.05rem; }
+#empty button { display: block; min-height: 2.3rem; margin-top: 1rem; padding: .4rem .8rem; background: var(--surface); border: 1px solid var(--line); border-radius: .35rem; color: var(--fg); font: inherit; }
+#empty button:hover { border-color: var(--accent); }
+#empty-news { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; white-space: nowrap; }
 aside { padding: 1rem; }
 aside header { display: flex; gap: .5rem; justify-content: space-between; align-items: start; }
 h2 { margin: 0; overflow-wrap: anywhere; font-size: 1.1rem; }
@@ -211,7 +249,7 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 #own-actions:hover { background: var(--sunken); border-color: var(--accent); }
 #show-goals:hover { background: var(--sunken); border-color: var(--accent); }
-#heading small { display: inline-block; margin-inline-start: .7rem; vertical-align: middle; }
+#heading small { color: var(--muted); display: inline-block; margin-inline-start: .7rem; vertical-align: middle; }
 #rows .goal-heading > td {
   display: table-cell; width: auto; padding: .53rem .8rem; white-space: normal;
   font: inherit; background: color-mix(in srgb, var(--accent) 6%, var(--surface));
@@ -220,6 +258,21 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .9rem;
   color: var(--muted); font-size: .83rem; font-variant-numeric: tabular-nums;
 }
+.goal-toggle {
+  display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .9rem; flex: 1; min-width: 0; min-height: 1.75rem;
+  padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: start;
+}
+#rows .goal-toggle, #rows .goal-toggle * { text-decoration: none; border-bottom: 0; }
+#rows .goal-toggle:hover strong { text-decoration: underline; text-underline-offset: .2em; }
+.goal-heading .chevron { margin-inline-end: -.4rem; }
+.goal-toggle[aria-expanded="true"] .chevron { transform: rotate(45deg); }
+.goal-plan { margin: .35rem 0 .3rem 1.2rem; font-size: .87rem; }
+.goal-plan p { margin: 0 0 .35rem; color: var(--muted); }
+.goal-plan ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .22rem; }
+.goal-plan li { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr); column-gap: .6rem; align-items: baseline; }
+.goal-plan li b { font-weight: 650; }
+.goal-plan li[data-done="true"] :is(b, span) { font-weight: 400; color: var(--muted); }
+.goal-plan li small { grid-column: 2; color: var(--muted); overflow-wrap: anywhere; }
 .goal-heading strong { font-size: .94rem; color: var(--fg); }
 .goal-heading[data-goal] strong { color: var(--accent); }
 .goal-heading span { display: inline-flex; align-items: center; gap: .5rem; }
@@ -381,7 +434,8 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .task-ask-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
 .task-ask-actions input { flex: 0 1 9rem; }
 .task-ask-allow { border: 1px solid var(--accent); background: var(--sunken); font-weight: 650; }
-.task-ask-danger { color: var(--fg); font-weight: 650; }
+/* --wait is too weak for text in most light palettes (1.9:1 at worst), so a bar carries the colour. */
+.task-ask-danger { color: var(--fg); font-weight: 650; border-inline-start: 4px solid var(--wait); padding-inline-start: .5rem; }
 .task-ask [role="status"] { color: var(--muted); font-size: .85rem; }
 .tab-screen { display: flex; flex-direction: column; gap: .4rem; }
 .tab-screen > button { align-self: flex-start; }

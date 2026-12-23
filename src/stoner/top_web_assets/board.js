@@ -130,15 +130,16 @@ const board = (() => {
   const tally = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.length + back(column);
   const name = card => card.dispatcher ? text().dispatcher : card.title;
 
-  function question(row, via) {
-    const {ask} = row, say = text().ask;
+  // shown: where the answer is given. A command that may hold a secret is not on the card, which stands open for everyone to see.
+  function question(row, via, shown = false) {
+    const ask = shown ? {...row.ask, listed: ""} : row.ask, say = text().ask;
     if (row.decisions) return [say.decisions(row.decisions.length)];
     if (ask.kind === "run") return [say.run(via), null, ask.summary];
     if (ask.kind === "permission") {
       if (!ask.summary) return [ask.note === "codex" ? say.codex : say.tab];
-      return [ask.danger ? say.danger : !ask.tool || ask.tool === "Bash" ? say.permission : say.tool(ask.tool), ask.summary];
+      return [ask.danger ? say.danger : !ask.tool || ask.tool === "Bash" ? say.permission : say.tool(ask.tool), ask.listed || ask.summary];
     }
-    return [ask.summary || row.questionLine || (ask.kind === "reply" ? say.reply : ask.note === "codex" ? say.codex : say.tab)];
+    return [ask.listed || ask.summary || row.questionLine || (ask.kind === "reply" ? say.reply : ask.note === "codex" ? say.codex : say.tab)];
   }
 
   // The chat opens next to the board. Read-only and unpaired browsers go to the page that has the card's work.
@@ -705,7 +706,7 @@ const board = (() => {
       const sign = JSON.stringify([language, answers.look(row), row.ask, row.question, row.message, row.binding]);
       const old = was.find(el => el.dataset.sign === sign);
       if (old) return old;
-      const [says, command, detail] = question(row, shown.via);
+      const [says, command, detail] = question(row, shown.via, true);
       const full = row.question || says;
       return make("section", {class: "request", "data-sign": sign}, make("p", {class: "ask", tabindex: "-1", "data-key": "ask:" + answers.key(row)}, full),
         row.decisions && make("ol", {}, row.decisions.map(item => make("li", {}, item))), command && make("code", {}, command),

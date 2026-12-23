@@ -7,7 +7,8 @@ import pytest
 
 from stoner import goals, lanes, mailbox, tags, tasks, top_board, top_history, waittab
 from stoner.top_board import BACKLOG, DONE, MINE, REVIEW, WORK, Facts, place
-from tests.test_top_web import _claude_session, _open_wait, _rows, browser_api, seeded  # noqa: F401  (fixtures)
+from tests.test_top_web import (_claude_session, _closed_prompt, _deliver, _open_wait, _rows, answered,  # noqa: F401  (fixtures)
+                                browser_api, seeded)
 
 
 @pytest.mark.parametrize("facts,expected", [
@@ -472,3 +473,45 @@ def test_one_line_status_has_no_empty_fields(browser_api, seeded, monkeypatch, c
     monkeypatch.setattr(top_web, "Dashboard", lambda root, interval: dashboard)
     top_web.responses_once(None, 120)
     assert capsys.readouterr().out.splitlines()[-1] == "Run approval · just now"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_session_woken_by_an_answer_is_working_and_not_stopped(answered, browser_api):
+    """A turn that a message starts has no prompt hook. The list said "working again" while the board said "Stopped"."""
+    conn, _, mid, progress, task_row = answered
+    assert _board(browser_api)[1]["session:web-sid"]["status"] == "unread"
+    now = time.time()
+    _deliver(conn, mid, "claude-rewake", at=now - 120)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'web-sid'", (now - 5,))
+    card = _board(browser_api)[1]["session:web-sid"]
+    assert (card["column"], card["status"]) == (WORK, "running") and abs(card["since"] - (now - 120)) < 1
+    assert progress()[0]["stage"] == "working" and task_row()["state"] == "working"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_reading_the_board_keeps_what_was_just_answered(answered, browser_api):
+    """Both pages share one cache entry for My responses."""
+    *_, progress, _ = answered
+    assert len(progress()) == 1
+    browser_api.server.dashboard.cache.clear()
+    _board(browser_api)
+    assert len(progress()) == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_prompt_that_is_over_does_not_count_as_another_open_one(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "tab-sid", now)
+        _open_wait(conn, "tab-sid", now - 50, tool_use_id="B")
+        for key in "AB":
+            _closed_prompt(conn, now, token=key, command=f"echo {key}", summary=f"echo {key}", danger=None, state="recorded",
+                           created_at=now - 50, wait_key=key)
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - 50,))
+    note = lambda: next(row["ask"].get("note") for row in _rows(browser_api, "responses") if "tab-sid" in row["id"])  # noqa: E731
+    assert note() == "tabMany"
+    with conn:
+        conn.execute("UPDATE remote_ask SET closed_at = ? WHERE token = 'A'", (now,))
+    assert note() != "tabMany"

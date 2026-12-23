@@ -21,6 +21,8 @@ _EN = {
     "경고: 받는 이 0명": "warning: zero recipients",
     "받는 세션": "recipient",
     "살아 있음": "alive", "종료됨": "ended", "기록 없는 세션": "unknown session",
+    "띄웠지만 아직 시작 안 함 ({ago}째)": "started by stoner but has not begun ({ago})",
+    "시작 못 함을 알림 {when}": "alerted: has not begun {when}",
     "{new} 로 이어짐": "continued in {new}",
     "마지막 활동 {ago} 전": "last activity {ago} ago",
     "깨우기 대기자 있음 ({when} 까지)": "wake waiter present (until {when})",
@@ -43,11 +45,11 @@ _EN = {
     "[보내기] 를 안 누른 채 만료 — 안 보냄": "expired before [Send] was pressed — not sent",
     "시도 {n}회": "{n} attempt(s)", "자세히: stoner net status {id}": "details: stoner net status {id}",
     "감시": "watchdog",
-    "깨우기 {n}회 (마지막 {when})": "{n} wake attempt(s) (last {when})", "한 일: {tried}": "tried: {tried}",
-    "사용자에게 알림 {when}": "user alerted {when}",
+    "이 세션을 깨우기 {n}회 (마지막 {when})": "{n} wake attempt(s) for this session (last {when})", "한 일: {tried}": "tried: {tried}",
+    "못 깨웠다고 알림 {when}": "alerted: could not wake it {when}",
     "받고 확인 없음 알림 {when}": "alerted: delivered but no ack {when}",
-    "디스패처 이상 사건 (시작 {when})": "dispatcher incident (since {when})",
-    "답장": "reply", "넘김": "handed on",
+    "확인 창에서 멈춘 것을 알림 {when}": "alerted: stopped at a prompt {when}",
+    "답장": "reply", "넘김": "handed on", "알림": "alert",
     "로그": "log",
     "배달 +{lag}": "delivered +{lag}", "확인": "acked",
     "안 가져감 {ago}째": "not picked up for {ago}", "깨우기 {n}회": "{n} wake(s)", "알림 보냄": "alerted",
@@ -97,9 +99,21 @@ def _live(live):
     return live
 
 
+def _busy_text(conn, s: watchdog.Session, now: float) -> str | None:
+    """쉬는 중이 아니면 그 상태: 확인·질문 창에서 멈춤 (답해야 받음), 아니면 열린 턴."""
+    if watchdog.dialog_wait(conn, s.session_id, lambda: watchdog._claude_screen(
+            s, store.session_in_herdr(conn, s.session_id), watchdog.locate_surface)):
+        return watchdog.t("확인 창에서 멈춤 — 그 탭에서 답하면 메시지를 받음")
+    return watchdog.turn_open(conn, s, now)
+
+
 def _session_line(conn, sid: str, now: float, live) -> tuple[str, watchdog.Session | None, bool]:
     s = watchdog.load_session(conn, sid)
     if not s:
+        spawned = conn.execute("SELECT COALESCE(title, ''), spawned_at FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
+        if spawned:  # 시작 창에 멈추면 hook 이 안 돌아 세션 기록이 없음 (unstarted.py)
+            name = f"{spawned[0]} ({sid[:8]})" if spawned[0] else sid[:8]
+            return f"{name} — " + t("띄웠지만 아직 시작 안 함 ({ago}째)", ago=watchdog._ago(max(0, now - spawned[1]))), None, False
         return f"{sid[:8]} — {t('기록 없는 세션')}", None, False
     alive = _alive(conn, s, live)
     parts = [t("살아 있음") if alive else t("종료됨"), t("마지막 활동 {ago} 전", ago=watchdog._ago(now - s.last_seen_at))]
@@ -107,7 +121,7 @@ def _session_line(conn, sid: str, now: float, live) -> tuple[str, watchdog.Sessi
         parts.append(t("{new} 로 이어짐", new=s.continued_in[:8]))
     if s.agent == "claude":
         parts.append(t("깨우기 대기자 있음 ({when} 까지)", when=_when(s.waiter_until)) if s.waiter_live(now)
-                     else t("깨우기 대기자 없음"))
+                     else (alive and _busy_text(conn, s, now)) or t("깨우기 대기자 없음"))
     return f"{s.name} ({s.agent}) — " + " · ".join(parts), s, alive
 
 
@@ -118,15 +132,21 @@ def _watch_lines(conn, refs: list[str]) -> list[str]:
             f"SELECT kind, since, attempts, attempt_at, alerted_at, tried FROM watchdog WHERE ref IN ({marks}) "
             "ORDER BY since", refs):
         if kind == "wake":
-            parts = [t("깨우기 {n}회 (마지막 {when})", n=attempts, when=_when(attempt_at, True))]
+            parts = [t("이 세션을 깨우기 {n}회 (마지막 {when})", n=attempts, when=_when(attempt_at, True))]
             if tried:
                 parts.append(t("한 일: {tried}", tried=tried))
             if alerted_at:
-                parts.append(t("사용자에게 알림 {when}", when=_when(alerted_at, True)))
+                parts.append(t("못 깨웠다고 알림 {when}", when=_when(alerted_at, True)))
         elif kind == "stall":
             parts = [t("받고 확인 없음 알림 {when}", when=_when(alerted_at, True))]
+        elif kind == "unstarted":
+            parts = [t("시작 못 함을 알림 {when}", when=_when(alerted_at, True))]
+            if tried:
+                parts.append(t("이유: {reason}", reason=tried))
+        elif kind == "approval-wait":
+            parts = [t("확인 창에서 멈춘 것을 알림 {when}", when=_when(alerted_at, True))]
         else:
-            parts = [t("디스패처 이상 사건 (시작 {when})", when=_when(since, True))]
+            continue  # 다른 감시(할 일·디스패처 등)의 내부 기록: 이 메시지의 배달과 무관
         out.append(f"  {t('감시')}  " + " · ".join(parts))
     return out
 
@@ -164,7 +184,7 @@ def _related(conn, m: mailbox.Message) -> list[str]:
     """이 메시지에 대한 답장(reply_to)과, 이 메시지를 ref 로 달아 넘긴 메시지 (lineage.related 와 같은 행)."""
     out = []
     for mid, kind, state, sender, to_type, to_value, created, reply_to in lineage.related(conn, m.id):
-        label = t("답장") if reply_to == m.id else t("넘김")
+        label = t("알림") if sender == "stoner" else t("답장") if reply_to == m.id else t("넘김")
         out.append(f"  {label}  #{mid} {_when(created, True)} [{kind}/{state}] {_who(sender)} → {_addr(to_type, to_value)}")
     return out
 
@@ -202,12 +222,15 @@ def message(conn: sqlite3.Connection, ref: str, now: float, live=None) -> str | 
 
     if m.to_type == "session":
         sid = m.to_value
-        watch_refs.append(sid)
         text, s, alive = _session_line(conn, sid, now, _live(live))
         lines.append(f"  {t('받는 세션')}  {text}")
         mine = [d for d in deliveries if d[0] == sid]
+        if not mine:  # 이미 받은 메시지에 그 세션의 나중 깨우기를 붙이지 않음
+            watch_refs.append(sid)
         if mine:
             lines += [f"  {t('배달')}  " + delivered(*d[1:]) for d in mine]
+        elif not s and conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ?", (sid,)).fetchone():
+            lines.append(f"  {t('배달')}  " + t("아직 안 가져감 ({ago}째)", ago=watchdog._ago(now - m.created_at)))
         elif not s and not deliveries:
             lines.append("  " + t("경고: 받는 이 0명"))
         elif store.resolve_session(conn, m.sender) == sid:
@@ -219,7 +242,7 @@ def message(conn: sqlite3.Connection, ref: str, now: float, live=None) -> str | 
             if not mailbox.wake_eligible(m):
                 line += " — " + t("event 는 쉬는 세션을 깨우지 않음 (다음 활동 때 전달)")
             elif s:
-                line += " — " + t("이유: {reason}", reason=watchdog.reason(s, alive, now))
+                line += " — " + t("이유: {reason}", reason=watchdog.reason(s, alive, now, _busy_text(conn, s, now)))
             lines.append(line)
     elif m.to_type in ("channel", "user", "net"):
         lines.append(_outbound_line(conn, m))
@@ -260,7 +283,7 @@ def deliveries(conn: sqlite3.Connection, limit: int, now: float, session: str | 
                 what = t("만료")
             else:
                 what = t("안 가져감 {ago}째", ago=watchdog._ago(now - created))
-                if to_value in wakes:
+                if to_value in wakes and kind not in ("event", "reply"):
                     what += " · " + t("깨우기 {n}회", n=wakes[to_value][0])
                     if wakes[to_value][1]:
                         what += " · " + t("알림 보냄")

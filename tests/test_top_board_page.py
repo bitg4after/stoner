@@ -6,7 +6,7 @@ import pytest
 
 from stoner import goals, store, tasks
 from tests.test_top_board import _pr, _turn
-from tests.test_top_web import _claude_session, _open_wait, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
+from tests.test_top_web import _claude_session, _closed_prompt, _open_wait, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
 
 personal = pytest.mark.parametrize("browser_api", [True], indirect=True)  # the personal, writable dashboard
 
@@ -275,6 +275,28 @@ def test_a_card_that_left_during_the_press_opens_nothing(dispatcher_page, seeded
     page.mouse.up()
     expect(card).to_have_count(0)
     expect(page.locator("#board")).to_be_visible()  # and the fixture fails on any script error
+
+
+@personal
+def test_a_command_that_may_hold_a_secret_is_shown_only_where_it_is_answered(dispatcher_page, seeded):
+    """The card is a list like My responses: the masking misses some shapes, so the command waits for the answer window."""
+    from stoner import remote
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now, command = time.time(), "mysql -u root --password hunter2 shop"
+    with conn:
+        _claude_session(conn, "tab-sid", now - 60, "Closed prompt")
+        _open_wait(conn, "tab-sid", now - 60)
+        conn.execute("UPDATE session_wait SET tool_use_id = 'key1' WHERE session_id = 'tab-sid'")
+        _closed_prompt(conn, now, command=command, danger=remote.dangers(command, command)[0], state="sent", created_at=now - 60)
+    _open(page)
+    card = _card(page, "session:tab-sid", "mine")
+    expect(card).to_contain_text("may contain a secret")
+    expect(page.locator("#board")).not_to_contain_text("hunter2")
+    card.get_by_role("button", name="See it and answer in the chat").click()
+    expect(page.locator("#board-pane .request")).to_contain_text("hunter2")
+    expect(page.locator("#board-pane .request").get_by_role("button", name="Deny", exact=True)).to_be_visible()
+    expect(page.locator("#board")).not_to_contain_text("hunter2")
 
 
 @personal

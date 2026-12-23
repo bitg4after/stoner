@@ -540,7 +540,7 @@ def test_telegram_receive_and_reply(monkeypatch):
                 {"update_id": 11, "edited_message": {}}]}).encode())
         return Resp(json.dumps({"ok": True, "result": {"message_id": 99}}).encode())
 
-    monkeypatch.setattr(telegram.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(telegram.Connections, "urlopen", staticmethod(fake_urlopen))
     ch = telegram.Telegram("123:" + "a" * 35)
     items, cursor = ch.receive("10", 0)
     assert [m.text for m in items] == ["a"] and cursor == "12" and calls[0][1]["offset"] == 10
@@ -570,7 +570,7 @@ def test_telegram_falls_back_to_plain_text(monkeypatch):
                                          io.BytesIO(b'{"description":"Bad Request: can\'t parse entities"}'))
         return Resp(json.dumps({"ok": True, "result": {"message_id": 7}}).encode())
 
-    monkeypatch.setattr(telegram.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(telegram.Connections, "urlopen", staticmethod(fake_urlopen))
     assert telegram.Telegram("123:" + "a" * 35).reply("55", "**a", None, footer="▸ 📮 d · #1") == "55:7"
     assert sends[-1] == {"chat_id": 55, "text": "**a\n\n▸ 📮 d · #1", "link_preview_options": {"is_disabled": True}}
 
@@ -656,7 +656,7 @@ def test_telegram_send_document(monkeypatch, tmp_path):
             raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"description":"too big"}'))
         return Resp(json.dumps({"ok": True, "result": {"message_id": 5}}).encode())
 
-    monkeypatch.setattr(telegram.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(telegram.Connections, "urlopen", staticmethod(fake_urlopen))
     f = tmp_path / "보고서.html"
     f.write_text("<html>hi</html>")
     bad = tmp_path / "broken.html"
@@ -732,7 +732,7 @@ def test_telegram_react_payload(monkeypatch):
         calls.append((req.full_url.rsplit("/", 1)[1], json.loads(req.data)))
         return Resp(b'{"ok": true, "result": true}')
 
-    monkeypatch.setattr(telegram.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(telegram.Connections, "urlopen", staticmethod(fake_urlopen))
     telegram.Telegram("123:" + "a" * 35).react("55", "55:9", "👀")
     assert calls == [("setMessageReaction", {"chat_id": 55, "message_id": 9,
                                              "reaction": [{"type": "emoji", "emoji": "👀"}]})]
@@ -759,7 +759,7 @@ def test_sender_label_is_short(conn):
 def test_telegram_errors_hide_token(monkeypatch):
     def boom(req, timeout, **_):
         raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b'{"description":"bad"}'))
-    monkeypatch.setattr(telegram.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(telegram.Connections, "urlopen", staticmethod(boom))
     secret = "123:SECRET" + "x" * 30
     with pytest.raises(ChannelError) as e:
         telegram.Telegram(secret).receive(None, 0)
@@ -782,8 +782,8 @@ class _Resp(io.BytesIO):
     ("http://127.0.0.1:8123", "http://127.0.0.1:8123"), ("http://localhost:9/", "http://localhost:9")])
 def test_telegram_api_override_only_for_loopback(monkeypatch, value, expected):
     urls = []
-    monkeypatch.setattr(telegram.urllib.request, "urlopen",
-                        lambda req, timeout, **_: urls.append(req.full_url) or _Resp(b'{"ok": true, "result": []}'))
+    monkeypatch.setattr(telegram.Connections, "urlopen", staticmethod(
+        lambda req, timeout, **_: urls.append(req.full_url) or _Resp(b'{"ok": true, "result": []}')))
     monkeypatch.setenv("STONER_TELEGRAM_API", value)
     monkeypatch.delenv("STONER_TEST", raising=False)
     telegram.Telegram("123:" + "a" * 35).receive(None, 0)
@@ -809,7 +809,7 @@ def test_telegram_token_conflict_alerts_once_an_hour(conn, monkeypatch):
         sent.append(json.loads(req.data))
         return _Resp(b'{"ok": true, "result": {"message_id": 7}}')
 
-    monkeypatch.setattr(telegram.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(telegram.Connections, "urlopen", staticmethod(fake_urlopen))
     ch = telegram.Telegram("123:" + "a" * 35)
     with conn:
         store.set_setting(conn, "telegram_chat", "55")
@@ -1002,7 +1002,7 @@ def test_telegram_bad_token_shape_and_reload(monkeypatch):
     def fail(req, timeout, **_):
         calls.append(req)
         raise OSError("offline")
-    monkeypatch.setattr(telegram.urllib.request, "urlopen", fail)
+    monkeypatch.setattr(telegram.Connections, "urlopen", staticmethod(fail))
     tokens = iter(["abcd", "123:" + "b" * 35])
     ch = telegram.Telegram(None, load=lambda: next(tokens))
     with pytest.raises(ChannelError) as e:

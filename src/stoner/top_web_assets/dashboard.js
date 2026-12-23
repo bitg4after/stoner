@@ -12,7 +12,20 @@ const labels = {
     count: (visible, total) => `${visible} / ${total}개 표시`,
     docCount: total => `문서 ${total}개`, itemCount: total => `${total}개`, changedCount: n => `바꾼 값 ${n}`,
     expandAll: "모두 펼치기", collapseAll: "모두 접기",
-    loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
+    loading: "연결 중…", live: "갱신 중", clearFilters: "검색어와 거르기 지우기",
+    noMatch: ["조건에 맞는 것이 없습니다", "검색어나 거르기를 바꿔 보세요."],
+    emptyViews: {
+      tasks: ["열린 할 일이 없습니다", "디스패처나 세션에 일을 맡기면 누가 하고 있고 어디까지 됐는지 여기에 나옵니다."],
+      sessions: ["켜진 세션이 없습니다", "터미널에서 claude 나 codex 를 켜면 여기에 나옵니다. 켰는데 안 보이면 stoner doctor 로 설치를 확인하세요."],
+      responses: ["답을 기다리는 질문이 없습니다", "작업자가 묻거나 허락을 기다리면 여기에 나옵니다."],
+      onlyDispatcher: ["디스패처 말고 켜진 세션이 없습니다", "디스패처에게 일을 맡기거나 터미널에서 claude 나 codex 를 켜면 여기에 나옵니다."],
+      work: ["최근 7일 동안 따로 만든 worktree 에서 한 작업이 없습니다", "세션이 worktree 에서 일하면 티켓과 브랜치별로 여기에 모입니다."],
+      events: ["아직 일어난 일이 없습니다", "세션 시작과 끝, 메시지, PR 같은 기록이 시간 순서로 쌓입니다."],
+      messages: ["주고받은 메시지가 없습니다", "나와 작업자, 작업자끼리 보낸 메시지가 여기에 쌓입니다."],
+      memos: ["메모가 없습니다", "나중에 볼 일이나 미리 허락한 범위를 적어 두면 여기에 나옵니다."],
+      docs: ["읽을 문서가 없습니다", "stoner 설명서가 여기에 나옵니다."]
+    },
+    close: "상세 닫기",
     auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
     replaced: "stoner가 업데이트되어 이 화면은 더 이상 갱신되지 않습니다. 새로 열린 창을 쓰세요.",
@@ -28,12 +41,14 @@ const labels = {
     reviewScope: "반복 허용 범위 보기", grantScope: "같은 조회만 허용",
     scopeHint: "이 작업에서 위 폴더와 명령이 같을 때만 이번을 포함해 최대 3회, 15분 동안 허용합니다. 언제든 철회할 수 있습니다.",
     recommend: "추천", expiresAt: "응답 기한", allowOnce: "한 번 허용", cancelTurn: "거부하고 작업 중단",
-    askNotes: {cut: "명령이 너무 길어 끝까지 보여 줄 수 없습니다. 그 세션의 탭에서 확인하고 답하세요.", tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "답변을 기다리고 있습니다.",
+    askNotes: {cut: "명령이 너무 길어 끝까지 보여 줄 수 없습니다. 그 세션의 탭에서 확인하고 답하세요.", tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", tabMany: "이 탭에 확인창이 더 있을 수 있음 — 아래 '탭 화면 보기' 로 지금 뜬 명령을 확인하고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "답변을 기다리고 있습니다.",
       replyMissing: "원래 질문을 찾을 수 없습니다. 대화 열기에서 확인하세요.",
       action: "답할 질문은 없음 — 위 일을 하고 나면 메시지로 알려 주세요", actionMissing: "답할 질문도, 적어 둔 할 일도 없음 — 맡은 세션에 메시지로 무엇이 필요한지 물어보세요",
       run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다."},
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
+    askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
     askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
+    askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
     askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
     screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "연결된 탭을 찾지 못했습니다. 원래 세션에서 확인하거나 메모를 남기세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
@@ -61,6 +76,7 @@ const labels = {
     origin: "현재 서버 주소에서 화면을 다시 열고 시도해 주세요.",
     moreWorktrees: n => `+${n}곳`,
     sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
+    resultLeft: "남음", resultDone: "끝남", noResults: "핵심 결과가 아직 없습니다.",
     goals: "목표", goalLead: "목표 담당", goalWorker: "워커", otherSessions: "일반 세션",
     keyResults: "핵심 결과", goalDue: "기한", overdue: days => `${days}일 지남`, offlineLead: "담당 미접속", noLead: "미배정",
     workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
@@ -95,7 +111,20 @@ const labels = {
     count: (visible, total) => `Showing ${visible} of ${total}`,
     docCount: total => `${total} documents`, itemCount: total => `${total}`, changedCount: n => `${n} changed`,
     expandAll: "Expand all", collapseAll: "Collapse all",
-    loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
+    loading: "Connecting…", live: "Live", clearFilters: "Clear search and filters",
+    noMatch: ["Nothing matches", "Try another search or filter."],
+    emptyViews: {
+      tasks: ["No open tasks", "Give work to the dispatcher or a session, and see here who has it and how far it is."],
+      sessions: ["No sessions are running", "Start claude or codex in a terminal and it appears here. If it does not, check the setup with stoner doctor."],
+      responses: ["No question is waiting for you", "When a worker asks something or needs permission, it appears here."],
+      onlyDispatcher: ["Only the dispatcher is running", "Give it work, or start claude or codex in a terminal, and the session appears here."],
+      work: ["No work in a separate worktree in the last 7 days", "When a session works in a worktree, it is grouped here by ticket and branch."],
+      events: ["Nothing has happened yet", "Session starts and ends, messages and pull requests are listed here in order."],
+      messages: ["No messages yet", "Messages between you and the workers, and among workers, are kept here."],
+      memos: ["No memos", "Write down things for later, or what you allow in advance, and they appear here."],
+      docs: ["No documents to read", "The stoner guides appear here."]
+    },
+    close: "Close details",
     auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
     offline: "Cannot reach the local server. If it was restarted, open the new URL.",
     replaced: "stoner was updated, so this page no longer refreshes. Use the window that just opened.",
@@ -111,12 +140,14 @@ const labels = {
     reviewScope: "Review repeat approval", grantScope: "Allow identical checks",
     scopeHint: "This turn, directory and command only. Up to 3 uses including this one, for 15 minutes. Revoke at any time.",
     recommend: "Recommended", expiresAt: "Respond by", allowOnce: "Allow once", cancelTurn: "Deny and stop turn",
-    askNotes: {cut: "This command is too long to show in full. Check it and answer in the tab of that session.", tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply.",
+    askNotes: {cut: "This command is too long to show in full. Check it and answer in the tab of that session.", tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", tabMany: "This tab may have more than one prompt — open 'Show tab screen' below and check the command before you answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply.",
       replyMissing: "The original question is unavailable. Open the chat to check.",
       action: "No question to answer — do the above, then tell the session with a message", actionMissing: "No question and no recorded action — message the session to ask what it needs",
       run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it."},
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
+    askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
     askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
+    askDangerSeen: kind => `⚠ Risky action (${kind})`,
     askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
     openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", focusSession: "⇥ Go to session tab", focusFailed: "Could not focus", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
     screenChanged: "The screen changed — check the new screen and press again", noTerminal: "No terminal found. Check the original session or leave a note.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
@@ -144,6 +175,7 @@ const labels = {
     origin: "Reopen the dashboard at its current server address and try again.",
     moreWorktrees: n => `+${n} more`,
     sessionRole: "Role", dispatcherRole: "Dispatcher", sessionTags: "Tags",
+    resultLeft: "Left", resultDone: "Done", noResults: "No key results yet.",
     goals: "Goals", goalLead: "Goal lead", goalWorker: "Worker", otherSessions: "Other sessions",
     keyResults: "Key results", goalDue: "Due", overdue: days => `${days} day${days === 1 ? "" : "s"} overdue`, offlineLead: "Lead offline", noLead: "Unassigned",
     workedTrees: "Worked in", otherRepo: "Unclassified repository",
@@ -177,7 +209,7 @@ const editableTaskStates = ["working", "waiting-user", "review", "waiting-sessio
 const keyColumn = {tasks: 2, sessions: 2, responses: 1, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 0};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
-  "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
+  "results", "count", "empty", "empty-news", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
   "session-tags", "session-worktrees", "thread", "thread-title", "thread-steps", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
   "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "pr-panel", "pr-title", "pr-form", "pr-repos", "pr-load", "pr-status", "pr-results",
   "weekly-controls", "weekly-title", "weekly-summary",
@@ -295,7 +327,10 @@ function fitGoalHeadings() {
   const headings = ui.rows.querySelectorAll(".goal-heading > td");
   if (!headings.length) return;
   // A search can match an unassigned goal with no live session rows.
-  if (!ui.rows.querySelector("tr[data-id]")) ui.empty.hidden = ui.count.hidden = true;
+  if (!ui.rows.querySelector("tr[data-id]")) {
+    ui.empty.hidden = ui.count.hidden = true;
+    emptyNews("");
+  }
   const shown = [...ui.headers.querySelectorAll("th")].filter(th => getComputedStyle(th).display !== "none").length;
   for (const td of headings) if (shown && td.colSpan !== shown) td.colSpan = shown;
 }
@@ -625,7 +660,34 @@ function daysPast(date) {
   return Math.round((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - Date.parse(date + "T00:00:00Z")) / 86400000);
 }
 
-// Group headings never become message targets or keyboard stops. One session
+// Goals that the user opened or closed. An overdue goal starts open, because what is left matters most there.
+const goalOpen = new Map();
+// Only the operator's browser has these. Other pages show the heading without a button.
+const goalResults = name => {
+  const plans = states.dispatcher?.data?.goals;
+  return plans && Object.hasOwn(plans, name) ? plans[name] : null;
+};
+const goalIsOpen = goal => goalOpen.get(goal.name) ?? daysPast(goal.due) > 0;
+
+function goalPlan(goal) {
+  const {aim, results} = goalResults(goal.name);
+  const box = node("div");
+  box.className = "goal-plan";
+  box.id = "goal-plan-" + goal.name;
+  const list = node("ul");
+  for (const {text, done, evidence} of results) {
+    const item = node("li");
+    item.dataset.done = String(done);
+    const state = node("b", done ? words().resultDone : words().resultLeft);
+    item.append(state, node("span", text));
+    if (evidence) item.append(node("small", evidence));
+    list.append(item);
+  }
+  box.append(node("p", aim), results.length ? list : node("p", words().noResults));
+  return box;
+}
+
+// Group headings never become message targets. One session
 // can have several matching tasks, but it keeps a single row and draft.
 function groupSessions(state, rows, built) {
   const entries = new Map(rows.map((row, i) => [row.id, built[i]]));
@@ -646,12 +708,33 @@ function groupSessions(state, rows, built) {
     return {tr, line};
   }
   // If a shared worker matched a second goal by name, show it there.
+  const focused = document.activeElement?.closest(".goal-toggle")?.closest("tr").dataset.goal;
+  if (focused) queueMicrotask(() => ui.rows.querySelector(`tr[data-goal="${CSS.escape(focused)}"] .goal-toggle`)?.focus({preventScroll:true}));
   const ordered = term ? [...groups].sort((a,b) => Number(matches(b)) - Number(matches(a))) : groups;
   for (const goal of ordered) {
     const members = [goal.owner, ...goal.workers].filter(id => entries.has(id));
     if (!members.length && (state.filter || !matches(goal))) continue;
-    const {tr, line} = heading("#" + goal.name);
+    const {tr, line: title} = heading("#" + goal.name);
     tr.dataset.goal = goal.name;
+    const planned = Boolean(goalResults(goal.name));
+    const line = planned ? node("button") : title;
+    if (planned) {
+      line.type = "button";
+      line.className = "goal-toggle";
+      const open = goalIsOpen(goal);
+      line.setAttribute("aria-expanded", String(open));
+      if (open) line.setAttribute("aria-controls", "goal-plan-" + goal.name);
+      line.onclick = () => {
+        goalOpen.set(goal.name, !open);
+        renderRows(state);
+      };
+      const chevron = node("span");
+      chevron.className = "chevron";
+      chevron.setAttribute("aria-hidden", "true");
+      line.append(chevron, ...title.childNodes);
+      title.append(line);
+      if (open) title.after(goalPlan(goal));
+    }
     if (goal.status !== "live") {
       const missing = node("b", goal.status === "offline" ? words().offlineLead : words().noLead);
       missing.className = "goal-vacancy";
@@ -780,7 +863,8 @@ function renderRows(state, preserveSelect = true) {
         } else if (row.reason && (active === "tasks" || (active === "responses" && row.reason !== text))) {
           const note = node("div", row.decisions ? words().decisions(row.decisions.length) + " · " + row.reason : row.reason);
           note.className = "task-reason";
-          note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user");
+          note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user" || row.answered === "late");
+          if (row.answered === "ok") note.dataset.answered = "";
           td.append(note);
         }
         if (active === "messages" && row.reply) button.textContent = "↳ " + button.textContent;
@@ -840,7 +924,7 @@ function renderRows(state, preserveSelect = true) {
   }
   renderSectionToggle();
   refreshTaskSummaries();
-  ui.empty.hidden = !state.data || rows.length > 0;
+  renderEmpty(state, rows);
   const total = listRows(state).filter(row => !isDispatcher(row)).length;
   ui.count.hidden = !state.data || rows.length === total;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, total);
@@ -1385,7 +1469,7 @@ function render() {
   ui.stone.setAttribute("aria-label", words().stone);
   ui.references.setAttribute("aria-label", words().references);
   ui.close.setAttribute("aria-label", words().close);
-  ui.empty.textContent = words().empty;
+  renderAnswered();
   const own = element("own-actions");
   const ownCount = active === "responses" && state.data?.ownActions || 0;
   own.hidden = !ownCount;
@@ -1536,7 +1620,7 @@ async function poll() {
     if (inFlight === request) {
       inFlight = null;
       timer = null;
-      if (!document.hidden && !authFailed && !(replaced && !unsent())) timer = setTimeout(poll, Math.min(interval * 1000, (dispatcher.catchingUp() || conversation.catchingUp()) ? 1500 : 2 ** 31 - 1));
+      if (!document.hidden && !authFailed && !(replaced && !unsent())) timer = setTimeout(poll, Math.min(interval * 1000, (dispatcher.catchingUp() || conversation.catchingUp() || followingAnswers()) ? 1500 : 2 ** 31 - 1));
     }
   }
 }
@@ -1648,6 +1732,35 @@ ui.search.addEventListener("input", () => {
   renderRows(state);
   topNav.save("list");
 });
+// An empty list says what belongs here, or that a filter hides it.
+function emptyNews(text) {  // write only a change, so that a refresh is not read out again
+  if (ui["empty-news"].textContent !== text) ui["empty-news"].textContent = text;
+}
+function renderEmpty(state, rows) {
+  ui.empty.hidden = !state.data || rows.length > 0;
+  if (ui.empty.hidden) {
+    emptyNews("");
+    return;
+  }
+  const filtered = Boolean(state.search.trim() || state.filter || state.audience || state.status);
+  const [title, hint] = filtered ? words().noMatch :
+    words().emptyViews[listRows(state).some(isDispatcher) ? "onlyDispatcher" : active] || words().noMatch;
+  emptyNews(title);
+  if (ui.empty.dataset.shown === title) return;  // keep the focus on the button through a refresh
+  ui.empty.dataset.shown = title;
+  ui.empty.replaceChildren(node("strong", title), hint);
+  if (!filtered) return;
+  const clear = node("button", words().clearFilters);
+  clear.type = "button";
+  clear.addEventListener("click", () => {
+    Object.assign(states[active], {search: "", filter: "", audience: "", status: ""});
+    ui.search.value = "";
+    render();
+    topNav.save("list");
+    ui.search.focus();
+  });
+  ui.empty.append(clear);
+}
 function applyFilter(state, edit) {
   if (state.selected && !visibleRows(state).some(row => row.id === state.selected)) {
     Object.assign(state, {selected:null, info:false, source:"all"});
@@ -1928,7 +2041,86 @@ function responseNotice(message, body = "") {
   notice.hidden = false;
 }
 
+// What happens after an answer: sent, read, working again. It stays through a reload, and also covers terminal answers.
+const answeredRows = new Map();
+let justSent = [];
+const answeredItems = () => {
+  const known = states.responses.data?.answered || [];
+  justSent = justSent.filter(item => Date.now() / 1000 - item.sentAt < 60 && !known.some(other => other.id === item.id));
+  return [...justSent, ...known];
+};
+const followingAnswers = () => active === "responses" && answeredItems().some(
+  item => ["sent", "read"].includes(item.stage) && Date.now() / 1000 - item.sentAt < 60);
+
+function answerSent(id, title) {
+  justSent.unshift({id, title, name:"", stage:"sent", sentAt:Date.now() / 1000});
+  renderAnswered();
+}
+
+// What was read out, by answer. It outlives the rows, which go away with the view.
+const answeredTold = new Map();
+
+function renderAnswered() {
+  const box = element("answered");
+  if (active !== "responses") element("answered-news").textContent = "";
+  const items = active === "responses" ? answeredItems() : [];
+  const tr = (ko, en) => language === "ko" ? ko : en;
+  box.setAttribute("aria-label", tr("방금 답한 일", "Just answered"));
+  const says = {
+    sent: () => tr("보냈습니다. 읽기를 기다리는 중", "Sent. Waiting to be read"),
+    late: () => tr("아직 안 읽었습니다. 작업자 탭을 확인하세요", "Not read yet. Check the worker's tab"),
+    ended: () => tr("답을 읽기 전에 세션이 끝났습니다", "The session ended before reading it"),
+    read: () => tr("작업자가 답을 읽었습니다", "The worker read your answer"),
+    working: ({stopped}) => stopped ? tr(`${stopped} 멈춰 있던 일이 다시 움직입니다`, `Moving again after waiting ${stopped}`) :
+      tr("답을 읽고 일하는 중입니다", "Read. The worker is on it"),
+    replied: () => tr("작업자가 회신했습니다", "The worker replied"),
+    done: () => tr("일이 끝났습니다", "The task is finished")
+  };
+  const news = [];
+  const rows = items.map(item => {
+    let row = answeredRows.get(item.id);
+    if (!row) {
+      row = node("button");
+      row.type = "button";
+      const track = node("span");
+      track.className = "answered-track";
+      track.setAttribute("aria-hidden", "true");
+      track.append(node("i"), node("i"), node("i"));
+      row.append(track, node("strong"), node("span"), node("small"));
+      answeredRows.set(item.id, row);
+    }
+    const [, title, said, when] = row.children;
+    const minutes = Math.floor((Date.now() / 1000 - item.sentAt) / 60);
+    for (const [part, text] of [[title, item.title], [said, says[item.stage](item)],
+      [when, minutes < 1 ? tr("방금", "just now") : tr(`${minutes}분 전`, `${minutes}m ago`)]]) {
+      if (part.textContent !== text) part.textContent = text;
+    }
+    // Read out a new stage only, not the time that changes every minute.
+    // An answer that was already there when the page opened is not news.
+    const told = answeredTold.get(item.id);
+    if (told ? told !== item.stage : justSent.includes(item)) news.push(item.title + ". " + says[item.stage](item));
+    answeredTold.set(item.id, item.stage);
+    // The page draws the earlier stage first, so the step to the next one is seen.
+    requestAnimationFrame(() => { row.dataset.stage = item.stage; });
+    row.disabled = !item.task && !item.session;
+    row.onclick = () => item.task ? openView("tasks", item.task) : openView("sessions", item.session);
+    return row;
+  });
+  for (const id of [...answeredRows.keys()]) if (!items.some(item => item.id === id)) answeredRows.delete(id);
+  // Move only what changed, so that a focused row keeps its focus.
+  for (const old of [...box.children]) if (!rows.includes(old)) old.remove();
+  rows.forEach((row, index) => { if (!row.isConnected) box.insertBefore(row, box.children[index] || null); });
+  if (news.length) element("answered-news").textContent = news.join(" ");
+  box.hidden = !rows.length;
+}
+
 const askPanels = new Map();
+
+function dangerNote(text) {
+  const warn = node("p", text);
+  warn.className = "task-ask-danger";
+  return warn;
+}
 
 function askPanel(row) {
   const {ask} = row;
@@ -2006,7 +2198,10 @@ function askPanel(row) {
   }
   if (ask.note) {
     // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)
-    if (ask.note !== "reply" || !said) box.append(node("p", words().askNotes[ask.note] || ask.note));
+    if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
+    if (ask.note === "tabMany" && !ask.screen) box.append(node("p", words().askMany));
+    const elsewhere = ["tab", "tabMany"].includes(ask.note) && !ask.screen;  // read-only: there is no tab screen to open here
+    if (ask.note !== "reply" || !said) box.append(node("p", elsewhere ? words().askElsewhere : words().askNotes[ask.note] || ask.note));
     const reply = ask.note === "reply" && writable && row.message?.to ? row.message : null;
     ask.options.forEach((label, index) => {
       if (!reply) {
@@ -2021,13 +2216,12 @@ function askPanel(row) {
       if (hint?.impact) box.append(node("small", hint.impact));
     });
   } else if (!writable || !ask.token) {
+    if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
     box.append(node("p", words().askElsewhere));
   } else if (ask.kind === "permission") {
     // 권한: 허용·거부. 위험 확인은 명령 원문을 보여 주고 '허용' 을 입력해야 허용
     if (ask.danger) {
-      const warn = node("p", words().askDanger(ask.danger));
-      warn.className = "task-ask-danger";
-      box.append(warn);
+      box.append(dangerNote(words().askDanger(ask.danger)));
     }
     const actions = node("div");
     actions.className = "task-ask-actions";

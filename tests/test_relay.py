@@ -1105,7 +1105,7 @@ def test_local_relay_permission_button_end_to_end(server, local, monkeypatch):
         store.set_setting(conn, ingress.RELAY_REMOTE, "on")  # relay 모드 기본은 꺼짐 (test_remote 의 relay 테스트)
     keys = []
     monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "SURF")
-    monkeypatch.setattr(remote, "_screen", lambda s: "│ uv run pytest -q │\n│ Do you want to proceed? │")
+    monkeypatch.setattr(remote, "_screen", lambda s: "╭────╮\n│ Bash command │\n│   uv run pytest -q │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯")
     monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a) or True)
     server.dm(UA, "안녕", "1700000001.000100")  # relay 가 이 대화를 이 사람 것으로 기록 + slack_chat 저장
     wait_for(lambda: ingress.step(conn, ch, 1, log=lambda *_: None))

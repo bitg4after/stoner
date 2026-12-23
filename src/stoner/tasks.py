@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from stoner import i18n, lanes, reply_choices, store, waittab
 
 _EN = {
-    "진행 중": "running", "리뷰": "review", "선택 대기": "waiting", "유휴": "idle", "다른 세션 대기": "waiting for session",
+    "진행 중": "running", "리뷰": "review", "내 답 필요": "needs you", "유휴": "idle", "다른 세션 대기": "waiting for session",
     "완료": "done", "실패": "failed", "거절됨": "declined",
     "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
     "{days}일째 대기": "waiting for {days} days",
@@ -59,6 +59,8 @@ _EN = {
     "요청 할 일 없음": "no open requests",
     "최근 완료": "recently finished",
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
+    "답 보냄 · 읽기를 기다리는 중": "answer sent · not read yet", "⚠ 답을 {when}째 안 읽음": "⚠ answer unread for {when}",
+    "답 읽음": "answer read", "답 읽음 · 다시 시작함": "answer read · working again",
     "⚠ {when} 조용": "⚠ quiet {when}", "⚠ 세션 끝남": "⚠ session ended",
     "세션 끝남 · 확인 필요": "session ended · check",
     "handoff {id} 없음": "handoff {id} not found",
@@ -87,8 +89,8 @@ IDLE = "idle"  # 보기 전용: working 인데 주인 세션이 턴을 끝내고
 VIEW_STATES = ("waiting-user", OWNER_ENDED, IDLE, "working", "review", "waiting-session")
 DONE_STATES = ("done", "failed", "declined")
 STATES = OPEN_STATES + DONE_STATES
-# 작업 세션 상태 이름(lanes.LABELS: 선택 대기·진행 중·유휴·완료)과 맞춤
-LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "선택 대기", IDLE: "유휴", "waiting-session": "다른 세션 대기",
+# 작업 세션 상태 이름(lanes.LABELS)과 맞춤. 사용자가 답할 일은 웹과 같은 말로 (탭 레인 이름은 선택 대기)
+LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "내 답 필요", IDLE: "유휴", "waiting-session": "다른 세션 대기",
           OWNER_ENDED: "세션 끝남 · 확인 필요",
           "done": "완료", "failed": "실패", "declined": "거절됨"}
 DONE_MARK = {"done": "✓", "failed": "✗", "declined": "–"}
@@ -674,6 +676,7 @@ class Row:
     done_by: float | None = None
     tags: list[str] = field(default_factory=list)  # 할 일 태그 (task_tag)
     choices: dict | None = None
+    answer: object | None = None  # 이 일의 질문에 사용자가 마지막으로 보낸 답 (answers.Answer)
     active_at: float | None = None  # 열린 할 일의 마지막 활동 (할 일 변경·맡은 세션 활동 중 늦은 쪽). 조용 판정과 같은 시각
 
     @property
@@ -789,7 +792,20 @@ def _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, *, web):
     return None
 
 
-def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True) -> Row:
+def _answers(conn, now: float, task_id: int | None = None) -> dict:
+    from stoner import answers
+    return {answer.task: answer for answer in answers.recent(conn, now, task_id) if answer.task is not None}
+
+
+def answer_label(row: "Row", now: float) -> str:
+    """답한 뒤 그 일이 어떻게 되는지 한 줄 (answers.recent). 다른 대기가 떠 있거나 보일 것이 없으면 빈 글."""
+    if not row.answer or row.wait_reason or row.owner_ended:
+        return ""
+    return {"sent": t("답 보냄 · 읽기를 기다리는 중"), "late": t("⚠ 답을 {when}째 안 읽음", when=_dur(now - row.answer.sent)),
+            "read": t("답 읽음"), "working": t("답 읽음 · 다시 시작함")}.get(row.answer.stage, "")
+
+
+def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True, answer=None) -> Row:
     task, done_by = _effective_task(conn, record)
     reply = _reply(conn, task) if include_reply else None
     if include_reply:
@@ -811,21 +827,25 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
         shown = OWNER_ENDED
     else:
         # An answered prompt keeps its wait until the tool ends. Refused with Esc: the agent stopped there.
-        answer = reason in ("permission", "question") and waittab.answered(conn, task.owner)
-        if answer:
+        given = reason in ("permission", "question") and waittab.answered(conn, task.owner)
+        if given:
             reason = since = None
-        shown = "waiting-user" if reason else IDLE if answer and answer["refused"] and task.state == "working" else task.state
+        shown = "waiting-user" if reason else IDLE if given and given["refused"] and task.state == "working" else task.state
         if not reason and shown == "waiting-user":
             since = record[-1] or task.created_at  # manual_state_at
-        if shown == "working" and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE):
+        from stoner import answers
+        if shown == "working" and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE) \
+                and not answers.woken(conn, task.owner, now):
             shown = IDLE
-    last = max(task.updated_at, seen or 0)
     # 권한·질문 창이 떠 있는 동안만 빼고 조용 판정 (손으로 waiting-user 로 둔 줄도 오래 그대로면 표시)
-    quiet = last if not reason and not ended and now - last >= quiet_after else None
+    last = max(task.updated_at, seen or 0, answer.read or 0 if answer else 0)
+    # 안 읽은 답이 있으면 조용한 시간 대신 답이 어디까지 갔는지 보임 (answer_label)
+    unread = answer is not None and answer.read is None
+    quiet = last if not reason and not ended and not unread and now - last >= quiet_after else None
     choices = None
     if shown == "waiting-user" and record[len(COLUMNS)] in lanes.OPEN_STATES:
         choices = _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, web=not include_reply)
-    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, active_at=last)
+    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, answer=answer, active_at=last)
 
 
 def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply: bool = True) -> Row | None:
@@ -833,7 +853,7 @@ def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply:
     record = conn.execute(_VIEW_SQL + "WHERE t.id = ?", (task_id,)).fetchone()
     if not record:
         return None
-    row = _view_row(conn, record, now, stale_sec(conn), include_reply=include_reply)
+    row = _view_row(conn, record, now, stale_sec(conn), include_reply=include_reply, answer=_answers(conn, now, task_id).get(task_id))
     row.tags = tag_mod.by_task(conn).get(task_id, [])
     return row
 
@@ -851,8 +871,9 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *, inclu
     ).fetchall()
     quiet_after = stale_sec(conn)
     open_rows, done_rows = [], []
+    answered = _answers(conn, now)
     for record in rows:
-        row = _view_row(conn, record, now, quiet_after, include_reply=include_reply)
+        row = _view_row(conn, record, now, quiet_after, include_reply=include_reply, answer=answered.get(record[0]))
         row.tags = task_tags.get(row.task.id, [])
         if name and name not in row.tags:
             continue
@@ -892,6 +913,8 @@ def _line(row: Row, now: float) -> str:
                        when=_dur(now - (row.wait_since or now))))
     elif row.quiet_since is None:
         parts.append(report.ago(row.active_at or task.updated_at, now))
+    if said := answer_label(row, now):
+        parts.append(said)
     if row.quiet_since is not None:
         parts.append(t("⚠ {when} 조용", when=_dur(now - row.quiet_since)))
     if row.choices:

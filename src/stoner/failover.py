@@ -415,6 +415,7 @@ def replace(conn: sqlite3.Connection, d: Diagnosis, now: float, root: str, profi
     이미 트랜잭션 안이면(listen 이 받은 /dispatcher new) 그 트랜잭션을 씀 (커밋은 부른 쪽)."""
     from stoner import ingress
     template, _ = ingress.dispatcher_template(conn)
+    ingress.require_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
     new = str(uuid.uuid4())
     own = not conn.in_transaction
     if own:
@@ -451,6 +452,9 @@ def replace(conn: sqlite3.Connection, d: Diagnosis, now: float, root: str, profi
     return new
 
 
+AUTO_DENY_ROWS = 10
+
+
 def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
     """디스패처의 권한 확인 창이 deny_sec 넘게 열려 있으면 거부(Esc, 새 단축키 줄 카드는 ctrl+x d 후 창이 사라졌는지 확인).
     기록한 그 창이 화면에 떠 있고 그 뒤 활동이 없을 때만 (remote._deny_on_screen). 거부하면 채널과 디스패처에 알림. 했으면 True."""
@@ -462,14 +466,22 @@ def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
     rows = remote._rows(conn, f"session_id = ? AND kind = 'permission' AND {OPEN_ASK_SQL} "
                               "AND mode IS NOT ? AND created_at <= ? AND created_at > ? ORDER BY created_at DESC",
                         (role.session_id, remote.CODEX_WORKER, now - deny_sec, now - watchdog.WINDOW))
-    for row in rows[:1]:  # 열려 있을 수 있는 창은 마지막 것 하나
-        if not remote._deny_on_screen(conn, row):
-            return False
-        what = f"{row.get('tool_name') or ''} {(row.get('summary') or '').splitlines()[0][:80]}".strip()
+    # 함께 부른 도구의 창은 앞 창에 답해야 뜸 → 요청한 때가 아니라 이 세션의 마지막 요청·답·끝남부터 셈 (방금 뜬 창을 거부하지 않게)
+    latest = conn.execute("SELECT MAX(MAX(COALESCE(origin_at, created_at), COALESCE(answered_at, 0), COALESCE(closed_at, 0))) "
+                          "FROM remote_ask WHERE session_id = ?", (role.session_id,)).fetchone()[0]
+    if latest and latest > now - deny_sec:
+        return False
+    # 함께 부른 도구는 창이 하나씩 떠서 마지막 요청의 창이 아닐 수 있음 → 화면과 맞는 것. 어느 요청의 창인지 가릴 수 없어도
+    # (같은 파일을 고치는 둘) 맞는 것이 있으면 거부함: 안 그러면 디스패처가 계속 멈춤
+    for shared, row in [(shared, row) for shared in (False, True) for row in rows[:AUTO_DENY_ROWS]]:
+        if not remote._deny_on_screen(conn, row, shared):
+            continue
+        what = f"{row.get('tool_name') or ''} {next(iter((row.get('summary') or '').splitlines()), '')[:80]}".strip()
         ago = watchdog._ago(now - row["created_at"])
         with conn:
             conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = 'n' WHERE token = ?",
-                         (now, row["token"]))
+                         # 가릴 수 없으면 답한 때를 비움: 이 요청의 창이 남아 있을 수 있어 _rivals 가 계속 셈
+                         (None if shared else now, row["token"]))
             remote._ledger(conn, now, row["token"])
             ingress.tell(conn, role.session_id, t("[stoner failover] 확인 창이 {ago} 동안 열려 있어 자동 거부함 ({what}). "
                                                   "확인이 필요한 일은 직접 하지 말고 채널로 사용자 확인을 받은 뒤 작업 세션에 "
@@ -512,6 +524,7 @@ def close_done(conn: sqlite3.Connection, ch, now: float, live=None, log=None) ->
     """--to new 로 띄운 작업 세션 가운데 일을 끝내고 work_close_sec 넘게 쉬는 세션의 탭을 닫음 (tabs.close_done). 닫은 세션 ID.
     처음 한 번은 spawned_work 가 없던 버전에서 띄운 세션 기록을 채워 넣음 (tabs.backfill_work)."""
     from stoner import remote, tabs
+    tabs.check_due_pr(conn, now)
     wait = setting(conn, "work_close_sec")
     if wait <= 0:
         return []

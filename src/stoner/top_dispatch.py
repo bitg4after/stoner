@@ -3,7 +3,7 @@
 import json
 import re
 
-from stoner import assignment, guard, incident, ingress, mailbox, store, tasks, top_message
+from stoner import assignment, goals, guard, incident, ingress, mailbox, store, tasks, top_message
 
 _RECENT_QUESTIONS = 120
 
@@ -349,6 +349,15 @@ def history(conn, now, filters):
     return {"rows": rows, "next": page[24][7] if len(page) > 25 else None}
 
 
+def _goal_plan(conn, name):
+    """What a goal is for and its key results, what is left first. Goal text goes to the operator's browser only."""
+    from stoner import top_web_data as web
+
+    goal = goals.get(conn, name)
+    results = [{"text": web._text(kr["text"]), "done": kr["done_at"] is not None, "evidence": web._text(kr["evidence"])} for kr in goal["krs"]]
+    return {"aim": web._text(goal["desired_state"]), "results": sorted(results, key=lambda result: result["done"])}
+
+
 def snapshot(conn, now):
     from stoner import top_web_data as web
 
@@ -393,6 +402,7 @@ def snapshot(conn, now):
     return {
         "target": current,
         "awaitingCount": awaiting,
+        "goals": {name: _goal_plan(conn, name) for name in goals.names(conn)},
         "hasEarlier": len(rows) > _RECENT_QUESTIONS,
         "messages": sorted(messages, key=lambda item: item["time"]),
         "topics": sorted(topics.values(), key=lambda item: -item["updated"]),
