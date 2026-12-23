@@ -111,6 +111,8 @@ _EN = {
     "전달 프로세스가 시작하지 못함": "the relay process did not start",
     "⚠️ #{id} 결과를 모름 · 전달 프로세스가 죽어 중간에 멈췄을 수 있음 → 실제로 됐는지 확인 · {sec}":
         "⚠️ #{id} result unknown · the relay process died, so the script may have stopped half way → check whether it worked · {sec}",
+    "#{id} 의 프로세스를 지금 확인하지 못해 중단 신호를 보내지 않음 → 잠시 뒤 다시":
+        "could not check the process of #{id} just now, so no stop signal was sent → try again in a moment",
     "사용자가 중단함. 출력: {log}": "stopped by the user. Output: {log}",
     "⏹ #{id} 중단함": "⏹ #{id} stopped",
     "끝났지만 결과를 모름: 도는 사이 listen 이 다시 시작됨 → 다시 등록하지 말고 실제 상태를 먼저 확인할 것. 출력: {log}":
@@ -1173,7 +1175,7 @@ def _sweep_lost(conn: sqlite3.Connection, ch, now: float, log) -> None:
             if _slot is not None and not mine:  # 그 사이 다른 실행이 시작됨 → 자리가 나면 이어받음
                 unsure = True
                 continue
-            slot = _slot = mine or _Slot(row["id"], time.monotonic(), started=True, proc=_Adopted(int(row["pid"])), told=False)
+            slot = _slot = mine or _Slot(row["id"], time.monotonic(), started=True, proc=_Adopted(int(row["pid"]), row["started_at"]), told=False)
         with conn:
             _tell(conn, row["requester"], row["id"],
                   t("listen 이 다시 시작됐지만 스크립트는 계속 돌고 있음 → 다시 등록하지 말고 기다릴 것. 끝나면 알려 줌"), now)
@@ -1677,11 +1679,11 @@ def pending_text(conn: sqlite3.Connection) -> str:
                       *scope.lines(time.time())]) or t("열린 실행 요청 없음")
 
 
-def busy() -> bool:
-    """실행 중이거나 승인돼 차례를 기다리는 스크립트가 있는지 (자동 업그레이드 재시작을 미룸)."""
+def busy() -> str:
+    """실행 중이거나 승인돼 차례를 기다리는 스크립트 (없으면 빈 글). 자동 업그레이드 재시작을 미룸."""
     from stoner import batch
     with _lock:
-        return _slot is not None or bool(batch.queued())
+        return ", ".join(dict.fromkeys(f"#{i}" for i in ([_slot.id] if _slot else []) + sorted(batch.queued())))
 
 
 def stop() -> str:
@@ -1690,18 +1692,23 @@ def stop() -> str:
         slot = _slot
         if not (slot and slot.proc and slot.proc.poll() is None):
             return t("실행 중인 것 없음")
-        _kill(slot.proc, signal.SIGKILL if slot.stopped else signal.SIGTERM)
+        if not _kill(slot.proc, signal.SIGKILL if slot.stopped else signal.SIGTERM):
+            return t("#{id} 의 프로세스를 지금 확인하지 못해 중단 신호를 보내지 않음 → 잠시 뒤 다시", id=slot.id)
         slot.stopped = True
         return t("⏹ #{id} 중단 신호 보냄 (안 멈추면 /run stop 한 번 더 → 강제 종료)", id=slot.id)
 
 
 # ---------- 실행 (listen 프로세스 안, 코드를 받은 뒤) ----------
 
-def _kill(proc: "subprocess.Popen | _Adopted", sig: int) -> None:
+def _kill(proc: "subprocess.Popen | _Adopted", sig: int) -> bool:
+    """보냈으면 True (이어받은 실행은 그 프로세스가 맞는지 확인하지 못하면 보내지 않음)."""
     try:
+        if isinstance(proc, _Adopted):
+            return proc.signal(sig)
         os.killpg(proc.pid, sig)  # start_new_session 으로 띄워 pid = 프로세스 묶음
     except (ProcessLookupError, PermissionError):
         pass
+    return True
 
 
 def child_env(pin: Pin, staging: Path | None = None) -> dict[str, str]:
@@ -1832,46 +1839,69 @@ class _Relay:
 
 
 class _Adopted:
-    """이전 listen 이 띄워 아직 도는 실행. 자식이 아니라 종료 코드는 알 수 없고, 살아 있는지와 중단만 다룸."""
+    """이전 listen 이 띄워 아직 도는 실행. 자식이 아니라 종료 코드는 알 수 없고, 살아 있는지와 중단만 다룸.
+    자식이 아니면 끝난 뒤 번호가 다른 프로세스에 갈 수 있음 → 볼 때와 신호를 보낼 때마다 처음 확인한 시작 시각과 맞춰 봄."""
 
-    def __init__(self, pid: int):
-        self.pid = pid
+    def __init__(self, pid: int, started_at: float):
+        self.pid, self.started_at = pid, started_at
+        self.born: float | None = None  # 처음 확인한 시작 시각
 
     def poll(self) -> int | None:
         """묶음이 아니라 스크립트 자신을 봄: 뒤에 남긴 자식(서버 등)까지 기다리면 자리가 안 비고 제한 시간에 그 자식을 죽임."""
-        try:
-            os.kill(self.pid, 0)
-        except ProcessLookupError:
-            return -1
-        except PermissionError:  # 스크립트가 exec sudo 로 바뀜: 살아 있음
-            pass
-        return None
+        return -1 if self._mine() is False else None
+
+    def _mine(self) -> bool | None:
+        born = _born(self.pid)
+        if not born:
+            return born
+        if self.born is None:
+            if abs(born - self.started_at) >= 60:
+                return False
+            self.born = born
+        return abs(born - self.born) < 3
+
+    def signal(self, sig: int) -> bool:
+        """묶음에 신호. 번호가 다른 프로세스에 갔거나 확인하지 못하면 보내지 않음. 스크립트가 끝났어도 남은 자식에게는 보냄."""
+        if self._mine() is not True:
+            try:
+                os.kill(self.pid, 0)
+                return False
+            except ProcessLookupError:  # 우두머리만 끝남: 묶음이 남아 있는 동안 그 번호는 새 프로세스에 가지 않음
+                pass
+            except PermissionError:
+                return False
+        os.killpg(self.pid, sig)
+        return True
 
 
-def _still_running(row: dict) -> bool | None:
-    """DB 에 적힌 pid 가 정말 그 실행인지: 묶음의 우두머리이고 시작 시각이 맞음 (번호를 물려받은 다른 프로세스를 잡지 않게).
-    명령은 안 봄: 스크립트가 exec 로 바꿀 수 있음. 확인하지 못하면 None."""
-    if not row["pid"] or not row["started_at"]:
-        return False
+def _born(pid: int) -> float | bool | None:
+    """묶음의 우두머리인 프로세스가 시작한 시각. 없거나 우두머리가 아니면 False, 확인하지 못하면 None."""
     try:
-        with contextlib.suppress(PermissionError):
-            os.kill(int(row["pid"]), 0)
-        done = subprocess.run(["/bin/ps", "-o", "pgid=,etime=", "-p", str(int(row["pid"]))], capture_output=True, text=True, timeout=5)
+        with contextlib.suppress(PermissionError):  # 스크립트가 exec sudo 로 바뀌었을 수 있음
+            os.kill(pid, 0)
+        out = subprocess.run(["/bin/ps", "-o", "pgid=,etime=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.split()
     except ProcessLookupError:
         return False
-    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+    except (OSError, OverflowError, subprocess.SubprocessError):
         return None
-    out = done.stdout.split()
     if len(out) != 2:
         return None
-    if out[0] != str(row["pid"]):
+    if out[0] != str(pid):
         return False
     days, _, clock = out[1].rpartition("-")
     age = int(days or 0) * 86400
     for unit, part in zip((1, 60, 3600), reversed(clock.split(":"))):
         age += unit * int(part)
-    # 회차가 시작된 시각이 아니라 지금 시각: 앞 단계가 오래 걸리면 (채널 시간 초과) 산 것을 끝났다고 봤음
-    return abs(time.time() - age - row["started_at"]) < 60
+    return time.time() - age  # 회차가 시작된 시각이 아니라 지금 시각: 앞 단계가 오래 걸리면 (채널 시간 초과) 어긋남
+
+
+def _still_running(row: dict) -> bool | None:
+    """DB 에 적힌 pid 가 정말 그 실행인지: 묶음의 우두머리이고 시작 시각이 맞음. 확인하지 못하면 None.
+    명령은 안 봄: 스크립트가 exec 로 바꿀 수 있음."""
+    if not row["pid"] or not row["started_at"]:
+        return False
+    born = _born(int(row["pid"]))
+    return abs(born - row["started_at"]) < 60 if born else born
 
 
 def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, log=_log, clock=time.time) -> str:
