@@ -180,7 +180,7 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     if implied:
         wait_since = asked_since(conn, sid, bound)
     parent = reply_to or quote
-    reference = question
+    reference = None if aside else question
     if wait_since is not None:
         wait = conn.execute("SELECT reason,reply_id FROM session_wait WHERE session_id=? AND since=? AND cleared_at IS NULL",
                             (sid, wait_since)).fetchone()

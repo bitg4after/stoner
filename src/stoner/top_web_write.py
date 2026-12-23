@@ -164,8 +164,13 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         options = json.loads(row["options"]) if row["options"] else []
         if not (answer.isdigit() and 1 <= int(answer) <= len(options)):
             raise ValueError
-        return report(remote._answer(conn, row, answer, now, source="web")[0])
-    return report(remote._type_answer(conn, row, answer, now))
+        result = report(remote._answer(conn, row, answer, now, source="web")[0])
+    else:
+        result = report(remote._type_answer(conn, row, answer, now))
+    if result["answered"]:  # top_history.given
+        conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'web_answer', '', ?, 'web')",
+                     (now, json.dumps({"token": row["token"], "session": row["session_id"], "task": ref})))
+    return result
 
 
 def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> int:

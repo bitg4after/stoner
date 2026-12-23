@@ -273,7 +273,24 @@ function pageState() {
 function tellServer(state = pageState()) {
   return fetch("/api/dashboard-instance", {headers: {"X-Stoner-Token": token, "X-Stoner-Page": state}, keepalive: true}).catch(() => null);
 }
-// Answers and messages that were being written live only in this page. The dispatcher keeps its own draft.
+// Answers and messages that were being written stay in this tab, also when a phone drops the page or it is reloaded. They are gone when
+// the tab closes. The dispatcher keeps its own draft.
+const draftKey = "stoner-top-unsent";
+function keepDrafts() {
+  if (!personal) return;
+  try {
+    const kept = {board: board.store(), talk: conversation.keep()};
+    if (kept.board.length || kept.talk.length) sessionStorage.setItem(draftKey, JSON.stringify(kept));
+    else sessionStorage.removeItem(draftKey);
+  } catch { /* no storage: leaving still asks */ }
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) keepDrafts(); });
+addEventListener("pagehide", keepDrafts);
+if (personal) try {
+  const kept = JSON.parse(sessionStorage.getItem(draftKey) || "{}");
+  board.restore(kept.board || []);
+  conversation.restore(kept.talk || []);
+} catch { /* written by another version */ }
 addEventListener("beforeunload", event => { if (conversation.unsent() || board.unsent()) event.preventDefault(); });
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".
 addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });

@@ -8,7 +8,7 @@
 /* The text of these two is close to their background. */
 html:is([data-palette="rosédawn"], [data-palette="solarized"]) :is(#board-stage, #task-layout, #board-new, #board-log, #board-skip) { --lean: 40%; --ink: color-mix(in srgb, var(--fg) 72%, #000); }
 #task-layout { display: inline-flex; border: 1px solid var(--rim); border-radius: .45rem; overflow: hidden; margin-inline-end: auto; }
-#task-layout button { border: 0; background: none; padding: .3rem .85rem; min-height: 2.15rem; color: var(--soft); outline-offset: -3px; }
+#task-layout button { border: 0; background: none; white-space: nowrap; padding: .3rem .85rem; min-height: 2.15rem; color: var(--soft); outline-offset: -3px; }
 #task-layout [aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); color: var(--ink); font-weight: 650; }
 #task-layout:not([hidden]) ~ #show-goals { margin-inline: 0 auto; }
 #task-layout:has(~ #show-goals:not([hidden])) { margin-inline-end: 0; }
@@ -158,12 +158,15 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 #board-pane #conversation { display: contents !important; }
 #board-pane #conversation[hidden] > :not(.requests) { display: none; }  /* no conversation yet: the requests stay */
 #board-pane.loading::after { content: ""; order: 2; flex: none; height: 5.45rem; }
+#board-pane.loading:has(.request)::after { height: 7.05rem; }  /* and the line that says that the message is not the answer */
 /* The message box is one row here: the title above already says whom it goes to, and the request needs the room. */
 #board-pane #reply-compose { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .45rem; align-items: end; }
 #board-pane :is(.reply-to, .reply-footer) { display: contents; }
 #board-pane :is(#reply-target, #reply-help[data-shortcuts="true"]) { display: none; }
 #board-pane #reply-help, #board-pane #reply-quote { grid-column: 1 / -1; margin: 0; }
 #board-pane #reply-help { order: 1; }
+#board-pane #reply-quote:has(> small) { padding: 0; background: none; color: var(--soft); }
+#board-pane #reply-quote > small { font-size: var(--small); line-height: 1.4; }
 #board-pane #reply-body { order: 2; }
 #board-pane #reply-mode { order: 3; max-width: 7rem; }
 #board-pane #reply-send { order: 4; }
@@ -238,4 +241,14 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 @media (forced-colors: active) {
   #board .live::before, #board .column.full h2::before { forced-color-adjust: none; }
   #board .tabs [aria-current="true"], #task-layout [aria-pressed="true"] { border-bottom: 3px solid Highlight; }
+}
+
+/* A phone with the text at 200%: nothing may be wider than the screen, or the end of a command is cut off. */
+@media (max-width: 300px) {
+  #views { flex-wrap: wrap; }
+  #views { position: relative; }
+  #views #more-views { position: static; }  /* its menu hangs on the row, not on the button */
+  #board .tabs { flex-wrap: wrap; }
+  #board .tabs button { min-width: min-content; }
+  #board .tabs small { display: none; }
 }

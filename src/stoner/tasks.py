@@ -66,7 +66,7 @@ _EN = {
     "handoff {id} 없음": "handoff {id} not found",
     "이미 할 일 #{id} 가 그 handoff({handoff})를 맡고 있음": "task #{id} already tracks that handoff ({handoff})",
     "{reason} 대기 {when}": "{reason} wait {when}",
-    "권한 확인": "permission", "질문": "question", "질문 글": "question text", "회신 질문": "question in reply", "방금": "just now",
+    "권한 확인": "permission", "질문": "question", "질문 글": "question text", "회신 질문": "question in reply", "실행 승인": "run approval", "방금": "just now",
     "{when}까지": "by {when}",
     "할 일 #{id} 없음": "task #{id} not found",
     "세션을 알 수 없음 → --session": "unknown session → use --session",
@@ -805,6 +805,17 @@ def answer_label(row: "Row", now: float) -> str:
             "read": t("답 읽음"), "working": t("답 읽음 · 다시 시작함")}.get(row.answer.stage, "")
 
 
+RUN_WAIT = "run"  # wait_reason: 이 세션이 낸 실행·작업 요청이 사용자 승인을 기다림
+
+
+def approval_since(conn, sid, now: float) -> float | None:
+    """세션이 낸 요청 중 승인을 가장 오래 기다린 것의 시각 (웹 '내 응답' 의 _run_requests 와 같은 조건)."""
+    return conn.execute(
+        "SELECT MIN(at) FROM (SELECT COALESCE(announced_at, created_at) at FROM user_run WHERE requester = ?1 AND state = 'announced' "
+        "AND expires_at > ?2 UNION ALL SELECT created_at FROM operation_request WHERE requester = ?1 AND state = 'presented' "
+        "AND expires_at > ?2)", (sid, now)).fetchone()[0]
+
+
 def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True, answer=None) -> Row:
     task, done_by = _effective_task(conn, record)
     reply = _reply(conn, task) if include_reply else None
@@ -837,6 +848,8 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
         if shown == "working" and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE) \
                 and not answers.woken(conn, task.owner, now):
             shown = IDLE
+        if shown != "waiting-user" and (asked := approval_since(conn, task.owner, now)):
+            shown, reason, since = "waiting-user", RUN_WAIT, asked
     # 권한·질문 창이 떠 있는 동안만 빼고 조용 판정 (손으로 waiting-user 로 둔 줄도 오래 그대로면 표시)
     last = max(task.updated_at, seen or 0, answer.read or 0 if answer else 0)
     # 안 읽은 답이 있으면 조용한 시간 대신 답이 어디까지 갔는지 보임 (answer_label)
@@ -927,7 +940,7 @@ def _line(row: Row, now: float) -> str:
     return " · ".join(parts)
 
 
-WAIT_LABEL = {"permission": "권한 확인", "question": "질문", lanes.ASK_REASON: "질문 글", lanes.REPLY_REASON: "회신 질문"}
+WAIT_LABEL = {"permission": "권한 확인", "question": "질문", lanes.ASK_REASON: "질문 글", lanes.REPLY_REASON: "회신 질문", RUN_WAIT: "실행 승인"}
 
 
 def completion_label(row: Row, now: float) -> str:

@@ -615,7 +615,8 @@ class Handler(BaseHTTPRequestHandler):
             snapshot = server.snapshot(view, since)
             if view == "board" and snapshot is not None and self._operator_key():
                 from stoner import top_history
-                snapshot = {**snapshot, "cards": top_history.with_board_questions(server.dashboard._connection(), snapshot["cards"])}
+                conn = server.dashboard._connection()
+                snapshot = {**snapshot, "cards": top_history.with_board_questions(conn, snapshot["cards"]), "given": top_history.given(conn, time.time())}
             elif view in ("tasks", "responses") and snapshot is not None and self._operator_key():
                 # Never mutate the cached rows shared with token-only clients.
                 from stoner import top_history
