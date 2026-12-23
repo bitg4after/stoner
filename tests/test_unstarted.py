@@ -73,11 +73,48 @@ def test_codex_session_is_not_said_to_have_no_process(env):
     assert "프로세스를 찾지 못함" in text and "프로세스 없음" not in text and "탭이 없으면 다른 세션에" in text
 
 
+def test_unreadable_process_list_is_not_taken_as_no_process(env):
+    env["ps"] = None
+    assert texts(env, 300.0) == []
+    assert "프로세스를 찾지 못함" in unstarted.listing(env["conn"], 301.0)[1]
+    env["ps"] = "  501 /bin/zsh\n"
+    assert "프로세스 없음" in texts(env, 303.0)[0]
+
+
+def test_locked_database_does_not_drop_alerts_already_recorded(env, monkeypatch):
+    import sqlite3
+    conn, other = env["conn"], SID.replace("1111", "9999", 1)
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value=other, body="일", now=101.0, new_session=True)
+        tabs.record_work(conn, other, 101.0, "둘째", engine="claude", cwd="/tmp", handoff_id=mid)
+    real = watchdog._tell_senders
+
+    def tell(conn, mids, *a, **k):
+        if mids == [mid]:
+            raise sqlite3.OperationalError("database is locked")
+        return real(conn, mids, *a, **k)
+    monkeypatch.setattr(watchdog, "_tell_senders", tell)
+    assert len(texts(env, 300.0)) == 1
+    monkeypatch.setattr(watchdog, "_tell_senders", real)
+    (text,) = texts(env, 303.0)
+    assert "둘째" in text
+
+
+def test_each_line_says_what_to_do_and_close_explains(env):
+    conn = env["conn"]
+    line = unstarted.listing(conn, 300.0)[1]
+    assert line.endswith("→ 그 탭에서 답하면 시작함")
+    env["ps"] = "  501 /bin/zsh\n"
+    assert unstarted.listing(conn, 300.0)[1].endswith(f"→ 맡긴 일 #{env['mid']} 를 다른 세션에 다시 넘기기")
+    ok, name, text = tabs.close_ref(conn, SID[:8], 300.0)
+    assert not ok and name == f"차익 점검 ({SID[:8]})" and "아직 시작하지 않은 세션" in text
+
+
 def test_message_trail_says_the_session_has_not_begun(env):
     from stoner import trail
     texts(env, 300.0)
     out = trail.message(env["conn"], env["mid"], 400.0)
-    assert f"차익 점검 ({SID[:8]}) — 띄웠지만 아직 시작 안 함 (5분째)" in out and "시작 못 함을 알림" in out
+    assert f"차익 점검 ({SID[:8]}) — 띄웠지만 아직 시작 안 함 (5분째)" in out and "시작 못 함을 알림" in out and "이유: New MCP server found" in out
     assert "받는 이 0명" not in out and "기록 없는 세션" not in out and "디스패처" not in out
 
 

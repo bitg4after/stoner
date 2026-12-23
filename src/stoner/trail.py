@@ -141,6 +141,8 @@ def _watch_lines(conn, refs: list[str]) -> list[str]:
             parts = [t("받고 확인 없음 알림 {when}", when=_when(alerted_at, True))]
         elif kind == "unstarted":
             parts = [t("시작 못 함을 알림 {when}", when=_when(alerted_at, True))]
+            if tried:
+                parts.append(t("이유: {reason}", reason=tried))
         elif kind == "approval-wait":
             parts = [t("확인 창에서 멈춘 것을 알림 {when}", when=_when(alerted_at, True))]
         else:
