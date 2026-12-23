@@ -15,6 +15,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - A worker approved from the one-time card for a folder outside the work root keeps the effort chosen by the usage policy. Before, it always started at `medium`.
+- **Needs you** in the `stoner top` web view now shows the question a worker asked in its reply above the answer box (personal browser only). It used to say only "Waiting for your reply", so you had to open the chat to read the question. Rows are titled with the task being decided instead of the session name, and the waiting reason in **Tasks** ends with the question.
 
 ## [0.2.20] - 2026-12-23
 
