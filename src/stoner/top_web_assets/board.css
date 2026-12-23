@@ -139,6 +139,9 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 #board-pane { flex: none; width: clamp(24rem, 32vw, 36rem); box-sizing: border-box; min-height: 0; margin-inline-start: 1rem; padding: 0; display: flex; flex-direction: column; overflow: auto; border: 1px solid var(--line); border-bottom: 0; border-radius: .6rem .6rem 0 0; background: var(--surface); }
 #board-pane > header { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; padding: 1rem 1.2rem .8rem; border-bottom: 1px solid var(--line); }
 #board-pane .top { display: flex; gap: .5rem; align-items: start; }
+#board-pane .news { flex: none; min-height: 2.2rem; padding: .3rem .6rem; border: 1px solid var(--wait); border-radius: .4rem; background: var(--tray); color: var(--ink); font-size: var(--small); font-variant-numeric: tabular-nums; }
+#board-pane .idle { visibility: hidden; }
+#board-pane .next .link { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #board-pane h2 { flex: 1; min-width: 0; font-size: 1.16rem; line-height: 1.38; }
 #board-pane .x { flex: none; min-width: 2.3rem; min-height: 2.3rem; border: 1px solid var(--rim); border-radius: .4rem; background: none; color: inherit; font-size: 1.1rem; }
 #board-pane .foot { margin: 0; }

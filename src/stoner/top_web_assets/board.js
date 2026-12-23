@@ -402,9 +402,11 @@ const board = (() => {
   const ours = new WeakMap();  // where this page put each list: only another place was the user's doing
   const busy = () => held || Boolean(composing?.isConnected) || Date.now() - rolled < ROLLS;
   // What the user looks at stays where it is on the screen when cards above it come, go or grow: the card with the
-  // focus, or else under the mouse, or else the first visible one that is still there. Other columns that show their top go on showing it.
+  // focus, or else under the mouse, or else the first visible one that is still there. A mouse that rests on a card without
+  // buttons must not make the ones with buttons move. Other columns that show their top go on showing it.
   function anchors(at) {
-    const aimed = pointer && document.elementFromPoint(...pointer);
+    const under = pointer && document.elementFromPoint(...pointer);
+    const aimed = under?.closest(".mine .body") && !under.closest("[data-card]")?.querySelector(".answer :is(button, textarea, input)") ? null : under;
     return [...root.querySelectorAll(".body")].filter(body => body.scrollTop > 0 || body.dataset.scroll === "mine").map(body => {
       const box = body.getBoundingClientRect(), top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
       const cards = [...body.querySelectorAll("[data-card]")].map(el => [el.dataset.card, el.getBoundingClientRect(), 2 * el.contains(at) + el.contains(aimed)])
@@ -661,7 +663,7 @@ const board = (() => {
     }
     if (open !== id || turn !== asking) return;
     const field = document.getElementById("reply-body"), typed = talking && field.value.trim();
-    if (row) conversation.render({...row, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: true, aside: waiting(shown).length > 0});
+    if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: true, aside: waiting(shown).length > 0});
     else conversation.render();
     talking = row ? sid : null;
     pane.classList.remove("loading");
@@ -690,6 +692,7 @@ const board = (() => {
     const quick = (key, label, says) => button("quick:" + key, label, () => conversation.suggest(says), {class: "quick", hidden: true});
     const task = shown.task && button("task", words.task(shown.task), () => openView("tasks", String(shown.task)), {class: "link"});
     const view = [make("div", {class: "top"}, make("h2", {id: "board-pane-title", tabindex: "-1"}, name(shown)),
+      layered() && button("fresh", words.few(Math.max(unseen.size, 1)), reveal, {class: unseen.size ? "news" : "news idle"}),  // its place is kept: nothing moves when one comes
       button("close", "×", () => hide(), {class: "x", "aria-label": words.close})),
     make("div", {class: "line"}, make("span", {class: mark}, label), time),
     shown.crew ? make("p", {class: "now"}, words.crew(shown.crew)) : shown.note && make("p", {class: "now"}, shown.note),
@@ -699,8 +702,7 @@ const board = (() => {
     now?.answered && !(now.answered === "refused" && now.sent) && make("p", {class: "now"}, words.result[now.answered]), shown.sent && make("p", {class: "now"}, words.sent[shown.sent.read]),
     make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : quick("nudge", words.nudge, words.nudgeText)),
       shown.chores?.length && quick("did", words.did, words.didText(shown.chores[0].title)),
-      last(open) && quick("change", words.change, words.changeText(...last(open))),
-      unseen.size > 0 && layered() && button("fresh", words.fresh(unseen.size), reveal)),
+      last(open) && quick("change", words.change, words.changeText(...last(open)))),
     make("p", {class: "no-talk", hidden: true}, words.noTalk)].flat().filter(Boolean);
     const loaded = [...head.querySelectorAll(".quick")].some(el => !el.hidden), without = head.querySelector(".no-talk")?.hidden === false;
     if (loaded) for (const el of view.flatMap(part => [...part.querySelectorAll(".quick")])) el.hidden = false;
@@ -730,6 +732,8 @@ const board = (() => {
       const sign = JSON.stringify(["next", next.id, name(next), rest]);
       blocks.push(was.find(el => el.dataset.sign === sign) || make("div", {class: "answer next", "data-sign": sign},
         button("next", words.next(name(next)), () => show(next.id), {class: rest ? "main" : "link"})));
+    } else if (rows.length) {  // the place of the line, so that the answers stay where they are when it comes
+      blocks.push(was.find(el => el.dataset.sign === "next") || make("div", {class: "answer next idle", "data-sign": "next"}, make("button", {class: "link", type: "button", disabled: true}, "\u00a0")));
     }
     if (blocks.length !== was.length || blocks.some((el, i) => el !== was[i])) {
       asks.replaceChildren(...blocks);

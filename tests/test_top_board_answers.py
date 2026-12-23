@@ -45,6 +45,11 @@ def _ask(conn, sid, token, ago=60, kind="permission", summary="ls", options=None
                          (sid, now - ago, "permission" if kind == "permission" else "question", token))
 
 
+def _boxes(page, *sids):
+    """Where the cards are, at one moment: a card that is drawn again between two steps of bounding_box() has no box."""
+    return page.evaluate("sids => sids.map(sid => { const r = document.querySelector(`#board [data-card='session:${sid}']`).getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; })", list(sids))
+
+
 def _transcript(sid, rows):
     top_history._paths.clear()
     folder = Path(os.environ["HOME"]) / ".claude/projects/unit"
@@ -138,17 +143,17 @@ def test_a_double_press_answers_one_card_which_keeps_its_place(dispatcher_page, 
         _ask(conn, sid, f"{sid}-1", 90 - n, summary=f"command {sid}")
     _open(page)
     expect(page.locator('[data-column="mine"] .name span')).to_have_text("3")
-    first, second = _card(page, "session:a"), _card(page, "session:b")
+    first = _card(page, "session:a")
     page.wait_for_timeout(QUIET)
-    places = first.bounding_box(), second.bounding_box()
+    places = _boxes(page, "a", "b")
     _button(first, "Allow").dblclick()
     expect(first).to_contain_text("You answered: Allow")
     expect(page.locator('[data-column="mine"] .name span')).to_have_text("2")
-    assert (first.bounding_box(), second.bounding_box()) == places
+    assert _boxes(page, "a", "b") == places
     assert delivered == [("a-1", "y")]
     page.wait_for_timeout(5500)  # the pointer rests on the next question: nothing leaves, so nothing moves under it
     expect(_card(page, "session:a", "mine")).to_be_visible()
-    assert (first.bounding_box(), second.bounding_box()) == places
+    assert _boxes(page, "a", "b") == places
     page.mouse.move(5, 5)
     expect(_card(page, "session:a", "mine")).to_have_count(0, timeout=7000)
     expect(_card(page, "session:a", "work")).to_be_visible()  # it went on working
@@ -288,7 +293,7 @@ def test_the_chat_covers_the_board_with_a_sheet_that_answers_nothing(dispatcher_
     assert page.evaluate("document.getElementById('board').inert && document.getElementById('desk').inert")
     _ask(conn, "late", "late-1", 1)
     _refresh(page)
-    expect(_button(pane, "Show 1 new question")).to_be_visible()  # also while the board is covered
+    expect(_button(pane, "1 new question")).to_be_visible()  # also while the board is covered
     page.mouse.click(allow["x"] + 5, allow["y"] + 5)
     expect(pane).to_be_hidden()
     assert page.evaluate("!document.getElementById('board').inert && !document.getElementById('desk').inert")
@@ -476,7 +481,7 @@ def test_a_button_that_has_just_moved_takes_no_press(dispatcher_page, seeded, de
     options = [f"{name} the table, with every row and index that it has now" for name in ("Erase", "Keep", "Move", "Copy", "Split", "Rename")]
     _ask(conn, "a", "a-1", 90, kind="choice", summary="How many?", options=options)
     slow, scope = [], _card(page, "session:a")
-    _open(page)
+    _open(page, 1280, 1300)  # room for all options: a list that scrolls moves less
     if what == "chat":
         page.route("**/api/linked/sessions/**", lambda route: slow.append(route))
         # An older browser cache or a longer message box: the room kept for the chat is not its exact size.
@@ -1584,10 +1589,13 @@ def test_a_new_question_under_the_chat_stays_unseen(dispatcher_page, seeded, del
     _ask(conn, "a", "a-1", 90)
     _open(page, 1100, 800)
     _button(_card(page, "session:a"), "Work of a").click()
+    allow = _button(page.locator("#board-pane"), "Allow")
+    was = allow.bounding_box()
     _ask(conn, "b", "b-1", 10)
     _refresh(page)
-    fresh = page.locator("#board-pane").get_by_role("button", name="Show 1 new question")
+    fresh = page.locator("#board-pane").get_by_role("button", name="1 new question")
     expect(fresh).to_be_visible()
+    assert allow.bounding_box() == was
     fresh.click()
     expect(_card(page, "session:b").locator(".ask")).to_be_focused()
 
@@ -2252,6 +2260,9 @@ def test_an_answer_on_its_way_is_not_forgotten_by_a_reload(dispatcher_page, seed
     _button(_card(page, "session:b"), "Send answer").click()
     expect(_card(page, "session:b")).to_contain_text("You answered: a rather long")
     _refresh(page)
+    page.locator("#board-log summary").click()  # the page and the server know the same answer
+    assert page.locator("#board-log li", has_text="a rather long answer").count() == 1
+    page.locator("#board-log summary").click()
     page.route("**/answer", lambda route: None)  # it never comes back
     _button(_card(page, "session:a"), "Allow").click()
     expect(_card(page, "session:a")).to_contain_text("Sending: Allow")
@@ -2331,3 +2342,40 @@ def test_a_press_that_came_too_early_leaves_the_prompt_waiting(browser_api, seed
     with conn:  # the tool of that prompt has ended
         conn.execute("UPDATE remote_ask SET closed_at=? WHERE token='b-1'", (now,))
     assert _board(browser_api)[1]["session:a"]["column"] == "work"
+
+
+def test_a_mouse_on_a_card_without_buttons_does_not_move_the_buttons(dispatcher_page, seeded):
+    """A new question comes between them. The card under the mouse was held, and Allow went up to where another button had been."""
+    from tests.test_top_board import _run
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    for n in range(6):
+        _ask(conn, f"s{n}", f"s{n}-1", 90 - n, summary=f"command {n}")
+    with conn:
+        _claude_session(conn, "r", now, "r")
+        tasks.add(conn, "Work of r", now, owner="r")
+        _run(conn, "run1", "r", now)
+    _open(page)
+    page.locator("#board .mine .body").evaluate("el => { el.scrollTop = el.scrollHeight; }")
+    waiting = _card(page, "session:r")
+    expect(waiting).to_be_in_viewport()
+    assert not waiting.locator(".answer button").count()
+    waiting.hover()
+    page.wait_for_timeout(2000)  # a list that is being scrolled is not drawn
+    was = _button(_card(page, "session:s5"), "Allow").bounding_box()
+    _ask(conn, "late", "late-1", 1)
+    _refresh(page)
+    expect(_card(page, "session:late")).to_be_attached()
+    assert _button(_card(page, "session:s5"), "Allow").bounding_box() == was
+
+
+def test_the_chat_calls_the_agent_by_its_name(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90)
+    _transcript("a", [("user", "Please go on"), ("assistant", "I need the network for this")])
+    _open(page)
+    _card(page, "session:a").locator(".open").click()
+    said = page.locator("#board-pane #reply-history article", has_text="I need the network")
+    expect(said.locator("strong")).to_have_text("Claude")
