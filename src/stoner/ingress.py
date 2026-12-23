@@ -1492,7 +1492,6 @@ def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
         if any(conn.execute("SELECT 1 FROM message_guard WHERE message_id = ?", (mid,)).fetchone() for mid in pending):
             raise OSError(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음"))
     options = {} if profile == DEFAULT_LAUNCH else {"profile": profile}
-    require_launcher(template)
     spawn(template, sid, cwd, prompt, **options)
     if profile.engine == "codex":
         # The caller holds a write transaction, so SessionStart can claim the ID after it commits.
@@ -1548,7 +1547,7 @@ def _launch_env() -> dict[str, str]:
 # 도구가 켜져 있는지 묻는 읽기 명령 (꺼져 있으면 0 이 아닌 값으로 끝남). None: 스스로 켜지거나(tmux) 물어볼 명령을 확인하지 못함(orca) → 설치됐는지만 봄
 LAUNCH_PROBES: dict[str, tuple[str, ...] | None] = {
     "cmux": ("ping",), "herdr": ("workspace", "list"), "tmux": None, "orca": None}
-PROBE_SEC = 1.5  # DB 잠금 대기(3초)보다 짧게: 디스패처를 띄울 때는 쓰기 트랜잭션 안에서 물음
+PROBE_SEC = 1.5  # DB 잠금 대기(3초)보다 짧게. 부르는 쪽은 쓰기 트랜잭션을 시작하기 전에 물음
 
 
 def require_launcher(template: str) -> None:
@@ -2097,6 +2096,7 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
     cwd, prompt, warn = dispatcher_start(conn)
     profile = dispatcher_launch_profile(conn, role.session_id if role else None)
     try:
+        require_launcher(template)  # 쓰기를 시작하기 전에: 도구가 멎으면 그동안 hook 이 모두 DB 를 기다렸음
         with conn:
             with timing.measure("db_spawn_begin"):
                 conn.execute("BEGIN IMMEDIATE")
