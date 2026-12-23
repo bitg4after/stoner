@@ -415,6 +415,7 @@ def replace(conn: sqlite3.Connection, d: Diagnosis, now: float, root: str, profi
     이미 트랜잭션 안이면(listen 이 받은 /dispatcher new) 그 트랜잭션을 씀 (커밋은 부른 쪽)."""
     from stoner import ingress
     template, _ = ingress.dispatcher_template(conn)
+    ingress.require_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
     new = str(uuid.uuid4())
     own = not conn.in_transaction
     if own:
