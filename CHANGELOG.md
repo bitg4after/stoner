@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Telegram replies, buttons and approval cards go out faster: `stoner listen` keeps its connection to Telegram open instead of connecting again for every call. Six calls in a row took 2.2 s instead of 4.8 s on one Mac. A message that was fully sent but got no answer is not repeated on the spot, and proxy setups work as before.
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed

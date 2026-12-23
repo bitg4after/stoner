@@ -1,6 +1,7 @@
 """Telegram Bot API 채널 (의존성 없이 urllib). getUpdates long polling 이라 공개 URL 이 필요 없음.
 토큰: STONER_TELEGRAM_TOKEN > macOS 키체인 (security find-generic-password -s stoner.telegram -w)."""
 import html
+import http.client
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from stoner import channels
 from stoner.channels import ChannelError, Inbound, TokenConflict, api_base
+from stoner.channels.keepalive import Connections
 
 NAME = "telegram"
 KEYCHAIN_SERVICE = "stoner.telegram"
@@ -48,6 +50,11 @@ def system_ca() -> str | None:
         if os.path.isfile(real) and _root_only(real):
             return real
     return None
+
+
+def trust_source() -> tuple:
+    """tls_context 가 지금 무엇을 믿는지. 이어 쓰는 연결이 이 값이 다를 때 맺은 것이면 버림 (channels/keepalive.py)."""
+    return os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"), system_ca()
 
 
 def tls_context() -> ssl.SSLContext | None:
@@ -194,6 +201,7 @@ class Telegram:
         self._token = bot_token
         self._load = load
         self._stale = False
+        self._http = Connections()
 
     def _call(self, method: str, payload: dict, timeout: float,
               file: tuple[str, Path | tuple[str, bytes]] | None = None) -> object:
@@ -211,7 +219,9 @@ class Telegram:
         req = urllib.request.Request(f"{api_base('STONER_TELEGRAM_API', API)}/bot{self._token}/{method}", data=data,
                                      headers={"Content-Type": ctype})
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=tls_context()) as resp:
+            # 조회(get…)만 끊긴 뒤 다시 보내도 됨. 글 보내기는 이미 갔을 수 있음 (keepalive.py)
+            with self._http.urlopen(req, timeout=timeout, context=tls_context, trust=trust_source(),
+                                    repeatable=method.startswith("get")) as resp:
                 data = json.loads(resp.read())
         except urllib.error.HTTPError as e:
             # 오류 본문의 description 만 씀. 예외 문자열·URL 에는 토큰이 들어 있을 수 있음
@@ -225,7 +235,7 @@ class Telegram:
             if e.code == 409:
                 raise TokenConflict(f"telegram {method}: HTTP 409 {detail}".strip()) from None
             raise ChannelError(f"telegram {method}: HTTP {e.code} {detail}".strip()) from None
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
             reason = getattr(e, "reason", None) or type(e).__name__
             raise ChannelError(f"telegram {method}: {reason}") from None
         if not data.get("ok"):
