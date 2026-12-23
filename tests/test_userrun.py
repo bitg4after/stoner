@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -990,14 +991,70 @@ def test_time_limit_still_applies_after_a_restart(env, orphan):
     assert row(env, run_id)["state"] == "timeout"
 
 
+def test_slow_first_round_does_not_call_a_live_script_ended(env, orphan):
+    """앞 단계가 1분 넘게 걸리면 (채널 시간 초과) 회차 시각이 낡아, 산 스크립트를 끝났다고 알리고 다른 스크립트를 띄울 수 있었음."""
+    _, run_id, _ = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time() - 90, log=quiet)
+    assert row(env, run_id)["state"] == "running" and userrun.busy() and "계속 돌고 있음" in env.ch.sent[-1][1]
+
+
+def test_unreadable_process_list_is_not_an_ending(env, orphan, monkeypatch):
+    _, run_id, _ = orphan("true\n")
+    real = userrun.subprocess.run
+    monkeypatch.setattr(userrun.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("ps", 5)))
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "running" and not userrun.busy()
+    monkeypatch.setattr(userrun.subprocess, "run", real)
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert userrun.busy()
+
+
+def test_ending_is_told_even_if_the_database_was_locked_then(env, orphan, monkeypatch):
+    go, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    go.touch()
+    end = time.time() + 20
+    while time.time() < end and userrun._slot.proc.poll() is None:
+        time.sleep(0.05)
+    lose = userrun._lose
+    monkeypatch.setattr(userrun, "_lose", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    monkeypatch.setattr(userrun, "_lose", lose)
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "lost" and "끝났지만" in env.ch.sent[-1][1] and not userrun.busy()
+
+
+def test_overdue_script_gets_a_chance_to_clean_up(env, orphan, monkeypatch):
+    orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    sent = []
+    monkeypatch.setattr(userrun, "_kill", lambda proc, sig: sent.append(sig.name))
+    userrun.flush(env.conn, env.ch, time.time() + userrun.TIMEOUT_MAX * 9, log=quiet)  # 한참 늦게 봐도 SIGTERM 부터
+    assert sent == ["SIGTERM"]
+
+
+def test_content_cut_off_by_a_dying_listen_is_not_run(env):
+    """listen 이 내용을 넘기다 죽으면 `rm -rf /srv/data/…` 가 `rm -rf /srv/d` 로 잘려 실행될 수 있었음."""
+    data = b"echo x\n" * 20000
+    feeder = subprocess.Popen([sys.executable, "-I", "-S", "-c", userrun._FEEDER, str(len(data))], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert feeder.communicate(data[:-3])[0] == b""
+    fd = userrun._content_pipe(data)
+    with os.fdopen(fd, "rb") as f:
+        assert f.read() == data
+    fd = userrun._content_pipe(b"echo small\n")
+    with os.fdopen(fd, "rb") as f:
+        assert f.read() == b"echo small\n"
+
+
 def test_another_process_with_the_same_number_is_not_adopted(env):
     """재부팅 뒤 번호를 물려받은 남의 프로세스를 실행 중으로 보거나 멈추지 않게."""
     p = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
     try:
         now = time.time()
-        assert userrun._still_running({"pid": p.pid, "started_at": now}, now)
-        assert not userrun._still_running({"pid": p.pid, "started_at": now - 3600}, now)
-        assert not userrun._still_running({"pid": os.getpid() if os.getpgrp() != os.getpid() else None, "started_at": now}, now)
+        assert userrun._still_running({"pid": p.pid, "started_at": now})
+        assert not userrun._still_running({"pid": p.pid, "started_at": now - 3600})
+        assert not userrun._still_running({"pid": os.getpid() if os.getpgrp() != os.getpid() else None, "started_at": now})
     finally:
         p.kill()
         p.wait()
@@ -1313,6 +1370,14 @@ def test_dead_request_post_is_corrected_once_the_network_is_back(benv, env):
     env.ch.edit_message = edit
     userrun.flush(env.conn, env.ch, LATE + 3, log=quiet)
     assert any(f"#{run_id} 코드 무효: 만료" in x for _, _, x in env.ch.edits)
+
+
+def test_a_post_that_cannot_be_edited_does_not_hold_back_a_result(env):
+    env.ch.edit_message = lambda *a, **k: (_ for _ in ()).throw(ChannelError("slack chat.update: cant_update_message"))
+    userrun._edit_or_keep(env.ch, RUN_CHAT, "9", "x", "aaa", quiet)
+    userrun._keep(env.conn, T0, "bbb", RUN_CHAT, "결과", None)
+    userrun.flush(env.conn, env.ch, T0 + 3, log=quiet)
+    assert env.ch.sent[-1][1] == "결과"
 
 
 def test_script_that_did_not_start_is_not_shown_with_an_exit_code(env):
