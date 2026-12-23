@@ -1,9 +1,11 @@
 """문서 탭: 설치된 소스(git checkout·Homebrew share)의 README·docs 를 언어 설정에 맞춰 읽음.
 웹은 markdown 을 여기서 HTML 로 바꿔 보여 줌 (stoner 는 의존성이 없어서 표준 라이브러리로 필요한 문법만: 머리글·문단·목록·
 인용·표·코드·링크·강조). 모든 글은 escape 하고, 링크는 http(s)·문서 안 링크·같은 문서의 머리글만 살림."""
+import hashlib
 import html
 import posixpath
 import re
+import unicodedata
 from pathlib import Path
 
 from stoner import distribution, i18n
@@ -19,6 +21,7 @@ TOPICS = (
 )
 t = i18n.translator({"둘러보기": "Tour", "설치": "Install", "채널": "Channels", "보안": "Security", "구조": "Architecture",
                      "AgentNet 구조": "AgentNet architecture", "변경 기록": "Changelog", "(머리말)": "(intro)",
+                     "Enter 로 브라우저에서 그림 보기": "Enter to view the diagram in the browser",
                      "시작하기": "Getting started", "쓰기": "Using stoner", "구조·보안": "Design & security", "명세": "Specs"})
 
 
@@ -197,3 +200,182 @@ def render(text: str, base: str) -> str:
         i += 1
     flush()
     return "\n".join(out)
+
+
+# --- markdown → 터미널 줄 (top 문서 탭) ----------------------------------------------------------------------------
+# 줄 하나 = (조각들, mermaid 원문, 조각 사이 구분). 조각은 (글자, 역할) 이고 역할 색은 top 팔레트가 정함.
+# 제목은 brand·accent (굵게), 강조는 strong, 인라인 코드는 code, 코드 블록은 muted. 표는 열을 표시 폭에 맞춰 맞춤
+
+def _cw(c: str) -> int:
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def _width(text: str) -> int:
+    return sum(map(_cw, text))
+
+
+def _spans(text: str) -> list[tuple[str, str]]:
+    """인라인 문법 → 조각. `코드`, **굵게**, [글](주소)·![그림](주소) 는 글만."""
+    out = []
+    for part in re.split(r"(`[^`]+`|\*\*.+?\*\*)", text):
+        if part.startswith("`") and part.endswith("`") and len(part) > 1:
+            out.append((part[1:-1], "code"))
+        elif part.startswith("**") and part.endswith("**") and len(part) > 4:
+            out.append((part[2:-2], "strong"))
+        elif part:
+            out.append((re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", part), ""))
+    return [s for s in out if s[0]]
+
+
+def _plain(text: str) -> str:
+    return "".join(s for s, _ in _spans(text))
+
+
+def _wrap(spans: list[tuple[str, str]], cols: int, hang: str) -> list[list[tuple[str, str]]]:
+    """조각들을 cols 칸 폭으로 접음 (되도록 공백에서). 이어지는 줄은 hang 만큼 들여씀. 너무 좁으면 접지 않음."""
+    chars = [(c, role) for text, role in spans for c in text]
+    if cols - _width(hang) < 8 or sum(_cw(c) for c, _ in chars) <= cols:
+        return [spans]
+    rows, cur, used = [], [], 0
+    for c, role in chars:
+        if used + _cw(c) > cols:
+            cut = max((i for i, (ch, _) in enumerate(cur) if ch == " "), default=-1)
+            if c != " " and cut > len(hang) and used - sum(_cw(ch) for ch, _ in cur[:cut + 1]) + _cw(c) + _width(hang) <= cols:
+                head, rest = cur[:cut], cur[cut + 1:]
+            else:
+                head, rest = cur, []
+            rows.append(head)
+            cur = [(h, "") for h in hang] + rest
+            used = sum(_cw(ch) for ch, _ in cur)
+            if c == " ":
+                continue
+        cur.append((c, role))
+        used += _cw(c)
+    rows.append(cur)
+    result = []
+    for row in rows:  # 같은 역할이 이어지는 글자를 한 조각으로
+        merged = []
+        for c, role in row:
+            if merged and merged[-1][1] == role:
+                merged[-1] = (merged[-1][0] + c, role)
+            else:
+                merged.append((c, role))
+        result.append(merged)
+    return result
+
+
+def terminal(text: str, cols: int = 0) -> list[tuple[list[tuple[str, str]], str | None, str]]:
+    """문서를 top 상세 화면 줄로. cols 가 있으면 그 폭으로 접음 (표·코드는 접지 않고 화면이 자름)."""
+    out = []
+    lines = text.splitlines()
+
+    def add(spans, hang="", mermaid=None):
+        for row in (_wrap(spans, cols, hang) if cols else [spans]):
+            out.append((row, mermaid, ""))
+
+    def blank():
+        if out and out[-1][0]:
+            out.append(([], None, ""))
+
+    para = []
+
+    def flush():
+        if para:
+            add(_spans(" ".join(para)))
+            para.clear()
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.lstrip().startswith("```"):
+            flush()
+            lang = line.strip()[3:].strip().lower()
+            code = []
+            i += 1
+            while i < len(lines) and not lines[i].lstrip().startswith("```"):
+                code.append(lines[i])
+                i += 1
+            source = "\n".join(code) if lang == "mermaid" else None
+            if source is not None:  # 줄 어디서든 Enter 로 브라우저에서 그림
+                out.append(([("  mermaid", "badge"), ("  " + t("Enter 로 브라우저에서 그림 보기"), "muted")], source, ""))
+            out += [([("  " + code_line, "muted")], source, "") for code_line in code]
+        elif match := re.match(r"(#{1,6})\s+(.*)", line):
+            flush()
+            blank()
+            add([(_plain(match.group(2).strip()), "brand" if len(match.group(1)) == 1 else "accent")])
+        elif line.strip().startswith("|") and i + 1 < len(lines) and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1]):
+            flush()
+            rows = [[_plain(cell) for cell in _cells(line)]]
+            i += 2
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                rows.append([_plain(cell) for cell in _cells(lines[i])])
+                i += 1
+            n = max(map(len, rows))
+            rows = [row + [""] * (n - len(row)) for row in rows]
+            widths = [max(_width(row[c]) for row in rows) for c in range(n)]
+            while cols and 2 + sum(widths) + 3 * (n - 1) > cols and max(widths) > 8:  # 화면보다 넓으면 넓은 열부터 줄임
+                widths[widths.index(max(widths))] -= 1
+
+            def cells(row, role):  # 칸 안에서 접고, 가장 긴 칸만큼 줄을 씀
+                parts = [["".join(x for x, _ in spans) for spans in _wrap([(cell, "")], w, "")] for cell, w in zip(row, widths)]
+                for k in range(max(map(len, parts))):
+                    texts = [p[k] if k < len(p) else "" for p in parts]
+                    out.append(([("  " + texts[0] + " " * (widths[0] - _width(texts[0])), role)] +
+                                [(x + " " * (w - _width(x)), role) for x, w in zip(texts[1:], widths[1:])], None, " │ "))
+            cells(rows[0], "strong")
+            out.append(([("  " + "─┼─".join("─" * w for w in widths), "muted")], None, ""))
+            for row in rows[1:]:
+                cells(row, "")
+            continue
+        elif match := re.match(r"(\s*)([-*+]|\d+[.)])\s+(.*)", line):
+            flush()
+            depth = len(match.group(1).replace("\t", "  ")) // 2
+            mark = "•" if not match.group(2)[0].isdigit() else match.group(2)
+            body = [match.group(3)]
+            while i + 1 < len(lines) and lines[i + 1].startswith((" ", "\t")) and lines[i + 1].strip() and \
+                    not re.match(r"\s*([-*+]|\d+[.)])\s+", lines[i + 1]):
+                i += 1
+                body.append(lines[i].strip())
+            lead = "  " * depth + f"  {mark} "
+            add([(lead, "muted")] + _spans(" ".join(body)), " " * _width(lead))
+        elif line.startswith(">"):
+            flush()
+            quote = []
+            while i < len(lines) and lines[i].startswith(">"):
+                quote.append(lines[i][1:].strip())
+                i += 1
+            add([("  │ ", "muted")] + _spans(" ".join(quote)), "  │ ")
+            continue
+        elif re.fullmatch(r"\s*(-{3,}|\*{3,})\s*", line):
+            flush()
+            out.append(([("─" * min(cols or 40, 40), "muted")], None, ""))
+        elif not line.strip():
+            flush()
+            blank()
+        elif re.fullmatch(r"\s*<[^>]*>.*</?[a-zA-Z][^>]*>\s*|\s*<[^>]*>\s*", line):
+            flush()  # HTML 만 있는 줄(README 로고 등)은 그리지 않음
+        else:
+            para.append(line.strip())
+        i += 1
+    flush()
+    while out and not out[-1][0]:
+        out.pop()
+    return out
+
+
+def mermaid_page(source: str) -> Path:
+    """mermaid 원문을 그리는 HTML 파일 (stoner 에 들어 있는 mermaid.min.js 를 씀, 밖에서 받지 않음). 같은 원문은 같은 파일."""
+    from stoner import store
+    folder = store.stoner_home() / "mermaid"
+    folder.mkdir(parents=True, exist_ok=True)
+    page = folder / f"{hashlib.sha256(source.encode()).hexdigest()[:16]}.html"
+    script = (Path(__file__).with_name("top_web_assets") / "vendor/mermaid.min.js").as_uri()
+    page.write_text(
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>mermaid</title>'
+        "<style>body{font-family:-apple-system,sans-serif;margin:2rem}"
+        "@media(prefers-color-scheme:dark){body{background:#1e1e2e;color:#cdd6f4}}</style>"
+        f'<script src="{html.escape(script)}"></script></head><body>'
+        f'<pre class="mermaid">{html.escape(source)}</pre>'
+        "<script>mermaid.initialize({startOnLoad:true,securityLevel:'strict',"
+        "theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'neutral'})</script></body></html>")
+    return page

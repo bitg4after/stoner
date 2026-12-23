@@ -234,7 +234,7 @@ _EN = {
     "Esc 뒤로": "Esc back", "↑↓ 이동": "↑↓ move", "PgUp/PgDn 구역 이동": "PgUp/PgDn move by section",
     "Home/End 처음/끝": "Home/End top/bottom", "q 종료": "q quit",
     "Enter 전체 ↔ 운영 PR 만": "Enter all ↔ production PRs only",
-    "Enter/g PR 열기": "Enter/g open PR", "c PR 링크 복사": "c copy PR link",
+    "Enter/g PR 열기": "Enter/g open PR", "Enter 브라우저에서 그림 보기": "Enter view diagram in browser", "c PR 링크 복사": "c copy PR link",
     "Enter/g 세션 이동": "Enter/g focus session", "g 세션 이동": "g focus session", "c ID 복사": "c copy ID", "g pane 이동": "g focus pane",
     "g 티켓 열기": "g open ticket", "c URL 복사": "c copy URL", "Enter 보내기": "Enter send",
     "↑↓ 탭 선택": "↑↓ pick tab", "→/Enter 목록으로": "→/Enter to list", "r 갱신": "r refresh", "s sync": "s sync",
@@ -300,7 +300,7 @@ ROLE_VIVID = {
     "jira:done": "green", "jira:indeterminate": "blue", "jira:new": "muted",
     "msg:handoff": "magenta", "msg:event": "cyan", "msg:reply": "green",
     "live": "green", "accent": "cyan", "id": "muted", "time": "muted", "muted": "muted",
-    "ok": "green", "warn": "yellow", "brand": "magenta", "badge": "cyan", "key": "cyan",
+    "ok": "green", "warn": "yellow", "brand": "magenta", "badge": "cyan", "key": "cyan", "code": "green",
 }
 # 테마 팔레트 공통 규칙. 같은 색은 팔레트가 달라도 같은 뜻:
 #   초록 = 살아 있음·진행 중·OPEN·완료, 보라 = MERGED·작업 넘기기, 빨강 = CLOSED·실패, 노랑 = 확인 필요,
@@ -314,7 +314,7 @@ ROLE_THEMED = {
     "jira:done": "green", "jira:indeterminate": "blue", "jira:new": "muted",
     "msg:handoff": "magenta", "msg:event": "cyan", "msg:reply": "green",
     "live": "green", "accent": "blue", "id": "muted", "time": "muted", "muted": "muted",
-    "ok": "green", "warn": "yellow", "err": "red", "brand": "magenta", "badge": "blue", "key": "blue",
+    "ok": "green", "warn": "yellow", "err": "red", "brand": "magenta", "badge": "blue", "key": "blue", "code": "cyan",
 }
 # 테마 팔레트: 각 테마의 공식 색표에서 바탕(bg)·본문(text)·보조 글자(muted)·선택 줄(sel)·색을 가져옴.
 # 바탕을 직접 칠해서 터미널 테마와 상관없이 대비가 유지됨. 보조 글자는 바탕 대비 4.5:1 이상이 되는 단계를 고름.
@@ -488,6 +488,8 @@ def role_hue(role: str) -> str | None:
 
 
 def role_attr(role: str) -> int:
+    if role == "strong":  # 문서의 **굵게**
+        return curses.A_BOLD
     color = role_hue(role)
     if not color:
         return curses.A_NORMAL
@@ -540,6 +542,7 @@ class Item:
     bold: bool = False
     cells: list[tuple[str, str]] | None = None  # (글자, 역할) 열 목록. 스타일마다 색·정렬을 다르게 그림
     sub: str | None = None  # 바로 아래 '└ ' 줄로 붙는 이어지는 말 (할 일의 회신·다음 단계)
+    sep: str = " "  # cells 사이에 넣는 글자 (문서 본문은 조각을 붙여 그려서 "")
 
 
 def cell_item(cells: list[tuple[str, str]], kind=None, ref=None, bold=False) -> Item:
@@ -1561,7 +1564,12 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
                        for line in memo.wrap(raw, cols)]
     if kind == "doc":
         title = dict((base, name) for base, name, _ in top_docs.available()).get(ref, ref)
-        return title, [line for raw in (top_docs.read(ref) or t("문서 없음")).splitlines() for line in memo.wrap(raw, cols)]
+        text = top_docs.read(ref)
+        if text is None:
+            return title, [t("문서 없음")]
+        # 줄마다 역할 색 조각. mermaid 블록 줄은 Enter 로 브라우저에서 그림 (ref = 원문)
+        return title, [Item("".join(c for c, _ in cells), "mermaid" if source else None, source, cells=cells or None, sep=sep)
+                       for cells, source, sep in top_docs.terminal(text, cols)]
     if kind == "unit":
         return _unit_detail(conn, ref, now, root, expanded)
     if kind == "goal":
@@ -1995,7 +2003,7 @@ def draw_item(stdscr, y, x, w, item: Item, style: str, widths, selected: bool) -
     else:
         base = curses.A_BOLD if item.bold else 0
     if item.cells:
-        put_cells(stdscr, y, x, w, item.cells, style, widths if widths else None, base=base, plain=selected)
+        put_cells(stdscr, y, x, w, item.cells, style, widths if widths else None, sep=item.sep, base=base, plain=selected)
     else:
         attr = base | (role_attr("accent") if item.bold and not selected else 0)
         put(stdscr, y, x, item.text, attr, w)
@@ -2875,6 +2883,8 @@ class App:
                 self.open_detail(*target, push=True)
             elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("open_session", "open_unit"):
                 self.open_detail(line.kind.removeprefix("open_"), line.ref, push=True)
+            elif key in (10, 13, curses.KEY_ENTER) and line and line.kind == "mermaid":
+                self.message = open_url(str(top_docs.mermaid_page(line.ref)))
             elif key in (10, 13, curses.KEY_ENTER):
                 if line and line.kind in ("pr", "session"):
                     self.go()
@@ -3137,7 +3147,7 @@ class App:
                      "compose": [t("Enter 보내기")], "fold": [t("Enter/→ 펼치기·접기")],
                      "prod": [t("Enter 전체 ↔ 운영 PR 만")], "memo": [t("Enter 메모 열기"), t("e 고치기"), t("x 끝냄·되돌림")],
                      "memo_new": [t("Enter/n 새 메모")], "message": [t("Enter 메시지 상세"), t("t 계보")],
-                     "event": [t("→/Enter 상세"), t("t 계보")]}.get(
+                     "event": [t("→/Enter 상세"), t("t 계보")], "mermaid": [t("Enter 브라우저에서 그림 보기")]}.get(
                 "prod" if line and line.ref == PROD_PR else (line.kind if line else None)) or \
                 {"session": [t("g pane 이동"), t("c ID 복사")], "unit": [t("g 티켓 열기"), t("c URL 복사"), t("n 새 메모")],
                  "memo": [t("e 고치기"), t("x 끝냄·되돌림"), t("t 계보")], "message": [t("t 계보")],
