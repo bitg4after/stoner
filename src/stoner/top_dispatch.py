@@ -5,6 +5,8 @@ import re
 
 from stoner import assignment, guard, incident, ingress, mailbox, store, tasks, top_message
 
+_RECENT_QUESTIONS = 120
+
 
 def target(conn):
     """Use the incumbent, not the list of all past dispatchers or a guessed session title."""
@@ -365,10 +367,10 @@ def snapshot(conn, now):
         f"SELECT {_SELECT}, (SELECT max(m.created_at) FROM temp.{web.TOP_REPLIES_VIEW} r "
         "JOIN message m ON m.id=r.id WHERE r.reply_to=q.id) AS last_reply "
         f"FROM temp.{web.TOP_OPERATOR_VIEW} q WHERE q.context IS NOT NULL "
-        "ORDER BY COALESCE(last_reply,q.time) DESC,q.seq DESC LIMIT 120"
+        "ORDER BY COALESCE(last_reply,q.time) DESC,q.seq DESC LIMIT ?", (_RECENT_QUESTIONS + 1,)
     ).fetchall()
     notes = _notes(conn)
-    for row in reversed(rows):
+    for row in reversed(rows[:_RECENT_QUESTIONS]):
         question = _exchange(conn, row, now, notes)
         answers = question.pop("answers")
         title = question["text"].splitlines()[0][:80] if question["text"] else "Top"
@@ -391,6 +393,7 @@ def snapshot(conn, now):
     return {
         "target": current,
         "awaitingCount": awaiting,
+        "hasEarlier": len(rows) > _RECENT_QUESTIONS,
         "messages": sorted(messages, key=lambda item: item["time"]),
         "topics": sorted(topics.values(), key=lambda item: -item["updated"]),
     }

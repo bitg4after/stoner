@@ -15,7 +15,7 @@ const conversation = (() => {
       turnChanged: "진행 중인 작업이 바뀌었습니다. 초안을 옮길지 확인하세요.", turnMove: "지금 작업으로 초안 옮기기",
       disconnected: "Codex 연결 종료 · 전송할 수 없습니다.", queueHint: "지금 작업이 성공하면 다음 턴을 시작합니다.",
       write: "바로 답장을 입력하세요", to: "받는 세션", message: "메시지", reply: "답장", send: "보내기",
-      note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 목록",
+      note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 닫기",
       noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 권한을 바꾸지 않습니다. 위 확인창에서 결정하세요.",
       changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기",
       taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "저장됨 · 수신 미확인",
@@ -40,7 +40,7 @@ const conversation = (() => {
       turnChanged: "The active turn has changed. Review the draft before moving it.", turnMove: "Move draft to this turn",
       disconnected: "Codex disconnected. Sending is disabled.", queueHint: "Starts another turn if the current turn succeeds.",
       write: "Type a reply", to: "Recipient", message: "Message", reply: "Reply", send: "Send",
-      note: "Note for later", leave: "Leave note", shortcuts: "Enter send · Shift+Enter new line · Esc list",
+      note: "Note for later", leave: "Leave note", shortcuts: "Enter send · Shift+Enter new line · Esc close",
       noteHint: "Available at the session’s next activity without waking it.", blocked: "Messages cannot grant permission. Use the controls above.",
       changed: "The assignment or question changed. Your draft is safe.", move: "Move draft to new target",
       taskEnded: "This task has ended. Open the session for a new request.", saved: "Saved · awaiting receipt",
@@ -76,6 +76,8 @@ const conversation = (() => {
     active === "responses" ? `response:${row.id}` :
     row.managed ? `codex:${row.message.to}` : row.binding ? `task:${row.binding.task}` : row.message?.quote ? `quote:${row.message.quote}` :
     active === "tasks" && row.stateEdit ? `task:${row.id}` : `session:${row.message?.to || row.id}`;
+  const hasDraft = row => Boolean(drafts.get("task:" + row.id)?.body.trim() ||
+    (canAnswer(row) && drafts.get(answerKey(row))?.body.trim()) || drafts.get(keyFor(row))?.body.trim());
   function fresh(row) {
     const mode = answeringQuestion(row) ? "answer" : row.managed ? (row.message.turn ? "steer" : "start") : "send";
     const response = active === "responses" ? {id: row.id, title: rowTitle(row)} : null;
@@ -133,6 +135,7 @@ const conversation = (() => {
     hint.textContent = draft.mode === "queue" ? text().queueHint :
       row.ask?.kind === "permission" ? text().blocked : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
         note ? text().noteHint : text().shortcuts;
+    hint.dataset.shortcuts = String(hint.textContent === text().shortcuts);
     info.textContent = !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
       live?.closed ? text().disconnected : stale ? (live ? text().turnChanged : text().changed) :
         live?.busy ? text().waiting : draft.feedback;
@@ -170,6 +173,21 @@ const conversation = (() => {
     form.scrollIntoView({block:"nearest"});
   }
   const filters = get("reply-filters"), latest = get("reply-latest");
+  const sourceSelect = get("task-source");
+  const taskScreen = get("task-screen");
+  function setSource(id) {
+    states[active].source = current.source = id;
+    topNav.save();
+    current.historyKey = null;
+    viewHistory(current.rows, true);
+  }
+  sourceSelect.onchange = () => {
+    setSource(sourceSelect.value);
+    if (taskMenu.open) {
+      taskMenu.open = false;
+      taskMenu.querySelector("summary").focus({preventScroll:true});
+    }
+  };
   const worker = row => personal && !row?.managed && (
     (active === "sessions" && row?.session && row.session.role !== "dispatcher") ||
     (active === "tasks" && row?.message?.to && row.canNote)
@@ -228,7 +246,7 @@ const conversation = (() => {
       if (source !== "all") return source === m.source;
       return active !== "tasks" || !["tool","handoff"].includes(m.kind);
     });
-    const saved = rows.find(m => m.id === draft.savedId);
+    const saved = draft.savedId && rows.find(m => m.id === draft.savedId);
     if (saved && !draft.error && !draft.sending) {
       if (["answered","expired"].includes(saved.stage)) draft.until = 0;
       draft.feedback = `#${saved.id} · ${text()[saved.stage] || text().saved}`;
@@ -238,27 +256,34 @@ const conversation = (() => {
     if (current.historyKey === signature) return;
     const initial = !current.historyKey;
     current.historyKey = signature;
+    // Focus can stay in the editor while the user scrolls to other tasks.
+    const before = taskList() && (initial ? box : form).getBoundingClientRect();
     const position = history.scrollTop;
     const bottom = initial || atEnd;
-    filters.hidden = !timeline;
+    filters.hidden = !timeline || taskList();
+    sourceSelect.hidden = !timeline || !taskList();
     if (timeline) {
       history.setAttribute("aria-label", text().recent);
-      filters.replaceChildren(...["all","top","terminal","mail"].map(id => {
+      const sources = ["all","top","terminal","mail"];
+      if (taskList()) {
+        if (sourceSelect.dataset.lang !== language) {
+          sourceSelect.dataset.lang = language;
+          sourceSelect.setAttribute("aria-label", language === "ko" ? "대화 출처" : "Conversation source");
+          sourceSelect.replaceChildren(...sources.map(id => new Option(text()[id], id)));
+        }
+        sourceSelect.value = source;
+      } else filters.replaceChildren(...sources.map(id => {
         const b = node("button", text()[id]);
         b.type = "button";
         b.setAttribute("aria-pressed", String(source === id));
-        b.onclick = () => {
-          states[active].source = current.source = id;
-          topNav.save();
-          current.historyKey = null;
-          viewHistory(current.rows, true);
-        };
+        b.onclick = () => setSource(id);
         return b;
       }));
     }
     const children = recent.map(m => {
       const item = node("article");
       item.dataset.mine = String(m.mine);
+      if (taskList() && m.id && !m.mine) item.dataset.message = m.id;
       if (m.source) item.dataset.source = m.source;
       if (m.kind === "tool") {
         item.className = "reply-tool";
@@ -293,11 +318,14 @@ const conversation = (() => {
     });
     if (timeline && !children.length) children.push(node("small", source === "terminal" ? text().noLog : text().noHistory));
     history.replaceChildren(...children);
+    if (taskList()) dispatchInbox.watch();
     history.hidden = !children.length;
     if (bottom) jumpToEnd();
     else history.scrollTop = position;
     latest.hidden = !timeline || bottom;
-    if ((initial || bottom) && !composing && document.activeElement === field) revealInput();
+    if (before && (before.bottom <= 0 || before.top >= innerHeight)) return;
+    if (initial && taskList()) revealTask(row.id);
+    else if (bottom && !composing && document.activeElement === field) revealInput();
   }
   async function refresh() {
     if (!current || !writable || document.hidden) return;
@@ -311,7 +339,9 @@ const conversation = (() => {
     loading = request;
     try {
       const sid = timeline && selected.view === "sessions" ? selected.row.id : selected.row.message.to;
-      const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/${timeline ? "timeline" : "conversation"}`, {
+      const scoped = timeline && selected.view === "tasks" && selected.row.message.replyTo && selected.row.binding?.task;
+      const path = timeline ? "timeline" + (scoped ? "?task=" + scoped : "") : "conversation";
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/${path}`, {
         headers: apiHeaders(timeline), cache: "no-store", signal: request.signal
       });
       if (!response.ok) {
@@ -319,7 +349,7 @@ const conversation = (() => {
           current.historyKey = null;
           history.hidden = false;
           history.replaceChildren(node("small", response.status === 403 ? text().protected : words().unavailable));
-          latest.hidden = filters.hidden = true;
+          latest.hidden = filters.hidden = sourceSelect.hidden = true;
         }
         return;
       }
@@ -364,7 +394,8 @@ const conversation = (() => {
   }
   function render(row) {
     if (!row || (!row.ask && !row.message)) {
-      filters.hidden = latest.hidden = true;
+      taskScreen.hidden = true;
+      filters.hidden = latest.hidden = sourceSelect.hidden = true;
       loading?.abort();
       current = null;
       box.hidden = true;
@@ -412,8 +443,24 @@ const conversation = (() => {
     if (changed || preview.dataset.screen !== previewKey) {
       preview.replaceChildren();
       preview.dataset.screen = previewKey;
+      taskScreen.hidden = true;
       if (row.managed) liveControls(row.managed);
-      else if (active !== "responses" && writable && sid && !row.ask?.screen) preview.append(screenPanel({screen: `/api/sessions/${encodeURIComponent(sid)}/screen`}));
+      else if (active !== "responses" && writable && sid && !row.ask?.screen) {
+        const screen = screenPanel({screen: `/api/sessions/${encodeURIComponent(sid)}/screen`});
+        preview.append(screen);
+        // The optional terminal preview is secondary. A pending approval keeps
+        // its own screen and keys in the request panel above the conversation.
+        if (taskList()) {
+          taskScreen.hidden = false;
+          screen.hidden = true;
+          taskScreen.textContent = words().showScreen;
+          taskScreen.onclick = () => {
+            screen.hidden = !screen.hidden;
+            taskScreen.textContent = screen.hidden ? words().showScreen : (language === "ko" ? "탭 화면 닫기" : "Hide tab screen");
+            if (!screen.hidden) screen.querySelector("button").click();
+          };
+        }
+      }
     }
     const focused = active === "responses";
     form.hidden = !writable || (!canAnswer(row) && (focused ? row.message?.waitSince == null : !sid && !draft.body));
@@ -421,7 +468,7 @@ const conversation = (() => {
       loading?.abort();
       history.replaceChildren();
       filters.replaceChildren();
-      history.hidden = filters.hidden = latest.hidden = true;
+      history.hidden = filters.hidden = latest.hidden = sourceSelect.hidden = true;
       field.value = draft.body;
       composing = false;
     }
@@ -454,8 +501,22 @@ const conversation = (() => {
     const decision = current.row.ask && !["reply", "action"].includes(current.row.ask.kind);
     (decision ? requests : form).scrollIntoView({block:"nearest"});
   }
+  // A phone keyboard can cover Send or separate a confirmation from its choices.
+  const editors = [field, get("desk-input")];
+  function keepReplyVisible() {
+    if (!taskList()) return;
+    const active = document.activeElement;
+    if (editors.includes(active)) active.form.scrollIntoView({block:"nearest"});
+    else if (requests.contains(active)) active.closest(".task-ask-actions")?.scrollIntoView({block:"nearest"});
+  }
+  (window.visualViewport || window).addEventListener("resize", keepReplyVisible);
+  const editorResize = new ResizeObserver(entries => {
+    if (entries.some(({target}) => target === document.activeElement && target.value)) keepReplyVisible();
+  });
+  editors.forEach(editor => editorResize.observe(editor));
   function focus() {
     if (!current || !writable) return false;
+    if (taskList() && dispatcher.expanded()) return dispatcher.focus();
     const target = (!move.hidden && move) || (!form.hidden && field);
     if (!target) return false;
     target.focus({preventScroll:true});
@@ -489,7 +550,7 @@ const conversation = (() => {
   });
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    if (!current || composing || submit.disabled || field.readOnly || form.hidden) return;
+    if (!current || composing || submit.disabled || field.readOnly || form.hidden || (taskList() && !form.getClientRects().length)) return;
     const {draft, row, key} = current;
     if (draft.address !== identity(row) || draft.sending) return;
     const responding = current.view === "responses";
@@ -564,5 +625,5 @@ const conversation = (() => {
     }
   });
   const catchingUp = () => current?.draft.until > Date.now();
-  return {render, focus, suggest, refresh, catchingUp, reconcileResponses};
+  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft};
 })();

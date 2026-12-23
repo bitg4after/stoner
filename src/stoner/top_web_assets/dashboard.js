@@ -234,6 +234,8 @@ const settingFeedback = new Map();
 let quickTaskDone, focusConversation;
 const compact = matchMedia("(max-width: 1000px)");
 const touchPointer = matchMedia("(pointer: coarse)");
+const taskList = () => personal && active === "tasks";
+const inlineDetail = () => taskList() || (compact.matches && !document.body.classList.contains("worker-open"));
 
 // Hidden table columns no longer take up space. A wider colspan would create
 // empty columns and squeeze the title when a session is opened or resized.
@@ -249,12 +251,25 @@ function fitGoalHeadings() {
 matchMedia("(max-width: 1200px)").addEventListener("change", fitGoalHeadings);
 
 function placeDetail() {
-  const selected = compact.matches && !document.body.classList.contains("worker-open") && !ui.detail.hidden
+  const selected = inlineDetail() && !ui.detail.hidden
     ? [...ui.rows.children].find(row => row.dataset.id === states[active].selected)
     : null;
   fitGoalHeadings();
   const current = ui.detail.closest(".inline-detail");
-  if (current && selected && current === selected.nextElementSibling) return;
+  // Group headings and the chat must span the same visible columns. A wider
+  // heading creates empty columns on tablets, squeezing the title and editor.
+  const fit = () => {
+    // Measure after insertion. An undocked detail temporarily hides columns.
+    const spans = ui.rows.querySelectorAll(".inline-detail > td, .task-section > td");
+    if (!spans.length) return;
+    const columns = taskList() || !selected ? ui.headers.querySelectorAll("th") : selected.cells;
+    const span = [...columns].filter(cell => getComputedStyle(cell).display !== "none").length;
+    for (const cell of spans) if (cell.colSpan !== span) cell.colSpan = span;
+  };
+  if (current && selected && current === selected.nextElementSibling) {
+    fit();
+    return;
+  }
   const focused = ui.detail.contains(document.activeElement) ? document.activeElement : null;
   if (current) {
     ui.results.append(ui.detail);
@@ -264,11 +279,11 @@ function placeDetail() {
     const row = node("tr");
     row.className = "inline-detail";
     const cell = node("td");
-    cell.colSpan = [...selected.cells].filter(td => getComputedStyle(td).display !== "none").length;
     cell.append(ui.detail);
     row.append(cell);
     selected.after(row);
   }
+  fit();
   focused?.focus({preventScroll: true});
 }
 
@@ -319,9 +334,87 @@ function isDispatcher(row) {
   return personal && active === "sessions" && row.session?.role === "dispatcher";
 }
 
+// A historical link can resolve to a task outside the server's recent rows.
+// Include it in the same list, counts and filters as the other tasks.
+function listRows(state) {
+  const rows = state.data?.rows || [];
+  if (taskList() && state.linked && !rows.some(row => row.id === state.linked.id)) return [...rows, state.linked];
+  return rows;
+}
+
+// Keep draft text in the editors. A collapsed row only gets a status and one
+// task-bound, operator-visible excerpt, never the last turn of a shared session.
+function refreshTaskSummaries() {
+  if (!taskList()) return;
+  const state = states.tasks;
+  const rows = new Map(listRows(state).map(row => [row.id, row]));
+  for (const tr of ui.rows.children) {
+    const row = rows.get(tr.dataset.id);
+    const line = tr.querySelector(".task-summary");
+    if (!row || !line) continue;
+    if (state.selected === row.id) {
+      line.replaceChildren();
+      delete line.dataset.key;
+      continue;
+    }
+    const desk = dispatcher.taskActivity(row.id);
+    const worker = state.data?.previews?.[row.id];
+    const latest = !worker || desk.last?.time > worker.time ? desk.last : worker;
+    const workerDraft = conversation.hasDraft(row);
+    const workerUnread = dispatchInbox.workerUnread.has(worker?.id);
+    const key = JSON.stringify([language, latest?.id, workerDraft, desk.draft, desk.unread, workerUnread]);
+    if (line.dataset.key === key) continue;
+    const focused = line.contains(document.activeElement) && document.activeElement;
+    line.dataset.key = key;
+    line.replaceChildren();
+    const canAsk = Boolean(row.binding?.task && row.message?.to && !row.managed);
+    const openReply = id => {
+      if (canAsk && id === desk.last?.id) chooseRow(row.id, true);
+      else dispatchHistory.open({id});
+    };
+    if (workerDraft || desk.draft) {
+      const viaDesk = canAsk && desk.draft && !workerDraft;
+      const draft = node("button", language === "ko" ? "작성 중" : "Draft");
+      draft.className = "task-draft";
+      draft.type = "button";
+      draft.title = viaDesk ? (language === "ko" ? "디스패처 질문 이어 쓰기" : "Resume dispatcher draft") :
+        (language === "ko" ? "답장 이어 쓰기" : "Resume reply");
+      draft.onclick = () => {
+        chooseRow(row.id, viaDesk);
+        if (!viaDesk) conversation.focus();
+      };
+      line.append(draft);
+    }
+    if (desk.unread || workerUnread) {
+      const badge = node("button", language === "ko" ? "새 답변" : "New reply");
+      badge.className = "task-unread";
+      badge.type = "button";
+      badge.onclick = () => {
+        if (workerUnread && (!desk.unread || latest === worker)) tr.querySelector(".row-title").click();
+        else openReply(desk.unread);
+      };
+      line.append(badge);
+    }
+    if (latest?.text && !row.reason && row.state !== "waiting-session") {
+      const person = latest === worker ? row.cells[3] : words().dispatcherRole;
+      const by = latest.mine ? (language === "ko" ? "나" : "You") + " → " + person : person;
+      const openDesk = latest === desk.last;
+      const snippet = node(openDesk ? "button" : "span", by + " · " + latest.text.replace(/\s+/g, " ").slice(0, 121));
+      snippet.className = "task-snippet";
+      if (openDesk) {
+        snippet.type = "button";
+        snippet.title = language === "ko" ? "이 일의 디스패처 대화 열기" : "Open this task’s dispatcher chat";
+        snippet.onclick = () => openReply(latest.id);
+      }
+      line.append(snippet);
+    }
+    if (focused) focusRow(row.id, focused);
+  }
+}
+
 function visibleRows(state) {
   const query = state.search.trim().toLocaleLowerCase(language);
-  return (state.data?.rows || []).filter(row => !isDispatcher(row) &&
+  return listRows(state).filter(row => !isDispatcher(row) &&
     (active !== "tasks" || taskMatches(row, state.status)) &&
     (!state.audience || row.audience === state.audience) &&
     (!state.filter || row.filters.includes(state.filter)) &&
@@ -335,7 +428,7 @@ function visibleRows(state) {
   );
 }
 
-function chooseRow(id) {
+function selectRow(id) {
   Object.assign(states[active], {selected:id, info:false, source:"all"});
   dispatcher.leave();
   if (active === "docs") ui.detail.scrollTop = 0;  // 문서를 바꾸면 본문 맨 위부터
@@ -345,7 +438,12 @@ function chooseRow(id) {
     row.querySelector(".row-title")?.setAttribute("aria-expanded", row.dataset.selected);
   }
   renderDetail();
-  topNav.save();
+}
+
+function chooseRow(id, openDesk = false) {
+  selectRow(id);
+  if (openDesk) dispatcher.ask();
+  else topNav.save();
 }
 
 async function postWrite(path, payload, requestId) {
@@ -448,7 +546,6 @@ function groupTaskRows(state, rows, built) {
     const section = node("tr");
     section.className = "task-section";
     const cell = node("td");
-    cell.colSpan = state.data.columns.length;
     const toggle = node("button", (expanded ? "▾ " : "▸ ") + title + "  " + entries.length);
     toggle.dataset.section = key;
     toggle.setAttribute("aria-expanded", String(expanded));
@@ -523,6 +620,9 @@ function renderRows(state, preserveSelect = true) {
   const control = document.activeElement;
   const focused = control.closest("tr")?.dataset.id;
   const rows = visibleRows(state);
+  // A background status change must not detach a draft under the active filter.
+  const selected = taskList() && chosen(state);
+  if (selected && !rows.includes(selected)) rows.unshift(selected);
   const editor = control.closest(".setting-control")?.querySelector(".setting-select, .setting-input");
   const focusedEdit = rows.find(row => row.id === focused)?.edit;
   if (preserveSelect && active === "settings" && editor?.dataset.lang === language
@@ -531,9 +631,9 @@ function renderRows(state, preserveSelect = true) {
     return;
   }
   const detailFocused = ui.detail.contains(control);
-  // 좁은 화면: 상세가 든 행은 떼지 않고 둘레 행만 바꿈. 떼었다 붙이면 상세 안 입력 중 포커스·한글 조합이 풀림
+  // Replace only the surrounding rows. Detaching the editor would interrupt IME composition.
   const inline = ui.detail.closest(".inline-detail");
-  const keepInline = inline && compact.matches && rows.some(row => row.id === state.selected) ? inline : null;
+  const keepInline = inline && inlineDetail() && rows.some(row => row.id === state.selected) ? inline : null;
   if (inline && !keepInline) ui.results.append(ui.detail);
   const built = rows.map(row => {
     const tr = node("tr");
@@ -576,9 +676,14 @@ function renderRows(state, preserveSelect = true) {
           chooseRow(row.id);
           ui.detail.scrollTop = 0;
           // A tap opens the transcript without raising the on-screen keyboard.
-          if (touchPointer.matches || !conversation.focus()) ui.close.focus();
+          if (touchPointer.matches || !conversation.focus()) ui.close.focus({preventScroll:taskList()});
         });
         td.append(button);
+        if (taskList()) {
+          const summary = node("div");
+          summary.className = "task-summary";
+          td.append(summary);
+        }
         if (active === "responses" && (row.message?.to || row.sessionIdShort)) {
           const sessionId = node("small", shortSessionId(row.message?.to) || row.sessionIdShort);
           sessionId.className = "response-session-id";
@@ -643,11 +748,11 @@ function renderRows(state, preserveSelect = true) {
       }
       tr.append(td);
     });
-    if (row.message || row.ask) {
+    if (taskList() || row.message || row.ask) {
       tr.classList.add("conversation-row");
       tr.addEventListener("click", event => {
         if (event.target.closest("button, input, a, select, textarea") || !getSelection().isCollapsed) return;
-        if (state.selected === row.id) conversation.focus();
+        if (!taskList() && state.selected === row.id) conversation.focus();
         else tr.querySelector(".row-title")?.click();
       });
     }
@@ -667,13 +772,14 @@ function renderRows(state, preserveSelect = true) {
     ui.rows.replaceChildren(...items);
   }
   renderSectionToggle();
+  refreshTaskSummaries();
   ui.empty.hidden = !state.data || rows.length > 0;
-  const total = state.data?.rows.filter(row => !isDispatcher(row)).length;
+  const total = listRows(state).filter(row => !isDispatcher(row)).length;
   ui.count.hidden = !state.data || rows.length === total;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, total);
   placeDetail();
   if (detailFocused) control.focus({preventScroll: true});
-  else if (focused) focusRow(focused);
+  else if (focused) focusRow(focused, control);
 }
 
 // 설정: 핵심 설정(section 없음)은 위에 늘 보이고, 나머지는 주제 머리줄을 눌러 펼침. 검색 중이면 모두 펼침
@@ -864,18 +970,25 @@ function docView(row) {
   return view;
 }
 
-function focusRow(id) {
+function focusRow(id, previous) {
   const row = [...ui.rows.children].find(el => el.dataset.id === id);
-  (row?.querySelector("button, select") || ui.search).focus({preventScroll: true});
+  // Enter on a dispatcher preview must not jump to the worker after a poll.
+  const action = row && previous && [...row.querySelectorAll(".task-summary button")].find(b => b.className === previous.className);
+  (action || row?.querySelector("button, select") || ui.search).focus({preventScroll: true});
 }
 
-// The full page and the split list have independent scroll positions. Reveal the
-// selected task once after switching layouts, without moving the list on polls.
+// Scroll only as far as needed to reveal the expansion, keeping its title in view.
 function revealTask(id) {
   requestAnimationFrame(() => {
-    if (active !== "tasks") return;
+    if (!taskList()) return;
     const row = [...ui.rows.children].find(el => el.dataset.id === id);
-    row?.scrollIntoView({block:"nearest"});
+    if (!row) return;
+    const top = row.getBoundingClientRect().top - 8;
+    const end = states.tasks.selected === id ? ui.detail : row;
+    const bar = element("desk");
+    const bottom = end.getBoundingClientRect().bottom + (ui.detail.contains(bar) ? 0 : bar.offsetHeight) + 8;
+    if (top < 0) window.scrollBy(0, top);
+    else if (bottom > innerHeight) window.scrollBy(0, Math.min(top, bottom - innerHeight));
   });
 }
 
@@ -1014,18 +1127,26 @@ function renderDetail() {
   ui.detail.hidden = !row;
   const worker = Boolean(personal && row && (active === "sessions" ||
     (["tasks","responses"].includes(active) && (row.ask || row.message?.to))));
-  document.body.classList.toggle("worker-open", worker);
+  document.body.classList.toggle("worker-open", worker && !taskList());
+  document.body.classList.toggle("task-open", worker && taskList());
   const previous = ui.detail.dataset.workerTask;
-  const taskId = worker && active === "tasks" ? row.id : "";
+  const taskId = taskList() && row ? row.id : "";
   ui.detail.dataset.workerTask = taskId;
   if (active === "tasks" && previous !== taskId && (taskId || previous)) revealTask(taskId || previous);
   const more = element("session-info");
+  const menu = element("task-more");
+  menu.hidden = !(taskList() && worker);
+  if (menu.hidden || previous !== taskId) menu.open = false;
+  menu.querySelector("summary").setAttribute("aria-label", language === "ko" ? "할 일 메뉴" : "Task actions");
+  if (menu.hidden && menu.contains(more)) element("task-direct").before(element("desk-pin"), more);
+  if (!menu.hidden && !menu.contains(more)) menu.querySelector("div").append(element("desk-pin"), more);
   more.hidden = !worker;
   more.setAttribute("aria-expanded", String(worker && Boolean(states[active].info)));
-  more.textContent = language === "ko" ? "정보" : "Info";
+  more.textContent = menu.hidden ? (language === "ko" ? "정보" : "Info") : taskInfoLabel();
   placeDetail();
   conversation.render(personal && row?.dispatchQuestion ? null : row);
   dispatcher.bind(row?.dispatcher ? null : row);
+  if (previous !== taskId) refreshTaskSummaries();
   if (!row) return;
   if (focusConversation === row.id && ["sessions","tasks","responses"].includes(active)) {
     focusConversation = null;
@@ -1123,7 +1244,8 @@ function renderTaskStates(state) {
   if (group.hidden) return;
   group.setAttribute("aria-label", words().taskStates);
   const focused = document.activeElement?.dataset.taskState;
-  const counts = new Map(primaryTaskStates.map(key => [key, (state.data?.rows || []).filter(row => taskMatches(row, key)).length]));
+  const rows = listRows(state);
+  const counts = new Map(primaryTaskStates.map(key => [key, rows.filter(row => taskMatches(row, key)).length]));
   const buttons = primaryTaskStates.map(key => {
     const title = personal && !key && language === "ko" ? "전체" :
       personal && key === "idle" && language === "ko" ? "유휴" : words().stateLabels[key];
@@ -1225,7 +1347,7 @@ function render() {
   dispatcher.render();
   if (isReport) {
     dispatcher.bind(null);
-    document.body.classList.remove("worker-open");
+    document.body.classList.remove("worker-open", "task-open");
     ui.detail.hidden = true;
     conversation.render();
     placeDetail();
@@ -1243,7 +1365,7 @@ function render() {
   ui.audience.hidden = !isMessageView || !state.data;
   const all = node("option", isMessageView ? words().everyStatus : isTaskView ? words().allTags : words().all);
   all.value = "";
-  const options = [...new Set(state.data?.rows.flatMap(row => row.filters).filter(Boolean) || [])];
+  const options = [...new Set(listRows(state).flatMap(row => row.filters).filter(Boolean))];
   if (state.filter && !options.includes(state.filter)) options.push(state.filter);
   ui.filter.replaceChildren(all, ...options.map(label => node("option", label)));
   ui.filter.value = state.filter;
@@ -1269,7 +1391,7 @@ async function poll() {
   try {
     if (personal) dispatcher.pull();
     const response = await fetch(`/api/${view}?since=${state.data?.revision || ""}`, {
-      headers: apiHeaders(), cache: "no-store", signal: request.signal
+      headers: apiHeaders(view === "tasks"), cache: "no-store", signal: request.signal
     });
     reachedServer = true;
     if (request.signal.aborted) return;
@@ -1289,6 +1411,7 @@ async function poll() {
     if (response.status !== 204) {
       const data = await response.json();
       if (request.signal.aborted) return;
+      if (taskList()) dispatchInbox.observeTasks(state.data?.previews, data.previews);
       state.data = data;
       responseCount = data.responseCount ?? responseCount;
       language = data.lang;
@@ -1313,7 +1436,8 @@ async function poll() {
         if (request.signal.aborted) return;
         if (state.selected === selected) {
           state.linked = row;
-          renderDetail();
+          if (taskList()) render();
+          else renderDetail();
         }
       } else if (linked.status === 404) {
         state.linkedRef = selected;
@@ -1431,17 +1555,18 @@ if (personal) {
 ui.search.addEventListener("input", () => {
   const state = states[active];
   state.search = ui.search.value;
+  if (taskList()) return applyFilter(state, "list");
   renderRows(state);
   topNav.save("list");
 });
-function applyFilter(state) {
+function applyFilter(state, edit) {
   if (state.selected && !visibleRows(state).some(row => row.id === state.selected)) {
     Object.assign(state, {selected:null, info:false, source:"all"});
     dispatcher.leave();
     renderDetail();
   }
   renderRows(state);
-  topNav.save();
+  topNav.save(edit);
 }
 ui.audience.addEventListener("change", () => {
   states[active].audience = ui.audience.value;
@@ -2688,16 +2813,47 @@ function closeDetail() {
   focusRow(id);
   if (compact.matches) document.activeElement.scrollIntoView({block:"nearest"});
 }
-element("session-info").onclick = event => {
-  const b = event.currentTarget;
-  states[active].info = b.getAttribute("aria-expanded") !== "true";
-  b.setAttribute("aria-expanded", String(states[active].info));
-  topNav.save();
+function taskInfoLabel() {
+  if (states.tasks.info) return language === "ko" ? "대화로 돌아가기" : "Back to chat";
+  return language === "ko" ? "할 일 정보" : "Task info";
+}
+function setDetailInfo(value) {
+  states[active].info = value;
+  const b = element("session-info");
+  b.setAttribute("aria-expanded", String(value));
+  if (taskList()) b.textContent = taskInfoLabel();
   ui.detail.scrollTop = 0;
+}
+element("session-info").onclick = () => {
+  setDetailInfo(!states[active].info);
+  topNav.save();
 };
+const taskMenu = element("task-more");
+const narrowTask = matchMedia("(max-width: 560px)");
+function placeTaskSource() {
+  const select = element("task-source");
+  if (narrowTask.matches) taskMenu.querySelector("div").prepend(select);
+  else taskMenu.before(select);
+}
+narrowTask.addEventListener("change", placeTaskSource);
+placeTaskSource();
+document.addEventListener("click", event => {
+  if (!taskMenu.open || event.target.closest("#task-more summary, #task-source")) return;
+  taskMenu.open = false;
+  if (taskMenu.contains(event.target)) taskMenu.querySelector("summary").focus({preventScroll:true});
+});
+taskMenu.addEventListener("focusout", event => {
+  if (event.relatedTarget && !taskMenu.contains(event.relatedTarget)) taskMenu.open = false;
+});
 ui.close.addEventListener("click", closeDetail);
 document.addEventListener("keydown", event => {
   if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Escape" && taskMenu.open) {
+    event.preventDefault();
+    taskMenu.open = false;
+    taskMenu.querySelector("summary").focus({preventScroll:true});
+    return;
+  }
   if (event.key === "Escape" && moreViews.open) {
     event.preventDefault();
     moreViews.open = false;
@@ -2836,7 +2992,10 @@ const topNav = (() => {
       openSections.clear();
       for (const key of params.getAll("open")) openSections.add(key);
     }
-    dispatcher.resume(get("desk") === "1" || get("view") === "dispatcher", history.state?.context);
+    // Pasted task URLs lack the original tab's dispatcher context. Don't put
+    // the general conversation or an unrelated draft under the task title.
+    const showDesk = get("desk") === "1" && (!taskList() || !state.selected || Boolean(history.state?.context));
+    dispatcher.resume(showDesk || get("view") === "dispatcher", history.state?.context);
     deferred = null;
     if (personal && qaFilters.includes(get("qa"))) {
       const context = {};

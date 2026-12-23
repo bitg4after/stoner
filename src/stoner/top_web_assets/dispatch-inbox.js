@@ -5,6 +5,8 @@ const dispatchInbox = (() => {
   const seen = new Set(), unread = new Set(), pinned = new Set(), later = new Set();
   const archive = document.getElementById("desk-archive");
   const history = document.getElementById("qa-list");
+  const feed = document.getElementById("desk-feed"), chat = document.getElementById("reply-history");
+  const workerUnread = new Set();
   let prefix, observed, frame, timer;
 
   function load(key) {
@@ -77,9 +79,20 @@ const dispatchInbox = (() => {
     if (!set.delete(id)) set.add(id);
     remember();
   }
+  // Worker excerpts have no archive. Track only arrivals since this tab's
+  // first list, and forget a reply once it is no longer the task's latest.
+  function observeTasks(previous, previews = {}) {
+    const prior = new Set(workerUnread);
+    workerUnread.clear();
+    if (!previous) return;
+    for (const [task, item] of Object.entries(previews)) {
+      if (!item.mine && (prior.has(item.id) || previous[task]?.id !== item.id)) workerUnread.add(item.id);
+    }
+    watch();
+  }
   function markRead(ids) {
     let changed = false;
-    for (const id of ids) if (unread.delete(id)) changed = true;
+    for (const id of ids) if (unread.delete(id) || workerUnread.delete(id)) changed = true;
     if (!changed) return;
     remember();
     dispatcher.refreshMarks();
@@ -87,14 +100,17 @@ const dispatchInbox = (() => {
 
   // Count the answer text, never a timestamp, a preview or an obscured chat.
   function visible() {
-    if (!archive.open || document.hidden || !document.hasFocus()) return [];
-    const root = history;
+    if (document.hidden || !document.hasFocus()) return [];
+    if (!archive.open && !document.body.classList.contains("task-open")) return [];
+    const root = archive.open ? history : document.body.classList.contains("desk-open") ? feed : chat;
+    if (root === feed && document.getElementById("desk-quote").hidden) return [];
     if (!root.clientHeight || document.querySelector("dialog[open]:not(#desk-archive)")) return [];
     const bounds = root.getBoundingClientRect(), ids = [];
-    for (const article of root.querySelectorAll("[data-reply]")) {
-      const id = article.dataset.reply;
-      if (!unread.has(id)) continue;
-      const body = article.querySelector("p");
+    const selector = root === history ? "[data-reply]" : root === chat ? "[data-message]" : "[data-id]";
+    for (const article of root.querySelectorAll(selector)) {
+      const id = article.dataset.reply || article.dataset.message || article.dataset.id;
+      if (!(root === chat ? workerUnread : unread).has(id)) continue;
+      const body = article.querySelector(root === feed ? "span" : "p");
       const rect = body.getBoundingClientRect();
       const top = Math.max(rect.top, bounds.top, 0), bottom = Math.min(rect.bottom, bounds.bottom, innerHeight);
       if (bottom - top < Math.min(rect.height * .6, bounds.height * .5, 96)) continue;
@@ -105,20 +121,20 @@ const dispatchInbox = (() => {
   function watch() {
     clearTimeout(timer);
     cancelAnimationFrame(frame);
-    if (!unread.size || document.hidden) return;
+    if ((!unread.size && !workerUnread.size) || document.hidden) return;
     frame = requestAnimationFrame(() => {
       const start = new Set(visible());
       if (start.size) timer = setTimeout(() => markRead(visible().filter(id => start.has(id))), 500);
     });
   }
-  for (const target of [history, window]) target.addEventListener("scroll", watch, {passive:true});
+  for (const target of [history, window, chat, feed]) target.addEventListener("scroll", watch, {passive:true});
   for (const event of ["resize", "focus", "blur"]) window.addEventListener(event, watch);
   document.addEventListener("visibilitychange", watch);
   const resize = new ResizeObserver(watch);
-  resize.observe(history);
+  for (const target of [history, chat, feed]) resize.observe(target);
   const overlays = new MutationObserver(watch);
   for (const modal of document.querySelectorAll("dialog")) overlays.observe(modal, {attributeFilter:["open"]});
 
-  return {unread, pinned, later, observe, watch, toggle, markRead, rememberSearch, search,
+  return {unread, pinned, later, observe, observeTasks, workerUnread, watch, toggle, markRead, rememberSearch, search,
     compose:value => save("compose", value)};
 })();
