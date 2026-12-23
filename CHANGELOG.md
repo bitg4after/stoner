@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.22] - 2026-12-23
+
 ### Fixed
 
 - The "Last" column of web tasks shows the last activity, not the last edit to the task. One row used to say both "quiet for 55 minutes" and "2 hours ago". The terminal task list and `stoner status` use the same time, and open tasks are sorted by it. Tasks waiting for another session no longer count as "Needs you", and the "Needs you" page says how many tasks you have to do yourself without a prompt to answer.
