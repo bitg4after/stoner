@@ -3874,6 +3874,26 @@ def test_goal_past_its_due_date_is_marked(browser_api, seeded, dispatcher_page):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_empty_lists_say_what_belongs_there_or_clear_the_filter(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    with seeded[0] as conn:
+        conn.execute("DELETE FROM memo")
+    empty = page.locator("#empty")
+    page.goto(page.url.split("#")[0] + "?view=memos")
+    expect(empty).to_contain_text("No memos")
+    expect(empty.locator("button")).to_have_count(0)
+    page.goto(page.url.split("?")[0] + "?view=tasks")
+    expect(page.locator("#rows tr[data-id]").first).to_be_visible()
+    page.locator("#search").fill("nothing has this name")
+    expect(empty).to_contain_text("Nothing matches")
+    empty.locator("button").click()
+    expect(page.locator("#rows tr[data-id]").first).to_be_visible()
+    expect(empty).to_be_hidden()
+    expect(page.locator("#search")).to_have_value("")
+    expect(page.locator("#search")).to_be_focused()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_message_titles_keep_their_width_next_to_details(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
     page.set_viewport_size({"width": 1001, "height": 800})

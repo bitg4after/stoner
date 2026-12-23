@@ -77,12 +77,21 @@ _EN = {
     "⚠ 위험 확인 ({name})": "⚠ Risky ({name})", "그 세션 탭에서 확인": "check that session's tab",
     "그림 파일을 만들지 못함: {err}": "Could not write the diagram file: {err}",
     "번호": "No.", "맡은 세션": "Owner", "표시": "Flags", "다음·회신": "Next / reply",
-    "할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}": "tasks open {open} · waiting {wait} · idle {idle}",
-    "할 일": "Tasks", "선택 대기": "waiting",
+    "할 일 진행 {open} · 내 답 필요 {wait} · 유휴 {idle}": "tasks open {open} · needs you {wait} · idle {idle}",
+    "할 일": "Tasks", "내 답 필요": "needs you",
     "할 일 #{ref}": "Task #{ref}",
     "#{id}  {state}  ·  채널 {channel}": "#{id}  {state}  ·  channel {channel}",
     "만듦 {created}  ·  마지막 변경 {updated}  ·  끝남 {done}": "created {created}  ·  updated {updated}  ·  done {done}",
     "맡은 세션   {title} ({sid})  — Enter 상세 · g 이동": "Owner       {title} ({sid})  — Enter details · g focus",
+    "열린 할 일 없음 — dispatcher 나 세션에 일을 맡기면 여기에 보임": "No open tasks — give work to the dispatcher or a session and it appears here",
+    "켜진 세션 없음 — 새 탭에서 claude 나 codex 를 켜면 보임 · 안 보이면 stoner doctor":
+        "No sessions running — start claude or codex in a new tab · if it does not appear, run stoner doctor",
+    "기록된 작업 없음 — 세션이 저장소에서 일하면 보임": "No work yet — it appears when a session works in a repository",
+    "메시지 없음 — 나와 세션, 세션끼리 보낸 메시지가 보임": "No messages yet — messages to, from and between sessions appear here",
+    "메모 없음": "No memos",
+    "이 대상의 메시지 없음 — Tab 으로 바꾸기": "No messages here — press Tab to change the group",
+    "찾기는 메모 탭에서만 됨 · 지난 대화는 stoner search <말>": "Search works in the Memos tab · for past conversations, run stoner search <words>",
+    "이 화면에서 안 쓰는 키 · 쓸 수 있는 키는 맨 아래 줄": "That key does nothing here · the keys you can use are on the bottom line",
     "맡은 세션   없음": "Owner       none", "다음 할 일  {text}": "Next        {text}",
     "원 요청": "Original request", "마지막 회신": "Last reply",
     "원 메시지 #{source}  ·  handoff #{handoff}": "source #{source}  ·  handoff #{handoff}",
@@ -875,7 +884,7 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
             item.group = (f"{label} {len(rows)}", TASK_ROLE[state])
             items.append(item)
     if not items:
-        items = [Item(t("이 상태 할 일 없음 — f 로 거르기 바꾸기") if state_filter else t("없음"))]
+        items = [Item(t("이 상태 할 일 없음 — f 로 거르기 바꾸기") if state_filter else t("열린 할 일 없음 — dispatcher 나 세션에 일을 맡기면 여기에 보임"))]
     shown = tasks.t("최근 완료") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
     waiting = sum(r.shown_state == "waiting-user" for r in open_rows)
     return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else "")
@@ -993,12 +1002,11 @@ def session_work_sections(conn, now: float, root: str, session_limit: int | None
             (" ".join(prs[u][-4:]) or "-", "muted"),
         ], "unit", u, bold=live_mark))
 
-    none = [Item(t("없음"))]
     goal_count = " · " + t("목표 {n}", n=len(groups)) if groups else ""
-    session_section = Section(t("살아 있는 세션 {n}", n=len(live)) + goal_count, session_items or none, tab=t("세션 {n}", n=len(live)),
+    session_section = Section(t("살아 있는 세션 {n}", n=len(live)) + goal_count, session_items or [Item(t("켜진 세션 없음 — 새 탭에서 claude 나 codex 를 켜면 보임 · 안 보이면 stoner doctor"))], tab=t("세션 {n}", n=len(live)),
                               headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")],
                               meta={"sessions": True, "goals": groups})
-    work_section = Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
+    work_section = Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or [Item(t("기록된 작업 없음 — 세션이 저장소에서 일하면 보임"))], tab=t("작업 {n}", n=len(active)),
                            headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"], meta={"work": True})
     return session_section, work_section, live, active, units, wts
 
@@ -1037,7 +1045,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
     ] + ([("🎁 " + update, "warn")] if (update := updates.notice(conn)) else []))
     board = task_section(conn, now, task_filter, task_tag)
-    summary.cells.insert(1, (t("할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}", open=board.meta["open"],
+    summary.cells.insert(1, (t("할 일 진행 {open} · 내 답 필요 {wait} · 유휴 {idle}", open=board.meta["open"],
                                wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),
                              "warn" if board.meta["waiting"] else ""))
     grants, grants_expired = live_grants(conn, now)
@@ -1119,7 +1127,8 @@ def feed_sections(conn, now: float, root: str, limits: dict[str, int] | None = N
     limits = {"이벤트": 30, "메시지": 30, "메모": 50, **(limits or {})}
     root = root.rstrip("/") + "/"
     msg_items = message_items(conn, now, limits["메시지"], msg_audience)
-    messages = Section(t("메시지"), msg_items or [Item(t("없음"))], tab=t("메시지 {n}", n=len(msg_items)),
+    messages = Section(t("메시지"), msg_items or [Item(
+        t("메시지 없음 — 나와 세션, 세션끼리 보낸 메시지가 보임") if msg_audience == "all" else t("이 대상의 메시지 없음 — Tab 으로 바꾸기"))], tab=t("메시지 {n}", n=len(msg_items)),
                        headers=[t("전달"), t("제목"), t("보낸 쪽 → 받는 쪽"), t("방향"), t("시각"), t("종류")],
                        priority_columns=True, meta={"messages": True})
     return (event_section(conn, root, limits["이벤트"], event_filter), messages,
@@ -1484,7 +1493,7 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
             (report.ago(m.created_at, now), "time"), (memo_source(m, titles), "muted"),
         ], "memo", str(m.id)))
     if not rows:
-        items.append(Item(t("검색 결과 없음" if query else "없음")))
+        items.append(Item(t("검색 결과 없음" if query else "메모 없음")))
     title = t("메모")
     if state != "open":
         title += " · " + t({"done": "완료만", "all": "모든 상태", "approved": "승인"}[state])
@@ -2236,7 +2245,7 @@ def draw_banner(stdscr, y, x, w, meta: dict, face: str) -> None:
     stale = meta.get("last_sync") is None or now - meta["last_sync"] > 1800  # 30분 넘게 sync 안 됨
     chips = [
         (f"☐ {t('할 일')} {meta.get('tasks', 0)}", "badge" if meta.get("tasks") else "muted"),
-        (f"⏸ {t('선택 대기')} {meta.get('waiting', 0)}", "warn" if meta.get("waiting") else "muted"),
+        (f"⏸ {t('내 답 필요')} {meta.get('waiting', 0)}", "warn" if meta.get("waiting") else "muted"),
         (f"● {t('세션')} {meta['sessions']}", "ok" if meta["sessions"] else "muted"),
         (f"▤ {t('작업')} {meta['work']}", "badge" if meta["work"] else "muted"),
         (f"△ {t('확인 필요')} {meta['ask']}", "warn" if meta["ask"] else "muted"),
@@ -3235,6 +3244,10 @@ class App:
             self.task_tag = names[(names.index(self.task_tag) + 1) % len(names)] if self.task_tag in names else None
             self.cursor[self.active] = 0
             self.reload()
+        elif key == ord("/"):
+            self.message = t("찾기는 메모 탭에서만 됨 · 지난 대화는 stoner search <말>")
+        elif 32 < key < 127:
+            self.message = t("이 화면에서 안 쓰는 키 · 쓸 수 있는 키는 맨 아래 줄")
         return True
 
     def lineage_target(self, line: Item | None) -> tuple[str, str] | None:

@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Empty screens say what belongs there and how to start, instead of "No items". When a search or filter hides everything, they say so and offer to clear it (web). The terminal tells you when a key does nothing.
+- The terminal and `stoner status` call tasks that wait for your answer "needs you", as the web does. They said "waiting" before. An overdue goal shows "2d overdue" instead of "D+2". The name of the workspace that collects waiting tabs has not changed.
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed

@@ -13,6 +13,7 @@ from datetime import datetime
 from stoner import i18n, tags
 
 t = i18n.translator({
+    "{n}일 지남": "{n}d overdue",
     "목표 이름 필요": "goal name required",
     "바라는 상태 필요": "desired state required",
     "기한 필요 (--due 2026-12-31)": "due date required (--due 2026-12-31)",
@@ -299,7 +300,7 @@ def _due_text(due_at: float | None, now: float) -> str:
     if not due_at:
         return "-"
     days = (datetime.fromtimestamp(due_at).date() - datetime.fromtimestamp(now).date()).days
-    return f"D-{days}" if days > 0 else ("D-day" if days == 0 else f"D+{-days}")
+    return f"D-{days}" if days > 0 else ("D-day" if days == 0 else t("{n}일 지남", n=-days))
 
 
 def render(conn, goal: dict, now: float, work: dict | None = None) -> list[str]:

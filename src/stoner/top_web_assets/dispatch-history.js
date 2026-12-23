@@ -279,7 +279,9 @@ const dispatchHistory = (() => {
         next = page.next;
       }
       dispatchInbox.watch();
-      el("status").textContent = results.length ? "" : tr("조건에 맞는 문답이 없습니다.", "No matching questions.");
+      el("status").textContent = results.length ? "" : query.value.trim() || filter !== "all" || scope.value ?
+        tr("조건에 맞는 문답이 없습니다.", "No matching questions.") :
+        tr("아직 나눈 문답이 없습니다. 디스패처에게 물으면 여기에 쌓입니다.", "No questions yet. What you ask the dispatcher is kept here.");
     } catch {
       if (pending === controller && replyIds) {
         for (const id of replyIds) previews.set(id, null);
