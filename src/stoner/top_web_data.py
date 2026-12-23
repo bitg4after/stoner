@@ -329,7 +329,7 @@ def _open_record(conn, session_id, reason, since, key) -> tuple[dict | None, boo
     base = "session_id = ? AND state <> 'reissued' AND kind IN ('permission', 'choice') AND "
     here = [row for row in remote._rows(conn, base + "created_at >= ? ORDER BY created_at DESC, rowid DESC",
                                         (session_id, (since or 0) - remote.STALE_SLACK))
-            if row["answered_at"] is None and row["state"] != "stale" and (row["state"] != "done" or row["danger"])]
+            if row["answered_at"] is None and row["closed_at"] is None and row["state"] != "stale" and (row["state"] != "done" or row["danger"])]
     if key:
         same = remote._rows(conn, base + "wait_key = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", (session_id, key))
         same = same or [row for row in here if row["wait_key"] is None][:1]
@@ -1420,7 +1420,8 @@ def views(conn, view, now, root, processes, *, writable=False):
             board = top_board.snapshot(conn, now, rows)
             shared = {"lang": lang, "palette": palette, "responseCount": len(rows)}
             return {view: {**shared, **board},
-                    "responses": {**shared, "columns": columns, "rows": rows, "ownActions": board["ownActions"]}}
+                    "responses": {**shared, "columns": columns, "rows": rows, "ownActions": board["ownActions"],
+                                  "answered": _answered(conn, now)}}
         if view in ("sessions", "work"):
             session_columns, sessions, work_columns, work, groups = _session_and_work(conn, now, root, processes, writable=writable)
             results = {"sessions": (session_columns, sessions), "work": (work_columns, work)}

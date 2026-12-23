@@ -10,7 +10,7 @@ session and response lists already show. The operator-only question text is adde
 import re
 from dataclasses import dataclass
 
-from stoner import assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web
+from stoner import answers, assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web
 
 BACKLOG, WORK, MINE, REVIEW, DONE = COLUMNS = ("backlog", "work", "mine", "review", "done")
 _GOAL_PREFIX = re.compile(r"^\s*\[(?:goal|목표)\s+#[^\]]*\]\s*", re.IGNORECASE)
@@ -158,8 +158,13 @@ def snapshot(conn, now, responses) -> dict:
         rows, info, waits = held.get(sid, []), live.get(sid) or _named(conn, sid), asks.get(sid, [])
         chores = [chore(row) for row in rows if row.task.id in own]
         links = prs.get(sid, [])
+        lane, began = lanes.view_state(conn, sid, now), info.get("prompt")
+        if lane != lanes.RUNNING and answers.woken(conn, sid, now):  # a message woke it: no prompt hook, so the lane says idle
+            lane = lanes.RUNNING
+            began = conn.execute("SELECT MIN(delivered_at) FROM delivery WHERE session_id = ? AND adapter = 'claude-rewake' "
+                                 "AND status = 'delivered' AND delivered_at > ?", (sid, info.get("turn_ended") or 0)).fetchone()[0]
         placed = place(Facts(asks=bool(waits), chores=bool(chores), states=tuple(row.task.state for row in rows),
-                             lane=lanes.view_state(conn, sid, now), crew=crew["total"] if crew else 0, prs=len(links),
+                             lane=lane, crew=crew["total"] if crew else 0, prs=len(links),
                              lead=sid in leads, member=sid in members, gone=gone.get(sid, False)))
         if not placed:
             return None
@@ -170,7 +175,7 @@ def snapshot(conn, now, responses) -> dict:
         past = _past_task(conn, sid, links[-1][1]) if not rows and links and sid not in leads else ()
         since = {"ask": min((row["openedAt"] or now for row in waits), default=now),
                  "chore": min((item["since"] for item in chores), default=now),
-                 "running": info.get("prompt"), "review": links[-1][1] if links else info.get("turn_ended")}.get(status)
+                 "running": began, "review": links[-1][1] if links else info.get("turn_ended")}.get(status)
         made = card(f"session:{sid}", column, status, since or info.get("turn_ended") or info.get("seen") or
                     (rows[0].task.updated_at if rows else now), session=sid, agent=web._text(info.get("agent")),
                     repo=_repo(conn, sid), goals=goals_of([row.task.id for row in rows] if rows else past[:1], sid))
