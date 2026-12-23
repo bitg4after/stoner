@@ -490,6 +490,8 @@ def _attach_ask(row, ask, writable, sid=None):
     masked = t("비밀값이 있을 수 있어 명령을 가림")
     if secret and not ask.get("token"):
         ask["summary"] = masked
+    elif secret:
+        ask["listed"] = masked  # 보드 카드처럼 답하는 창이 아닌 곳에 명령 대신 보일 말
     said = masked if secret else ask["summary"][:100]
     note = ask.get("note")
     # 회신 대기는 이유 줄에 이미 대기·질문이 있으면 그대로 (없을 때만 '사용자 답 대기')

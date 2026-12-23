@@ -112,9 +112,9 @@ const board = (() => {
     if (ask.kind === "run") return [say.run, null, ask.summary];
     if (ask.kind === "permission") {
       if (!ask.summary) return [ask.note === "codex" ? say.codex : say.tab];
-      return [ask.danger ? say.danger : !ask.tool || ask.tool === "Bash" ? say.permission : say.tool(ask.tool), ask.summary];
+      return [ask.danger ? say.danger : !ask.tool || ask.tool === "Bash" ? say.permission : say.tool(ask.tool), ask.listed || ask.summary];
     }
-    return [ask.summary || row.questionLine || (ask.kind === "reply" ? say.reply : ask.note === "codex" ? say.codex : say.tab)];
+    return [ask.listed || ask.summary || row.questionLine || (ask.kind === "reply" ? say.reply : ask.note === "codex" ? say.codex : say.tab)];
   }
 
   function visit(id) {
