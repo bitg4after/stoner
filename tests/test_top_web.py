@@ -1703,6 +1703,53 @@ def test_the_question_that_opened_the_wait_is_still_answerable(closed_prompt):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("other", ["recorded", "sent", "expired", "done"])
+def test_web_cannot_allow_a_command_while_another_prompt_may_be_on_screen(browser_api, closed_prompt, other):
+    """병렬 도구가 창을 둘 띄우면 대기는 뒤의 것을 가리키지만 화면에는 앞의 것이 있을 수 있음."""
+    conn, now, row = closed_prompt
+    with conn:
+        conn.execute("UPDATE session_wait SET since=?, tool_use_id='key-2'", (now - 60,))
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='tab-sid'", (now - 60,))
+        _closed_prompt(conn, now, state=other, created_at=now - 60)
+        _closed_prompt(conn, now, token="new1", danger=None, command=None, summary="make lint", state="recorded",
+                       created_at=now - 30, wait_key="key-2")
+    asks = [row()["ask"]] + [item["ask"] for item in _rows(browser_api, "responses") if item["cells"][1] == "Tab task"]
+    lint = [ask for ask in asks if ask["summary"] == "make lint"]
+    if other in ("sent", "done"):  # 앞의 요청이 아직 열려 있어 그것이 보임 (위험 명령은 done 이어도 탭 확인이 남음)
+        assert not lint and asks[0]["summary"] == "rm -rf build/ && make"
+    else:
+        assert lint and all("token" not in ask and ask["note"] == "tabMany" for ask in lint)
+    with conn:  # 앞의 창이 처리됨
+        conn.execute("UPDATE remote_ask SET state='stale' WHERE token='old1'")
+    assert row()["ask"]["token"] == "new1" and "note" not in row()["ask"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_same_command_asked_again_uses_its_newest_record(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, token="old0", state="recorded", created_at=now - 1500)
+        _closed_prompt(conn, now, state="expired")
+    assert row()["ask"]["summary"] == "rm -rf build/ && make" and row()["ask"]["note"] == "tab"
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='recorded', created_at=? WHERE token='old1'", (now - 60,))
+        conn.execute("UPDATE session_wait SET since=?", (now - 60,))
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='tab-sid'", (now - 60,))
+    assert row()["ask"]["token"] == "old1"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_risky_prompt_that_takes_over_a_question_is_shown_first(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token, session_id, kind, summary, state, created_at) "
+                     "VALUES('ask1', 'tab-sid', 'question', 'Which environment?', 'sent', ?)", (now - 660,))
+        conn.execute("UPDATE session_wait SET reason='question'")
+        _closed_prompt(conn, now, created_at=now - 650)
+    assert row()["ask"]["summary"] == "rm -rf build/ && make"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_a_secret_word_in_the_description_does_not_hide_the_command(closed_prompt):
     conn, now, row = closed_prompt
     with conn:
