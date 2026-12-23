@@ -45,7 +45,7 @@ _EN = {
     "[보내기] 를 안 누른 채 만료 — 안 보냄": "expired before [Send] was pressed — not sent",
     "시도 {n}회": "{n} attempt(s)", "자세히: stoner net status {id}": "details: stoner net status {id}",
     "감시": "watchdog",
-    "깨우기 {n}회 (마지막 {when})": "{n} wake attempt(s) (last {when})", "한 일: {tried}": "tried: {tried}",
+    "이 세션을 깨우기 {n}회 (마지막 {when})": "{n} wake attempt(s) for this session (last {when})", "한 일: {tried}": "tried: {tried}",
     "못 깨웠다고 알림 {when}": "alerted: could not wake it {when}",
     "받고 확인 없음 알림 {when}": "alerted: delivered but no ack {when}",
     "확인 창에서 멈춘 것을 알림 {when}": "alerted: stopped at a prompt {when}",
@@ -132,7 +132,7 @@ def _watch_lines(conn, refs: list[str]) -> list[str]:
             f"SELECT kind, since, attempts, attempt_at, alerted_at, tried FROM watchdog WHERE ref IN ({marks}) "
             "ORDER BY since", refs):
         if kind == "wake":
-            parts = [t("깨우기 {n}회 (마지막 {when})", n=attempts, when=_when(attempt_at, True))]
+            parts = [t("이 세션을 깨우기 {n}회 (마지막 {when})", n=attempts, when=_when(attempt_at, True))]
             if tried:
                 parts.append(t("한 일: {tried}", tried=tried))
             if alerted_at:
@@ -222,10 +222,11 @@ def message(conn: sqlite3.Connection, ref: str, now: float, live=None) -> str | 
 
     if m.to_type == "session":
         sid = m.to_value
-        watch_refs.append(sid)
         text, s, alive = _session_line(conn, sid, now, _live(live))
         lines.append(f"  {t('받는 세션')}  {text}")
         mine = [d for d in deliveries if d[0] == sid]
+        if not mine:  # 이미 받은 메시지에 그 세션의 나중 깨우기를 붙이지 않음
+            watch_refs.append(sid)
         if mine:
             lines += [f"  {t('배달')}  " + delivered(*d[1:]) for d in mine]
         elif not s and conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ?", (sid,)).fetchone():
@@ -282,7 +283,7 @@ def deliveries(conn: sqlite3.Connection, limit: int, now: float, session: str | 
                 what = t("만료")
             else:
                 what = t("안 가져감 {ago}째", ago=watchdog._ago(now - created))
-                if to_value in wakes:
+                if to_value in wakes and kind not in ("event", "reply"):
                     what += " · " + t("깨우기 {n}회", n=wakes[to_value][0])
                     if wakes[to_value][1]:
                         what += " · " + t("알림 보냄")
