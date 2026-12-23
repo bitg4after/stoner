@@ -1126,6 +1126,10 @@ def _edit(ch, row: dict, suffix: str, log) -> None:
     edit = getattr(ch, "edit_message", None)
     if not edit or not row.get("external_id"):
         return
+    from stoner import userrun
+    if userrun.waiting_post(row["external_id"]):  # 위치·글이 모두 DB 값 (userrun.waiting_post)
+        log("remote edit: 승인 대기 중인 요청의 글이라 고치지 않음")
+        return
     text, _ = compose_sent(row)
     try:
         edit(row["thread_ref"], row["external_id"], f"{text}\n\n{suffix}")

@@ -96,11 +96,35 @@ _EN = {
     "⚠️ #{id} 승인 요청을 올리지 않음: {why}": "⚠️ approval request #{id} was not posted: {why}",
     "listen 이 다시 시작돼 코드가 사라짐 → 다시 받기 `/run again`": "listen restarted and the code is gone → get it again with `/run again`",
     "승인했지만 앞 실행이 길어 차례 전에 만료": "approved, but it expired before its turn because an earlier run took long",
-    "실행 안 됨 — 사용자가 승인했지만 앞 실행이 길어 차례 전에 만료됨": "not run — approved, but it expired before its turn because an earlier run took long",
+    "실행 안 됨 — 사용자가 승인했지만 앞 실행이 길어 차례 전에 만료됨. 사용자가 `/run again` 으로 다시 받을 수 있음 → 다시 등록하지 말 것": "not run — approved, but it expired before its turn because an earlier run took long. The user can get it again with `/run again` → do not register it again",
     "실행 안 됨 — listen 이 다시 시작돼 코드가 사라짐 → 다시 등록 (사용자가 먼저 `/run again` 으로 받으면 안 해도 됨)":
         "not run — listen restarted and the code is gone → register again (not needed if the user gets it again with `/run again` first)",
-    "승인됨 · 차례 대기": "approved · waiting its turn",
-    "#{id} 처리됨": "#{id} handled",
+    "사용자가 거부·취소함: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것":
+        "the user refused or canceled it: {why} → do not register the same script again; find another way or ask the user",
+    "실행 안 됨 — 답 없이 만료됨. 사용자가 `/run again` 으로 다시 받을 수 있고, 그러면 새 ID 로 알려 줌 → 다시 등록하지 말고 기다리거나 다른 일을 할 것":
+        "not run — it expired unanswered. The user can get it again with `/run again`, and you will be told the new ID → do not register "
+        "it again; wait or do other work",
+    "실행 안 됨 — 승인 요청을 채널에 올리지 못함 (사용자가 거부한 것이 아니라 아직 못 봄): {err} → 사용자가 `/run again` 으로 받거나, "
+    "채널이 돌아온 뒤 다시 등록":
+        "not run — the approval request could not be posted (the user has not refused it, they have not seen it): {err} → the user can "
+        "get it with `/run again`, or register it again once the channel is back",
+    "실행 결과를 모름: listen 이 다시 시작됨. 아직 돌고 있을 수 있음 → 다시 등록하지 말고 출력과 실제 상태를 먼저 확인할 것. 출력: {log}":
+        "the result is unknown: listen restarted. The script may still be running → do not register it again; check its output and the "
+        "actual state first. Output: {log}",
+    "최근: #{id} `{name}` {result} · {at}": "recent: #{id} `{name}` {result} · {at}",
+    "✅ 종료 코드 0": "✅ exit code 0", "❌ 종료 코드 {code}": "❌ exit code {code}", "⏱ 제한 시간 넘어 중단": "⏱ stopped at the time limit",
+    "⏹ 사용자가 중단": "⏹ stopped by the user", "⚠️ 결과를 모름": "⚠️ result unknown",
+    "아직 실행 안 됨 — 바뀐 글의 [⚠️ 정말 실행] 을 누르거나 코드를 입력": "not run yet — press [⚠️ Really run] in the updated post or type the code",
+    "(보내다 끊김 — 아래에 다시 올림)": "(sending was cut off — posted again below)",
+    "이 대화의 말은 dispatcher 에 전달되지 않음 (승인 전용). 부탁·질문은 봇과의 1:1 대화에 보내기.\n":
+        "messages here do not reach the dispatcher (approvals only). Send requests and questions in the one-to-one chat with the bot.\n",
+    "실행 안 됨 — 취소: {why} (이 요청을 거부한 것은 아님) → 다시 등록하기 전에 사용자에게 물을 것":
+        "not run — canceled: {why} (this request itself was not refused) → ask the user before registering it again",
+    "실행 안 됨 — 코드가 {n}번 틀려 열린 요청이 모두 취소됨 (거부한 것은 아님). 사용자가 `/run again` 으로 다시 받을 수 있음 → 다시 등록하지 말 것":
+        "not run — {n} wrong codes canceled every open request (it was not refused). The user can get it again with `/run again` → do not "
+        "register it again",
+    "🚫 실행 안 됨": "🚫 not run",
+    "(결과 글을 제때 못 보냄)": "(this result could not be sent in time)",
     "listen 이 다시 시작됐지만 스크립트는 계속 돌고 있음 → 다시 등록하지 말고 기다릴 것. 끝나면 알려 줌":
         "listen restarted, but the script is still running → do not register it again; wait. You will be told when it ends",
     "🔄 #{id}: listen 이 다시 시작됨. 스크립트는 계속 돌고 있음 → 끝나면 알림. 중단: `/run stop`":
@@ -119,6 +143,8 @@ _EN = {
     "⚠️ #{id}: 끝났지만 도는 사이 listen 이 다시 시작돼 종료 코드를 모름 → 실제로 됐는지 확인. 출력: {log}":
         "⚠️ #{id}: it ended, but listen restarted while it ran, so the exit code is unknown → check whether it worked. "
         "Output: {log}",
+    "승인됨 · 차례 대기": "approved · waiting its turn",
+    "#{id} 처리됨": "#{id} handled",
     "출력은 올리지 않음: {why}": "output not posted: {why}",
     "사용자가 승인해 실행함: {result}\n(출력은 이 세션에 보내지 않음: --no-output 으로 등록함)":
         "run after the user's approval: {result}\n(output is not sent to this session: registered with --no-output)",
@@ -142,7 +168,7 @@ _EN = {
     "✅ 실행": "✅ Run", "❌ 거부": "❌ Deny", "⚠️ 정말 실행": "⚠️ Really run",
     "⚠️ 위험도 높음 — 원문·요약을 다시 확인한 뒤 [⚠️ 정말 실행]": "⚠️ High risk — check the original and summary again, then [⚠️ Really run]",
     "위험도 높음 — 한 번 더 확인": "High risk — confirm once more",
-    "이미 처리됐거나 만료된 버튼": "This button was already handled or has expired",
+    "이미 끝난 요청의 버튼 (처리됨·만료) — 지금 상태: /run": "This request has already ended (handled or expired) — see /run",
     "stoner 가 올린 버튼이 아님": "Not a button posted by stoner",
     "버튼 승인이 꺼짐 (run_buttons off) — 코드를 입력": "Button approval is off (run_buttons off) — type the code",
     "승인 대화 인원을 아직 확인하지 못함 — 잠시 뒤 다시 누름": "The approval conversation's members are not confirmed yet — press again shortly",
@@ -178,14 +204,13 @@ _EN = {
     "등록 뒤 파일이 바뀜 (등록 sha256 {old} → 지금 {new})": "the file changed after registration (registered sha256 {old} → now {new})",
     "채널로 승인 요청을 보내지 못함: {err}": "could not send the approval request to the channel: {err}",
     "[stoner run] #{id} {what}": "[stoner run] #{id} {what}",
-    "실행 안 됨 — 요청 거부: {why}": "not run — request refused: {why}",
+    "실행 안 됨 — {why} (사용자가 거부한 것은 아님) → 원인을 고친 뒤 다시 등록": "not run — {why} (the user did not refuse it) → fix the cause, then register it again",
     "실행 안 됨 — 만료 (사용자가 코드를 입력하지 않음)": "not run — expired (the user did not enter the code)",
     "실행 안 됨 — 취소: {why}": "not run — cancelled: {why}",
     "사용자가 승인해 실행함: {result}\n출력 끝부분:\n{tail}\n전체 출력: {log}":
         "run after the user's approval: {result}\nend of output:\n{tail}\nfull output: {log}",
-    "실행 결과를 모름: listen 이 다시 시작됨. 아직 돌고 있을 수 있음 → 다시 등록하지 말고 출력과 실제 상태를 먼저 확인할 것. 출력: {log}":
-        "the result is unknown: listen restarted. The script may still be running → do not register it again; check its output and the "
-        "actual state first. Output: {log}",
+    "실행 결과를 확인하지 못함 (listen 이 다시 시작됨). 출력: {log}":
+        "result unknown (listen restarted). output: {log}",
     "⚠️ #{id}: listen 이 다시 시작돼 실행 결과를 확인하지 못함. 실행 중이었으면 계속 돌고 있을 수 있음. 출력: {log}":
         "⚠️ #{id}: listen restarted, so the run's result is unknown. It may still be running. Output: {log}",
     "거부: {why}": "refused: {why}",
@@ -208,7 +233,7 @@ _EN = {
     "#{id} {state} · `{path}` · 만료 {at}": "#{id} {state} · `{path}` · expires {at}",
     "승인 대기": "waiting for approval", "알림 준비 중": "being announced", "실행 중": "running",
     "맞는 코드 없음 (열린 요청 {n}건)": "no matching code ({n} open requests)",
-    "코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요": "{n} wrong codes, so every open request was cancelled → register again",
+    "코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 받기 `/run again`": "{n} wrong codes, so every open request was cancelled → get them again with `/run again`",
     "코드 {n}번 틀림": "{n} wrong codes",
     "#{id} 만료됨 → 다시 등록 필요": "#{id} expired → register again",
     "다른 실행(#{id})이 진행 중 → 끝난 뒤 다시 입력 (코드는 그대로)": "another run (#{id}) is in progress → enter it again afterwards (the code stays valid)",
@@ -344,7 +369,13 @@ MAX_BYTES = 256 * 1024             # 스크립트 크기 상한 (사람이 읽�
 MAX_PENDING = 5                    # 열린 요청 수 상한 (승인 요청 도배 방지)
 OUTPUT_WAIT = 2.0                  # 실행이 끝난 뒤 파이프에 남은 출력을 기다리는 시간 (백그라운드 자식이 파이프를 쥐고 있으면 그만큼만)
 MAX_FAILS, FAIL_WINDOW = 5, 600.0  # 이 시간 안에 코드를 이만큼 틀리면 열린 요청을 모두 취소
-ANNOUNCE_ATTEMPTS = 3
+ANNOUNCE_WAITS = (0.0, 10.0, 60.0, 180.0, 300.0)  # 승인 요청을 못 올렸을 때 다시 해 볼 때까지 (맥이 막 깨어났거나 잠깐 끊긴 동안 버리지 않게)
+ANNOUNCE_ATTEMPTS = len(ANNOUNCE_WAITS) + 1
+UNSENT_KEEP = 6 * 3600.0           # 못 보낸 결과 글을 이만큼 다시 보내 봄
+EDIT_RETRY = 30.0                    # 못 고친 글을 다시 고쳐 보는 간격
+UNTOLD = "run_untold"               # 결과 글을 아직 못 보낸 요청 ID 목록 (설정, JSON). listen 이 다시 떠도 결과를 알리게
+RECENT_SEC = 24 * 3600.0           # `/run` 에 보일 최근 실행
+
 SUMMARY_MAX = 200
 INLINE_MAX = 9000                  # 이보다 짧은 내용은 채널 글로 전부 보여 줌 (그보다 길면 앞부분 + 첨부 파일)
 PART = 2500                        # 내용 한 토막. 채널이 글을 나누면 코드 블록이 깨지므로 글 하나를 POST_MAX 안으로
@@ -362,6 +393,7 @@ _CODE_RE = re.compile(r"[\d\s-]+")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 REDACTED = "/run ••••••"
+UNSENT = "unsent"                   # 승인 글을 못 올려 닫은 요청의 error 앞부분 (rerun.py 가 다시 받을 수 있게 함)
 GONE = "listen 이 다시 시작돼 코드가 사라짐 → 다시 받기 `/run again`"  # 이 이유로 닫힌 요청은 다시 받을 수 있음 (rerun.py)
 BUTTON = "rb"                       # 승인 대화 버튼 데이터 'rb:<r|a>:<요청 ID·token>:<1회용 nonce>:<y|Y|n>' (64바이트 안)
 BUTTONS_KEY = "run_buttons"            # 받은 글 기록(inbound.text)에 코드 대신 남기는 글
@@ -417,6 +449,8 @@ class Pin:
     shown: str = field(default="", repr=False)  # 지금 코드 글에 단 버튼 (markup_of). 누를 때 채널이 알려 준 버튼과 같아야 함
 
     expiry_warned: bool = False
+    posts: list[str] = field(default_factory=list)  # 내용을 올린 글들 (코드 글은 external_id)
+    first: tuple[str, str] | None = field(default=None, repr=False)  # 확인 단계로 넘어가기 전의 (nonce, 버튼 모양)
     env: runprofile.Pins | None = field(default=None, repr=False)  # M7: 알릴 때 고정한 실행기·도우미·표준 라이브러리
 
 
@@ -449,6 +483,10 @@ _retired: list[Pin] = []                # 채널에서 닫은 요청: 다음 관
 _fails: list[float] = []
 _slot: _Slot | None = None
 _swept = False
+_recalled = False
+_unsent: list[tuple[float, str, str, str, str | None]] = []  # 못 보낸 결과 글 (시각, 요청 ID, 대화, 글, 답할 글). 다음 관리 회차들이 다시 보냄
+_unedited: list[list] = []  # 못 고친 글 [대화, 글, 새 본문, 그만둘 때, 다음 시도] (뒤 둘은 time.monotonic()): 끝난 요청의 버튼·코드가 살아 있는 것처럼 남지 않게
+_retry_at: dict[str, float] = {}         # 승인 요청을 못 올린 요청 → 다시 해 볼 시각
 _warned: dict[str, tuple[str, str]] = {}  # 요청 ID → (대화, 만료 임박 글). 요청이 닫히면 고침
 _notes: dict[str, tuple[str, str]] = {}  # 요청 ID → (대화, AI 참고 설명 글). 요청이 닫히면 지움
 _shown: str | None = None               # 마지막으로 승인 요청 글에 보여 준 설정 (바뀌면·listen 이 다시 뜨면 다시 보여 줌)
@@ -456,16 +494,19 @@ _shown: str | None = None               # 마지막으로 승인 요청 글에 �
 
 def reset() -> None:
     """메모리 상태를 비움 (listen 을 새로 띄운 것과 같음). 테스트용."""
-    global BOOT, _slot, _swept, _shown
+    global BOOT, _slot, _swept, _shown, _recalled
     with _lock:
         BOOT = uuid.uuid4().hex
         _pins.clear()
         _notes.clear()
         _warned.clear()
+        _unsent.clear()
+        _unedited.clear()
+        _retry_at.clear()
         _claimed.clear()
         _retired.clear()
         _fails.clear()
-        _slot, _swept, _shown = None, False, None
+        _slot, _swept, _shown, _recalled = None, False, None, False
     from stoner import batch, explain, oprequest, rerun, runask
     rerun.reset()
     runask.reset()
@@ -781,10 +822,10 @@ def request(conn: sqlite3.Connection, path: str, summary: str, requester: str, n
 
 
 def cancel(conn: sqlite3.Connection, run_id: str, now: float, why: str | None = None, tell: bool = False,
-           source: str = "listen") -> bool:
+           source: str = "listen", refused: bool = False, told: str | None = None) -> bool:
     """열린 요청을 닫음 (누구나: 줄이는 쪽이라 안전). 커밋은 부른 쪽.
     listen 안에서 부르면 그 코드를 바로 버리고, 다른 프로세스(CLI)에서 부르면 listen 이 다음 회차에 버림.
-    tell: 등록한 세션에 알림 (채널에서 사용자가 닫았을 때)."""
+    tell: 등록한 세션에 알림. refused: 사용자가 이 요청을 거부·취소함 (아니면 사용자 뜻이 아님을 적음). told: 알릴 글을 직접 정함."""
     run_id = run_id.lstrip("#")
     why = why or t("세션·CLI 에서 취소")
     marks = ",".join("?" * len(OPEN))
@@ -798,7 +839,9 @@ def cancel(conn: sqlite3.Connection, run_id: str, now: float, why: str | None = 
         _event(conn, now, run_id, "canceled", source=source, why=why)
     if done and tell:
         row = conn.execute("SELECT requester FROM user_run WHERE id = ?", (run_id,)).fetchone()
-        _tell(conn, row[0], run_id, t("실행 안 됨 — 취소: {why}", why=why), now)
+        told = told or (t("사용자가 거부·취소함: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것", why=why)
+                        if refused else t("실행 안 됨 — 취소: {why} (이 요청을 거부한 것은 아님) → 다시 등록하기 전에 사용자에게 물을 것", why=why))
+        _tell(conn, row[0], run_id, told, now, wake=True)  # 결과를 기다리며 쉬는 세션이 멈춰 있지 않게
     return done
 
 
@@ -977,6 +1020,15 @@ def reader(conn: sqlite3.Connection, requester: str) -> str:
     return remote.live_dispatcher(conn) or requester
 
 
+def waiting_post(external_id: str | None) -> bool:
+    """지금 승인을 기다리는 요청의 내용·코드 글인지. DB 에서 읽은 위치의 글을 고치기 전에 봄: 다른 프로세스가 DB 를 꾸며
+    사용자가 읽고 승인할 내용을 바꾸지 못하게. 요청은 닫은 뒤에 고치므로 자기 글이라는 예외는 두지 않음 (ID 도 DB 값)."""
+    from stoner import oprequest, runask
+    with _lock:
+        waiting = [*_pins.values(), *runask._asks.values(), *oprequest._pins.values()]
+        return any(external_id == p.external_id or external_id in getattr(p, "posts", ()) for p in waiting)
+
+
 def _retire(ch, thread_ref: str | None, external_id: str | None, run_id: str, why: str, log) -> None:
     """코드가 적힌 글을 '무효' 로 바꿈 (못 바꾸는 채널이면 그대로 둠 — 코드는 이미 메모리에서 지워짐)."""
     edit = getattr(ch, "edit_message", None)
@@ -989,10 +1041,11 @@ def _retire(ch, thread_ref: str | None, external_id: str | None, run_id: str, wh
             log(f"run #{run_id} ai note: {e}")
     if not (edit and thread_ref and external_id):
         return
-    try:
-        edit(thread_ref, external_id, t("#{id} 코드 무효: {why}", id=run_id, why=why))
-    except ChannelError as e:
-        log(f"run #{run_id}: {e}")
+    # external_id 와 ID 는 DB 값: 꾸민 행으로 지금 승인 대기 중인 다른 요청의 내용·코드 글을 덮지 못하게
+    if waiting_post(external_id) or not re.fullmatch(r"[0-9a-z]{1,16}", run_id):
+        log(f"run {_clean(run_id, 20)}: 다른 요청의 글이거나 잘못된 ID → 고치지 않음")
+        return
+    _edit_or_keep(ch, thread_ref, external_id, t("#{id} 코드 무효: {why}", id=run_id, why=why), run_id, log)
 
 
 def _close(conn: sqlite3.Connection, ch, row: dict, state: str, why: str, told: str, now: float, log,
@@ -1074,15 +1127,25 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
     global _shown
 
     def refuse(why) -> None:
-        _close(conn, ch, row, "refused", str(why), t("실행 안 됨 — 요청 거부: {why}", why=why), now, log, wake=True)
+        _close(conn, ch, row, "refused", str(why), t("실행 안 됨 — {why} (사용자가 거부한 것은 아님) → 원인을 고친 뒤 다시 등록", why=why), now, log, wake=True)
 
     def failed(e: ChannelError) -> None:
+        for ext in posted:  # 코드 없이 남은 글을 승인 요청으로 읽지 않게
+            try:
+                if edit := getattr(ch, "edit_message", None):
+                    edit(cfg.chat, ext, t("(보내다 끊김 — 아래에 다시 올림)"))
+            except ChannelError:
+                break
         if row["attempts"] + 1 >= ANNOUNCE_ATTEMPTS:
-            refuse(t("채널로 승인 요청을 보내지 못함: {err}", err=e))
+            _close(conn, ch, row, "refused", f"{UNSENT}: {e}",
+                   t("실행 안 됨 — 승인 요청을 채널에 올리지 못함 (사용자가 거부한 것이 아니라 아직 못 봄): {err} → 사용자가 `/run again` 으로 받거나, "
+                     "채널이 돌아온 뒤 다시 등록", err=e), now, log, wake=True)
         else:
+            _retry_at[row["id"]] = now + ANNOUNCE_WAITS[row["attempts"]]
             with conn:
                 conn.execute("UPDATE user_run SET attempts = attempts + 1 WHERE id = ?", (row["id"],))
 
+    posted: list[str] = []
     send_file = getattr(ch, "send_document", None)
     if send_file is None:
         return refuse(t("이 채널은 파일을 내용 그대로 보낼 수 없음"))
@@ -1125,10 +1188,12 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
         pin.nonce = new_nonce()
     try:
         for post in posts:
-            ch.reply(pin.thread_ref, post, None)
+            if ext := ch.reply(pin.thread_ref, post, None):
+                posted.append(ext)
         send_file(pin.thread_ref, name, data)  # 전체 내용. 못 보내면 코드를 올리지 않음
         buttons = approve_buttons("r", pin.id, pin.nonce) if pin.nonce else None
         pin.shown = markup_of(buttons) if buttons else ""
+        pin.posts = posted
         pin.external_id = post_code(ch, pin.thread_ref, code, buttons)
     except ChannelError as e:
         return failed(e)
@@ -1180,16 +1245,10 @@ def _sweep_lost(conn: sqlite3.Connection, ch, now: float, log) -> None:
         slot.told = True
         log(f"run #{row['id']} 이어서 지켜봄 (pid {row['pid']})")
         if row["thread_ref"]:
-            _say(ch, row, t(
-                "🔄 #{id}: listen 이 다시 시작됨. 스크립트는 계속 돌고 있음 → 끝나면 알림. 중단: `/run stop`", id=row["id"]), log)
+            _post_or_keep(conn, ch, now, log, row["id"], row["thread_ref"], t(
+                "🔄 #{id}: listen 이 다시 시작됨. 스크립트는 계속 돌고 있음 → 끝나면 알림. 중단: `/run stop`", id=row["id"])
+                + f"\n`{_plain(_clean(Path(row['path']).name, 60))}`", None)
     _swept = not unsure
-
-
-def _say(ch, row: dict, text: str, log) -> None:
-    try:
-        ch.reply(row["thread_ref"], f"{text}\n`{_plain(_clean(Path(row['path']).name, 60))}`", None)  # 무엇의 결과인지
-    except ChannelError as e:
-        log(f"run #{row['id']}: {e}")
 
 
 def _lose(conn: sqlite3.Connection, ch, row: dict, now: float, log, state: str = "lost") -> None:
@@ -1214,7 +1273,8 @@ def _lose(conn: sqlite3.Connection, ch, row: dict, now: float, log, state: str =
         _tell(conn, reader(conn, row["requester"]), row["id"], told, now, wake=True)
     log(f"run #{row['id']} → {state}")
     if row["thread_ref"]:
-        _say(ch, row, said, log)
+        _post_or_keep(conn, ch, now, log, row["id"], row["thread_ref"],
+                      said + f"\n`{_plain(_clean(Path(row['path']).name, 60))}`", None)  # 무엇의 결과인지
 
 
 def _watch_adopted(conn: sqlite3.Connection, ch, now: float, log) -> None:
@@ -1258,13 +1318,10 @@ def _sweep_unstarted(conn: sqlite3.Connection, ch, now: float, log) -> None:
                              "AND state = 'running' AND started_at IS NULL", (now, why, row["id"])).rowcount
             if n == 1:
                 _event(conn, now, row["id"], "error", why=why)
-                _tell(conn, row["requester"], row["id"], t("실행 안 됨 — 요청 거부: {why}", why=why), now, wake=True)
+                _tell(conn, row["requester"], row["id"], t("실행 안 됨 — {why} (사용자가 거부한 것은 아님) → 원인을 고친 뒤 다시 등록", why=why), now, wake=True)
         if n == 1 and row["thread_ref"]:
             log(f"run #{row['id']} → error: {why}")
-            try:
-                ch.reply(row["thread_ref"], t("⚠️ #{id} 실행 못 함: {why}", id=row["id"], why=why), None)
-            except ChannelError as e:
-                log(f"run #{row['id']}: {e}")
+            _post_or_keep(conn, ch, now, log, row["id"], row["thread_ref"], t("⚠️ #{id} 실행 못 함: {why}", id=row["id"], why=why), None)
 
 
 def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
@@ -1289,6 +1346,8 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
         _retired.clear()
     for p in gone:
         _retire(ch, p.thread_ref, p.external_id, p.id, t("취소됨"), log)
+    from stoner import batch
+    waiting = batch.queued()
     for row in rows:
         if row["id"] in claimed:
             continue
@@ -1298,25 +1357,34 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
             off = t("원격 실행이 꺼짐 ({why})", why=why)
             _close(conn, ch, row, "canceled", off, t("실행 안 됨 — 취소: {why}", why=off), now, log)
         elif (pin.expires_at if pin else row["expires_at"]) <= now:
-            from stoner import batch
             queued = batch.unqueue(row["id"])  # 승인은 만료를 넘겨 늘리지 않음. 대신 답이 없었다고 하지 않음
             _close(conn, ch, row, "expired", t("승인했지만 앞 실행이 길어 차례 전에 만료") if queued else t("만료"),
-                   t("실행 안 됨 — 사용자가 승인했지만 앞 실행이 길어 차례 전에 만료됨") if queued
-                   else t("실행 안 됨 — 만료 (사용자가 코드를 입력하지 않음)"), now, log)
+                   t("실행 안 됨 — 사용자가 승인했지만 앞 실행이 길어 차례 전에 만료됨. 사용자가 `/run again` 으로 다시 받을 수 있음 → 다시 등록하지 말 것") if queued
+                   else t("실행 안 됨 — 답 없이 만료됨. 사용자가 `/run again` 으로 다시 받을 수 있고, 그러면 새 ID 로 알려 줌 → 다시 등록하지 말고 "
+                          "기다리거나 다른 일을 할 것"), now, log)
         elif pin is None and row["state"] == "announced":
             gone_why = t(GONE)
             _close(conn, ch, row, "canceled", gone_why, t("실행 안 됨 — listen 이 다시 시작돼 코드가 사라짐 → 다시 등록 "
                                                          "(사용자가 먼저 `/run again` 으로 받으면 안 해도 됨)"), now, log, wake=True)
         elif pin is None:
-            _announce(conn, ch, cfg, row, now, log)
+            if not now < _retry_at.get(row["id"], 0) <= now + max(ANNOUNCE_WAITS):
+                _announce(conn, ch, cfg, row, now, log)
+        elif row["id"] in waiting:
+            pass  # 이미 승인하고 차례를 기다림: '곧 만료' 로 재촉하지 않음
         elif not pin.expiry_warned and pin.expires_at - now <= 300 and pin.thread_ref == cfg.chat:
             if pin.channel == ch.name and not crowd(ch, pin.thread_ref):
-                warned = ch.reply(pin.thread_ref, t("실행 요청 #{id}이 5분 이내 만료됩니다", id=pin.id), pin.external_id)
+                warned = ch.reply(pin.thread_ref, t("실행 요청 #{id}이 5분 이내 만료됩니다", id=pin.id)
+                                  + f" · `{_plain(_clean(Path(pin.path).name, 60))}`", pin.external_id)
                 pin.expiry_warned = True
                 if warned:
                     with _lock:
                         _warned[pin.id] = pin.thread_ref, warned
     _settle_warnings(conn, ch, log)
+    global _recalled
+    if cfg is not None and not _recalled:
+        _recalled = True
+        _recall_untold(conn, cfg, now)
+    _send_unsent(conn, ch, now, log)
     _post_notes(ch, log)
     from stoner import oprequest  # S9 일회 승인: 실행·만료·카드 (실패해도 run 관리는 계속)
     try:
@@ -1333,6 +1401,114 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
         log(f"approval catch-up error: {type(e).__name__}: {e}")
 
 
+def _untold(conn: sqlite3.Connection, run_id: str, add: bool) -> None:
+    with conn:
+        ids = [i for i in _untold_ids(conn) if i != run_id] + ([run_id] if add else [])
+        store.set_setting(conn, UNTOLD, json.dumps(ids[-20:]))
+
+
+def _untold_ids(conn: sqlite3.Connection) -> list[str]:
+    try:
+        ids = json.loads(store.get_setting(conn, UNTOLD, "") or "[]")
+    except ValueError:
+        return []
+    return [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else []
+
+
+def _keep(conn: sqlite3.Connection, now: float, run_id: str, thread: str, text: str, reply_to: str | None) -> None:
+    with _lock:
+        _unsent.append((now, run_id, thread, text, reply_to))
+    _untold(conn, run_id, add=True)
+
+
+def _post_or_keep(conn, ch, now: float, log, run_id: str, thread: str, text: str, reply_to: str | None) -> None:
+    """결과 글을 보내고, 못 보내면 남겨 두고 나중에 다시 보냄."""
+    try:
+        ch.reply(thread, text, reply_to)
+    except ChannelError as e:
+        log(f"run #{run_id}: {e}")
+        _keep(conn, now, run_id, thread, text, reply_to)
+
+
+def _recall_untold(conn: sqlite3.Connection, cfg: Config, now: float) -> None:
+    """이전 listen 이 결과 글을 못 보낸 채 끝난 요청: 글은 메모리와 함께 사라졌으므로 기록에서 한 줄을 다시 만듦 (출력은 파일에만)."""
+    with _lock:
+        have = {x[1] for x in _unsent}
+    for run_id in _untold_ids(conn):
+        if run_id in have:
+            continue
+        rows = _rows(conn, "id = ? AND started_at IS NOT NULL AND finished_at > ?", (run_id, now - UNSENT_KEEP * 4))
+        if rows:
+            with _lock:
+                _unsent.append((now, run_id, cfg.chat, _late_text(rows[0]), None))
+        else:
+            _untold(conn, run_id, add=False)
+
+
+def _shorten(conn: sqlite3.Connection, now: float, late: list) -> None:
+    """오래 못 보낸 결과 글(맥이 밤새 잠듦): 출력은 버리고 결과 한 줄만 남김. 그것도 하루를 넘기면 그만둠."""
+    for _, run_id, thread, _, _ in late:
+        rows = _rows(conn, "id = ? AND started_at IS NOT NULL AND finished_at > ?", (run_id, now - UNSENT_KEEP * 4))
+        if rows:
+            with _lock:
+                _unsent.append((now, run_id, thread, _late_text(rows[0]), None))
+        else:
+            _untold(conn, run_id, add=False)
+
+
+def _late_text(row: dict) -> str:
+    return "\n".join([t("(결과 글을 제때 못 보냄)"), _outcome(row), t("전체 출력: `{log}`", log=_plain(_clean(row["output_path"] or "-")))])
+
+
+def _edit_or_keep(ch, thread: str, ext: str, text: str, run_id: str, log) -> None:
+    try:
+        ch.edit_message(thread, ext, text)
+    except ChannelError as e:
+        log(f"run #{run_id}: {e}")
+        with _lock:
+            _unedited.append([thread, ext, text, time.monotonic() + UNSENT_KEEP, 0.0])
+            del _unedited[:-50]
+
+
+def _send_unsent(conn: sqlite3.Connection, ch, now: float, log) -> None:
+    """못 보낸 결과 글을 다시 보냄. 결과를 모르면 사용자가 배포 같은 일을 한 번 더 시킬 수 있음. 한 회차에 하나, 실패하면 다음 회차."""
+    with _lock:
+        late = [x for x in _unsent if now - x[0] >= UNSENT_KEEP]
+        _unsent[:] = [x for x in _unsent if x not in late]
+        clock = time.monotonic()
+        _unedited[:] = [f for f in _unedited if f[3] > clock]
+        fix = next((f for f in _unedited if f[4] <= clock), None)
+    _shorten(conn, now, late)
+    with _lock:
+        item = _unsent[0] if _unsent else None
+    if fix:
+        try:
+            if not waiting_post(fix[1]):
+                ch.edit_message(*fix[:3])
+            done = True
+        except ChannelError as e:
+            log(f"run 글 고치기: {e}")
+            fix[4] = clock + EDIT_RETRY
+            done = "HTTP 400" in str(e)  # 지워졌거나 고칠 수 없는 글: 다시 해도 같음. 그 밖에는 나중에 (결과 글은 막지 않음)
+        with _lock:
+            if done and fix in _unedited:
+                _unedited.remove(fix)
+    if item is None:
+        return
+    _, run_id, thread, text, reply_to = item
+    try:
+        if crowd(ch, thread):  # 출력이 든 글일 수 있음 → 둘만 있을 때만
+            return
+        ch.reply(thread, text, reply_to)
+    except ChannelError as e:
+        log(f"run 결과 글: {e}")
+        return
+    with _lock:
+        if item in _unsent:
+            _unsent.remove(item)
+    _untold(conn, run_id, add=False)
+
+
 def _settle_warnings(conn, ch, log) -> None:
     """닫힌 요청의 '5분 이내 만료' 글을 고침. 자리를 비운 사이 대화 맨 아래에 남는 글이라, 만료됐으면 다시 받는 방법을 보임."""
     with _lock:
@@ -1340,11 +1516,8 @@ def _settle_warnings(conn, ch, log) -> None:
     edit = getattr(ch, "edit_message", None)
     for run_id, (thread, ext) in closed.items() if edit else ():
         rows = _rows(conn, "id = ?", (run_id,))
-        try:
-            edit(thread, ext, t("⌛ #{id} 만료됨 — 만료된 요청 모두 다시 받기: `/run again`", id=run_id)
-                 if rows and rows[0]["state"] == "expired" else t("#{id} 처리됨", id=run_id))
-        except ChannelError as e:
-            log(f"run #{run_id}: {e}")
+        _edit_or_keep(ch, thread, ext, t("⌛ #{id} 만료됨 — 만료된 요청 모두 다시 받기: `/run again`", id=run_id)
+                      if rows and rows[0]["state"] == "expired" else t("#{id} 처리됨", id=run_id), run_id, log)
 
 
 def _post_notes(ch, log) -> None:
@@ -1438,7 +1611,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
         batch.repost()  # 묶음 승인 글도 맨 아래에 다시 (다음 관리 회차)
         from stoner import rerun
         rerun.repost()
-        return Hit("\n".join(filter(None, (pending_text(conn), rerun.line(conn, now)))))
+        return Hit("\n".join(filter(None, (pending_text(conn), *recent_lines(conn, now), rerun.line(conn, now)))))
     if word == "again":  # 만료된 요청 다시 받기: 승인이 아니라 새 요청으로 다시 올림 (rerun.py)
         from stoner import rerun
         return Hit(_usage()) if len(arg.split()) > 1 else rerun.again(conn, now)
@@ -1446,7 +1619,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
         ids = arg.split()[1:]
         if len(ids) != 1:
             return Hit(t("사용법: /run cancel <ID>"))
-        done = cancel(conn, ids[0], now, t("사용자가 채널에서 취소"), tell=True)
+        done = cancel(conn, ids[0], now, t("사용자가 채널에서 취소"), tell=True, refused=True)
         return Hit(t("🚫 #{id} 취소함", id=ids[0].lstrip("#")) if done else t("#{id} 열린 요청 아님", id=ids[0].lstrip("#")))
     if word == "stop":
         return Hit(stop())
@@ -1471,7 +1644,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
             return Hit(_usage())
         return _claim(conn, m, cfg, re.sub(r"\D", "", rest), now, deny=True, explicit=True)
     if word == "help" or not _CODE_RE.fullmatch(arg):
-        return Hit(_usage())
+        return Hit(_usage() if cmd else t("이 대화의 말은 dispatcher 에 전달되지 않음 (승인 전용). 부탁·질문은 봇과의 1:1 대화에 보내기.\n") + _usage())
     return _claim(conn, m, cfg, re.sub(r"\D", "", arg), now, explicit=bool(cmd))
 
 
@@ -1518,9 +1691,16 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
         return oprequest.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
     with _lock:
         pin = _pins.get(ref)
+        first = pin is not None and pin.armed and bool(pin.first) and m.reply_to_ext == pin.external_id \
+            and hmac.compare_digest(pin.first[0], nonce) and markup_ok(m, pin.first[1], data)
+        if first and act == "y":  # 느린 화면에서 첫 버튼을 또 누름, 또는 글 고치기가 실패함 → 실행하지 않고 확인 단계를 다시 보임
+            return Hit(None, callback=t("아직 실행 안 됨 — 바뀐 글의 [⚠️ 정말 실행] 을 누르거나 코드를 입력"), edit=armed_text(pin.post),
+                       buttons=approve_buttons("r", pin.id, pin.nonce, armed=True))
+        if first and act == "n":
+            nonce, pin.shown = pin.nonce, pin.first[1]  # 거부는 옛 버튼으로도 받음
         if (pin is None or not pin.nonce or not hmac.compare_digest(pin.nonce, nonce) or not m.reply_to_ext
                 or m.reply_to_ext != pin.external_id or (act == "Y") != pin.armed and act != "n"):
-            return _tap(t("이미 처리됐거나 만료된 버튼"), m)
+            return _tap(t("이미 끝난 요청의 버튼 (처리됨·만료) — 지금 상태: /run"), m)
         tampered = not markup_ok(m, pin.shown, data)
         if act == "n" or tampered:
             pin.nonce = None
@@ -1531,7 +1711,7 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
         return Hit(None, callback=t("거부: {why}", why=why))
     if act == "n":
         why = t("사용자가 채널에서 거부 (버튼)")
-        cancel(conn, ref, now, why, tell=True)
+        cancel(conn, ref, now, why, tell=True, refused=True)
         with _lock:  # 이 글은 바로 고침 (flush 가 같은 글을 다시 고치지 않게)
             _retired[:] = [p for p in _retired if p.id != ref]
         _log(f"run #{ref} 거부 (버튼): {m.channel}:{m.author_id} ({m.external_id})")
@@ -1540,6 +1720,7 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
         return _tap(t("승인 대화 인원을 아직 확인하지 못함 — 잠시 뒤 다시 누름"), m)
     if act == "y" and pin.level == runsummary.HIGH:
         with _lock:
+            pin.first = pin.nonce, pin.shown
             pin.nonce, pin.armed = new_nonce(), True
             buttons = approve_buttons("r", pin.id, pin.nonce, armed=True)
             pin.shown = markup_of(buttons)
@@ -1595,10 +1776,11 @@ def _failed(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
         _fails.clear()
         ids = list(_pins)
         for run_id in ids:
-            cancel(conn, run_id, now, t("코드 {n}번 틀림", n=n), tell=True)
+            cancel(conn, run_id, now, t("코드 {n}번 틀림", n=n), tell=True, told=t(
+                "실행 안 됨 — 코드가 {n}번 틀려 열린 요청이 모두 취소됨 (거부한 것은 아님). 사용자가 `/run again` 으로 다시 받을 수 있음 → 다시 등록하지 말 것", n=n))
         runask.cancel_all(t("코드 {n}번 틀림", n=n))
         oprequest.revoke_all(conn, t("코드 {n}번 틀림", n=n), now)
-        return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요", n=n), m)
+        return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 받기 `/run again`", n=n), m)
     return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), m)
 
 
@@ -1678,6 +1860,19 @@ def pending_text(conn: sqlite3.Connection) -> str:
                                    path=_plain(r["path"]), at=_clock(r["expires_at"])) for r in rows),
                       *runask.open_lines(conn), *oprequest.open_lines(conn),
                       *scope.lines(time.time())]) or t("열린 실행 요청 없음")
+
+
+def _outcome(r: dict) -> str:
+    said = {"done": t("✅ 종료 코드 0"), "timeout": t("⏱ 제한 시간 넘어 중단"), "stopped": t("⏹ 사용자가 중단"),
+            "lost": t("⚠️ 결과를 모름"), "refused": t("🚫 실행 안 됨"), "error": t("🚫 실행 안 됨")}
+    return t("최근: #{id} `{name}` {result} · {at}", id=r["id"], name=_plain(_clean(Path(r["path"]).name, 60)), at=_clock(r["finished_at"]),
+             result=said.get(r["state"]) or t("❌ 종료 코드 {code}", code="?" if r["exit_code"] is None else r["exit_code"]))
+
+
+def recent_lines(conn: sqlite3.Connection, now: float) -> list[str]:
+    """`/run` 에 붙일 최근 실행 (결과 글을 놓쳤거나 못 받았을 때 여기서 확인)."""
+    return [_outcome(r) for r in _rows(conn, "started_at IS NOT NULL AND finished_at > ? ORDER BY finished_at DESC LIMIT 3",
+                                       (now - RECENT_SEC,))]
 
 
 def busy() -> bool:
@@ -1901,10 +2096,7 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
     out_fd, output, staging = None, None, None
 
     def say(text: str) -> None:
-        try:
-            ch.reply(pin.thread_ref, text, reply_to_ext)
-        except ChannelError as e:
-            log(f"run #{pin.id}: {e}")
+        _post_or_keep(conn, ch, clock(), log, pin.id, pin.thread_ref, text, reply_to_ext)
 
     def tell(what: str) -> None:
         target = reader(conn, pin.requester)  # 다시 받은 요청은 등록한 세션이 이미 끝났을 수 있음
@@ -1933,7 +2125,7 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
         except (ValueError, OSError) as e:
             _finish(conn, pin, "refused", clock(), error=str(e))
             say(t("🚫 #{id} 실행 안 함: {why}", id=pin.id, why=e))
-            tell(t("실행 안 됨 — 요청 거부: {why}", why=e))
+            tell(t("실행 안 됨 — {why} (사용자가 거부한 것은 아님) → 원인을 고친 뒤 다시 등록", why=e))
             log(f"run #{pin.id} → refused: {e}")
             return "refused"
         started = clock()
@@ -1949,7 +2141,7 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
                 relay.close()
             _finish(conn, pin, "error", clock(), error=str(e), output=output)
             say(t("⚠️ #{id} 실행 못 함: {why}", id=pin.id, why=e))
-            tell(t("실행 안 됨 — 요청 거부: {why}", why=e))
+            tell(t("실행 안 됨 — {why} (사용자가 거부한 것은 아님) → 원인을 고친 뒤 다시 등록", why=e))
             log(f"run #{pin.id} → error: {e}")
             return "error"
         relay.close()
@@ -1983,6 +2175,7 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
             state, line = "done", t("✅ #{id} 끝남 · 종료 코드 0 · {sec}", id=pin.id, sec=sec)
         else:
             state, line = "failed", t("❌ #{id} 실패 · 종료 코드 {code} · {sec}", id=pin.id, code=code, sec=sec)
+        line += f" · `{_plain(_clean(Path(pin.path).name, 60))}`"  # 잠금 화면에서도 무엇의 결과인지 보이게
         _finish(conn, pin, state, clock(), exit_code=None if state == "lost" else code, output=output)
         # 출력은 전달 프로세스에게서 파이프로 받은 것 (기록 파일은 다른 프로세스가 덧붙일 수 있어 다시 읽지 않음)
         shown = tail_text(relay.tail(OUTPUT_WAIT)) or t("(출력 없음)")
@@ -1991,12 +2184,15 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
             where += t(" (출력이 더 있을 수 있음)")
         try:
             many = crowd(ch, pin.thread_ref)
-        except ChannelError as e:
-            many = str(e)
+        except ChannelError as e:  # 지금 끊김: 출력까지 남겨 두고, 다시 보낼 때 인원을 확인함
+            log(f"run #{pin.id}: {e}")
+            many = None
+            _keep(conn, clock(), pin.id, pin.thread_ref, "\n".join([line, _fence(shown), where]), reply_to_ext)
+        else:
+            if not many:
+                say("\n".join([line, _fence(shown), where]))
         if many:  # 알린 뒤 대화에 다른 사람이 들어옴 → 출력은 올리지 않음
             say("\n".join([line, t("출력은 올리지 않음: {why}", why=many), where]))
-        else:
-            say("\n".join([line, _fence(shown), where]))
         if pin.tell_output:
             tell(t("사용자가 승인해 실행함: {result}\n출력 끝부분:\n{tail}\n전체 출력: {log}", result=line, tail=shown[-1200:],
                    log=output))

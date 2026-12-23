@@ -95,14 +95,15 @@ def reset() -> None:
 
 
 def expired(conn, now: float, hidden=False) -> list[dict]:
-    """다시 받을 수 있는 요청 (오래된 순): 만료된 것과 listen 이 다시 떠 코드가 사라진 것. 같은 파일로 더 나중에 등록한 요청이 있으면 뺌 (이미 처리됐거나 다시 올라감).
-    승인 글을 못 올려 거부된 것은 사용자가 본 적이 없으므로 '나중 요청' 으로 치지 않음. hidden: 안내를 닫은 것도."""
+    """다시 받을 수 있는 요청 (오래된 순): 만료된 것, listen 이 다시 떠 코드가 사라진 것, 코드를 여러 번 틀려 한꺼번에 취소된 것. 같은 파일로 더 나중에 등록한 요청이 있으면 뺌 (이미 처리됐거나 다시 올라감).
+    승인 글을 못 올린 것(UNSENT)도 사용자가 본 적이 없으므로 다시 받을 수 있음. 그 밖의 거부는 '나중 요청' 으로 치지 않음. hidden: 안내를 닫은 것도."""
     from stoner import userrun
     return userrun._rows(
-        conn, "(state = 'expired' OR state = 'canceled' AND error IN (?, ?)) AND finished_at > ? "
-        "AND NOT EXISTS (SELECT 1 FROM user_run n WHERE n.path = user_run.path AND n.rowid > user_run.rowid AND n.state != 'refused') "
+        conn, "(state = 'expired' OR state = 'canceled' AND error IN (?, ?, ?, ?) OR state = 'refused' AND error LIKE ?) AND finished_at > ? "
+        "AND NOT EXISTS (SELECT 1 FROM user_run n WHERE n.path = user_run.path AND n.rowid > user_run.rowid AND (n.state != 'refused' OR n.error LIKE 'unsent:%')) "
         "AND NOT EXISTS (SELECT 1 FROM watchdog w WHERE w.ref = user_run.id AND (w.kind = ? OR w.kind = ? AND NOT ?)) "
-        "ORDER BY created_at", (userrun.GONE, userrun._EN[userrun.GONE], now - WINDOW, SKIP_KIND, HIDE_KIND, hidden))
+        "ORDER BY created_at", (*(f(x) for x in (userrun.GONE, "코드 {n}번 틀림") for f in (
+            lambda k: k.format(n=userrun.MAX_FAILS), lambda k: userrun._EN[k].format(n=userrun.MAX_FAILS))), f"{userrun.UNSENT}:%", now - WINDOW, SKIP_KIND, HIDE_KIND, hidden))
 
 
 def _mark(conn, kind: str, ids, now: float, note: str | None = None) -> None:
