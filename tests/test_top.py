@@ -2437,7 +2437,9 @@ def test_docs_table_with_many_columns_becomes_labelled_rows(cols):
     assert all(top.width(line) <= cols for line in lines)
     joined = "".join(lines).replace(" ", "")
     assert all(f"내용{r}-{i}조금긴글" in joined for r in range(2) for i in range(1, 11))  # 잘린 칸 없음
-    assert lines[0] == "  행0" and lines[1].startswith("    열1: ")
+    assert lines[0] == "  열0: 행0" and lines[1].startswith("    열1: ")
+    alone = [sep.join(c for c, _ in cells) for cells, _, sep in top_docs.terminal(text.split("| `행0`")[0], cols)]
+    assert all(name in "".join(alone) for name in head)  # 머리글만 있어도 보임
     small = top_docs.terminal("| a | b |\n|---|---|\n| 1 | 2 |\n", cols)
     assert " │ ".join(c for c, _ in small[0][0]) == "  a │ b"  # 들어가는 표는 그대로
 
@@ -2479,7 +2481,7 @@ def test_mermaid_page_failure_keeps_top_running(db, tmp_path, monkeypatch):
     before = page.read_text()
 
     def full(self, *_a, **_k):
-        self.touch()
+        self.write_bytes(b"part")
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(top, "open_url", lambda url: pytest.fail("opened a page that was not written"))
@@ -2518,6 +2520,28 @@ def test_mermaid_pages_allow_only_bundled_scripts_and_old_ones_go(tmp_path, monk
     digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
     assert "default-src 'none'" in policy and f"script-src file: 'sha256-{digest}'" in policy
     assert "unsafe-inline" not in policy.split("script-src")[1].split(";")[0]
+
+
+def test_shipped_docs_tables_have_no_stray_cells():
+    from pathlib import Path
+
+    from stoner import top_docs
+
+    root = Path(top_docs.__file__).parents[2]
+    bad = []
+    for path in [*root.glob("README*.md"), *root.glob("docs/**/*.md")]:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        fence, width = False, 0
+        for i, line in enumerate(lines, 1):
+            fence ^= line.lstrip().startswith("```")
+            if fence or not line.strip().startswith("|"):
+                width = 0
+                continue
+            cells = len(top_docs._cells(line))
+            width = width or cells
+            if cells > width:
+                bad.append(f"{path.relative_to(root)}:{i}")
+    assert not bad  # 코드 안의 | 는 \\| 로 적어야 칸이 나뉘지 않음
 
 
 def test_docs_mermaid_block_opens_in_browser(db, tmp_path, monkeypatch):
