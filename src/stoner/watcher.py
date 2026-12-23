@@ -4,11 +4,15 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 
 from stoner import mailbox, store
 from stoner.periodic_check import DAY, FAILED, _command
+
+ALERT_AFTER = 3  # consecutive failures before the dispatcher hears about a source
+MAX_BACKOFF = 3600
 
 
 def local(conn, now):
@@ -58,15 +62,27 @@ def prs(repo, old):
             number = str(row["number"])
             items[number] = f"{role} · {pr_status(row, old.get(number, ''))}"
     for number in old.keys() - items.keys():
-        state = json.loads(_command(["gh", "pr", "view", number, "--repo", repo, "--json", "state"]))["state"]
+        try:
+            state = json.loads(_command(["gh", "pr", "view", number, "--repo", repo, "--json", "state"]))["state"]
+        except (subprocess.SubprocessError, ValueError, KeyError):
+            items[number] = old[number]  # Look this PR up again next round without holding back the others.
+            continue
         removed[number] = "no longer listed" if state == "OPEN" else state
     return items, removed
 
 
-def jira():
-    rows = json.loads(_command(["acli", "jira", "workitem", "search", "--jql", "assignee = currentUser()",
+def _jira(condition):
+    rows = json.loads(_command(["acli", "jira", "workitem", "search", "--jql", f"assignee = currentUser() AND {condition}",
                                 "--fields", "key,status", "--paginate", "--json"]))
     return {r["key"]: r["fields"]["status"]["name"] for r in rows}
+
+
+def jira(old):
+    """Read open tickets only. Recently finished ones are read just when a known ticket leaves that list."""
+    items = _jira("statusCategory != Done")
+    gone = old.keys() - items.keys()
+    done = _jira("statusCategory = Done AND updated >= -7d") if gone else {}
+    return items, {key: done.get(key, "no longer listed") for key in gone}
 
 
 def collect(conn, source, old, now):
@@ -76,8 +92,7 @@ def collect(conn, source, old, now):
     if source == "local":
         items = local(conn, now)
     elif source == "jira":
-        items = jira()
-        removed = {key: "no longer listed" for key in (old or {}).keys() - items.keys()}
+        items, removed = jira(old or {})
     else:
         items, removed = prs(source[3:], old or {})
     if old is None and source != "local":
@@ -130,6 +145,34 @@ def discover(conn, now):
     return sorted(set(sources))
 
 
+def _round(stop, sources, failures, now, seconds, batch, automatic, log):
+    """Poll each source that is due. A failing source is retried less often, up to hourly, and the dispatcher
+    hears once when it keeps failing and once when it works again. failures: {source: (count, next try)}."""
+    changes = []
+    for source in sources:
+        if stop.is_set():
+            return
+        count, retry_at = failures.get(source, (0, 0))
+        if now < retry_at:
+            continue
+        try:
+            with closing(store.connect()) as conn:
+                poll(conn, source, now, batch, automatic=automatic)
+        except Exception as exc:
+            log(f"watch {source}: {type(exc).__name__}")
+            count += 1
+            failures[source] = count, now + min(seconds * 2 ** (count - 1), max(seconds, MAX_BACKOFF))
+            if count == ALERT_AFTER:
+                changes.append(f"{source} · failed {count} times in a row ({type(exc).__name__}) · check its login or network")
+        else:
+            if failures.pop(source, (0, 0))[0] >= ALERT_AFTER:
+                changes.append(f"{source} · working again")
+    if changes:
+        with closing(store.connect()) as conn, conn:
+            mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
+                         subject=f"watch · sources · {int(now)}", body="\n".join(changes), now=now)
+
+
 def start(stop, log):
     automatic = "STONER_WATCH" not in os.environ
     enabled = set(os.getenv("STONER_WATCH", "local").split(","))
@@ -150,6 +193,7 @@ def start(stop, log):
         return
 
     def run():
+        failures = {}
         while not stop.is_set():
             extra = []
             if automatic:
@@ -158,14 +202,10 @@ def start(stop, log):
                         extra = discover(conn, time.time())
                 except Exception as exc:
                     log(f"watch discovery: {type(exc).__name__}")
-            for source in sources + extra:
-                if stop.is_set():
-                    return
-                try:
-                    with closing(store.connect()) as conn:
-                        poll(conn, source, time.time(), batch, automatic=automatic)
-                except Exception as exc:
-                    log(f"watch {source}: {type(exc).__name__}")
+            try:
+                _round(stop, sources + extra, failures, time.time(), seconds, batch, automatic, log)
+            except Exception as exc:  # the notice itself could not be stored
+                log(f"watch notice: {type(exc).__name__}")
             stop.wait(seconds)
 
     threading.Thread(target=run, daemon=True, name="stoner-watch").start()

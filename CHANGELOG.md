@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- When a watched source (GitHub, Jira, Slack or local work) fails three times in a row, `stoner listen` tells the dispatcher once, and once more when it works again. A failing source is retried less often, up to hourly. Before, failures only went to the log every 5 minutes.
+- The Jira watch reads only open tickets assigned to you, instead of every ticket you ever finished. A ticket that leaves the list is reported with its final status when it was finished in the last 7 days.
+
+### Fixed
+
+- A pull request that can no longer be looked up does not hold back other changes in the same repository.
+
 ## [0.2.20] - 2026-12-23
 
 **When upgrading:** once `stoner listen` restarts on 0.2.20 it checks local work every 5 minutes and, without any setting, also reads GitHub, Jira and Slack through integrations already in use on this machine. Changes go to the dispatcher inbox. Set `STONER_WATCH=local` in the listen environment to keep the checks local, or `STONER_WATCH=off` to turn them off.
