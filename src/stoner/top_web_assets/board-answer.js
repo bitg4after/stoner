@@ -29,12 +29,14 @@ const boardAnswers = (() => {
       said: said => `보낸 답: ${said}`, allow: "허용", deny: "거부", openToAllow: "대화에서 허용하기", screen: "화면 읽고 답하기",
       elsewhere: "이 요청이 있는 화면 열기", retry: "전달됐는지 알 수 없습니다. 같은 답을 다시 보내도 두 번 전달되지 않습니다.",
       still: "답을 보냈지만 에이전트가 아직 기다리고 있습니다.", closed: "질문이 그사이 닫히거나 바뀌었습니다.",
-      missed: (said, why) => `전달되지 않은 답: ${said}. ${why}`},
+      missed: (said, why) => `전달되지 않은 답: ${said}. ${why}`,
+      unsure: said => `전달됐는지 확인하지 못한 답: ${said}. 질문은 닫혔습니다. 대화에서 확인해 주세요.`},
     en: {hint: "Type your answer", to: name => `Answer ${name}`, send: "Send answer", sending: said => `Sending: ${said}`,
       said: said => `You answered: ${said}`, allow: "Allow", deny: "Deny", openToAllow: "Allow in the chat", screen: "Read the screen and answer",
       elsewhere: "Open the page with this request", retry: "It is unknown whether this arrived. Sending the same answer again delivers it only once.",
       still: "Your answer was sent, but the agent is still waiting.", closed: "The question closed or changed in the meantime.",
-      missed: (said, why) => `Not delivered: ${said}. ${why}`},
+      missed: (said, why) => `Not delivered: ${said}. ${why}`,
+      unsure: said => `It is unknown whether this arrived: ${said}. The question has closed. Check the chat.`},
   };
   const text = () => labels[language];
   const entries = new Map();
@@ -67,15 +69,15 @@ const boardAnswers = (() => {
       {...row.message, mode: "send", body: answer, binding: row.binding, subject: ""};
     const signature = JSON.stringify(payload);
     if (state.signature !== signature) Object.assign(state, {signature, request: crypto.randomUUID()});
-    Object.assign(state, {sending: true, error: "", said, card});
+    Object.assign(state, {sending: true, error: "", unsure: false, said, card});
     changed(card, state);
     try {
       const {ok, result} = await postWrite(ask.token ? ask.path : "/api/messages", payload, state.request);
-      if (ok && result.answered !== false) Object.assign(state, {done: Date.now(), body: "", confirm: "", result: ask.token ? result.result : ""});
+      if (ok && result.answered !== false) Object.assign(state, {done: Date.now(), body: "", confirm: ""});
       else Object.assign(state, {signature: null, error: ok ? result.result : ["conflict", "missingRow", "targetChanged"].includes(result.error) ?
         text().closed : words()[result.error] || words().saveFailed});
     } catch {
-      state.error = text().retry;  // the same answer keeps its request ID
+      Object.assign(state, {error: text().retry, unsure: true});  // the same answer keeps its request ID
     }
     state.sending = false;
     changed(card, state);
@@ -122,6 +124,10 @@ const boardAnswers = (() => {
         oninput: () => {
           state.confirm = typed.value;
           allow.disabled = !["허용", "allow"].includes(typed.value.trim());
+        }, onkeydown: event => {
+          if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          if (!event.repeat) allow.click();
         }});
       typed.value = state.confirm;
       allow.disabled = !["허용", "allow"].includes(typed.value.trim());
@@ -137,18 +143,45 @@ const boardAnswers = (() => {
     return add(box, make("p", {class: "why"}, ask.danger ? words().permissionAtTerminal : words().askNotes[ask.note] || words().askElsewhere));
   }
 
-  // Controls that have just appeared or moved ignore input for a moment, and a held Enter never presses one.
+  // A button answers only after it has been in the same place, for the same question, for a moment. A press just after
+  // something moved or replaced it was meant for what was there before: another card, a line above, the chat that
+  // loaded, another terminal screen. The page looks at the buttons themselves, because any of these can move them.
   function protect(area) {
-    let until = 0;
+    let known = new Map();
+    const id = el => el.dataset.key ? el.dataset.key + "\n" + el.textContent : el;
+    function look(el) {
+      const {x, y} = el.getBoundingClientRect(), at = {x, y, left: x, top: y, room: 0, reads: el.closest(".tab-screen")?.querySelector("pre")?.textContent};
+      for (let up = el.parentElement; up; up = up.parentElement) {
+        at.left += up.scrollLeft;
+        at.top += up.scrollTop;
+        at.room += up.scrollHeight - up.clientHeight;
+      }
+      return at;
+    }
+    const far = (a, b) => Math.abs(a - b) > 3;
+    // Scrolling moves a button too, but the user did that. Then its place in the content and the room to scroll stay the same.
+    const moved = (was, now) => (far(was.x, now.x) || far(was.y, now.y)) &&
+      (far(was.left, now.left) || far(was.top, now.top) || was.room !== now.room);
+    setInterval(() => {
+      if (document.hidden || !area.getClientRects().length) return;
+      const now = performance.now(), next = new Map();
+      for (const el of area.querySelectorAll(".answer button:not(.opens)")) {
+        const at = look(el), was = known.get(id(el)), same = was && was.reads === at.reads;
+        next.set(id(el), {...at, born: same ? was.born : now, still: same && !moved(was, at) ? was.still : now});
+      }
+      known = next;
+    }, 100);
     area.addEventListener("click", event => {
-      if (!event.isTrusted || performance.now() >= until || !event.target.closest(".answer") || event.target.closest(".opens")) return;
+      const el = event.target.closest(".answer button:not(.opens)");
+      if (!event.isTrusted || !el) return;
+      const was = known.get(id(el)), at = look(el), pointer = event.detail > 0;  // the focus follows a button that moves
+      if (was && was.reads === at.reads && performance.now() - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, at))) return;
       event.preventDefault();
       event.stopImmediatePropagation();
     }, true);
     area.addEventListener("keydown", event => {
       if (event.repeat && event.key === "Enter" && event.target.closest(".answer button")) event.preventDefault();
     }, true);
-    return () => { until = performance.now() + QUIET; };
   }
 
   // rows: every request that is open now. What was typed or refused for a question that closed goes to lost, never to
@@ -171,12 +204,14 @@ const boardAnswers = (() => {
   }
 
   const done = row => Boolean(entries.get(key(row))?.done);
+  // Permission for a risky command is typed again each time the chat opens.
+  const forget = () => { for (const state of entries.values()) state.confirm = ""; };
   const unsent = () => [...entries.values()].some(state => state.sending || state.body.trim());
   const look = row => {  // what the controls look like, without the text being typed
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {key, kind, done, controls, protect, reconcile, overdue, unsent, look, saidText: state => text().said(state.said),
-    missed: state => text().missed(state.said, state.error),
+  return {key, kind, done, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said),
+    missed: state => state.unsure ? text().unsure(state.said) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();

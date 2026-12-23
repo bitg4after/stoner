@@ -37,6 +37,18 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .mine > .name :is(h2, span) { font-size: 1.16rem; font-weight: 700; color: var(--ink); }
 #board .column.full h2::before { content: ""; display: inline-block; width: .6rem; height: .6rem; margin-inline-end: .5rem; border-radius: 50%; background: var(--wait); vertical-align: .06em; }
 #board .column.full .body { margin: 0; padding: .7rem; border-radius: .6rem; background: var(--tray); box-shadow: inset 0 2px var(--wait); }
+/* Everything is answered: the column turns quiet. */
+#board .column.calm h2::before { background: var(--done); }
+#board .column.calm .body { background: color-mix(in srgb, var(--done) 7%, var(--bg)); box-shadow: inset 0 2px var(--done); }
+#board .card.sent { background: none; }
+#board .card.sent :is(.ask, code) { color: var(--soft); font-weight: 400; }
+#board .said .live { margin-inline-start: .9rem; color: var(--soft); font-weight: 400; white-space: nowrap; }
+#board-stage .ok::before { content: "✓"; margin-inline-end: .4rem; color: var(--done); font-weight: 800; }
+#board .clear { padding: .5rem .2rem; font-size: 1.16rem; font-weight: 650; }
+#board .clear span { display: block; color: var(--soft); font-size: 1rem; font-weight: 400; }
+#board .ghost { position: fixed; z-index: 3; margin: 0; overflow: hidden; pointer-events: none; list-style: none; background: var(--surface); }
+#board .skip { position: absolute; z-index: 6; padding: .5rem .9rem; border: 1px solid var(--strong); border-radius: .4rem; background: var(--surface); color: var(--ink); }
+#board .skip:not(:focus-visible) { width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 #board .group { margin-top: .7rem; color: var(--soft); font-size: var(--small); font-weight: 600; }
 #board .group:first-child { margin-top: .1rem; }
 #board .none { padding: .3rem .1rem; color: var(--soft); }
@@ -71,6 +83,10 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .card.mine h3 { font-size: var(--small); font-weight: 500; color: var(--ink); }
 #board .ask { margin-top: .1rem; font-weight: 650; line-height: 1.42; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-line; }
 :is(#board, .request) code { display: block; position: relative; z-index: 1; margin-top: .4rem; padding: .45rem .6rem; max-height: 8.5rem; overflow: auto; border-radius: .35rem; background: var(--sunken); font: var(--small)/1.55 ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; cursor: text; }
+/* A long command always shows its scroll bar: the end of it matters before "Allow". */
+:is(#board, .request) code::-webkit-scrollbar { width: .55rem; }
+:is(#board, .request) code::-webkit-scrollbar-thumb { border-radius: .3rem; background: var(--rim); }
+#board-stage ::placeholder { color: var(--soft); opacity: 1; }
 
 /* Answering. The controls lie above the button that covers the whole card. */
 .answer { position: relative; z-index: 1; display: grid; gap: .5rem; margin-top: .6rem; }
@@ -104,7 +120,7 @@ body[data-page="board"] main > header { flex-wrap: wrap; }
 body[data-page="board"] #controls { margin-inline-start: auto; }
 
 /* The chat next to the board. */
-#board-pane { flex: none; width: clamp(24rem, 32vw, 36rem); box-sizing: border-box; min-height: 0; margin-inline-start: 1rem; padding: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-bottom: 0; border-radius: .6rem .6rem 0 0; background: var(--surface); }
+#board-pane { flex: none; width: clamp(24rem, 32vw, 36rem); box-sizing: border-box; min-height: 0; margin-inline-start: 1rem; padding: 0; display: flex; flex-direction: column; overflow: auto; border: 1px solid var(--line); border-bottom: 0; border-radius: .6rem .6rem 0 0; background: var(--surface); }
 #board-pane > header { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; padding: 1rem 1.2rem .8rem; border-bottom: 1px solid var(--line); }
 #board-pane .top { display: flex; gap: .5rem; align-items: start; }
 #board-pane h2 { flex: 1; min-width: 0; font-size: 1.16rem; line-height: 1.38; }
@@ -112,23 +128,42 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 #board-pane .foot { margin: 0; }
 #board-pane .chore { font-weight: 600; }
 #board-pane .row:empty { display: none; }
-#board-pane .requests { order: 1; flex: none; max-height: 48%; overflow: auto; padding: .9rem 1.2rem 1rem; background: var(--tray); box-shadow: inset 0 2px var(--wait); }
-#board-pane .requests:not(:has(.request)) { background: none; box-shadow: inset 0 1px var(--line); }  /* nothing waits: only the last answer */
+#board-pane .requests { order: 1; flex: 0 1 auto; min-height: 9rem; max-height: 72%; margin-top: auto; overflow: auto; box-sizing: border-box; padding: .9rem 1.2rem 1rem; background: var(--tray); box-shadow: inset 0 2px var(--wait); }
+#board-pane .requests:not(:has(.request)) { min-height: 0; background: none; box-shadow: inset 0 1px var(--line); }  /* nothing waits: only the last answer */
 #board-pane .requests .said { margin: 0; }
 #board-pane .request + .request, #board-pane .said + .request { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
 #board-pane .ask { display: block; font-size: 1.08rem; }
 #board-pane .request .ask { max-height: 40vh; overflow: auto; }
+/* The field for the answer stays in view under a long question, so that nobody answers in the message box below it. */
+#board-pane .answer:has(.write) { position: sticky; bottom: -1rem; margin-bottom: -1rem; padding-block: .3rem 1rem; background: var(--tray); }
 /* The conversation, the request and the message box read from top to bottom as one chat. */
-#board-pane #conversation { display: contents; }
+#board-pane #conversation { --muted: var(--soft); --accent: var(--strong); }
+#board-pane #conversation:not([hidden]) { display: contents; }
+#board-pane.loading::after { content: ""; order: 2; flex: none; height: 5.1rem; }
+/* The message box is one row here: the title above already says whom it goes to, and the request needs the room. */
+#board-pane #reply-compose { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .45rem; align-items: end; }
+#board-pane :is(.reply-to, .reply-footer) { display: contents; }
+#board-pane :is(#reply-target, #reply-help[data-shortcuts="true"]) { display: none; }
+#board-pane #reply-help, #board-pane #reply-quote { grid-column: 1 / -1; margin: 0; }
+#board-pane #reply-help { order: 1; }
+#board-pane #reply-body { order: 2; }
+#board-pane #reply-mode { order: 3; max-width: 7rem; }
+#board-pane #reply-send { order: 4; }
+/* The request reads the terminal screen by itself, in its own panel. */
+#board-pane:has(.request .tab-screen) #reply-preview, #board-pane .task-ask > .request-heading, #board-pane .task-ask:has(> .tab-screen) > p { display: none; }
+#board-pane .task-ask { margin: 0; padding: 0; border: 0; background: none; }
+#board-pane .tab-screen { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .7rem; }
+#board-pane .tab-screen > :is(pre, .task-ask-actions, [role="status"], .approval-summary, details) { flex: 1 0 100%; margin: 0; box-sizing: border-box; }
+#board-pane .request .tab-screen button { min-height: 2.3rem; padding: .3rem .8rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }
 #board-pane #history-tools { flex: none; padding: .6rem 1.2rem 0; display: flex; justify-content: space-between; flex-wrap: wrap; gap: .45rem; }
-#board-pane #reply-history { flex: 1 1 0; min-height: 5rem; max-height: none; margin: 0; padding: .3rem 1.2rem; overflow: auto; }
+#board-pane #reply-history { flex: 1 1 0; min-height: 3.4rem; max-height: none; margin: 0; padding: .3rem 1.2rem; overflow: auto; }
 #board-pane #reply-latest { order: 1; align-self: end; margin: .2rem 1.2rem; }
 #board-pane #reply-compose { order: 2; flex: none; margin: .7rem 1.2rem .9rem; }
 #board-pane :is(#reply-status, #reply-move) { order: 2; flex: none; margin: 0 1.2rem .7rem; }
 #board-pane #reply-status:empty { display: none; }
-#board-pane #reply-body { min-height: 2.45rem; height: auto; field-sizing: content; max-height: 20dvh; }
+#board-pane #reply-body { min-height: 2.3rem; margin: 0; height: auto; field-sizing: content; max-height: 20dvh; }
 #board-scrim { position: fixed; inset: 0; z-index: 11; background: rgb(8 10 20 / .5); }
-@media (max-width: 1199px) {
+@media (max-width: 1199px), (max-height: 600px) {
   #board-pane { position: fixed; z-index: 12; inset: 0 0 0 auto; width: min(34rem, 100%); margin: 0; border-block: 0; border-radius: 0; box-shadow: -12px 0 32px rgb(0 0 0 / .28); }
 }
 
@@ -148,7 +183,9 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
   #task-layout button, #board-new, #board-stage :is(.link, .rail, .x, .answer button, .row > button) { min-height: 2.95rem; }
   .write textarea, .answer input { min-height: 2.95rem; font-size: 16px; }
   #board-pane { width: 100%; border: 0; box-shadow: none; }
-  #board-log { order: 5; flex-basis: 100%; }
+  /* Next to the two buttons, where it takes no height: a line that appears must not push the cards down. */
+  #board-log { order: 5; flex: 1 1 4rem; }
+  #board-log ul { inset-inline: auto 0; }
   #board .name { position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; overflow: hidden; clip-path: inset(50%); }
   #board .column.full .body { margin-inline: -.35rem; }
 }
@@ -156,8 +193,7 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 @media (max-height: 600px) {
   body[data-page="board"] { display: block; height: auto; }
   body[data-page="board"] main, #board-stage, #board, #board .columns, #board .column { display: block; height: auto; }
-  #board-pane { overflow: auto; }
-  #board-pane .requests { max-height: none; overflow: visible; }
+  #board-pane .requests { flex: none; max-height: none; overflow: visible; }
   #board .columns { display: grid; }
   #board .body { overflow: visible; }
 }

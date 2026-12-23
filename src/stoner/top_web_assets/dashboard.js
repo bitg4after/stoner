@@ -1483,7 +1483,7 @@ async function poll() {
       }
       return;
     }
-    if (response.status === 204 && personal && ["sessions","tasks","board"].includes(view)) conversation.refresh();
+    if (response.status === 204 && personal && ["sessions","tasks","board"].includes(view)) (view === "board" ? board : conversation).refresh();
     if (response.status !== 204) {
       const data = await response.json();
       if (request.signal.aborted) return;
@@ -2285,13 +2285,15 @@ function screenPanel(ask) {
   keys.className = "task-ask-actions";
   const status = node("span");
   status.setAttribute("role", "status");
-  let hash = "", waitSince;
+  let hash = "", waitSince, quiet = 0;
   const checked = node("small");
   const controls = () => box.querySelectorAll("button, input");
   function show(view) {
     hash = view.hash;
     waitSince = view.waitSince ?? waitSince;
     checked.textContent = [view.terminal, new Date().toLocaleTimeString(language)].filter(Boolean).join(" · ");
+    // The second click of a double click was meant for the prompt before this one.
+    if (pre.textContent && pre.textContent !== view.screen) quiet = performance.now() + 500;
     pre.textContent = view.screen;
     keys.replaceChildren();
     if (!ask.keys || !view.screen?.trim() || (ask.note === "codex" && !waitSince)) return;
@@ -2309,7 +2311,7 @@ function screenPanel(ask) {
   function keyButton(label, value) {
     const button = node("button", label);
     button.type = "button";
-    button.addEventListener("click", () => press(value));
+    button.addEventListener("click", () => { if (performance.now() >= quiet) press(value); });
     return button;
   }
   async function load() {
