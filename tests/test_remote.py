@@ -1754,6 +1754,21 @@ def test_a_cd_command_in_two_folders_closes_neither(env, ended_in):
     assert calls["keys"] == [] and _row(conn, first)["closed_at"] is None
 
 
+def test_a_cd_command_in_two_folders_leaves_the_wait_of_another_prompt(env):
+    """어느 쪽이 끝났는지 몰라 아무것도 닫지 않을 때, 함께 떠 있던 다른 창의 '내 답 필요' 까지 풀렸음."""
+    conn, _ = env
+    command = "cd /lab/x && make"
+    for i, cwd in enumerate(("/lab/a", "/lab/b")):
+        _request(100.0 + i / 10, "Bash", {"command": command}, cwd)
+    other = _request(100.2, "Bash", {"command": "touch c.txt"}, "/lab/a")
+    pair = conn.execute("SELECT wait_key FROM remote_ask WHERE command = ?", (command,)).fetchone()[0]
+    with conn:
+        conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = 's1'", (pair,))
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": "/lab/x",
+                           "tool_input": {"command": command}, "tool_response": {}, "tool_use_id": "t"}, 110.0)
+    assert conn.execute("SELECT tool_use_id, cleared_at FROM session_wait WHERE session_id = 's1'").fetchone() == (_row(conn, other)["wait_key"], None)
+
+
 def test_a_finished_tool_closes_the_request_of_its_own_folder(env):
     conn, calls = env
     first, second = (_request(100.0 + i / 10, "Bash", {"command": "touch one.txt"}, cwd) for i, cwd in enumerate(("/lab/proj", "/lab/other")))

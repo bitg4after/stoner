@@ -190,11 +190,21 @@ def _finish(conn, session_id: str, now: float, keys: list[str], cwd: str | None)
     answered = "(state = 'done' AND answered_at IS NOT NULL)"
     same = (f"FROM remote_ask WHERE session_id = ?2 AND wait_key IN (?3, ?4) AND closed_at IS NULL AND NOT ({answered} AND answer = 'n') "
             "AND state <> 'reissued' AND created_at >= COALESCE((SELECT last_prompt_at FROM agent_session WHERE session_id = ?2), 0) - 1")
+    def pass_on(asked: float) -> bool:
+        """대기를 함께 부른 다른 도구의, 아직 답을 기다리는 창으로 넘김."""
+        return conn.execute(
+            "UPDATE session_wait SET tool_use_id = r.wait_key FROM (SELECT wait_key FROM remote_ask WHERE session_id = ?1 "
+            f"AND kind = 'permission' AND (mode IS NULL OR mode = 'away-key') AND wait_key NOT IN (?2, ?3) AND NOT {answered} "
+            "AND closed_at IS NULL AND state <> 'reissued' AND ABS(COALESCE(origin_at, created_at) - ?4) < ?5 "
+            "ORDER BY COALESCE(origin_at, created_at) LIMIT 1) r "
+            "WHERE session_id = ?1 AND cleared_at IS NULL AND tool_use_id IN (?2, ?3)",
+            (session_id, *keys, asked, TOGETHER_SEC)).rowcount > 0
+
     with conn:
-        twins = conn.execute(f"SELECT DISTINCT cwd, command {same} AND ?1 = ?1", (now, session_id, *keys)).fetchall()
-        if len({c for c, _ in twins}) > 1 and (cwd not in {c for c, _ in twins}
-                                               or any(re.search(r"\b(cd|pushd|popd)\b", x or "") for _, x in twins)):
-            return False
+        twins = conn.execute(f"SELECT cwd, command, MAX(COALESCE(origin_at, created_at)) {same} AND ?1 = ?1 GROUP BY cwd, command", (now, session_id, *keys)).fetchall()
+        folders = {folder for folder, *_ in twins}
+        if len(folders) > 1 and (cwd not in folders or any(re.search(r"\b(cd|pushd|popd)\b", command or "") for _, command, _ in twins)):
+            return pass_on(max(at for *_, at in twins))  # 어느 쪽이 끝났는지 몰라도, 다른 창이 기다리면 '내 답 필요' 는 그대로
         ended = conn.execute(
             f"UPDATE remote_ask SET closed_at = ?1 WHERE token = (SELECT token {same} "
             f"ORDER BY cwd IS ?5 DESC, state = 'skipped', {answered} DESC, created_at LIMIT 1) "
@@ -204,13 +214,7 @@ def _finish(conn, session_id: str, now: float, keys: list[str], cwd: str | None)
         # 같은 요청을 guard 와 PermissionRequest 가 따로 남긴 것 (앞의 것은 skipped)
         conn.execute("UPDATE remote_ask SET closed_at = ? WHERE session_id = ? AND wait_key IN (?, ?) AND cwd IS ? AND closed_at IS NULL "
                      "AND state = 'skipped' AND ABS(created_at - ?) < ?", (now, session_id, *keys, ended[1], ended[0], TOGETHER_SEC))
-        return conn.execute(
-            "UPDATE session_wait SET tool_use_id = r.wait_key FROM (SELECT wait_key FROM remote_ask WHERE session_id = ?1 "
-            f"AND kind = 'permission' AND (mode IS NULL OR mode = 'away-key') AND wait_key NOT IN (?2, ?3) AND NOT {answered} "
-            "AND closed_at IS NULL AND state <> 'reissued' AND ABS(COALESCE(origin_at, created_at) - ?4) < ?5 "
-            "ORDER BY COALESCE(origin_at, created_at) LIMIT 1) r "
-            "WHERE session_id = ?1 AND cleared_at IS NULL AND tool_use_id IN (?2, ?3)",
-            (session_id, *keys, ended[0], TOGETHER_SEC)).rowcount > 0
+        return pass_on(ended[0])
 
 
 def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *, event: str | None = None,

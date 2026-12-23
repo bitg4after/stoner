@@ -19,6 +19,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- When one of two identical `cd …` commands in different folders ends, another prompt that is still open keeps its "Needs you". The automatic denial of a dispatcher prompt no longer denies and reports the same request of an identical pair again.
 - Passwords given as command arguments are hidden in channels, the web and reports, and such commands count as risky: `mysql -p…`, `curl -u name:…`, `docker login -p …`, `PGPASSWORD=…`, `scheme://name:…@host` and others. They went to the channel as they were. These commands no longer get an Allow button in a channel.
 - Small orange, green and accent text in the web is readable in every color theme (contrast of 4.5 or more). In most light themes it was between 2 and 4. The theme colors themselves stay the same.
 - `stoner top` ends when its terminal is gone. Under a parent that ignores hangups (such as `nohup`), it used to keep running and take a whole CPU core.
