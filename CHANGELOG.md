@@ -6,11 +6,16 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Telegram replies, buttons and approval cards go out faster: `stoner listen` keeps its connection to Telegram open instead of connecting again for every call. Six calls in a row took 2.2 s instead of 4.8 s on one Mac. A message that was fully sent but got no answer is not repeated on the spot, and proxy setups work as before.
+
 ### Fixed
 
 - Allow and Deny from the web, Telegram and Slack no longer go to a different prompt that is on screen. When Claude calls several tools together, it shows one prompt at a time, and allowing the later command could approve the command shown first. Keys are now sent only when the command inside the open prompt is the requested one. Otherwise you are told that nothing was sent. Tools whose prompt stoner does not recognize, such as `Skill`, must be answered in the tab.
 - When several tools are called together, the button you get is for the prompt that is open now. Requests in the middle can be answered too.
 - In away mode, if the prompt of a risky action could not be closed, you are told so instead of "denied".
+- Typing in the approval group no longer starts a remote approval session, which sends risky permission prompts as plain buttons for 8 hours. Only a message in the one-to-one chat starts it, as documented. `/revoke` now also works in the approval group.
 
 ## [0.2.22] - 2026-12-23
 

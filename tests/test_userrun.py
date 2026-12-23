@@ -1788,6 +1788,28 @@ def test_script_ai_note_is_removed_when_closed(benv, monkeypatch):
     assert any(e[1] == note_ext and "AI 참고 설명 지움" in e[2] for e in env.ch.edits)
 
 
+# ---------- 원격 승인 세션 (approval_session.py) 은 1:1 대화로만 시작 ----------
+
+def test_typing_in_the_approval_group_does_not_start_a_relaxed_session(env):
+    """승인 그룹에 /run 이나 코드를 쓸 때마다 위험 권한 확인이 8시간 일반 버튼으로 바뀌었음 (규격은 1:1 대화만)."""
+    from stoner import approval_session
+    with env.conn:
+        store.set_setting(env.conn, "remote_approval_hours", "8")  # 시험에서는 기본이 꺼짐
+    register(env, script(env))
+    code = announce(env)
+    for n, text in enumerate(["/run", "hello", f"/run {code}"]):
+        (_, r), = ingest(env, group(n, text))
+        assert r.notice is None and approval_session.active("telegram", T0 + 1) is None
+    (_, r), = ingest(env, dm(0, f"/run {code}"))                  # 대화를 잘못 골라 거부된 말로도 열리지 않음
+    assert "거부" in env.ch.sent[-1][1] and r.notice is None
+    (_, r), = ingest(env, dm(1, "/help"))
+    assert "원격 승인 세션 시작" in r.notice and approval_session.active("telegram", T0 + 1)
+    ingest(env, group(9, "/revoke", author="999"))                # 낯선 사람은 끝내지 못함
+    assert approval_session.active("telegram", T0 + 1)
+    (_, r), = ingest(env, group(10, "/revoke@stoner_bot"))        # 그룹에서는 텔레그램이 봇 이름을 붙임
+    assert "원격 승인 세션 끝냄" in env.ch.sent[-1][1] and r.notice is None and approval_session.active("telegram", T0 + 1) is None
+
+
 # ---------- 묶음 승인 (batch.py) ----------
 
 def batch_card(env):
