@@ -1944,11 +1944,13 @@ function renderAnswered() {
   const says = {
     sent: () => tr("보냈습니다. 읽기를 기다리는 중", "Sent. Waiting to be read"),
     late: () => tr("아직 안 읽었습니다. 작업자 탭을 확인하세요", "Not read yet. Check the worker's tab"),
+    ended: () => tr("답을 읽기 전에 세션이 끝났습니다", "The session ended before reading it"),
     read: () => tr("작업자가 답을 읽었습니다", "The worker read your answer"),
     working: ({stopped}) => stopped ? tr(`${stopped} 멈춰 있던 일이 다시 움직입니다`, `Moving again after waiting ${stopped}`) :
       tr("답을 읽고 일하는 중입니다", "Read. The worker is on it"),
     replied: () => tr("작업자가 회신했습니다", "The worker replied")
   };
+  const news = [];
   const rows = items.map(item => {
     let row = answeredRows.get(item.id);
     if (!row) {
@@ -1967,6 +1969,9 @@ function renderAnswered() {
       [when, minutes < 1 ? tr("방금", "just now") : tr(`${minutes}분 전`, `${minutes}m ago`)]]) {
       if (part.textContent !== text) part.textContent = text;
     }
+    // Read out a new stage only, not the time that changes every minute.
+    if (row.dataset.stage !== item.stage && row.dataset.next !== item.stage) news.push(item.title + ". " + says[item.stage](item));
+    row.dataset.next = item.stage;
     // The page draws the earlier stage first, so the step to the next one is seen.
     requestAnimationFrame(() => { row.dataset.stage = item.stage; });
     row.disabled = !item.task && !item.session;
@@ -1974,7 +1979,10 @@ function renderAnswered() {
     return row;
   });
   for (const id of [...answeredRows.keys()]) if (!items.some(item => item.id === id)) answeredRows.delete(id);
-  if (rows.length !== box.children.length || rows.some((row, index) => row !== box.children[index])) box.replaceChildren(...rows);
+  // Move only what changed, so that a focused row keeps its focus.
+  for (const old of [...box.children]) if (!rows.includes(old)) old.remove();
+  rows.forEach((row, index) => { if (!row.isConnected) box.insertBefore(row, box.children[index] || null); });
+  if (news.length) element("answered-news").textContent = news.join(" ");
   box.hidden = !rows.length;
 }
 

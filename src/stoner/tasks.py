@@ -60,7 +60,7 @@ _EN = {
     "최근 완료": "recently finished",
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
     "답 보냄 · 읽기를 기다리는 중": "answer sent · not read yet", "⚠ 답을 {when}째 안 읽음": "⚠ answer unread for {when}",
-    "답 읽음 · 다시 시작함": "answer read · working again",
+    "답 읽음": "answer read", "답 읽음 · 다시 시작함": "answer read · working again",
     "⚠ {when} 조용": "⚠ quiet {when}", "⚠ 세션 끝남": "⚠ session ended",
     "세션 끝남 · 확인 필요": "session ended · check",
     "handoff {id} 없음": "handoff {id} not found",
@@ -103,9 +103,6 @@ RECENT_DONE_MAX = 5
 BACKFILL_HOURS = 72
 BACKFILL_SETTING = "task_handoff_backfill"  # 보충을 끝낸 표시 (한 번만)
 STALE_SETTING = "task_stale_min"
-ANSWER_LATE = 5 * 60     # 답을 보낸 지 이만큼 지나도 안 읽으면 알림
-ANSWER_SHOWN = 15 * 60   # 읽은 뒤 이만큼만 보임
-ANSWER_KEPT = 86400      # 안 읽은 답은 하루까지만
 SETTINGS = {STALE_SETTING: ("30", "할 일표에서 아무 변화 없이 이 분 동안 조용하면 표시 (기본 30)")}
 COLUMNS = ("id", "source_id", "handoff_id", "channel", "title", "owner", "state", "next_step", "note",
            "created_at", "updated_at", "done_at")
@@ -679,7 +676,7 @@ class Row:
     done_by: float | None = None
     tags: list[str] = field(default_factory=list)  # 할 일 태그 (task_tag)
     choices: dict | None = None
-    answer: tuple[float, float | None] | None = None  # 사용자가 마지막으로 보낸 답: (보낸 시각, 읽은 시각)
+    answer: object | None = None  # 이 일의 질문에 사용자가 마지막으로 보낸 답 (answers.Answer)
     active_at: float | None = None  # 열린 할 일의 마지막 활동 (할 일 변경·맡은 세션 활동 중 늦은 쪽). 조용 판정과 같은 시각
 
     @property
@@ -795,33 +792,20 @@ def _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, *, web):
     return None
 
 
-def _answer(conn, task: Task, now: float) -> tuple[float, float | None] | None:
-    """사용자가 이 할 일에 마지막으로 보낸 답 (웹·터미널 top): (보낸 시각, 맡은 세션이 읽은 시각).
-    답은 원 handoff 나 그 handoff 에 대한 회신 질문에 이어짐. 알림만 하는 메모(normal)는 답이 아님."""
-    if not task.handoff_id or not task.owner:
-        return None
-    row = conn.execute(
-        "SELECT m.created_at, (SELECT MIN(d.delivered_at) FROM delivery d WHERE d.message_id = m.id "
-        "AND d.session_id = m.to_value AND d.status = 'delivered') FROM message m "
-        "WHERE m.to_type || ':' || m.to_value = ? AND m.created_at >= ? AND m.kind = 'event' AND m.sender = 'user' "
-        "AND m.priority = 'wake' AND (m.expires_at IS NULL OR m.expires_at > ?) AND (m.reply_to = ? OR EXISTS "
-        "(SELECT 1 FROM message q WHERE q.id = m.reply_to AND q.kind = 'reply' AND q.reply_to = ?)) "
-        "ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
-        ("session:" + task.owner, now - ANSWER_KEPT, now, task.handoff_id, task.handoff_id)).fetchone()
-    return row if row and (row[1] is None or now - row[1] <= ANSWER_SHOWN) else None
+def _answers(conn, now: float) -> dict:
+    from stoner import answers
+    return {answer.task: answer for answer in answers.recent(conn, now) if answer.task is not None}
 
 
 def answer_label(row: "Row", now: float) -> str:
-    """답한 뒤 그 일이 어떻게 되는지 한 줄. 다른 대기가 떠 있거나 보일 것이 없으면 빈 글."""
+    """답한 뒤 그 일이 어떻게 되는지 한 줄 (answers.recent). 다른 대기가 떠 있거나 보일 것이 없으면 빈 글."""
     if not row.answer or row.wait_reason or row.owner_ended:
         return ""
-    sent, read = row.answer
-    if read is not None:
-        return t("답 읽음 · 다시 시작함") if row.shown_state == "working" else ""
-    return t("⚠ 답을 {when}째 안 읽음", when=_dur(now - sent)) if now - sent >= ANSWER_LATE else t("답 보냄 · 읽기를 기다리는 중")
+    return {"sent": t("답 보냄 · 읽기를 기다리는 중"), "late": t("⚠ 답을 {when}째 안 읽음", when=_dur(now - row.answer.sent)),
+            "read": t("답 읽음"), "working": t("답 읽음 · 다시 시작함")}.get(row.answer.stage, "")
 
 
-def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True) -> Row:
+def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True, answer=None) -> Row:
     task, done_by = _effective_task(conn, record)
     reply = _reply(conn, task) if include_reply else None
     if include_reply:
@@ -848,10 +832,9 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
         if shown == "working" and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE):
             shown = IDLE
     # 권한·질문 창이 떠 있는 동안만 빼고 조용 판정 (손으로 waiting-user 로 둔 줄도 오래 그대로면 표시)
-    answer = None if ended else _answer(conn, task, now)
-    last = max(task.updated_at, seen or 0, answer[1] or 0 if answer else 0)
+    last = max(task.updated_at, seen or 0, answer.read or 0 if answer else 0)
     # 안 읽은 답이 있으면 조용한 시간 대신 답이 어디까지 갔는지 보임 (answer_label)
-    unread = answer is not None and answer[1] is None
+    unread = answer is not None and answer.read is None
     quiet = last if not reason and not ended and not unread and now - last >= quiet_after else None
     choices = None
     if shown == "waiting-user" and record[len(COLUMNS)] in lanes.OPEN_STATES:
@@ -864,7 +847,7 @@ def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply:
     record = conn.execute(_VIEW_SQL + "WHERE t.id = ?", (task_id,)).fetchone()
     if not record:
         return None
-    row = _view_row(conn, record, now, stale_sec(conn), include_reply=include_reply)
+    row = _view_row(conn, record, now, stale_sec(conn), include_reply=include_reply, answer=_answers(conn, now).get(task_id))
     row.tags = tag_mod.by_task(conn).get(task_id, [])
     return row
 
@@ -882,8 +865,9 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *,
     ).fetchall()
     quiet_after = stale_sec(conn)
     open_rows, done_rows = [], []
+    answered = _answers(conn, now)
     for record in rows:
-        row = _view_row(conn, record, now, quiet_after, include_reply=include_reply)
+        row = _view_row(conn, record, now, quiet_after, include_reply=include_reply, answer=answered.get(record[0]))
         row.tags = task_tags.get(row.task.id, [])
         if name and name not in row.tags:
             continue

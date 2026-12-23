@@ -31,9 +31,9 @@ def binding(conn, task):
 
 
 def asked_since(conn, sid, bound):
-    """When the reply question that this answer is bound to started waiting. Sending the answer ends that wait."""
+    """When the reply question that this answer is bound to started waiting. None when the answer cannot reach it."""
     question = (bound or {}).get("question")
-    row = question and conn.execute(
+    row = question and quote_target(conn, question) == sid and conn.execute(
         "SELECT since FROM session_wait WHERE session_id=? AND cleared_at IS NULL AND reason=? AND reply_id=?",
         (sid, lanes.REPLY_REASON, question)).fetchone()
     return row[0] if row else None
@@ -164,6 +164,10 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     if note and mailbox.is_dispatcher(conn, sid):  # the dispatcher always wakes on events
         raise StaleTarget
     question = (quote or bound.get("question")) if bound else None
+    # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
+    implied = wait_since is None and not quote and not note
+    if implied:
+        wait_since = asked_since(conn, sid, bound)
     parent = reply_to or quote
     reference = question
     if wait_since is not None:
@@ -176,7 +180,8 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
             # retaining the handoff as context. Never route to an external sender.
             if not question or question != wait[1] or quote_target(conn, question) != sid:
                 raise StaleTarget
-            parent, reference = question, reply_to
+            if not implied:
+                parent, reference = question, reply_to
             # Consume this wait atomically with the message. waittab.clear would commit early.
             if not conn.execute(
                 waittab.DEFER_RESTORE_SQL + " AND since=? AND reason=? AND reply_id=?",
@@ -198,6 +203,8 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     )
     request, digest = receipt or (mid, None)
     payload = {"id": mid, "digest": digest}
+    if wait_since is not None:  # what this message answered (answers.recent)
+        payload["answered"] = {"since": wait_since, "task": bound["task"] if bound else None}
     if dispatch is not None:
         payload["dispatch"] = {**dispatch, "to": sid, "topic": dispatch["topic"] or "d:" + mid}
     conn.execute(

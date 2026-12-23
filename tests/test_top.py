@@ -2519,7 +2519,6 @@ def test_terminal_answer_ends_the_wait_and_shows_when_it_is_read(db, monkeypatch
     conn, _ = db
     now = time.time()
     monkeypatch.setattr(top.adapters, "push", lambda *a: None)
-    monkeypatch.setattr(lanes, "view_state", lambda *a: lanes.RUNNING)
     with conn:
         hid = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value="sess-1", subject="파티션", body="정하기", now=now - 3000)
         tid = top.tasks.add(conn, "파티션 수 정하기", now - 3000, owner="sess-1", handoff_id=hid)
@@ -2539,16 +2538,20 @@ def test_terminal_answer_ends_the_wait_and_shows_when_it_is_read(db, monkeypatch
     app.handle(ord("m"), 40)
     app.compose["text"] = "네, 24개로 해 주세요"
     app.send_compose()
-    assert "할 일 목록" in app.message
+    assert app.message.startswith("답 보냄")
     mid, parent = conn.execute("SELECT id, reply_to FROM message WHERE sender='user'").fetchone()
-    assert parent == asked and conn.execute("SELECT cleared_at IS NOT NULL FROM session_wait").fetchone() == (1,)
-    assert shown() == ("working", False, "답 보냄 · 읽기를 기다리는 중")
+    assert parent == hid and conn.execute("SELECT cleared_at IS NOT NULL FROM session_wait").fetchone() == (1,)
+    assert shown()[1:] == (False, "답 보냄 · 읽기를 기다리는 중")
     app.reload()
     app.draw(screen := FakeScreen(40, 132))
     assert any("답 보냄" in screen.line(y) for y in range(40))
     assert shown(time.time() + 600)[1:] == (False, "⚠ 답을 10분째 안 읽음")
-    with conn:
+    with conn:  # 읽은 것만으로는 다시 일한다고 하지 않음
         mailbox.mark_delivered(conn, [mid], "sess-1", "hook-inject", time.time())
+        conn.execute("UPDATE agent_session SET turn_ended_at=? WHERE session_id='sess-1'", (now - 2400,))
+    assert shown() == ("idle", False, "답 읽음")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=?, turn_ended_at=NULL WHERE session_id='sess-1'", (time.time(), time.time()))
     assert shown() == ("working", False, "답 읽음 · 다시 시작함")
     assert shown(time.time() + 3600)[2] == ""
 

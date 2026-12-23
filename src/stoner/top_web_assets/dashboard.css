@@ -86,6 +86,7 @@ input, select {
 }
 .task-reason[data-urgent="false"] { color: var(--muted); }
 .task-reason[data-answered] { color: var(--done); }
+#answered-news { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 #answered { margin: .85rem 1rem; display: grid; gap: .3rem; }
 #answered button {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: .8rem; width: 100%;
@@ -112,8 +113,8 @@ input, select {
 #answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"]) i:nth-child(2)::before,
 #answered :is([data-stage="working"], [data-stage="replied"]) i:nth-child(3)::before { background-position: 0 0; }
 #answered :is([data-stage="working"], [data-stage="replied"]) > span:not(.answered-track) { color: var(--done); }
-#answered [data-stage="late"] > span:not(.answered-track) { color: var(--wait); }
-#answered [data-stage="late"] i:first-child { background: var(--wait); border-color: var(--wait); }
+#answered :is([data-stage="late"], [data-stage="ended"]) > span:not(.answered-track) { color: var(--wait); }
+#answered :is([data-stage="late"], [data-stage="ended"]) i:first-child { background: var(--wait); border-color: var(--wait); }
 @media (prefers-reduced-motion: no-preference) {
   #answered [data-stage="sent"] i:nth-child(2), #answered [data-stage="read"] i:nth-child(3) { animation: answer-next 1.2s ease-in-out infinite alternate; }
 }

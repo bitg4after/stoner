@@ -2270,49 +2270,146 @@ def test_needs_you_replies_to_the_waiting_message_and_rejects_stale_targets(brow
     assert not conn.execute("SELECT 1 FROM outbound").fetchone()
 
 
-@pytest.mark.parametrize("browser_api", [True], indirect=True)
-def test_needs_you_follows_an_answer_until_the_worker_moves_again(browser_api, seeded, monkeypatch):
+@pytest.fixture
+def answered(browser_api, seeded, monkeypatch):
+    """40분 기다린 회신 질문에 웹에서 답한 뒤. (질문한 일, 답 ID, 내 응답의 진행 목록, 할 일 줄)"""
     from stoner import adapters
 
     conn, tid = seeded
-    now = time.time()
     monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
-    working = [lanes.IDLE]
-    monkeypatch.setattr(lanes, "view_state", lambda *_: working[0])
-    hid, _ = _waiting_reply(conn, tid, now - 2400)
+    now = time.time()
+    _waiting_reply(conn, tid, now - 2400)
+    _turn_state(conn, prompted=now - 2500, ended=now - 2400)
     row, = _rows(browser_api, "responses")
     status, result = _send_top(browser_api, {**row["message"], "binding": row["binding"], "body": "PRIVATE_ANSWER"})
     assert status == 200
 
-    def answered(path="responses"):
-        raw = browser_api(f"/api/{path}")[2]
+    def progress():
+        raw = browser_api("/api/responses")[2]
         assert b"PRIVATE_ANSWER" not in raw and b"PRIVATE_REPLY" not in raw
         return json.loads(raw)["answered"]
 
-    def task_row():
-        return next(row for row in _rows(browser_api) if row["id"] == str(tid))
+    def task_row(ref=tid):
+        return next(row for row in _rows(browser_api) if row["id"] == str(ref))
+    return conn, tid, result["id"], progress, task_row
 
-    item, = answered()
+
+def _turn_state(conn, *, prompted, ended=None):
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=?, turn_ended_at=? WHERE session_id='web-sid'",
+                     (prompted, max(prompted, ended or 0), ended))
+
+
+def _deliver(conn, mid, adapter="hook-inject", at=None):
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "web-sid", adapter, at or time.time())
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_needs_you_follows_an_answer_until_the_worker_moves_again(answered):
+    conn, tid, mid, progress, task_row = answered
+    item, = progress()
     assert (item["stage"], item["title"], item["task"], item["stopped"]) == ("sent", "Visible task", str(tid), "40m")
     assert task_row()["answered"] == "ok" and "not read yet" in task_row()["reason"] and not task_row()["quiet"]
+    _deliver(conn, mid)
+    assert progress()[0]["stage"] == "read" and "working again" not in task_row()["reason"]
+    _turn_state(conn, prompted=time.time())
+    assert progress()[0]["stage"] == "working" and "working again" in task_row()["reason"]
     with conn:
-        conn.execute("UPDATE message SET created_at=created_at-600 WHERE id=?", (result["id"],))
-    assert answered()[0]["stage"] == "late" and task_row()["answered"] == "late"
-    with conn:
-        conn.execute("UPDATE message SET created_at=created_at+600 WHERE id=?", (result["id"],))
-        mailbox.mark_delivered(conn, [result["id"]], "web-sid", "hook-inject", time.time())
-    assert answered()[0]["stage"] == "read"
-    working[0] = lanes.RUNNING
-    with conn:  # 새 턴의 hook 기록
-        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='web-sid'", (time.time(),))
-    assert answered()[0]["stage"] == "working" and "working again" in task_row()["reason"]
-    with conn:
+        hid, = conn.execute("SELECT handoff_id FROM task WHERE id=?", (tid,)).fetchone()
         mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp", reply_to=hid,
                      body="PRIVATE_REPLY", now=time.time())
-    assert answered()[0]["stage"] == "replied"
-    with conn:  # 알림만 하는 메모와 오래된 답은 따라가지 않음
-        conn.execute("UPDATE message SET priority='normal' WHERE id=?", (result["id"],))
-    assert answered() == [] and "answered" not in task_row()
+    assert progress()[0]["stage"] == "replied"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("adapter", ["codex-queue", "cmux-message", "herdr-prompt"])
+def test_a_queued_answer_is_not_read_until_a_new_turn_starts(answered, adapter):
+    conn, _, mid, progress, task_row = answered
+    _deliver(conn, mid, adapter)
+    assert progress()[0]["stage"] == "sent" and "not read yet" in task_row()["reason"]
+    _turn_state(conn, prompted=time.time() + 1)
+    assert progress()[0]["stage"] == "working"
+
+
+def _age_answer(conn, mid, seconds):
+    with conn:
+        conn.execute("UPDATE event_log SET ts=ts-? WHERE kind='top_message' AND json_extract(payload, '$.id')=?", (seconds, mid))
+        conn.execute("UPDATE message SET created_at=(SELECT ts FROM event_log WHERE json_extract(payload, '$.id')=message.id) WHERE id=?", (mid,))
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_unread_answer_warns_and_a_late_reading_still_shows(answered):
+    conn, _, mid, progress, task_row = answered
+    _age_answer(conn, mid, 1200)
+    assert progress()[0]["stage"] == "late" and task_row()["answered"] == "late" and "unread for 20m" in task_row()["reason"]
+    _deliver(conn, mid)
+    _turn_state(conn, prompted=time.time())
+    assert progress()[0]["stage"] == "working"
+    with conn:
+        conn.execute("UPDATE delivery SET delivered_at=delivered_at-1000 WHERE message_id=?", (mid,))
+    assert progress() == [] and "answered" not in task_row()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_answer_progress_stops_when_the_work_moves_on(answered):
+    conn, tid, _, progress, _ = answered
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (time.time(),))
+    assert progress()[0]["stage"] == "ended"
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=NULL, agent='claude', pid=999999 WHERE session_id='web-sid'")
+    assert progress()[0]["stage"] == "ended"
+    with conn:
+        conn.execute("UPDATE task SET owner='other-sid' WHERE id=?", (tid,))
+    assert progress() == []
+    with conn:
+        conn.execute("UPDATE task SET owner='web-sid', state='done' WHERE id=?", (tid,))
+    assert progress() == []
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_only_the_answered_question_counts_as_stopped_work(answered, browser_api):
+    """같은 세션의 다른 일에 보낸 지시는 답이 아님: '멈춰 있던 일' 로도, '답 보냄' 으로도 보이지 않음."""
+    from stoner import assignment
+
+    conn, tid, _, progress, task_row = answered
+    now = time.time()
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid", body="x", now=now - 30)
+        other = tasks.add(conn, "Never asked", now - 30, owner="web-sid", handoff_id=hid)
+        assignment.sync(conn, other, now - 29, handoff_id=hid)
+    context = {"to": "web-sid", "replyTo": hid, "binding": {"task": other, "epoch": 1}, "body": "Also add a test"}
+    assert _send_top(browser_api, context)[0] == 200
+    assert [item["task"] for item in progress()] == [str(tid)]
+    assert "answered" not in task_row(other)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_answer_from_the_task_page_ends_the_wait_too(browser_api, seeded, monkeypatch):
+    from stoner import adapters
+
+    conn, tid = seeded
+    monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
+    _waiting_reply(conn, tid, time.time() - 20)
+    row = next(row for row in _rows(browser_api) if row["id"] == str(tid))
+    assert _send_top(browser_api, {**row["message"], "binding": row["binding"]})[0] == 200
+    item, = json.loads(browser_api("/api/responses")[2])["answered"]
+    assert item["task"] == str(tid) and "stopped" not in item  # twenty seconds is not stopped work
+    assert _rows(browser_api, "responses") == []
+
+
+@pytest.mark.parametrize("target", [("role", "dispatcher"), ("session", "disp")])
+def test_terminal_answer_still_reaches_a_question_addressed_to_a_role(seeded, target):
+    from stoner import top_message
+
+    conn, tid = seeded
+    now = time.time()
+    hid, qid = _waiting_reply(conn, tid, now)
+    with conn:
+        conn.execute("UPDATE message SET to_type=?, to_value=? WHERE id=?", (*target, qid))
+        mid, _ = top_message.send(conn, "web-sid", "24", now + 1, reply_to=hid, bound=top_message.binding(conn, tasks.get(conn, tid)))
+    assert conn.execute("SELECT reply_to FROM message WHERE id=?", (mid,)).fetchone()[0] in (hid, qid)
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -2322,8 +2419,9 @@ def test_answer_page_shows_the_stopped_work_moving_again(browser_api, seeded, di
     page, expect = dispatcher_page
     conn, tid = seeded
     monkeypatch.setattr(adapters, "deliver_later", lambda *_: None)
-    monkeypatch.setattr(lanes, "view_state", lambda *_: lanes.RUNNING)
-    _waiting_reply(conn, tid, time.time() - 2400)
+    now = time.time()
+    _waiting_reply(conn, tid, now - 2400)
+    _turn_state(conn, prompted=now - 2500, ended=now - 2400)
     page.goto(page.url.split("#")[0] + "?view=responses")
     page.locator("#rows tr[data-id] .row-title").click()
     page.locator("#reply-body").fill("Yes, start with 24")
@@ -2333,11 +2431,15 @@ def test_answer_page_shows_the_stopped_work_moving_again(browser_api, seeded, di
     expect(row).to_contain_text("Visible task")
     page.reload()  # it does not depend on this page's memory
     expect(row).to_have_attribute("data-stage", "sent")
+    expect(page.locator("#answered-news")).to_contain_text("Waiting to be read")
+    row.focus()
     mid, = conn.execute("SELECT id FROM message WHERE sender='user' AND to_value='web-sid' ORDER BY created_at DESC").fetchone()
-    with conn:
-        mailbox.mark_delivered(conn, [mid], "web-sid", "hook-inject", time.time())
+    _deliver(conn, mid)
+    _turn_state(conn, prompted=time.time())
     expect(row).to_contain_text("Moving again after waiting 40m")
     expect(row).to_have_attribute("data-stage", "working")
+    expect(row).to_be_focused()
+    expect(page.locator("#answered-news")).to_have_text("Visible task. Moving again after waiting 40m")
     row.click()
     expect(page.locator("body")).to_have_attribute("data-page", "tasks")
     assert page.locator("#answered").is_hidden()

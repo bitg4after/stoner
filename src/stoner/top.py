@@ -217,7 +217,7 @@ _EN = {
     "티켓 없는 작업": "work has no ticket", "열기 {url}": "opened {url}", "열기 실패: {err}": "open failed: {err}",
     "복사됨 {text}": "copied {text}", "복사 실패: {err}": "copy failed: {err}",
     "열 수 없는 항목": "nothing to open", "보내기 취소": "send cancelled", "빈 메시지": "empty message",
-    "보냄 · 읽으면 할 일 목록에 표시됨": "Sent · the task list shows when it is read",
+    "답 보냄 · 읽으면 할 일 목록에 표시됨": "Answer sent · the task list shows when it is read",
     "#{mid} 보냄 · 우편함 저장, 수신 미확인": "#{mid} queued · receipt pending",
     "대상 변경 또는 종료 · 전송 안 함 · 초안 유지": "Target changed or ended · not sent · draft kept",
     "저장 실패 · 초안 유지": "Could not save · draft kept",
@@ -2832,9 +2832,9 @@ class App:
                 if c["mode"] == "stoner":
                     with conn:
                         mid, wake = top_message.send(conn, c["sid"], text, time.time(), subject=text[:40],
-                                                     reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"),
-                                                     wait_since=None if c.get("quote") else top_message.asked_since(
-                                                         conn, c["sid"], c.get("binding")))
+                                                     reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"))
+                    answered = conn.execute("SELECT json_extract(payload, '$.answered.task') FROM event_log WHERE kind = 'top_message' "
+                                            "AND summary = ? ORDER BY rowid DESC LIMIT 1", (mid,)).fetchone()[0]
                 else:
                     from stoner import guard
                     sid = c["sid"]
@@ -2856,8 +2856,8 @@ class App:
             if c["mode"] == "stoner":
                 if wake:
                     adapters.deliver_later(c["sid"])
-                # 할 일에 이어진 메시지는 목록이 읽음·다시 시작을 보여 줌 (tasks.answer_label)
-                self.message = t("보냄 · 읽으면 할 일 목록에 표시됨") if c.get("binding") else \
+                # 질문에 답한 것은 목록이 읽음·다시 시작을 보여 줌 (tasks.answer_label)
+                self.message = t("답 보냄 · 읽으면 할 일 목록에 표시됨") if answered else \
                     t("#{mid} 보냄 · 우편함 저장, 수신 미확인", mid=mid)
         if c["mode"] == "herdr":
             info = adapters.herdr_agents().get(c["sid"])
