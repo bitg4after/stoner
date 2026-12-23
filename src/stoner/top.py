@@ -771,10 +771,10 @@ def waiting_for(conn, sid: str, now: float) -> str:
         return ""
     row = rows[0]
     ask = top_web_data._ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
-    if row["danger"] == "비밀값":  # 가림 규칙이 못 잡는 모양이 있어 명령은 그 탭에서만 봄
+    if ask.get("secret"):  # 삭제와 비밀값이 섞인 명령도. 가림 규칙이 못 잡는 모양이 있어 명령은 그 탭에서만 봄
         ask["summary"] = t("그 세션 탭에서 확인")
     said = " · ".join(" ".join(part.split()) for part in (ask["tool"], ask["summary"]) if part.strip())
-    return t("⚠ 위험 확인 ({name})", name=remote.t(row["danger"])) + " · " + said if row["danger"] else said
+    return t("⚠ 위험 확인 ({name})", name=ask["danger"]) + " · " + said if row["danger"] else said
 
 
 def _asking_reply(conn, sid: str) -> tuple[str | None, str]:
