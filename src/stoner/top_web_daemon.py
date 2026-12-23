@@ -139,35 +139,38 @@ def retire_replaced(writable: bool) -> tuple[int, int]:
     """Ask dashboards that an upgrade left behind to finish: (asked, running ones that never recorded their code).
     Only the private record and the token that the process answers to identify a dashboard, never a PID.
     A dashboard whose code is unknown may belong to a worktree, so it is only counted.
-    A port that hangs costs at most RETIRE_WAIT; the next stoner top tries again."""
-    found = [0, 0]
-    worker = threading.Thread(target=_retire_replaced, args=(writable, found), daemon=True)
-    worker.start()
-    worker.join(RETIRE_WAIT)
-    return found[0], found[1]
-
-
-def _retire_replaced(writable: bool, found: list[int]) -> None:
+    A port that hangs costs at most RETIRE_WAIT and does not keep the others from being asked."""
     folder = store.data_dir() / "top-web"
     if distribution.brew_prefix() is None or not folder.is_dir():
-        return
+        return 0, 0
     mode, own = "write" if writable else "read", _name(writable)
-    for path in sorted(folder.glob(f"{_db_key()}-*-{mode}")):
-        if path.name == own or not re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}-(read|write)", path.name):
-            continue
-        try:
-            with _state(path.name, create=False) as fd:
-                state = _read(fd) if fd is not None else None
-                if state is None:
-                    continue
-                if not _listening(state["port"]):
-                    os.ftruncate(fd, 0)  # That dashboard is gone.
-                elif "code" not in state:
-                    found[1] += _request(state, "GET")
-                elif _replaced(state["code"]):
-                    found[0] += _request(state, "POST", **{"X-Stoner-Retire": "1"})
-        except (OSError, http.client.HTTPException):
-            continue  # Another program may own the port now. The new dashboard is open either way.
+    names = [path.name for path in folder.glob(f"{_db_key()}-*-{mode}")
+             if path.name != own and re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}-(read|write)", path.name)]
+    found: list[str] = []
+    workers = [threading.Thread(target=_retire, args=(name, found), daemon=True) for name in names]
+    for worker in workers:
+        worker.start()
+    deadline = time.monotonic() + RETIRE_WAIT
+    for worker in workers:
+        worker.join(max(0, deadline - time.monotonic()))
+    return found.count("asked"), found.count("unknown")
+
+
+def _retire(name: str, found: list[str]) -> None:
+    try:
+        with _state(name, create=False) as fd:
+            state = _read(fd) if fd is not None else None
+            if state is None:
+                return
+            if not _listening(state["port"]):
+                os.ftruncate(fd, 0)  # That dashboard is gone.
+            elif "code" not in state:
+                if _request(state, "GET"):
+                    found.append("unknown")
+            elif _replaced(state["code"]) and _request(state, "POST", **{"X-Stoner-Retire": "1"}):
+                found.append("asked")
+    except (OSError, http.client.HTTPException):
+        pass  # Another program may own the port now. The new dashboard is open either way.
 
 
 def _listening(port: int) -> bool:

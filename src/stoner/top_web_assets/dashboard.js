@@ -216,7 +216,8 @@ function apiHeaders(privateView = false) {
 // An upgrade retires the server behind this page. It waits for pages that say they hold unsent text.
 const pageId = crypto.randomUUID();
 let replaced = false, leaving = false, told = "";
-const unsent = () => conversation.unsent() || dispatcher.unsent() || ui.editor.open ||
+const stranded = () => personal ? dispatchInbox.stranded() : [];
+const unsent = () => conversation.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open ||
   [...document.querySelectorAll("input.setting-input")].some(input => input.value !== input.defaultValue);
 // sendable: the server can still save what this page sends.
 function serverNotice(sendable) {
@@ -224,7 +225,10 @@ function serverNotice(sendable) {
   const keys = sendable ? (replaced ? [draft ? "replacedDraft" : "replaced"] : []) : [...(draft ? ["goneDraft"] : []), replaced ? "replaced" : "gone"];
   if (keys.length && personal) keys.push("reconnect");
   const text = keys.map(key => words()[key]).join(" ");
-  if (ui["server-notice"].textContent !== text) ui["server-notice"].textContent = text;
+  const kept = sendable ? [] : stranded();
+  if (ui["server-notice"].textContent !== text + kept.join("")) {
+    ui["server-notice"].replaceChildren(text, ...kept.map(body => node("pre", body)));
+  }
   ui["server-notice"].hidden = !text;
 }
 function pageState() {
@@ -1429,6 +1433,7 @@ function render() {
 
 async function poll() {
   if (document.hidden || authFailed || inFlight) return;
+  clearTimeout(timer);  // A call outside the schedule replaces it instead of adding another.
   const view = active;
   const state = states[view];
   const request = new AbortController();

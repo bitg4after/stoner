@@ -3116,6 +3116,33 @@ def test_replaced_page_says_when_a_new_schema_refuses_its_text(replaced_page, se
         store.set_setting(conn, "note", "migrated")
     _retire(server)
     expect(page.locator("#server-notice")).to_contain_text("can no longer send", timeout=8000)
+    page.reload()  # the editor cannot load it any more, so the notice shows it
+    expect(page.locator("#server-notice pre")).to_have_text("cannot be saved", timeout=8000)
+
+
+def test_typing_without_a_server_does_not_multiply_refreshes(replaced_page):
+    server, page, _ = replaced_page
+    server.stopping = True
+    server.thread.join(8)
+    requests = []
+    page.on("request", lambda request: requests.append(request.url))
+    for text in ("a", "", "b", "", "c", ""):
+        # The question field locks once the connection is lost; other fields still send input events.
+        page.locator("#desk-input").evaluate("(field, text) => { field.value = text; field.dispatchEvent(new Event('input', {bubbles: true})); }", text)
+        page.wait_for_timeout(150)
+    requests.clear()
+    page.wait_for_timeout(6000)  # one refresh every five seconds
+    assert 1 <= sum("/api/tasks" in url for url in requests) <= 2
+
+
+def test_reload_retries_until_the_unsent_text_is_back(replaced_page):
+    server, page, expect = replaced_page
+    page.locator("#desk-input").fill("still here")
+    _retire(server)
+    page.wait_for_timeout(300)
+    page.route("**/api/dispatcher?*", lambda route: route.fulfill(status=503, body="{}"), times=1)
+    page.reload()
+    expect(page.locator("#desk-input")).to_have_value("still here", timeout=8000)
 
 
 def test_hung_port_does_not_hold_up_opening(upgraded, monkeypatch):
@@ -3123,15 +3150,16 @@ def test_hung_port_does_not_hold_up_opening(upgraded, monkeypatch):
     cellar, opened, now_current = upgraded
     opened(cellar / "1/stoner")
     record = store.data_dir() / "top-web" / top_web_daemon._name(True)
+    old = opened(cellar / "0/stoner")
     now_current()
-    monkeypatch.setattr(top_web_daemon, "RETIRE_WAIT", 0.3)
+    monkeypatch.setattr(top_web_daemon, "RETIRE_WAIT", 1)
     with closing(socket.create_server((top_web.LOOPBACK, 0))) as silent:  # accepts, never answers
         record.write_text(json.dumps({**json.loads(record.read_text()), "port": silent.getsockname()[1]}))
         started = time.monotonic()
-        assert top_web_daemon.retire_replaced(True) == (0, 0)
-        assert time.monotonic() - started < 1.5
+        assert top_web_daemon.retire_replaced(True) == (1, 0) and old.retiring
+        assert time.monotonic() - started < 1.8  # not the two seconds that the silent port takes
         deadline = time.monotonic() + 5
-        while any(t.name.endswith("(_retire_replaced)") for t in threading.enumerate()) and time.monotonic() < deadline:
+        while any(t.name.endswith("(_retire)") for t in threading.enumerate()) and time.monotonic() < deadline:
             time.sleep(0.05)
 
 
