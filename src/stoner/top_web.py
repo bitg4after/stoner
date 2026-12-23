@@ -72,7 +72,7 @@ INSTANCE = "/api/dashboard-instance"
 OPERATOR_POSTS = ("/api/operator/pair", "/api/operator/claim", "/api/operator/browsers", "/api/operator/revoke")
 # token 은 제어 파일에 있어 같은 계정의 작업 세션도 읽을 수 있음 → 사용자로서 하는 일(확인창 답·탭 키 입력·메시지·설정·정리 적용)은
 # 운영자 키가 있어야 받음. 여기 있는 것만 token 으로 됨: 세션이 stoner 명령으로도 할 수 있거나 아무것도 정하지 않는 쓰기.
-TOKEN_POSTS = re.compile(r"/api/(?:memos(?:/[0-9]+)?|tasks/[0-9]+(?:/state)?|sessions/[A-Za-z0-9_-]+/(?:focus|review)"
+TOKEN_POSTS = re.compile(r"/api/(?:memos(?:/[0-9]+)?|tasks/[0-9]+(?:/state)?|sessions/[A-Za-z0-9_-]+/focus"
                          r"|report/(?:weekly|receipt)/publish|clean/start|operator/claim|dashboard-instance)")
 PAIR_TTL = 60.0
 PAIR_MAX = 8  # 동시에 살아 있는 연결 코드 상한
@@ -457,6 +457,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not server.dashboard.writable:
             self._send(405)
+            return
+        if not self._connected():  # 가림 규칙이 못 잡는 비밀값도 화면에는 그대로 있음
+            self._json(403, {"error": "operatorRequired"})
             return
         try:
             # 화면 읽기는 터미널 조회 표(세션 pid 등)를 봄 → 화면용 연결(읽기 표 제한)이 아니라 따로 읽기 전용 연결

@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- During a remote approval session, a risky command whose text had to be partly hidden, such as `token=[hidden]`, still got an Allow button in the channel. The hidden part can hold another command. It now gets no button and says to check on the computer.
+- Reading a tab screen in the web dashboard needs a connected browser. The access token alone could show commands that the lists hide because they may hold secrets.
+
 ## [0.2.23] - 2026-12-24
 
 ### Added

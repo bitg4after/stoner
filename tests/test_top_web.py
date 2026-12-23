@@ -2200,13 +2200,16 @@ def test_the_shared_token_alone_cannot_act_as_the_user(browser_api, closed_promp
     ours, = [row["ask"] for row in _rows(browser_api, "responses") if row.get("ask", {}).get("token")]
     assert "hunter2" in ours["summary"] and ours["keys"]
     shown = [row["ask"] for row in _rows(browser_api, "responses", operator=False)]
-    assert [ask["note"] for ask in shown] == ["connect"] and not shown[0].keys() & {"token", "keys", "listed"}
+    assert [ask["note"] for ask in shown] == ["connect"] and not shown[0].keys() & {"token", "keys", "screen", "listed"}
     for path in ("/api/responses", "/api/tasks", "/api/sessions", "/api/board", "/api/linked/sessions/tab-sid"):
         raw = browser_api(path, operator=False)[2]
         assert b"hunter2" not in raw and b"old1" not in raw and b"/keys" not in raw, path
+    assert b"hunter2" in browser_api(ours["screen"])[2]
+    status, _, raw = browser_api(ours["screen"], operator=False)
+    assert (status, json.loads(raw)) == (403, {"error": "operatorRequired"})
     answer = {"token": "old1", "answer": "n"}
     for path, payload in ((ours["path"], answer), ("/api/sessions/tab-sid/answer", answer), ("/api/tasks/1/answer", answer),
-                          (ours["keys"], {"hash": "0" * 64, "key": "1"}), ("/api/clean/apply", {"ids": ["x"], "confirm": True}),
+                          (ours["keys"], {"hash": "0" * 64, "key": "1"}), ("/api/sessions/tab-sid/review", {"since": 1.0}), ("/api/clean/apply", {"ids": ["x"], "confirm": True}),
                           ("/api/messages", {"to": "tab-sid", "subject": "", "body": "go"}),
                           ("/api/settings", {"key": "lang", "value": "en", "version": "ko"}), ("/api/anything-new", {})):
         status, _, raw = browser_api(path, method="POST", same_origin=True, operator=False, payload=payload)
@@ -3136,6 +3139,9 @@ def test_temporary_codex_projection_uses_only_writable_owned_connection(browser_
         assert not any(r.get("managed") for r in snapshot["rows"])
         return
     assert snapshot["rows"][0]["message"] == web.codex.target()
+    # That window has only its own token, which is never written to a file. It still answers.
+    assert browser_api("/api/codex", method="POST", payload={"token": "none", "answer": "y"}, same_origin=True, operator=False)[0] == 409
+    assert web.codex.pending == {} and browser_api("/api/sessions/none/screen", operator=False)[0] == 404
     assert browser_api("/api/tasks?since=" + snapshot["revision"])[0] == 204
     request_id = {"X-Stoner-Request": str(uuid4())}
     assert post(same_origin=True, **request_id) == post(same_origin=True, **request_id) == 200
