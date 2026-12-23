@@ -293,8 +293,10 @@ def _git(cwd: str | None, *rest: str) -> str:
     try:
         out = subprocess.run(["git", *(["-C", cwd] if cwd else []), *rest], capture_output=True, text=True, timeout=2)
         return out.stdout.strip() if out.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
+    except FileNotFoundError:  # git 이나 폴더가 없음: push 도 되지 않음
         return ""
+    except subprocess.TimeoutExpired:  # 어느 브랜치인지 모르는 채 통과시키지 않음
+        raise guard.Unjudged("git 조회가 제한 시간을 넘김") from None
 
 
 def _protected(cwd: str | None) -> set[str]:

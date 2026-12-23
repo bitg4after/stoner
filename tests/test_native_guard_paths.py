@@ -400,8 +400,8 @@ def _reason(out: str) -> str:
 
 
 def test_native_hook_denies_unchecked_calls_when_prompts_are_skipped(native_dir, box):
-    """권한 생략 세션은 무응답이면 그대로 실행됨 → 시간·자원이 모자라 판정하지 못하면 거부하고, 사건으로 남김. 보통 세션은 전과 같이
-    무응답. 설치가 깨진 것(Python 없음·스스로 비정상 종료)은 다시 해도 같으므로 두 세션 모두 무응답 그대로."""
+    """권한 생략 세션은 무응답이면 그대로 실행됨 → 판정을 받지 못하면(시간·자원 부족, Python 없음·비정상 종료·엉뚱한 출력) 거부하고
+    기록함. 보통 세션은 전과 같이 무응답."""
     import resource
     import time
     tmp, work, env = box
@@ -424,10 +424,16 @@ def test_native_hook_denies_unchecked_calls_when_prompts_are_skipped(native_dir,
     assert "제한 시간 안에 판정하지 못해 거부함" in (tmp / "h/app/data/hook-errors.log").read_text()
     assert decision(run_hook(hook, slow, {**call, "tool_input": {"command": "cat ../h/app/data/db.sqlite"}})) is None
 
-    killed = fake("killedpy", "kill -9 $$")
-    assert decision(run_hook(hook, killed, bypass)) == "deny"
-    for broken in (fake("brokenpy", "exit 1"), {**env, "STONER_PYTHON": "/nonexistent/python"}):
-        assert decision(run_hook(hook, broken, bypass)) is None
+    quiet = {**call, "tool_input": {"command": "cat ../h/app/data/db.sqlite"}}
+    failures = {"guard.unchecked": [fake("killedpy", "kill -9 $$")],
+                "guard.failed": [fake("brokenpy", "exit 1"), fake("noisypy", "echo garbage"), fake("listpy", "echo '[1]'"),
+                                 {**env, "STONER_PYTHON": "/nonexistent/python"}]}
+    for key, envs in failures.items():
+        for e in envs:
+            out = run_hook(hook, e, bypass)
+            assert decision(out) == "deny" and _reason(out) == shared.STRINGS[key]["ko"], e["STONER_PYTHON"]
+            assert decision(run_hook(hook, e, quiet)) is None, e["STONER_PYTHON"]
+    assert decision(run_hook(hook, fake("okpy", "exit 0"), bypass)) is None  # Python 이 정상으로 낸 무응답은 그대로
 
     # 프로세스를 더 띄울 수 없음 (EAGAIN)
     r = subprocess.run([*hook, "claude"], input=json.dumps(bypass), capture_output=True, text=True, env=env, timeout=30,
@@ -485,3 +491,20 @@ def test_deadline_deny_never_waits_on_a_blocked_reader(native_dir, box):
         p.kill()
         os.close(rd)
     assert waited < 5, waited
+
+
+def test_push_to_default_branch_is_denied_when_git_is_slow(native_dir, box):
+    """git 조회가 2초를 넘기면 어느 브랜치인지 모르는 채 통과했음 (origin/HEAD 가 develop 인 저장소)."""
+    tmp, work, env = box
+    slow = tmp / "slowbin"
+    slow.mkdir()
+    (slow / "git").write_text("#!/bin/sh\nexec sleep 10\n")
+    (slow / "git").chmod(0o755)
+    e = {**env, "PATH": f"{slow}:{env.get('PATH', '/usr/bin:/bin')}"}
+    payload = {**bash("git push origin HEAD", work), "permission_mode": "bypassPermissions"}
+    for cmd in ([PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]):
+        got, took = _timed(cmd, e, payload)
+        assert got == "deny" and took < 5, (cmd[0], got, took)
+    for command in ("touch ~+/../home/z", "rm -rf ~-/z", "echo x > ~1/z"):
+        for cmd in ([PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]):
+            assert _timed(cmd, env, {**payload, "tool_input": {"command": command}})[0] == "deny", (command, cmd[0])

@@ -460,22 +460,51 @@ def codex_stop_after_record() -> None:
         adapters.codex_turn_end(conn, session_id, payload, now)
 
 
+def _prompts_skipped(agent: str, payload) -> bool:
+    """권한 확인 생략(bypassPermissions) 세션의 PreToolUse 인지 (codex 의 PreToolUse 는 메일만 봄)."""
+    return (agent != "codex" and isinstance(payload, dict) and payload.get("hook_event_name") == "PreToolUse"
+            and payload.get("permission_mode") == "bypassPermissions")
+
+
+def _refusal(e: Exception) -> str:
+    try:
+        from stoner import guard
+        return guard.refusal(e)
+    except Exception:  # noqa: BLE001 — guard 를 불러오지 못해 여기 왔을 수 있음: 그래도 거부는 냄
+        return json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": "Blocked: the Stoner guard could not check this call. / 확인하지 못해 실행하지 않음"}},
+            ensure_ascii=False)
+
+
+def _call_note(payload, refused: bool) -> str:
+    """오류 기록 머리줄에 붙일 세션 앞 8자리·도구·결과 (명령은 남기지 않음)."""
+    if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
+        return ""
+    return f" {str(payload.get('session_id'))[:8]} {payload.get('tool_name')} {'거부' if refused else '무응답'}"
+
+
 def main(agent: str) -> None:
     if os.environ.get("STONER_NO_RECORD"):  # stoner 가 직접 띄운 에이전트(report 요약 등)는 기록하지 않음
         sys.exit(0)
     started = time.monotonic()
     payload: dict = {}
+    answered = False
     try:
         with timing.capture() as timings:
             with timing.measure("read_payload"):
                 payload = json.loads(sys.stdin.read() or "{}")
             output = handle(agent, payload, time.time())
+            answered = True
             if output:
                 print(output, flush=True)
         if (ms := (time.monotonic() - started) * 1000) >= 200:  # 평소에는 incident 를 불러오지도 않음
             from stoner import incident
             incident.check_slow("hook", ms, {str(payload.get("hook_event_name") or "?"): ms}, timings=timings)
-    except Exception:  # 판정 실패는 무응답 (= Claude Code 평소 권한 판정). stoner 가드 확인창은 0.2.9 에서 뺌
+    except Exception as e:  # 판정 실패는 무응답 (= Claude Code 평소 권한 판정). stoner 가드 확인창은 0.2.9 에서 뺌
+        refused = not answered and _prompts_skipped(agent, payload)
+        if refused:  # 이어받을 판정이 없어 무응답이면 그대로 실행됨 → 거부. 기록보다 먼저 답함
+            print(_refusal(e), flush=True)
         import traceback
         from stoner import incident
         from stoner.channels import redact
@@ -483,5 +512,5 @@ def main(agent: str) -> None:
         log = store.db_path().parent / "hook-errors.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a") as f:
-            f.write(redact(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {agent}\n{traceback.format_exc()}"))
+            f.write(redact(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {agent}{_call_note(payload, refused)}\n{traceback.format_exc()}"))
     sys.exit(0)

@@ -105,19 +105,20 @@ def test_golden_combinations_match_python(native_dir, box):  # noqa: F811
         rs = run_hook([str(native_dir / "stoner-hook")], env, payload)
         if UNCHECKED in rs:  # 바쁜 맥에서 제한 시간을 넘김: 판정이 다른 것이 아니므로 한 번 더 봄
             rs = run_hook([str(native_dir / "stoner-hook")], env, payload)
+        log = tmp / "h/app/data/hook-errors.log"
+        why = log.read_text() if log.exists() else "hook 오류 기록 없음"
+        log.unlink(missing_ok=True)
         if rs != py:
-            why = tmp / "h/app/data/hook-errors.log"
-            diffs.append((command, py, rs, why.read_text() if why.exists() else "기록 없음"))
+            diffs.append(f"{command}\n  py: {py.strip()}\n  rs: {rs.strip()}\n  {why}")
         decisions.add(_decision(py))
         alone = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": "/nonexistent/python"}, payload)
-        log = tmp / "h/app/data/hook-errors.log"
         if log.exists():
             log.unlink()
-            assert alone == ""
+            assert _decision(alone) == "deny", command  # 넘길 Python 이 없음: 판정하지 못한 호출은 거부
         else:
             native += 1
             assert py == "", command  # Rust 가 혼자 끝낸 것은 Python 도 통과시킨 것
-    assert diffs == []
+    assert not diffs, "\n".join(diffs)  # 글로 만들어 실패 글에 hook 오류 기록까지 잘리지 않고 나오게
     assert decisions == {None, "deny"}
     assert native >= len(COMBOS) // 5, native  # 빠른 경로가 실제로 쓰임
     for p in work.parent.glob("t.txt"):

@@ -359,6 +359,10 @@
     "ko": "차단 (권한 확인 생략 세션): 맥이 바쁘거나 명령이 커서 제한 시간 안에 확인하지 못함. 실행하지 않았으니 잠시 뒤 그대로 다시 할 것. 계속 막히면 명령을 작게 나누거나 dispatcher 에 알릴 것",
     "en": "Blocked (worker with permission prompts skipped): this call could not be checked in time because the Mac is busy or the command is large. It did not run. Try the same call again shortly. If it keeps happening, split the command into smaller ones or tell the dispatcher"
   },
+  "guard.failed": {
+    "ko": "차단 (권한 확인 생략 세션): 이 호출을 확인하다 오류가 나서 실행하지 않음. 명령을 더 단순하게 나눠 다시 할 것. 계속 막히면 dispatcher 에 알릴 것 (원인: stoner log --file hook-errors)",
+    "en": "Blocked (worker with permission prompts skipped): checking this call ended in an error, so it did not run. Split it into simpler commands and try again. If it keeps happening, tell the dispatcher (cause: stoner log --file hook-errors)"
+  },
   "hook.codex_session": {
     "ko": "[stoner] 이 세션 ID: {session_id} (stoner MCP 도구의 session, CLI 의 --from·--session 으로 넘길 것)"
   },

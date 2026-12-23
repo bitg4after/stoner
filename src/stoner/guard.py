@@ -6,13 +6,14 @@
 stoner 자기 보호(self_protect: stoner DB·설정, 설치된 코드·실행 파일·launchd 등록, listen 재시작·환경변수, 키체인의
 채널 토큰)는 0.2.9 부터 확인창(ask)·거부(deny)를 띄우지 않음. 그 판정은 자동 허용(읽기 전용 빠른 허용·같은 종류 허용)에서
 빼는 데만 쓰고, 걸린 호출은 Claude Code 평소 권한 판정에 맡김. 판정이 늦거나 오류로 끝나도 확인 대신 무응답.
-단, 권한 확인 생략(bypassPermissions) 세션은 무응답이 곧 실행이라, 제한 시간 안에 판정하지 못하면 거부 (unchecked).
+단, 권한 확인 생략(bypassPermissions) 세션은 무응답이 곧 실행이라, 판정하지 못하면 거부 (hook.main → refusal).
 Bash 는 실제로 실행되는 글자만 판정 (shellscan.py: 메시지 명령의 본문·heredoc 글은 빼고 그 안의 $(…)·변수는 남김).
 명령에 적힌 글자로 판정하므로 변수·인코딩으로 감춘 명령까지 잡지는 못함. 사용자 확인·승인 단계를 대신하지 않고 더하는 장치임.
 표시가 없는 세션의 읽기만 하는 Bash 명령(readonly.py: stoner query·log·status 와 ls·grep·git log 등)은 확인 창 없이 허용
 (설정 fast_read: allow 기본·quiet 는 확인만 안 띄우고 Claude Code 판정에 맡김·off). 허용할 때마다 auto-allow.log 에 남김.
 Claude Code 의 deny·ask 규칙은 hook 의 allow 와 상관없이 그대로 적용됨."""
 import ast
+import errno
 import fnmatch
 import glob
 import json
@@ -324,15 +325,21 @@ def _home() -> Path:
     return Path.home()
 
 
-def _expand(raw: str) -> Path:
+_SHELL_DIR = re.compile(r"~(\+|[+-]?\d+|-)(?=/|$)")
+
+
+def _expand(raw: str, cwd: str | None = None) -> Path:
     """`~`·`~user` 를 풂. 없는 사용자면 셸·Rust hook(py::expanduser)처럼 글자 그대로 둠 — Path.expanduser 는 오류를 내서, 그런
-    낱말 하나(`echo ~nobody/x`)가 든 명령은 판정 전체가 오류로 끝나 통과했음."""
+    낱말 하나(`echo ~nobody/x`)가 든 명령은 판정 전체가 오류로 끝나 통과했음.
+    `~+` 는 지금 폴더. `~-`·`~2` (앞 폴더·폴더 스택)는 어디인지 알 수 없어 작업 폴더 밖(`/~-/…`)으로 봄."""
+    if m := _SHELL_DIR.match(raw):
+        raw = (cwd or ".") + raw[2:] if m.group(1) == "+" else "/" + raw
     return Path(os.path.expanduser(raw))
 
 
 def _norm(raw: str, cwd: str | None) -> Path:
     raw = raw.replace("$HOME", str(_home())).replace("${HOME}", str(_home()))
-    p = _expand(raw)
+    p = _expand(raw, cwd)
     if not p.is_absolute() and cwd:
         p = Path(cwd) / p
     try:
@@ -1660,30 +1667,30 @@ def _bypass_reason(tool, tool_input, cwd, session_id, work_dirs) -> str | None:
 
 
 class Unjudged(Exception):
-    """권한 생략 세션의 호출을 제한 시간 안에 판정하지 못해 거부함 (사건 기록용: stoner doctor 에서 횟수를 봄)."""
+    """제한 시간 안에 판정하지 못함 (감시 시계·판정에 쓰는 git 조회의 시간 초과)."""
 
 
-def unchecked(payload) -> str | None:
-    """제한 시간 안에 판정하지 못했을 때의 답. 보통 세션은 무응답: Claude Code 평소 권한 판정이 이어받음. 권한 생략 세션은 이어받을
-    판정이 없어 무응답이면 그대로 실행되므로 거부. Rust hook 의 unchecked_deny 와 같은 문구."""
-    if not bypass_mode(payload):
-        return None
-    from stoner import i18n, incident
-    incident.record_exc("hook", Unjudged("제한 시간 안에 판정하지 못해 거부함"))
+def _busy(e: BaseException) -> bool:
+    """시간·자원이 모자라 난 오류인지 (다시 하면 될 일). 아니면 같은 명령은 또 실패함 — 안내 문구만 다름."""
+    if isinstance(e, sqlite3.Error):
+        return (getattr(e, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return isinstance(e, (Unjudged, MemoryError)) or (
+        isinstance(e, OSError) and e.errno in (errno.EAGAIN, errno.EMFILE, errno.ENFILE, errno.ENOMEM))
+
+
+def refusal(e: BaseException) -> str:
+    """권한 생략 세션의 호출을 판정하지 못했을 때의 거부 (hook.main). Rust hook 의 refusal 과 같은 문구."""
+    from stoner import i18n
     with i18n.using_language(i18n.lang(timeout=0.1)):  # DB 가 잠겨 여기 왔을 수 있으니 언어 설정을 오래 기다리지 않음
-        reason = shared.text("guard.unchecked")
+        reason = shared.text("guard.unchecked" if _busy(e) else "guard.failed")
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
                                               "permissionDecisionReason": reason}}, ensure_ascii=False)
 
 
-def _db_locked(e: sqlite3.OperationalError) -> bool:
-    return (getattr(e, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-
-
 def check_in_time(payload: dict) -> str | None:
-    """check 를 감시 시계(WATCHDOG_SECONDS) 안에서: 넘으면 판정을 멈추고 unchecked 로 답함 (보통 세션은 무응답 = Claude Code 평소
-    권한 판정, 권한 생략 세션은 거부). hook timeout(5초)에 걸리면 답을 못 내고 도구가 그대로 실행되므로 그 전에 끝냄.
-    DB 잠금을 끝까지 기다리다 실패한 것도 권한 생략 세션이면 같은 답. 예전에는 여기서 확인(ask, 'stoner 데이터·설정 보호')을
+    """check 를 감시 시계(WATCHDOG_SECONDS) 안에서: 넘으면 판정을 멈춤. 보통 세션은 무응답(= Claude Code 평소 권한 판정),
+    권한 생략 세션은 이어받을 판정이 없어 Unjudged 를 올리고 hook.main 이 거부함. hook timeout(5초)에 걸리면 답을 못 내고
+    도구가 그대로 실행되므로 그 전에 끝냄. 예전에는 여기서 확인(ask, 'stoner 데이터·설정 보호')을
     띄웠으나 stoner 자기 보호 확인창은 0.2.9 에서 뺌.
 
     SIGALRM 이라 주 스레드에서만 시계를 걺: hook 프로세스(stoner hook)는 늘 주 스레드에서 부름. 다른 스레드나 setitimer 가
@@ -1702,16 +1709,14 @@ def check_in_time(payload: dict) -> str | None:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)  # 판정이 끝난 직후 울려도 아래 except 가 받음
     except _Overtime:
-        pass  # 답은 시계를 끄고 나서 만듦
-    except sqlite3.OperationalError as e:
-        if not (bypass_mode(payload) and _db_locked(e)):
-            raise
+        if bypass_mode(payload):
+            raise Unjudged("제한 시간 안에 판정하지 못함") from None
+        return None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
         if prev_left > 0:
             signal.setitimer(signal.ITIMER_REAL, max(prev_left - (time.monotonic() - started), 1e-6), prev_every)
-    return unchecked(payload)
 
 
 def check(payload: dict) -> str | None:

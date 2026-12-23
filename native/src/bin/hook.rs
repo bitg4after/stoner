@@ -1249,7 +1249,7 @@ fn too_large(command: &str) -> bool {
 }
 
 /// hook 전체 감시 시계: Claude Code hook timeout(5초) 전에 끝냄. 보통 세션은 무응답(평소 권한 판정이 이어받음), 권한 생략 세션은
-/// 이어받을 판정이 없으므로 거부 (unchecked_deny)
+/// 이어받을 판정이 없으므로 거부 (refusal)
 const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(4300);
 /// 마감 거부를 쓰는 데 기다리는 시간: 호출자가 출력을 안 읽어 막혀도 HOOK_DEADLINE + LANG_WAIT + 이만큼에 끝남 (5초 안)
 const ANSWER_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
@@ -2429,7 +2429,7 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
             "Python 을 못 찾음 (stoner setup 다시 실행, 또는 STONER_PYTHON 지정) → 기록 못 함",
         );
         if agent != "codex" && payload.is_some_and(is_pre_tool_use) {
-            answer(None); // 판정을 못 받으면 무응답 (= Claude Code 평소 권한 판정)
+            answer_unjudged(false);
         }
         return;
     };
@@ -2461,8 +2461,8 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
         Ok(child) => child,
         Err(e) => {
             log_error(agent, &format!("Python 실행 실패: {e}"));
-            // 파일이 없거나 실행 권한이 없는 것은 설치 문제(다시 해도 같음), 나머지는 프로세스·메모리 부족
             use std::io::ErrorKind::{NotFound, PermissionDenied};
+            // 파일이 없거나 실행 권한이 없는 것은 설치 문제(다시 해도 같음), 나머지는 프로세스·메모리 부족
             answer_unjudged(!matches!(e.kind(), NotFound | PermissionDenied));
             return;
         }
@@ -2470,9 +2470,17 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
     CHILD_GROUP.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
     if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
         let data = data.to_vec(); // 자식이 안 읽어 파이프가 차도 막히지 않게 따로 씀
-        std::thread::spawn(move || {
+        let writer = std::thread::Builder::new().spawn(move || {
             let _ = stdin.write_all(&data);
         });
+        if let Err(e) = writer {
+            // 입력을 못 넘겼으므로 자식은 빈 입력으로 끝남 → 그 답을 쓰지 않음
+            log_error(agent, &format!("스레드를 띄우지 못함: {e}"));
+            let _ = child.kill();
+            let _ = child.wait();
+            answer_unjudged(true);
+            return;
+        }
     }
     let mut out = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
@@ -2490,10 +2498,11 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
     }
 }
 
-/// 판정을 받지 못했을 때의 답. busy(시간·자원 부족이라 다시 하면 될 일)이고 권한 생략 세션이면 거부, 아니면 무응답
+/// 판정을 받지 못했을 때의 답: 권한 생략 세션이면 거부, 아니면 무응답 (= Claude Code 평소 권한 판정).
+/// busy 는 시간·자원 부족이라 다시 하면 될 일인지 (안내 문구만 다름)
 fn answer_unjudged(busy: bool) {
     let bypass = WATCH.load(std::sync::atomic::Ordering::SeqCst) == WATCHED_BYPASS;
-    let deny = (busy && bypass).then(unchecked_deny);
+    let deny = bypass.then(|| refusal(busy));
     answer(deny.as_deref().map(str::as_bytes));
 }
 
@@ -2531,6 +2540,9 @@ const UNWATCHED: u8 = 2;
 const WATCHED_BYPASS: u8 = 3;
 static WATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// answer 가 답을 다 씀 (감시 시계가 쓰는 도중에 끝내지 않게)
+static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn claim_answer() -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     ANSWERED.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
@@ -2563,6 +2575,7 @@ fn answer(out: Option<&[u8]>) {
         }
         let _ = stdout.flush();
     }
+    WRITTEN.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// hook 전체 감시 시계: 마감 기점은 hook 프로세스 시작(main 첫 줄)이고, 입력 읽기부터 판정·위임·출력까지 덮음.
@@ -2570,7 +2583,8 @@ fn answer(out: Option<&[u8]>) {
 /// ① 응답권을 잡고 ② 위임한 자식 그룹을 끝내고 ③ 바로 끝냄 (무응답 = Claude Code 평소 권한 판정). 권한 생략 세션은 무응답이 곧
 /// 실행이라 끝내기 전에 거부를 씀. stoner 가드 확인창(마감 확인)은 0.2.9 에서 뺌
 fn start_watchdog() {
-    std::thread::spawn(|| {
+    // 스레드를 못 띄우면 감시 없이 판정함 (여기서 panic 하면 답 없이 끝남)
+    let _ = std::thread::Builder::new().spawn(|| {
         use std::sync::atomic::Ordering::SeqCst;
         if let Some(left) = HOOK_DEADLINE.checked_sub(elapsed()) {
             std::thread::sleep(left);
@@ -2590,30 +2604,43 @@ fn start_watchdog() {
             }
         }
         if mine && WATCH.load(SeqCst) == WATCHED_BYPASS {
-            let out = format!("{}\n", unchecked_deny());
+            let out = format!("{}\n", refusal(true));
             // 출력이 처음부터 막혀 있을 수도 있으니 쓰기는 따로 하고 잠깐만 기다림 (끝나든 말든 그다음 종료)
             let (done, wait) = std::sync::mpsc::channel();
-            let _ = std::thread::Builder::new().spawn(move || {
-                // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
-                unsafe {
-                    libc::write(1, out.as_ptr().cast(), out.len());
-                }
+            // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
+            let write = |out: &str| unsafe {
+                libc::write(1, out.as_ptr().cast(), out.len());
+            };
+            let copy = out.clone();
+            let writer = std::thread::Builder::new().spawn(move || {
+                write(&copy);
                 log_error("claude", UNJUDGED);
                 let _ = done.send(());
             });
-            let _ = wait.recv_timeout(ANSWER_WRITE_WAIT);
+            match writer {
+                Ok(_) => {
+                    let _ = wait.recv_timeout(ANSWER_WRITE_WAIT);
+                }
+                Err(_) => write(&out), // 스레드를 못 띄움: 막힐 수 있어도 직접 씀
+            }
+        } else if !mine {
+            // 마감 직전에 답한 경로가 아직 쓰는 중일 수 있음: 판정이 잘리지 않게 잠깐 기다림
+            let end = elapsed() + ANSWER_WRITE_WAIT;
+            while !WRITTEN.load(SeqCst) && elapsed() < end {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         // SAFETY: 종료 처리(stdout flush 등)를 건너뛰고 바로 끝냄 — 막힌 쓰기를 기다리지 않게
         unsafe { libc::_exit(0) }
     });
 }
 
-/// 사건 기록용: guard.Unjudged 와 같은 뜻 (stoner doctor 에서 횟수를 봄)
+/// 사건 기록용 (stoner doctor 에서 횟수를 봄)
 const UNJUDGED: &str = "제한 시간 안에 판정하지 못해 거부함 (권한 확인 생략 세션)";
 
-/// 권한 생략 세션의 호출을 제한 시간 안에 판정하지 못했을 때의 거부 (guard.unchecked 와 같은 문구).
+/// 권한 생략 세션의 호출을 판정하지 못했을 때의 거부 (guard.refusal 과 같은 문구).
 /// 언어 설정은 다른 스레드에서 잠깐만 기다려 읽음: DB 가 막혀서 여기 왔을 수 있음
-fn unchecked_deny() -> String {
+fn refusal(busy: bool) -> String {
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -2627,7 +2654,7 @@ fn unchecked_deny() -> String {
     json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
-        "permissionDecisionReason": text::text("guard.unchecked", en, &[]),
+        "permissionDecisionReason": text::text(if busy { "guard.unchecked" } else { "guard.failed" }, en, &[]),
     }})
     .to_string()
 }
