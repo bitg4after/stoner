@@ -13,6 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - In the personal `stoner top` dashboard, select a task to expand its conversation below the row on desktop or mobile. Switch between the worker and dispatcher with separate drafts. Collapsed rows show linked message previews, new replies and drafts.
 - On mobile, both Allow and Deny stay in view when the keyboard opens to confirm a task permission.
+- The `stoner top` Docs tab in the terminal renders markdown instead of showing the raw file: bold colored headings, tables aligned by display width (Korean counts as two columns), dimmed code blocks, lists, quotes and inline code. Mermaid blocks stay as code with a `mermaid` label; press Enter on one to open the rendered diagram in the browser.
 
 ## [0.2.19] - 2026-12-22
 

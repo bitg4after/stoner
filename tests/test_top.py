@@ -2280,12 +2280,67 @@ def test_docs_tab_follows_language(db, tmp_path, monkeypatch):
     assert items[0].kind is None and "시작하기" in items[0].text  # 주제 머리줄
     app.cursor[app.active] = 1
     app.handle(10, 40)
-    assert app.detail[2] == "doc" and "한국어" in app.detail[1]
+    assert app.detail[2] == "doc" and "한국어" in [line.text for line in app.detail[1]]
     assert top_docs.read("secret") is None and top_docs.read("../secret") is None
     monkeypatch.setenv("STONER_LANG", "en")
     assert top_docs.path("docs/tour").name == "tour.md"
     assert top_docs.sections(top_docs.read("README")) == [
         ("(intro)", "# stoner\nintro"), ("Install", "```\n## not a heading\n```")]
+
+
+def test_docs_render_markdown_for_the_terminal():
+    from stoner import top_docs
+
+    text = ("# 제목\n\n본문 `코드` 와 **굵게** 와 [링크](https://x.y)\n\n## 둘째\n- 하나\n  이어짐\n1. 첫째\n> 인용\n\n"
+            "| 이름 | 값 |\n|---|---|\n| 한글 | 1 |\n| ab | 22 |\n\n```python\nprint(1)\n```\n<p><img src=x></p>\n")
+    rows = top_docs.terminal(text)
+    texts = ["".join(c for c, _ in cells) if sep == "" else sep.join(c for c, _ in cells) for cells, _, sep in rows]
+    assert rows[0][0] == [("제목", "brand")] and ([("둘째", "accent")], None, "") in rows
+    assert ([("본문 ", ""), ("코드", "code"), (" 와 ", ""), ("굵게", "strong"), (" 와 링크", "")], None, "") in rows
+    assert "  • 하나 이어짐" in texts and "  1. 첫째" in texts and "  │ 인용" in texts
+    # 표: 한글은 두 칸으로 세어 열을 맞춤. 머리글은 굵게
+    head = texts.index("  이름 │ 값")
+    assert texts[head:head + 4] == ["  이름 │ 값", "  ─────┼───", "  한글 │ 1 ", "  ab   │ 22"]
+    assert {role for _, role in rows[head][0]} == {"strong"}
+    assert rows[[r[0] for r in rows].index([("  print(1)", "muted")])][1] is None  # 코드 블록은 흐리게
+    assert not any("img" in line for line in texts)  # HTML 만 있는 줄은 안 그림
+    # 좁으면 공백에서 접고, 목록 이어지는 줄은 글머리만큼 들여씀
+    wrapped = ["".join(c for c, _ in cells) for cells, _, _ in top_docs.terminal("- " + "가나 " * 12, 20)]
+    assert all(top.width(line) <= 20 for line in wrapped) and len(wrapped) > 1
+    assert all(line.startswith("    ") for line in wrapped[1:])
+    # 넓은 표는 화면 폭에 맞춰 칸 안에서 접음
+    wide = top_docs.terminal("| a | b |\n|-|-|\n| " + "긴 글 " * 20 + "| x |\n", 40)
+    assert all(top.width(" │ ".join(c for c, _ in cells)) <= 40 for cells, _, _ in wide) and len(wide) > 3
+
+
+def test_docs_mermaid_block_opens_in_browser(db, tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    from stoner import distribution, top_docs
+
+    (tmp_path / "README.md").write_text("# stoner\n```mermaid\nflowchart LR\n  a[\"<b>A</b>\"] --> b\n```\nend\n")
+    monkeypatch.setattr(distribution, "source_tree", lambda: tmp_path)
+    opened = []
+    monkeypatch.setattr(top.subprocess, "run", lambda cmd, **kw: opened.append(cmd) or
+                        subprocess.CompletedProcess(cmd, 0, "", ""))
+    app = top.App("/r", 5)
+    app.reload()
+    app.open_detail("doc", "README")
+    lines = app.detail[1]
+    marks = [line for line in lines if line.kind == "mermaid"]
+    assert [line.text for line in marks] == ["  mermaid  Enter 로 브라우저에서 그림 보기", "  flowchart LR",
+                                             '    a["<b>A</b>"] --> b']  # 기본은 코드 블록 그대로 + 라벨
+    assert lines[-1].kind is None and lines[-1].text == "end"
+    app.dcursor = lines.index(marks[1])
+    app.handle(10, 40)
+    page = Path(opened[-1][1])
+    assert opened[-1][0] == "open" and page.suffix == ".html"
+    body = page.read_text()
+    # 원문은 escape 해서 넣고, mermaid 는 stoner 에 들어 있는 파일을 씀 (밖에서 받지 않음)
+    assert "&lt;b&gt;A&lt;/b&gt;" in body and "<b>A</b>" not in body
+    assert "top_web_assets/vendor/mermaid.min.js" in body and "https://" not in body
+    assert top_docs.mermaid_page("flowchart LR\n  a[\"<b>A</b>\"] --> b") == page  # 같은 원문은 같은 파일
 
 
 def test_diagnose_sends_scrubbed_logs_on_stdin(tmp_path, monkeypatch):
