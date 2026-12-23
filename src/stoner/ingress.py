@@ -2414,6 +2414,9 @@ def _upgrade_watch():
         checked[0] = clock
         now = _launcher()
         if now and now != start:
+            from stoner import userrun
+            if userrun.busy():  # 도는 스크립트의 결과·출력을 잃지 않게, 승인한 차례를 버리지 않게 끝난 뒤에
+                return
             _log(t("설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)", old=start, new=now))
             raise SystemExit(0)
     return check

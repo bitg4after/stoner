@@ -10,6 +10,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Telegram replies, buttons and approval cards go out faster: `stoner listen` keeps its connection to Telegram open instead of connecting again for every call. Six calls in a row took 2.2 s instead of 4.8 s on one Mac. A message that was fully sent but got no answer is not repeated on the spot, and proxy setups work as before.
 
+### Fixed
+
+- A running script keeps going when `stoner listen` restarts. It used to die at its next line of output, which could leave a deploy half done, while the message said it might still be running. The new listen now watches it and tells you when it ends; `/run stop` and the time limit still apply, and no other script starts meanwhile. The exit code and the output after the restart are not known. An automatic upgrade waits for the run to end before restarting listen.
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed
