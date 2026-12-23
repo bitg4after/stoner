@@ -747,7 +747,7 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     cmd = COMMAND_RE.match(m.text.strip())
     if (r.status in ("routed", "memo", "command") and not m.callback_id and not m.peer and not m.forwarded
             and m.text.strip() and not (cmd and cmd.group(1).lower() in APPROVAL_COMMANDS)
-            and is_dm(m.channel, m.home_ref or m.thread_ref) and not _relay(conn, m)):
+            and m.private and is_dm(m.channel, m.home_ref or m.thread_ref) and not _relay(conn, m)):
         r.notice = approval_session.touch(conn, m.channel, m.author_id, now)
     return r
 
