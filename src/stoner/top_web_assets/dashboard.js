@@ -3065,7 +3065,9 @@ const topNav = (() => {
     const params = new URLSearchParams(location.search);
     const get = key => params.get(key)?.slice(0, 1024) || "";
     const find = history.state?.find === get("find") ? searches.get(get("find")) : null;
-    active = views.includes(get("view")) ? get("view") : board.home();
+    // An address without a page keeps the layout it opened with, so that Back returns to it.
+    active = views.includes(get("view")) ? get("view") : history.state?.home || (get("id") ? "tasks" : board.home());
+    if (active !== get("view") && history.state?.home !== active) history.replaceState({...history.state, home:active}, "");
     const state = states[active];
     state.selected = get("id") || null;
     state.linked = state.linkedRef = null;

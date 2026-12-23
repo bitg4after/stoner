@@ -1,12 +1,13 @@
 import time
+from pathlib import Path
 
 import pytest
 
-from stoner import goals, tasks
+from stoner import goals, store, tasks
 from tests.test_top_board import _pr, _turn
 from tests.test_top_web import _claude_session, _open_wait, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
 
-pytestmark = pytest.mark.parametrize("browser_api", [True], indirect=True)  # the personal, writable dashboard
+personal = pytest.mark.parametrize("browser_api", [True], indirect=True)  # the personal, writable dashboard
 
 
 def _open(page, width=1440, height=900):
@@ -32,6 +33,7 @@ def _agents(conn, count, now, state="working", idle=600):
         tasks.add(conn, f"Job {i}", now - idle, owner=sid, state=state)
 
 
+@personal
 def test_the_board_is_a_layout_of_the_task_page_and_is_remembered(dispatcher_page, seeded):
     page, expect = dispatcher_page
     choice = page.locator("#task-layout button")
@@ -55,6 +57,7 @@ def test_the_board_is_a_layout_of_the_task_page_and_is_remembered(dispatcher_pag
     expect(page.locator("#board")).to_be_hidden()
 
 
+@personal
 def test_a_card_moves_to_the_column_that_the_ledger_gives_it(dispatcher_page, seeded):
     page, expect = dispatcher_page
     conn, tid = seeded
@@ -82,6 +85,7 @@ def test_a_card_moves_to_the_column_that_the_ledger_gives_it(dispatcher_page, se
     expect(link).to_have_attribute("rel", "noopener noreferrer")
 
 
+@personal
 def test_opening_a_card_goes_to_the_page_that_has_it(dispatcher_page, seeded):
     page, expect = dispatcher_page
     conn, tid = seeded
@@ -106,6 +110,7 @@ def test_opening_a_card_goes_to_the_page_that_has_it(dispatcher_page, seeded):
 
 @pytest.mark.parametrize("width,height,columns,rails", [
     (1440, 900, 5, 0), (1100, 700, 3, 2), (720, 700, 3, 2), (390, 844, 1, 0), (320, 568, 1, 0), (844, 390, 3, 2)])
+@personal
 def test_every_column_is_reachable_without_scrolling_sideways(dispatcher_page, seeded, width, height, columns, rails):
     page, expect = dispatcher_page
     with seeded[0] as conn:
@@ -124,10 +129,18 @@ def test_every_column_is_reachable_without_scrolling_sideways(dispatcher_page, s
         expect(page.locator('[data-column="backlog"] h2')).to_be_focused()
         expect(page.locator("#board [data-column]")).to_have_count(columns)
         expect(page.locator('[data-column="mine"]')).to_be_visible()
-    wide = page.evaluate("[document.documentElement.scrollWidth, innerWidth, ...[...document.querySelectorAll('#board .body')].map(el => el.scrollWidth - el.clientWidth)]")
-    assert wide[0] <= wide[1] and max(wide[2:]) <= 0
+    wide = page.evaluate("[document.documentElement.scrollWidth - innerWidth, ...[...document.querySelectorAll('#board .body, #board .tabs')].map(el => el.scrollWidth - el.clientWidth)]")
+    assert max(wide) <= 0
+    # Every tab, fold and heading lies inside the window, side by side.
+    boxes = [el.bounding_box() for el in page.locator("#board .tabs button, #board .rail, #board .column").all() if el.is_visible()]
+    assert all(box["x"] >= 0 and box["x"] + box["width"] <= width + .5 for box in boxes)
+    if columns > 1:
+        assert len({round(box["y"]) for box in boxes[1:-1]}) <= 2 and len({round(box["x"]) for box in boxes}) == 5
+        page.set_viewport_size({"width": 390, "height": 844})  # the layout follows the window
+        expect(page.locator("#board .tabs button")).to_have_count(5)
 
 
+@personal
 def test_a_refresh_keeps_the_focus_the_scroll_position_and_a_press(dispatcher_page, seeded):
     page, expect = dispatcher_page
     conn, _ = seeded
@@ -172,6 +185,149 @@ def test_a_refresh_keeps_the_focus_the_scroll_position_and_a_press(dispatcher_pa
     expect(first).to_have_count(0)
 
 
+@personal
+def test_a_column_keeps_its_scroll_position_when_it_is_drawn_again(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        for i in range(12):
+            _claude_session(conn, f"asks-{i:02}", now, f"Asks {i}")
+            conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
+                         "VALUES(?,?,'permission','Bash',?,'sent',?)", (f"t{i}", f"asks-{i:02}", "\n".join(["echo line"] * 40), now - 90 + i))
+    _open(page)
+    body, command = page.locator('[data-column="mine"] .body'), _card(page, "session:asks-00").locator("code")
+    command.evaluate("el => { el.scrollTop = 120; }")
+    body.evaluate("el => { el.scrollTop = 40; }")
+    with conn:
+        _open_wait(conn, "web-sid", now)
+    _refresh(page)
+    expect(_card(page, "session:web-sid", "mine")).to_be_attached()
+    assert (body.evaluate("el => el.scrollTop"), command.evaluate("el => el.scrollTop")) == (40, 120)
+
+
+@personal
+def test_text_being_copied_holds_only_its_own_column_and_not_for_long(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    page.clock.install(time=now)
+    page.reload()
+    with conn:
+        _claude_session(conn, "asks", now, "Asks")
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
+                     "VALUES('t','asks','permission','Bash','git push','sent',?)", (now - 90,))
+    _open(page)
+    command = _card(page, "session:asks").locator("code")
+    command.click(click_count=3)
+    assert page.evaluate("getSelection().toString().trim()") == "git push"
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='stale'")
+        tasks.add(conn, "Unassigned", now)
+    _refresh(page)
+    expect(page.locator('[data-column="backlog"]')).to_contain_text("Unassigned")
+    expect(command).to_be_attached()  # still under the selection
+    page.clock.run_for(11_000)
+    expect(command).to_have_count(0)
+
+
+@personal
+def test_coming_back_to_the_board_shows_the_present_and_the_card_that_was_opened(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    bare = page.url
+    _open(page)
+    page.go_back()  # the first address says nothing about the layout; it was the list
+    assert page.url == bare
+    expect(page.locator("#results")).to_be_visible()
+    page.go_forward()
+    card = _card(page, "session:web-sid").locator(".open")
+    card.press("Enter")
+    expect(page.locator("#board")).to_be_hidden()
+    page.go_back()
+    expect(card).to_be_focused()
+
+
+@personal
+def test_a_card_that_left_during_the_press_opens_nothing(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    with conn:
+        free = tasks.add(conn, "Soon taken", time.time())
+    _open(page)
+    card = _card(page, f"task:{free}")
+    card.locator(".open").hover()
+    page.mouse.down()
+    with conn:
+        conn.execute("DELETE FROM task WHERE id=?", (free,))
+    _refresh(page)
+    expect(card).to_be_attached()
+    page.mouse.up()
+    expect(card).to_have_count(0)
+    expect(page.locator("#board")).to_be_visible()  # and the fixture fails on any script error
+
+
+@personal
+def test_requests_the_page_cannot_answer_and_chores_come_after_the_questions(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO user_run(id,path,sha256,size,summary,requester,state,created_at,expires_at,announced_at) "
+                     "VALUES('run1','/p','x',1,'s','web-sid','announced',?,?,?)", (now - 900, now + 600, now - 900))
+        _claude_session(conn, "asks", now, "Asks")
+        _open_wait(conn, "asks", now - 70, reason="question")
+        tasks.add(conn, "Log in once", now, state="waiting-user", next_step="Save the key")
+        for n, sid in enumerate(("older", "newer")):
+            _claude_session(conn, sid, now, sid)
+            _pr(conn, sid, 20 + n, now - 500 + 100 * n)
+    _open(page)
+    mine = page.locator('[data-column="mine"]')
+    expect(mine.locator(".group")).to_have_text(["Answer elsewhere 1", "For you to do 1"])
+    assert [el.get_attribute("data-card") for el in mine.locator(".card").all()][:2] == ["session:asks", "session:web-sid"]
+    review = page.locator('[data-column="review"] .card')
+    assert [el.get_attribute("data-card") for el in review.all()] == ["session:older", "session:newer"]  # the longest wait first
+    expect(page.locator('[data-column="done"] .none')).to_have_text("Nothing finished in the last day.")
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(page.locator("#board .tabs .mine span")).to_have_text("2+1")  # a chore shows even with no question
+
+
+@pytest.mark.parametrize("browser_api", [False], indirect=True)
+def test_the_read_only_board_opens_the_other_pages(browser_api, seeded):
+    playwright = pytest.importorskip("playwright.sync_api")
+    server = browser_api.server
+    conn, _ = seeded
+    with conn:
+        _open_wait(conn, "web-sid", time.time() - 90)
+        store.set_setting(conn, "lang", "ko")
+    with playwright.sync_playwright() as driver:
+        if not Path(driver.chromium.executable_path).exists():
+            pytest.skip("Install Playwright Chromium and set PLAYWRIGHT_BROWSERS_PATH")
+        browser = driver.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(f"{server.origin}/#{server.token}")
+        _open(page)
+        playwright.expect(page.locator('[data-column="mine"] h2')).to_have_text("내 답 필요")
+        card = _card(page, "session:web-sid", "mine")
+        playwright.expect(card.locator("time")).to_contain_text("째")
+        card.locator(".open").click()
+        playwright.expect(page.locator('#views [data-view="responses"]')).to_have_attribute("aria-current", "true")
+        browser.close()
+        assert not errors
+
+
+@personal
+def test_a_card_without_a_time_is_not_an_old_stop(dispatcher_page):
+    page, expect = dispatcher_page
+    _open(page)
+    page.evaluate("""() => { const data = {...states.board.data}; data.cards = [{id: 'codex:t', column: 'work', status: 'stopped', since: null,
+        title: 'Temporary', goals: [], repo: '', session: null, agent: 'codex', managed: true}]; board.render(data); }""")
+    expect(page.locator('[data-column="work"] .card')).to_have_count(1)
+
+
+@personal
 def test_long_columns_start_short_and_old_stops_are_folded(dispatcher_page, seeded):
     page, expect = dispatcher_page
     with seeded[0] as conn:
@@ -184,6 +340,7 @@ def test_long_columns_start_short_and_old_stops_are_folded(dispatcher_page, seed
     expect(work.locator(".card")).to_have_count(before + 10)
 
 
+@personal
 def test_times_stay_current_without_a_change(dispatcher_page, seeded):
     page, expect = dispatcher_page
     now = time.time()

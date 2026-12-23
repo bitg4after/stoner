@@ -74,8 +74,9 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
   @keyframes board-arrived { from { border-color: var(--strong); box-shadow: 0 0 0 2px var(--strong); } to { box-shadow: 0 0 0 2px transparent; } }
 }
 
-#board .tabs { flex: none; display: flex; overflow-x: auto; margin: 0 -.9rem .8rem; padding: 0 .5rem; border-bottom: 1px solid var(--line); scrollbar-width: none; }
-#board .tabs button { flex: none; min-height: 2.95rem; padding: .5rem .48rem; border: 0; background: none; color: var(--soft); white-space: nowrap; outline-offset: -3px; }
+#board .tabs { flex: none; display: flex; margin: 0 -.9rem .8rem; padding: 0 .25rem; border-bottom: 1px solid var(--line); }
+#board .tabs button { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; flex: 1 1 auto; min-width: 0; max-width: 6.2rem; min-height: 2.95rem; padding: .45rem .25rem; border: 0; background: none; color: var(--soft); font-size: .82rem; line-height: 1.25; overflow-wrap: normal; outline-offset: -3px; }
+#board .tabs span { font-size: 1rem; font-variant-numeric: tabular-nums; }
 #board .tabs [aria-current="true"] { box-shadow: inset 0 -3px var(--accent); color: var(--ink); font-weight: 650; }
 #board .tabs .mine[aria-current="true"] { box-shadow: inset 0 -3px var(--wait); }
 @media (max-width: 700px) {

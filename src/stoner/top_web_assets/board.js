@@ -8,7 +8,7 @@ const board = (() => {
   const columns = ["backlog", "work", "mine", "review", "done"];
   const wide = {backlog: 1, work: 1.15, mine: 1.75, review: 1, done: .85};
   const layoutKey = "stoner-top-task-layout";
-  const LIMIT = 8, STALE = 3 * 86400;
+  const LIMIT = 8, STALE = 3 * 86400, COPYING = 10000;
   const labels = {
     ko: {
       list: "목록", board: "보드", layout: "보는 방법", loading: "불러오는 중입니다.",
@@ -56,7 +56,7 @@ const board = (() => {
     },
   };
   const text = () => labels[language];
-  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false;
+  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, left = null;
   let places = new Map(), arrived = new Set();
   const unfolded = new Set();
 
@@ -73,6 +73,8 @@ const board = (() => {
     el.append(...children.flat().filter(child => child != null && child !== false && child !== ""));
     return el;
   }
+  // A command keeps its own scroll position, like a column.
+  const code = (key, command) => make("code", {"data-scroll": "code:" + key}, command);
   const button = (key, label, onclick, props = {}) => make("button", {type: "button", "data-key": key, onclick, ...props}, label);
 
   function span(since) {
@@ -117,6 +119,8 @@ const board = (() => {
 
   function visit(id) {
     const card = data.cards.find(item => item.id === id);  // what it holds now, not when it was drawn
+    if (!card) return paint(true);  // it left during the press
+    left = "card:" + id;
     if (asked(card)) openView("responses", card.requests[0].id);
     else if (card.status === "goal") element("show-goals").click();
     else if (card.task) openView("tasks", String(card.task));
@@ -145,7 +149,7 @@ const board = (() => {
     if (card.column === "mine") {
       const [says, command, detail] = asked(card) ? question(card.requests[0]) : [card.chores[0].text || words.ask.chore];
       add(el, make("div", {class: "line"}, title, clock(during, card.since)),
-        make("p", {class: "ask", id}, says), command && make("code", {}, command), detail && make("p", {class: "now"}, detail));
+        make("p", {class: "ask", id}, says), command && code(card.id, command), detail && make("p", {class: "now"}, detail));
       foot(...about, asked(card) > 1 && words.asks(asked(card) - 1));
       return el;
     }
@@ -170,7 +174,7 @@ const board = (() => {
     if (column === "backlog") return [["", is("unassigned", "dispatcher"), LIMIT], [words.again, is("ended"), 5], [words.goals, is("goal"), 4]];
     if (column === "review") return [["", [...cards].reverse(), LIMIT]];
     if (column === "work") {
-      const old = card => card.status === "stopped" && Date.now() / 1000 - card.since > STALE;
+      const old = card => card.status === "stopped" && card.since != null && Date.now() / 1000 - card.since > STALE;
       const stopped = is("stopped").filter(card => !old(card));
       return [[words.stopped, stopped, 6], [stopped.length ? words.going : "", cards.filter(card => card.status !== "stopped"), LIMIT],
         [words.stale, cards.filter(old), 0]];
@@ -184,7 +188,7 @@ const board = (() => {
   }
 
   function body(column, cards) {
-    const words = text(), el = make("div", {class: "body"});
+    const words = text(), el = make("div", {class: "body", "data-scroll": column});
     groups(column, cards).forEach(([name, items, first], index) => {
       if (!items.length) return;
       const key = `fold:${column}:${index}`, all = unfolded.has(key), shown = all ? items : items.slice(0, first);
@@ -202,8 +206,9 @@ const board = (() => {
     return el;
   }
 
+  const choresIn = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (card.chores?.length || 0), 0) : 0;
   function section(column, cards) {
-    const words = text(), chores = column === "mine" ? cards.reduce((n, card) => n + (card.chores?.length || 0), 0) : 0;
+    const words = text(), chores = choresIn(column, cards);
     return make("section", {class: "column " + column + (column === "mine" && cards.length ? " full" : ""), "data-column": column,
       "aria-labelledby": "board-name-" + column},
       make("div", {class: "name"}, make("h2", {id: "board-name-" + column, tabindex: "-1"}, words.columns[column]),
@@ -231,11 +236,14 @@ const board = (() => {
       el.append(make("span", {}, String(tally(column, of(column)))), make("b", {}, words.columns[column]));
     }
     grid.style.gridTemplateColumns = limit === 1 ? "minmax(0, 1fr)" : columns.map(column => open.includes(column) ? `minmax(0, ${wide[column]}fr)` : "2.7rem").join(" ");
-    const tabs = limit === 1 && make("div", {class: "tabs", role: "group"}, ["mine", "work", "review", "backlog", "done"].map(column =>
-      button("tab:" + column, `${words.columns[column]} ${tally(column, of(column))}`, () => {
+    const tabs = limit === 1 && make("div", {class: "tabs", role: "group"}, ["mine", "work", "review", "backlog", "done"].map(column => {
+      const count = tally(column, of(column)), chores = choresIn(column, of(column));
+      return add(button("tab:" + column, words.columns[column], () => {
         tab = column;
         paint(true);
-      }, {class: column, "aria-current": tab === column && "true"})));
+      }, {class: column, "aria-current": tab === column && "true", "aria-label": [words.columns[column], count, chores > 0 && words.chores(chores)].filter(value => value !== false).join(" ")}),
+      make("span", {}, count + (chores ? "+" + chores : "")));
+    }));
     return [tabs, grid].filter(Boolean);
   }
 
@@ -244,32 +252,38 @@ const board = (() => {
   function place(next) {
     const was = parts([...root.children]), now = parts(next), grid = next.at(-1).style.gridTemplateColumns;
     if (was.length !== now.length || root.querySelector(".columns")?.style.gridTemplateColumns !== grid) return root.replaceChildren(...next);
-    now.forEach((el, i) => { if (el.outerHTML !== was[i].outerHTML) was[i].replaceWith(el); });
+    now.forEach((el, i) => {
+      if (el.outerHTML === was[i].outerHTML) return;
+      if (copying(was[i])) late = true;
+      else was[i].replaceWith(el);
+    });
   }
 
-  // A redraw must not take the button from under a press, or the text the user is copying.
-  function busy() {
+  // A redraw must not take the button from under a press. The column with text being copied waits a little as well,
+  // but not for as long as the text stays selected: the rest of the column would no longer be true.
+  function copying(el) {
     const selection = getSelection();
-    return held || (!selection.isCollapsed && root.contains(selection.anchorNode));
+    return Date.now() - selected < COPYING && !selection.isCollapsed && el.contains(selection.anchorNode);
   }
   function paint(force = false) {
     if (!data || root.hidden) return;
-    late = !force && busy();
+    late = !force && held;
     if (late) return;
+    if (force) selected = 0;
     limit = fit();
     const at = document.activeElement, inside = root.contains(at) && at !== root, key = at?.dataset?.key;
     const column = inside && at.closest("[data-column]")?.dataset.column;
     const index = column ? [...at.closest("[data-column]").querySelectorAll(".open")].indexOf(at) : -1;
-    const scrolled = new Map([...root.querySelectorAll("[data-column]")].map(el => [el.dataset.column, el.querySelector(".body").scrollTop]));
+    const scrolled = new Map([...root.querySelectorAll("[data-scroll]")].map(el => [el.dataset.scroll, el.scrollTop]));
     tick();
     place(build());
     arrived = new Set();
-    for (const el of root.querySelectorAll("[data-column]")) el.querySelector(".body").scrollTop = scrolled.get(el.dataset.column) || 0;
+    for (const el of root.querySelectorAll("[data-scroll]")) if (scrolled.get(el.dataset.scroll)) el.scrollTop = scrolled.get(el.dataset.scroll);
     if (!inside || root.contains(document.activeElement)) return;
-    const home = column && root.querySelector(`[data-column="${column}"]`), left = home ? [...home.querySelectorAll(".open")] : [];
+    const home = column && root.querySelector(`[data-column="${column}"]`), others = home ? [...home.querySelectorAll(".open")] : [];
     const same = key && root.querySelector(`[data-key="${CSS.escape(key)}"]`);
     // A card that left takes its button along. Stay in the column instead of following the card.
-    const next = same && (!column || home?.contains(same)) ? same : left[Math.min(Math.max(index, 0), left.length - 1)] || home?.querySelector("h2") ||
+    const next = same && (!column || home?.contains(same)) ? same : others[Math.min(Math.max(index, 0), others.length - 1)] || home?.querySelector("h2") ||
       root.querySelector("h2, .tabs button");
     next?.focus({preventScroll: true});
   }
@@ -282,7 +296,13 @@ const board = (() => {
   };
   for (const end of ["pointerup", "pointercancel", "contextmenu"]) document.addEventListener(end, release, true);
   window.addEventListener("blur", release);  // not captured: a press moves the focus, which blurs an element
-  document.addEventListener("selectionchange", resume);
+  document.addEventListener("selectionchange", () => {
+    if (root.hidden) return;
+    selected = Date.now();
+    clearTimeout(copied);
+    copied = setTimeout(resume, COPYING + 100);
+    if (getSelection().isCollapsed) resume();
+  });
   new ResizeObserver(() => { if (data && !root.hidden && fit() !== limit) requestAnimationFrame(() => paint()); }).observe(root);
 
   const remembered = () => {
@@ -305,7 +325,7 @@ const board = (() => {
   }
 
   function render(next) {
-    const shown = active === "board", words = text();
+    const shown = active === "board", back = shown && root.hidden, words = text();
     layout.hidden = !shown && active !== "tasks";
     layout.setAttribute("aria-label", words.layout);
     for (const choice of layout.children) {
@@ -325,7 +345,12 @@ const board = (() => {
       places = now;
       data = next;
     }
-    paint();
+    paint(back);
+    if (!back || !left) return;
+    // Coming back from the page that a card opened: go on from that card.
+    const at = document.activeElement;
+    if (at === document.body || !at.getClientRects().length) root.querySelector(`[data-key="${CSS.escape(left)}"]`)?.focus({preventScroll: true});
+    left = null;
   }
   return {render, home: remembered};
 })();
