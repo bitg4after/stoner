@@ -664,16 +664,39 @@ def _decisions(summary: str) -> list[str]:
     return []
 
 
-def question_line(text, items=()):
-    """One line that says what is being asked: the first decision, the first of the closing questions, or the opening line."""
-    lines = [" ".join(line.strip("#*_ ").split()) for line in text.splitlines() if line.strip("#*_ ")]
-    end = max((i for i, line in enumerate(lines) if line.endswith(("?", "？"))), default=-1)
-    start = end
-    while start > 0 and lines[start - 1].endswith(("?", "？")):
-        start -= 1
-    line = items[0] if items else lines[max(start, 0)] if lines else ""
+def asked_line(text, items=()):
+    """One line that says what is being asked, by the same signs that open a reply wait (lanes.asks_question): the first
+    decision, the approval the last paragraph asks for, or the first of the closing questions. Empty when none is found."""
+    def asks(line):
+        return bool(lanes.QUESTION_END.search(line))
+
+    def clean(part):
+        return [" ".join(line.strip("#*_ ").split()) for line in part.splitlines() if line.strip("#*_ ")]
+
+    lines, closing = clean(text), clean(re.split(r"\n\s*\n", text.strip())[-1])
+    if items:
+        line = items[0]
+    elif lanes.asks_approval(text) and not any(map(asks, closing)):
+        line = next((x for x in closing if lanes.APPROVAL_ASK.search(x)), closing[-1])
+    else:
+        end = max((i for i, x in enumerate(lines) if asks(x)), default=-1)
+        if end < 0:
+            return ""
+        start = end
+        while start > 0 and asks(lines[start - 1]):
+            start -= 1
+        line = lines[start]
     line = re.sub(r"^(?:[-•]|[1-9][0-9]?[.)])\s+", "", line)
+    if len(line) > 100 and not items:  # A long paragraph asks in one of its sentences, usually the last.
+        said = [x for x in re.split(r"(?<=[.?!？。])\s+", line) if asks(x) or lanes.APPROVAL_ASK.search(x)]
+        line = said[-1] if said else line
     return line[:100] + ("…" if len(line) > 100 else "")
+
+
+def question_line(text, items=()):
+    """asked_line, or the opening line when nothing in the text looks like a question."""
+    opening = next((" ".join(line.strip("#*_ ").split()) for line in text.splitlines() if line.strip("#*_ ")), "")
+    return asked_line(text, items) or opening[:100] + ("…" if len(opening) > 100 else "")
 
 
 def _question_heading(ask):
