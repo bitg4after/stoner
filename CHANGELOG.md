@@ -17,6 +17,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- The web keeps Allow, Deny and the choices for as long as the prompt is open. They used to go away without a word ten minutes after the request, and the open page went back to the list. The page also stays on the same request when the hook of a worker stops waiting and the normal prompt opens. Channel buttons still expire.
+- The web asks you to type `allow` for a command with hidden parts (`token=[hidden]`), as it does for a risky one, because the hidden part can hold another command.
 - During a remote approval session, a risky command whose text had to be partly hidden, such as `token=[hidden]`, still got an Allow button in the channel. The hidden part can hold another command. It now gets no button and says to check on the computer.
 - Reading a tab screen in the web dashboard needs a connected browser. The access token alone could show commands that the lists hide because they may hold secrets.
 - A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.

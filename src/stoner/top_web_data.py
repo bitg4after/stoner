@@ -293,9 +293,13 @@ def _ask_fields(kind, tool, summary, options, danger, command, full=None):
 
 def _request(row) -> dict:
     ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"], row["full_summary"])
-    if row["kind"] == "permission" and incident.scrub_credentials(text := _asked(row)) != text:
+    if masked(row):
         ask["masked"] = True  # the user cannot read all of it here, so the board does not take one press for it
     return ask
+
+
+def masked(row) -> bool:
+    return row["kind"] == "permission" and incident.scrub_credentials(text := _asked(row)) != text
 
 
 def _asked(row) -> str:
@@ -333,15 +337,30 @@ def _open_asks(conn, sid, now):
             ask["reissued"] = {"since": row["origin_at"], "tokens": [old for (old,) in conn.execute(
                 "SELECT token FROM remote_ask WHERE session_id = ? AND state = 'reissued' "
                 "AND COALESCE(origin_at, created_at) = ? ORDER BY created_at", (sid, row["origin_at"]))]}
-        # A non-secret row identifier also works in read-only mode. Never put a decision token in an URL.
-        ref, = conn.execute("SELECT rowid FROM remote_ask WHERE token=?", (row["token"],)).fetchone()
-        found.append((f"request:{ref}", ask, row["created_at"]))
+        found.append((_request_ref(conn, row), ask, row["created_at"]))
     # 글 질문은 답이 와도 한동안 남음. 그것만 있으면 지금 떠 있는 확인창을 가리지 않게 앞에 둠
     wait = conn.execute("SELECT since, tool_use_id FROM session_wait WHERE session_id=? AND cleared_at IS NULL", (sid,)).fetchone()
     if wait and all(ask["kind"] == "question" and (wait[1] or at < wait[0] - remote.STALE_SLACK) for _, ask, at in found) \
             and (ask := _tab_ask(conn, sid, now)):
-        found.insert(0, (f"tab:{sid}:{wait[0]}", ask, wait[0]))
+        found.insert(0, (ask.pop("ref", None) or f"tab:{sid}:{wait[0]}", ask, wait[0]))
     return found
+
+
+def _request_ref(conn, row) -> str:
+    """The page keeps a request open by this name, so it must not change while the prompt stays open: a prompt that is sent to a channel,
+    or whose channel button expires, is still the same request. A reissued button keeps the name of the first one, and so does the prompt
+    that opens when the hook of a worker stops waiting for an answer (hookdecide).
+    A non-secret row identifier also works in read-only mode. Never put a decision token in an URL."""
+    ref, = conn.execute("SELECT MIN(rowid) FROM remote_ask WHERE token=? OR session_id=? AND state='reissued' AND ? IS NOT NULL "
+                        "AND COALESCE(origin_at, created_at)=?", (row["token"], row["session_id"], row["origin_at"], row["origin_at"])).fetchone()
+    if row["wait_key"] and row["mode"] is None:
+        from stoner import hookdecide
+        asked = row["origin_at"] or row["created_at"]
+        waited, = conn.execute("SELECT MAX(rowid) FROM remote_ask WHERE session_id=? AND wait_key=? AND mode='hook' AND state='timeout' "
+                               "AND created_at BETWEEN ? AND ?", (row["session_id"], row["wait_key"],
+                                                                  asked - hookdecide.wait_seconds(conn) - 30, asked)).fetchone()
+        ref = waited or ref
+    return f"request:{ref}"
 
 
 def _first_ask(conn, row, sid, now):
@@ -404,11 +423,13 @@ def _tab_ask(conn, session_id, now):
     # 화면 확인(remote._shows)이 그 창을 가려낼 수 있을 때만 웹 답: 같은 대기에 기록된 창이 하나이고 Bash 명령·파일 이름이
     # 있는 도구. 그 밖의 도구(MCP·WebFetch 등)는 확인 창 문구만 보므로 다른 창에 y 가 들어갈 수 있음 → 탭에서
     screenable = row["tool_name"] in ("Bash", *remote.SAFE_EDIT_TOOLS, "Read") and (row["summary"] or "").strip()
-    if (note != "cut" and row["kind"] == "permission" and row["state"] == "recorded" and row["mode"] is None and not others and screenable
-            and now - row["created_at"] <= remote.ttl(conn)):
+    # 채널 버튼이 만료돼도 창은 떠 있음 → 그대로 답함 (remote.lasting). 채널로 보낸 적이 없는 보기 질문은 _answer 가 안 받음
+    open_states = ("recorded", "expired", "sent", "forwarded", "done") if row["kind"] == "permission" else ("expired", "sent")
+    if note != "cut" and remote.lasting(row) and row["state"] in open_states and not others and (screenable or row["kind"] == "choice"):
         ask["token"] = row["token"]
     else:
         ask["note"] = note
+    ask["ref"] = _request_ref(conn, row)
     return ask
 
 

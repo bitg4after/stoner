@@ -55,7 +55,7 @@ cmux 가 비밀번호 모드(`socketControlMode: "password"`)이면 위 명령�
 
 - 누른 사람: 허용 user_id, 1:1 대화 (`ingress.route` 의 기존 판정)
 - 같은 대화·같은 메시지의 버튼, 1회용 토큰(16자 hex), 상태가 `sent`
-- 만료 전: 기본 10분 (`remote_answer_ttl_sec`), 답장은 1시간
+- 만료 전: 기본 10분 (`remote_answer_ttl_sec`), 답장은 1시간. 웹은 예외: 지금 떠 있는 창을 보고 누르고 아래 화면 확인을 똑같이 거치므로 창이 떠 있는 동안 답함 (`remote.lasting`; hook 이 기다리는 요청·dispatcher 가 올린 Codex 창은 제 기한대로)
 - 기록 뒤 그 세션에 hook 활동이 없음 → 있으면 컴퓨터에서 이미 답한 것(`stale`). 답장은 다음 프롬프트가 없었는지로 판정
 - 화면에 확인 창이 보임 (`Do you want`·`Would you like`·`proceed?`, 보기는 보기 글자)
 - 세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 알아야 함 (모르면 채널로 알리지 않음. 자리 비움(hook 이 답함)·위험 작업 경고는 예외). hook 이 기록한 `cmux_surface` 는 쓰지 않음 — herdr 안 세션 등에서 바깥 탭 값을 물려받을 수 있음

@@ -1152,7 +1152,8 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
     monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     # 권한: 웹에서 y·n. 답은 event_log 에 남음 (비밀값 가림)
     assert answer("perm1", "maybe")[0] == 400
-    assert answer("perm1", "y") == (200, {"id": str(task_id), "result": "✅ 허용함", "answered": False}) and picked == [("perm1", "y")]
+    assert ask["masked"] and answer("perm1", "y") == (400, {"error": "confirmDanger"}) and picked == []
+    assert answer("perm1", "y", confirm="허용") == (200, {"id": str(task_id), "result": "✅ 허용함", "answered": False}) and picked == [("perm1", "y")]
     logged = conn.execute("SELECT summary, source FROM event_log WHERE kind = 'web_approval'").fetchone()
     assert logged[1] == "web" and "허용" in logged[0] and "abc_credential_that_must_be_masked" not in logged[0]
     # 위험 확인: 웹엔 명령 원문(비밀값 가림), 허용은 '허용' 입력이 있어야 (쓰기 웹 토큰은 작업 세션도 읽을 수 있음)
@@ -1255,6 +1256,8 @@ def test_web_ask_names_the_tokens_it_replaced(browser_api, seeded):
                      "VALUES ('new1', 'web-sid', 'permission', 'Bash', 'ls', 'sent', ?, ?)", (first + 600, first))
     rows = json.loads(browser_api("/api/tasks")[2])["rows"]
     ask = next(r for r in rows if r["id"] == str(task_id))["ask"]
+    old, = conn.execute("SELECT rowid FROM remote_ask WHERE token = 'old1'").fetchone()
+    assert [r["id"] for r in _rows(browser_api, "responses")] == [f"request:{old}"]  # the open page stays on the same request
     assert ask["token"] == "new1" and ask["reissued"] == {"since": first, "tokens": ["old1"]}
 
 
@@ -1549,14 +1552,17 @@ def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded,
     monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
                                  payload={"token": "rec1", "answer": "y"})
+    assert row["ask"]["masked"] and status == 400 and json.loads(raw) == {"error": "confirmDanger"} and picked == []  # 가린 곳이 있음
+    status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
+                                 payload={"token": "rec1", "answer": "y", "confirm": "허용"})
     assert status == 200 and picked == [("rec1", "y")]
 
-    # 만료된 기록은 내용만 보이고 탭에서 답하게
+    # 채널 버튼이 만료될 때가 지나도 창이 떠 있으면 그대로
     with conn:
         conn.execute("UPDATE remote_ask SET created_at = ? WHERE token = 'rec1'", (now - remote.ttl(conn) - 60,))
         conn.execute("UPDATE session_wait SET since = ? WHERE session_id = 'tab-sid'", (now - remote.ttl(conn) - 60,))
     ask = task_row()["ask"]
-    assert ask["note"] == "tab" and "token" not in ask and ask["summary"].startswith("git push")
+    assert ask["token"] == "rec1" and "note" not in ask and ask["summary"].startswith("git push")
 
     # 보기 질문은 보낸(sent) 것만 웹 답이 되므로 보기를 글로 보이고 탭에서
     with conn:
@@ -1603,18 +1609,90 @@ def closed_prompt(browser_api, seeded):
 
 @pytest.mark.parametrize("browser_api", [True, False], indirect=True)
 @pytest.mark.parametrize("state", ["sent", "expired", "done", "skipped"])
-def test_risky_command_stays_visible_after_its_channel_button_expires(closed_prompt, state):
-    """무엇을 허락하는지와 위험 표시가 웹에서 사라지면 안 됨. 답은 탭에서만."""
+def test_risky_command_stays_visible_after_its_channel_button_expires(browser_api, closed_prompt, state):
+    """무엇을 허락하는지와 위험 표시가 웹에서 사라지면 안 됨."""
     conn, now, row = closed_prompt
     with conn:
         _closed_prompt(conn, now, state=state)
     ask = row()["ask"]
-    assert (ask["summary"], ask["danger"], ask["note"]) == ("rm -rf build/ && make", "delete", "tab")
-    assert "token" not in ask and "secret" not in ask
+    assert (ask["summary"], ask["danger"]) == ("rm -rf build/ && make", "delete") and "secret" not in ask
+    answerable = browser_api.server.dashboard.writable and state != "skipped"
+    assert ("token" in ask) == answerable and ("note" in ask) == (state == "skipped")
     assert "Risky (delete)" in row()["reason"] and "rm -rf build/" in row()["reason"]
     with conn:  # 같은 명령을 전에도 물었음
         _closed_prompt(conn, now, token="old0", created_at=now - 7200)
     assert row()["ask"]["summary"] == "rm -rf build/ && make"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_web_answers_a_prompt_for_as_long_as_it_is_open(browser_api, closed_prompt, monkeypatch):
+    """채널 버튼은 10분 뒤 만료되지만 창은 떠 있음: 웹의 버튼과 요청 이름은 그대로. 새 눈은 rm -rf 를 살피는 사이 버튼이 사라져,
+    허용한 것인지 몰랐음."""
+    from stoner import adapters, remote
+    conn, now, row = closed_prompt
+    keys, screen = [], ["rm -rf build/ && make"]
+    monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: (
+        f"╭────╮\n│ Bash command │\n│   {screen[0]} │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯"))
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
+    with conn:
+        _closed_prompt(conn, now, state="recorded", created_at=now - 5)
+    names = set()
+    for state, asked in (("recorded", now - 5), ("sent", now - 60), ("done", now - 60), ("done", now - 660), ("expired", now - 660),
+                         ("expired", now - 7200)):
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = ?, created_at = ?", (state, asked))
+            conn.execute("UPDATE session_wait SET since = ?", (asked,))
+        shown, = _rows(browser_api, "responses")
+        names.add(shown["id"])
+        assert shown["ask"]["token"] == "old1" and "note" not in shown["ask"], (state, asked)
+    assert len(names) == 1 and not names.pop().startswith("tab:")
+    with conn:  # 작업 세션의 hook 이 답을 기다리다 그만두면 같은 명령의 보통 창이 뜸 → 보던 화면이 닫히지 않게
+        conn.execute("UPDATE session_wait SET since = ?", (now - 95,))
+        _closed_prompt(conn, now, token="hook1", mode="hook", state="queued", created_at=now - 95)
+        conn.execute("UPDATE remote_ask SET state = 'stale' WHERE token = 'old1'")
+    waiting, = _rows(browser_api, "responses")
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'timeout' WHERE token = 'hook1'")
+    between, = _rows(browser_api, "responses")
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'recorded', created_at = ? WHERE token = 'old1'", (now - 4,))
+    after, = _rows(browser_api, "responses")
+    assert waiting["id"] == between["id"] == after["id"] and after["ask"]["token"] == "old1" and waiting["ask"]["token"] == "hook1"
+
+    def answer(**payload):
+        status, _, raw = browser_api("/api/sessions/tab-sid/answer", method="POST", same_origin=True, payload={"token": "old1", **payload})
+        return status, json.loads(raw)
+
+    assert answer(answer="y") == (400, {"error": "confirmDanger"})
+    screen[0] = "rm -rf /"  # 화면의 창이 이 요청이 아니면 여전히 안 됨
+    assert "result" in answer(answer="y", confirm="allow")[1] and keys == []
+    channel = remote._rows(conn, "token = 'old1'")[0]
+    with conn:
+        assert "/pending" in remote._answer(conn, channel, "y", now)[0] and keys == []  # 채널의 옛 버튼은 그대로 만료
+        conn.execute("UPDATE remote_ask SET answered_at = NULL, answer = NULL")
+    screen[0] = "rm -rf build/ && make"
+    said = answer(answer="y", confirm="allow")[1]
+    assert said["answered"] is True and keys == ["1"], said
+    assert answer(answer="y", confirm="allow")[0] == 409 and keys == ["1"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_web_answers_a_choice_after_its_channel_button_expired(browser_api, closed_prompt, monkeypatch):
+    from stoner import adapters, remote
+    conn, now, _ = closed_prompt
+    keys = []
+    monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "Which way?\n\n❯ 1. A\n  2. B\n")
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
+    with conn:
+        conn.execute("UPDATE session_wait SET reason = 'question'")
+        _closed_prompt(conn, now, kind="choice", tool_name="AskUserQuestion", summary="Which way?", options='["A", "B"]', danger=None,
+                       command=None, state="expired")
+    ask = _rows(browser_api, "responses")[0]["ask"]
+    assert ask["token"] == "old1" and ask["options"] == ["A", "B"]
+    status, _, raw = browser_api(ask["path"], method="POST", same_origin=True, payload={"token": "old1", "answer": "2"})
+    assert status == 200 and json.loads(raw)["answered"] is True and keys[0] == "2"
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -1664,7 +1742,7 @@ def test_closed_prompt_is_gone_once_the_session_moved_on(closed_prompt):
 @pytest.mark.parametrize("browser_api", [True, False], indirect=True)
 @pytest.mark.parametrize("command", ["mysql -u root --password hunter2", "rm -rf dist && mysql -u root --password hunter2 shop"])
 def test_commands_with_secrets_reach_only_the_prompt_that_can_answer_them(browser_api, closed_prompt, command):
-    """가림 규칙이 못 잡는 비밀값: 답할 수 있는 창에는 보이고, 목록·읽기 전용·만료된 창에는 안 보임."""
+    """가림 규칙이 못 잡는 비밀값: 답할 수 있는 창에는 보이고(채널 버튼이 만료된 뒤에도), 목록·읽기 전용·탭에서만 답하는 창에는 안 보임."""
     from stoner import remote
 
     conn, now, row = closed_prompt
@@ -1681,7 +1759,11 @@ def test_commands_with_secrets_reach_only_the_prompt_that_can_answer_them(browse
             conn.execute("UPDATE remote_ask SET state = ?, created_at = ?", (state, now - age))
             conn.execute("UPDATE session_wait SET since = ?", (now - age,))
             conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - age,))
-        assert "hunter2" not in json.dumps(row()) and row()["ask"]["danger"], state
+        assert "hunter2" not in row()["reason"] and row()["ask"]["danger"], state
+        assert ("hunter2" in json.dumps(row())) == writable, state
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'skipped'")
+    assert "hunter2" not in json.dumps(row()) and row()["ask"]["note"] == "tab"
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -1733,7 +1815,7 @@ def test_the_same_command_asked_again_uses_its_newest_record(closed_prompt):
     with conn:
         _closed_prompt(conn, now, token="old0", state="recorded", created_at=now - 1500)
         _closed_prompt(conn, now, state="expired")
-    assert row()["ask"]["summary"] == "rm -rf build/ && make" and row()["ask"]["note"] == "tab"
+    assert row()["ask"]["summary"] == "rm -rf build/ && make" and row()["ask"]["token"] == "old1"
     with conn:
         conn.execute("UPDATE remote_ask SET state='recorded', created_at=? WHERE token='old1'", (now - 60,))
         conn.execute("UPDATE session_wait SET since=?", (now - 60,))
@@ -1764,7 +1846,7 @@ def test_a_secret_word_in_the_description_does_not_hide_the_command(closed_promp
 def test_answer_panel_warns_about_a_closed_risky_prompt(closed_prompt, dispatcher_page):
     conn, now, _ = closed_prompt
     with conn:
-        _closed_prompt(conn, now)
+        _closed_prompt(conn, now, state="skipped")
     page, expect = dispatcher_page
     page.goto(page.url.split("#")[0] + "?view=responses")
     page.locator("#rows tr[data-id]", has_text="Tab task").locator(".row-title").click()

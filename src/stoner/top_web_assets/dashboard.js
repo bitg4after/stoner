@@ -49,7 +49,7 @@ const labels = {
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
     askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
-    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
+    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, askMasked: "비밀값 같은 부분을 가렸습니다. 탭 화면에서 전체 명령을 확인한 뒤 '허용'을 입력하세요.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
     screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "연결된 탭을 찾지 못했습니다. 원래 세션에서 확인하거나 메모를 남기세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
@@ -148,7 +148,7 @@ const labels = {
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
     askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
-    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
+    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, askMasked: "A part that looks like a secret is hidden. Check the whole command on the tab screen, then type 'allow'.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
     openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", focusSession: "⇥ Go to session tab", focusFailed: "Could not focus", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
     screenChanged: "The screen changed — check the new screen and press again", noTerminal: "No terminal found. Check the original session or leave a note.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
@@ -2230,7 +2230,8 @@ function askPanel(row) {
     allow.type = deny.type = "button";
     allow.className = "task-ask-allow";
     deny.addEventListener("click", () => send("n"));
-    if (ask.danger) {
+    if (ask.masked) box.append(dangerNote(words().askMasked));
+    if (ask.danger || ask.masked) {
       const typed = node("input");
       typed.placeholder = words().typeAllow;
       typed.setAttribute("aria-label", words().typeAllow);

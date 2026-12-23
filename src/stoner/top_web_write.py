@@ -140,7 +140,8 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     open_danger = row["state"] == "done" and row["danger"] and row["answered_at"] is None \
         and not row.get("mode") and row["kind"] == "permission"
     hook_wait = row["state"] in ("queued", "posting") and row.get("mode") == "hook"  # PreToolUse hook 이 답을 기다림 (#276)
-    if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger and not hook_wait:
+    late = row["state"] == "expired" and remote.lasting(row) and row["answered_at"] is None and row["closed_at"] is None  # 창은 아직 떠 있음
+    if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger and not hook_wait and not late:
         raise Rejected(409, "conflict")
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
@@ -148,7 +149,8 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         from stoner import top_web_data
         if answer == "y" and top_web_data.unread(row):
             raise Rejected(403, "permissionAtTerminal")
-        if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
+        # 비밀값 모양을 가린 명령도: 가린 자리에서 무엇이 도는지 화면에 안 보임 (auth=x|./deploy.sh|cat)
+        if answer == "y" and (row["danger"] or top_web_data.masked(row)) and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")
         result = remote._answer(conn, row, answer, now, source="web")[0]
         what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]

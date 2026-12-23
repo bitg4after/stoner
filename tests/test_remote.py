@@ -1652,9 +1652,9 @@ def _two_edits():
     return [_request(100.0 + i / 10, "Edit", {"file_path": "/lab/proj/a.py", "old_string": old, "new_string": "y"}) for i, old in enumerate("xz")]
 
 
-def _tell(conn, token, choice, now):
+def _tell(conn, token, choice, now, source="web"):
     with conn:
-        return remote._answer(conn, _row(conn, token), choice, now, "web")[0]
+        return remote._answer(conn, _row(conn, token), choice, now, source)[0]
 
 
 SUBAGENT_EDIT = EDIT.replace(" Edit file", " Edit file · from the general-purpose agent")
@@ -1671,7 +1671,7 @@ def test_a_request_closed_without_a_key_still_counts_as_open(env, closed):
         _tell(conn, first, "y", 101.0)
     elif closed == "expired":
         calls["screen"], now = EDIT, 800.0
-        _tell(conn, first, "n", 799.0)
+        _tell(conn, first, "n", 799.0, "channel")
         with conn:
             conn.execute("UPDATE remote_ask SET created_at = 799 WHERE token = ?", (second,))
     elif closed == "skipped":  # 그때 터미널을 몰랐음
