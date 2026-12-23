@@ -12,13 +12,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
-- `stoner listen` watches for work changes and sends them to the dispatcher in batches. Local checks cover open tasks whose owner session ended, waiting tasks whose session PR was merged, and memos unchanged for 30 days. GitHub PRs are added when `gh` is installed and stoner has synced a PR that is open or was updated in the last 30 days, Jira when `acli` is installed and an open work unit has a Jira status, and Slack only when the `stoner.slack.user` keychain entry exists. The first successful check of each external source sends one notice. The checks only read, using existing logins. Limit PR repositories with `STONER_WATCH_REPOS`. Reinstalling listen keeps `STONER_WATCH*` values in its plist.
+- A session you open yourself in a terminal now gets its own row on the request board once it starts real work (watchdog round, within 1-2 minutes). Real work means editing a file outside temp folders, committing, pushing, or creating a worktree or branch. Sessions that only look things up, the dispatcher and sessions that already have a task are left out. Needs `stoner install-watchdog`.
 - In the terminal and on the web, `stoner top` groups live sessions by open goal. See the lead, workers, completed key results and due date even when the lead is offline or unassigned. On the web, select **Goals** next to **Tasks** to open the list.
+- `stoner listen` watches for work changes and sends them to the dispatcher in batches. Local checks cover open tasks whose owner session ended, waiting tasks whose session PR was merged, and memos unchanged for 30 days. GitHub PRs are added when `gh` is installed and stoner has synced a PR that is open or was updated in the last 30 days, Jira when `acli` is installed and an open work unit has a Jira status, and Slack only when the `stoner.slack.user` keychain entry exists. The first successful check of each external source sends one notice. The checks only read, using existing logins. Limit PR repositories with `STONER_WATCH_REPOS`. Reinstalling listen keeps `STONER_WATCH*` values in its plist.
 
 ### Changed
 
 - In the personal `stoner top` dashboard, select a task to expand its conversation below the row on desktop or mobile. Switch between the worker and dispatcher with separate drafts. Collapsed rows show linked message previews, new replies and drafts.
 - On mobile, both Allow and Deny stay in view when the keyboard opens to confirm a task permission.
+- The `stoner top` Docs tab in the terminal renders markdown instead of showing the raw file: bold colored headings, tables aligned by display width (Korean counts as two columns), dimmed code blocks, lists, quotes and inline code. Mermaid blocks stay as code with a `mermaid` label; press Enter on one to open the rendered diagram in the browser.
 
 ## [0.2.19] - 2026-12-22
 
