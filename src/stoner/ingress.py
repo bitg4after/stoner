@@ -2099,8 +2099,9 @@ def settings_watch(conn: sqlite3.Connection, ch: Channel, state: ManageState, lo
         notify(conn, ch, None, "\n".join(lines), log)
 
 
-def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log) -> None:
+def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log, once: bool = False) -> None:
     """무응답 세션 감시 (watchdog.py). 한 회차의 알림을 한 메시지로 묶어 채널에 보냄.
+    once: 다음 회차가 없음 (listen --once) → 확인 창 화면을 나눠 읽지 않고 끝까지 읽음.
     dispatcher 는 manage 가 따로 보므로 뺌."""
     from stoner import account, remote, watchdog
     watchdog.prune(conn, now)
@@ -2127,7 +2128,7 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
                "\n\n".join(a.text for a in alerts), now, log, live)
     try:  # 확인 창에 오래 멈춘 세션 (promptwatch.py): dispatcher 가 바로 그 창에 멈췄을 수 있어 채널로 바로
         from stoner import promptwatch
-        prompts = promptwatch.check(conn, now, live, log)
+        prompts = promptwatch.check(conn, now, live, log, budget=None if once else promptwatch.READ_BUDGET)
     except Exception:  # 실패해도 감시 회차는 계속
         from stoner import incident
         incident.record_exc("promptwatch")
@@ -2564,7 +2565,7 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         now = time.time()
         live = agents.LiveSessionSnapshot()
         manage(conn, ch, now, ManageState(), live=live)
-        watch(conn, ch, now, live=live)
+        watch(conn, ch, now, live=live, once=True)
         account_watch(conn, ch, now, live=live)
         remote_flush(conn, ch, now, live=live)
         flush_outbound(conn, ch, now)

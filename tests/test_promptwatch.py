@@ -1,4 +1,5 @@
 """확인 창에 오래 멈춘 세션 알림 (promptwatch.py) · 화면 확인 창 감지 (remote.dialog_shown)."""
+import json
 import os
 
 import pytest
@@ -15,6 +16,7 @@ def conn(monkeypatch):
     monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
     monkeypatch.setattr(adapters, "herdr_agents", lambda: {})
     promptwatch._screens.clear()
+    promptwatch._postponed.clear()
     return store.connect()
 
 
@@ -408,3 +410,135 @@ def test_card_deny_removes_stray_d_when_ctrl_x_missed(monkeypatch):
     d = _Deny(monkeypatch, [REAL_AUTO_CARD])  # 입력창이 그대로면 지우지 않음
     assert not remote._deny_on_screen(None, ROW)
     assert len(d.calls) == 2
+
+
+class Cmux:
+    """Fake cmux and ps: every cmux call takes `cost` seconds on a fake clock."""
+
+    def __init__(self, monkeypatch, sids, cost):
+        self.now, self.cost, self.trees, self.reads, self.text = 100.0, cost, 0, [], {}
+        ttys = {50_000 + i: f"tty{i}" for i in range(len(sids))}
+        tabs = [{"id": sid, "tty": f"tty{i}"} for i, sid in enumerate(sids)]
+
+        def run(args, **_):
+            if args[0] == "ps":
+                return ttys[int(args[-1])]
+            self.now += self.cost
+            if "tree" in args:
+                self.trees += 1
+                return json.dumps({"windows": [{"workspaces": [{"panes": [{"surfaces": tabs}]}]}]})
+            sid = args[args.index("--surface") + 1]
+            self.reads.append(sid)
+            return self.text.get(sid, "idle")
+
+        monkeypatch.setattr(adapters, "run", run)
+        monkeypatch.setattr(remote, "run", run)
+        monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+        monkeypatch.setattr(promptwatch.time, "monotonic", lambda: self.now)
+
+
+def quiet_sessions(conn, count):
+    sids = [f"w{i:02}" for i in range(count)]
+    for i, sid in enumerate(sids):
+        session(conn, sid)
+        with conn:
+            conn.execute("UPDATE agent_session SET pid = ? WHERE session_id = ?", (50_000 + i, sid))
+    return sids
+
+
+def rounds(conn, cmux, sids, start, count):
+    """`count` rounds 3 s apart. Returns the longest round and every alert."""
+    longest, alerts = 0.0, []
+    for n in range(count):
+        before = cmux.now if cmux else 0
+        alerts += promptwatch.check(conn, start + 3 * n, live(*sids))
+        longest = max(longest, cmux.now - before if cmux else 0)
+    return longest, alerts
+
+
+def test_many_quiet_sessions_are_read_over_several_rounds(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    cmux = Cmux(monkeypatch, sids, 0.14)
+    longest, _ = rounds(conn, cmux, sids, T0 + 2 * MIN, 1)
+    assert longest < 1 and cmux.trees == 1  # one tab list for the whole round
+    longest, _ = rounds(conn, cmux, sids, T0 + 2 * MIN + 3, 18)
+    assert longest < 1 and sorted(cmux.reads) == sids  # each session once within the minute
+
+
+def test_slow_cmux_still_reaches_every_session(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    cmux = Cmux(monkeypatch, sids, 5.0)
+    longest, _ = rounds(conn, cmux, sids, T0 + 2 * MIN, 30)
+    assert longest == 10 and sorted(cmux.reads) == sids  # one per round
+
+
+def test_waiting_sessions_do_not_starve_the_rest(conn, monkeypatch):
+    """One read per round and enough waiting sessions to use every round: the others still get their turn."""
+    sids = quiet_sessions(conn, 60)
+    for sid in sids[:30]:
+        wait(conn, sid, T0)
+    cmux = Cmux(monkeypatch, sids, 5.0)
+    rounds(conn, cmux, sids, T0 + 10 * MIN, 400)  # 20 minutes
+    assert set(cmux.reads) == set(sids)
+    last = {sid: max(n for n, read in enumerate(cmux.reads) if read == sid) for sid in sids}
+    assert min(last.values()) > 100  # and again later, not just once
+
+
+def test_session_that_just_stopped_is_read_before_the_backlog(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    cmux = Cmux(monkeypatch, sids, 5.0)
+    rounds(conn, cmux, sids, T0 + 2 * MIN, 45)
+    moved = cmux.reads[-1]
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (T0 + 5 * MIN, moved))
+    count = len(cmux.reads)
+    rounds(conn, cmux, sids, T0 + 6 * MIN + 1, 2)
+    assert moved in cmux.reads[count:]
+
+
+def test_dispatcher_prompt_is_read_first_after_a_restart(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    with conn:
+        ingress.assign(conn, sids[-1], T0)
+    cmux = Cmux(monkeypatch, sids, 5.0)
+    rounds(conn, cmux, sids, T0 + 2 * MIN, 1)
+    assert cmux.reads == [sids[-1]]
+
+
+@pytest.mark.parametrize("hook_wait", [True, False])
+def test_postponed_session_is_not_alerted_again_when_cmux_slows_down(conn, monkeypatch, hook_wait):
+    sids = quiet_sessions(conn, 30)
+    cmux = Cmux(monkeypatch, sids, 0.14)
+    cmux.text = {sid: f"Bash(gh api x)\n{FOOTER}" for sid in sids}
+    if hook_wait:
+        for sid in sids:
+            wait(conn, sid, T0)
+    _, alerts = rounds(conn, cmux, sids, T0 + 6 * MIN, 15)
+    assert len(alerts) == 30
+    cmux.cost = 1.0
+    _, alerts = rounds(conn, cmux, sids, T0 + 6 * MIN + 45, 100)
+    assert alerts == [] and promptwatch._postponed
+
+
+def test_failed_tab_list_is_read_again_for_the_next_session(conn, monkeypatch):
+    sids = quiet_sessions(conn, 3)
+    Cmux(monkeypatch, sids, 0.01)
+    real, calls = adapters.cmux_surfaces, []
+    monkeypatch.setattr(adapters, "cmux_surfaces", lambda: calls.append(1) or (real() if len(calls) > 1 else []))
+    rounds(conn, None, sids, T0 + 2 * MIN, 1)
+    assert len(calls) == 2 and sorted(v[2] for v in promptwatch._screens.values()) == ["other", "other", "unknown"]
+
+
+def test_single_round_reads_every_screen(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    cmux = Cmux(monkeypatch, sids, 0.14)
+    promptwatch.check(conn, T0 + 2 * MIN, live(*sids), budget=None)
+    assert sorted(cmux.reads) == sids
+
+
+def test_prompt_seen_only_on_screen_alerts_once(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    cmux = Cmux(monkeypatch, sids, 0.14)
+    cmux.text = {sid: f"Bash(gh api x)\n{FOOTER}" for sid in sids[-3:]}
+    _, alerts = rounds(conn, cmux, sids, T0 + 6 * MIN, 100)
+    assert len(alerts) == 3

@@ -125,7 +125,7 @@ listen 이 재시작해도 이어서 본다. 48시간 지난 기록은 지운다
 hook 길(`remote.py`: PermissionRequest·Notification → 채널 버튼)은 Notification 누락, 끝난 PreToolUse 기다림 기록에 묻힘, 터미널을 몰라 건너뜀, 버튼 만료 뒤 재알림 없음(위험 작업·dispatcher 자신의 창), 새 Claude 권한 창 형식 같은 이유로 빠질 수 있다. 그래서 따로 본다.
 
 - 대상: 살아 있는 dispatcher · stoner 가 띄운 작업 세션(`spawned_work`) · 채널 일을 받은 세션(`remote.from_channel`). 자리 비움(`remote_away`)이면 전부
-- 대기 시작: 열린 `session_wait`(reason `permission`·`question`)의 `since`. 대기 뒤 턴이 끝났으면 남은 기록으로 보고 무시. 기록이 없으면 턴이 열린 채 hook 활동이 60초 넘게 없는 세션의 화면 맨 아래 15줄에 확인 창(`remote.dialog_shown`: 예전 Claude 문구 · 새 Claude 단축키 줄 `ctrl+x o once · ctrl+x d deny` · Codex 문구)이 보이면 마지막 활동 시각. 화면은 세션마다 60초에 한 번만 읽음
+- 대기 시작: 열린 `session_wait`(reason `permission`·`question`)의 `since`. 대기 뒤 턴이 끝났으면 남은 기록으로 보고 무시. 기록이 없으면 턴이 열린 채 hook 활동이 60초 넘게 없는 세션의 화면 맨 아래 15줄에 확인 창(`remote.dialog_shown`: 예전 Claude 문구 · 새 Claude 단축키 줄 `ctrl+x o once · ctrl+x d deny` · Codex 문구)이 보이면 마지막 활동 시각. 화면은 세션마다 60초에 한 번만 읽음. 이 감시는 채널 회신·승인 버튼을 보내는 스레드에서 돌므로 한 회차에 화면 읽기는 0.5초(`READ_BUDGET`)까지만 새로 시작하고, 남은 세션은 다음 회차에 봄. 읽는 순서는 미뤄진 시간에 가산을 더한 값이 큰 순: 디스패처와 확인 창이 떠 있다고 아는 세션은 600초(`WAITING_FIRST`), 마지막으로 읽은 뒤 움직였거나 처음 보는 세션은 300초(`MOVED_FIRST`). 가산이 정해져 있어 나머지 세션도 오래 미뤄지면 먼저 읽음. cmux 탭 목록은 회차마다 한 번만 읽음(못 읽었으면 다시). `listen --once` 는 다음 회차가 없어 끝까지 읽음
 - `watchdog_prompt_sec`(기본 300초, 0 이면 끔) 넘으면 채널에 한 번 (`ingress.notify`, dispatcher 를 거치지 않음)
 - 대기 하나에 알림 하나: `watchdog` 표 `kind=prompt-wait`(ref=세션, since=대기 시작). 대기가 풀리거나 다른 대기로 바뀌면 지움
 - 그 대기를 이미 채널 글로 올렸으면(`remote_ask.sent_at`) 따로 안 보냄. dispatcher 자신의 창은 예외로 늘 알리되, stoner watchdog(failover)이 그 사건을 이미 알렸으면 안 보냄. failover 가 돌고 있으면(마지막 회차가 `LEASE_SEC` 안) dispatcher 창은 `failover_dialog_sec` + 180초 뒤에만 봄 — 교체 버튼이 달린 failover 알림이 먼저 가고, 그걸 못 본 창만 여기서 알림

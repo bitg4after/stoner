@@ -14,6 +14,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - The terminal `stoner top` keeps the chosen item when the task list, work list or details refresh. It only remembered the row number, so a new item above moved the selection to its neighbour.
 - In the terminal `stoner top`, a question a worker asked in a reply shows next to the reply wait in the task and session lists, and Enter opens the full reply from session details. The message list shows the time at 48 and 80 columns too, and the month and day for messages from other days (also in `--once` output). Replies that ask without a question mark, such as "needs your approval", now show that line as the question, on the web too.
 - `stoner usage tokens` skips a transcript line in an unexpected format and counts the rest. One such line used to stop the whole report. User prompts recorded without an ID are now counted one by one instead of as a single prompt.
+- With many quiet sessions open, `stoner listen` no longer pauses for several seconds about once a minute. It read every quiet session's screen in one go to look for open prompts, and channel replies, permission buttons and run approval cards waited behind it. The reads are now spread over several rounds, starting with sessions known to be waiting and those that just stopped. With 27 sessions the longest pause fell from 8.5 s to 0.6 s in a test with simulated cmux calls.
 
 ## [0.2.21] - 2026-12-23
 
