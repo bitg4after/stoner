@@ -192,7 +192,8 @@ _EN = {
         "{model} is not a supported worker model for {engine} (supported: {models})",
     "모델 ID 형식이 잘못됨": "invalid model ID",
     "기본 설정 사용": "Use configured default",
-    "추론 강도: {efforts}": "reasoning effort: {efforts}",
+    "{engine}에서 지원하는 추론 강도가 아님: {effort} (가능: {efforts})":
+        "{effort} is not a supported reasoning effort for {engine} (supported: {efforts})",
     "미등록 모델": "Unlisted model",
     "다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함":
         "an alternate model requires 'model: <ID>' or '모델: <ID>' on the first line of the original channel request",
@@ -1237,11 +1238,15 @@ LAUNCH_ID_ENV = "STONER_LAUNCH_ID"
 DEFAULT_MODELS = {"claude": "opus", "codex": "gpt-6.2-sol"}
 WORKER_MODELS = {
     "claude": ("opus", "sonnet", "haiku", "fable", "best", "default", "opusplan",
-               "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"),
+               "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"),
     "codex": ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-astra"),
 }
+# 기본 모델 별칭이 지금 가리키는 전체 ID. 같은 모델이라 '다른 모델' 확인(원본 요청 첫 줄)을 받지 않음
+DEFAULT_MODEL_IDS = {"claude": "claude-opus-5-6"}
 LAUNCH_EFFORT = "medium"
-LAUNCH_EFFORTS = ("low", "medium", "high")  # 정책이 고를 수 있는 강도. persistent·max 는 명시 기동에서도 안 씀
+# 엔진별로 명시할 수 있는 강도 (send --effort). 비용 때문에 xhigh 는 명시했을 때만 쓰고 사용량 정책은 high 까지만 고름
+# (model_policy.TIERS). max·persistent 는 명시 기동에서도 안 씀
+LAUNCH_EFFORTS = {"claude": ("low", "medium", "high", "xhigh"), "codex": ("low", "medium", "high", "xhigh")}
 
 
 # 이 폴더(하위 포함) 안에서 띄우는 작업 세션은 권한 확인을 생략함. 기본 빈 목록 = 모든 세션이 평소처럼 확인.
@@ -1339,14 +1344,15 @@ class LaunchProfile:
     engine: str = "claude"
     model: str | None = None
     bypass: bool = False  # 권한 확인 생략 (worker_bypass). 작업 세션만 — dispatcher 는 늘 False
-    effort: str | None = None  # None 이면 LAUNCH_EFFORT. 사용량 정책(model_policy auto)이 단계별로 정함
+    effort: str | None = None  # None 이면 LAUNCH_EFFORT. send --effort 또는 사용량 정책(model_policy auto)이 정함
     note: str = ""             # 기동 보고에 덧붙일 선택 이유 (정책 판정)
 
     def __post_init__(self):
         if not isinstance(self.engine, str) or self.engine not in DEFAULT_MODELS:
             raise ValueError(t("지원하는 엔진: claude, codex"))
-        if self.effort is not None and self.effort not in LAUNCH_EFFORTS:
-            raise ValueError(t("추론 강도: {efforts}", efforts=", ".join(LAUNCH_EFFORTS)))
+        if self.effort is not None and self.effort not in LAUNCH_EFFORTS[self.engine]:
+            raise ValueError(t("{engine}에서 지원하는 추론 강도가 아님: {effort} (가능: {efforts})",
+                               engine=self.engine, effort=self.effort, efforts=", ".join(LAUNCH_EFFORTS[self.engine])))
         if self.model is None:
             if self.engine == "claude":
                 object.__setattr__(self, "model", DEFAULT_MODELS[self.engine])
@@ -1396,7 +1402,7 @@ DEFAULT_LAUNCH = LaunchProfile()
 
 
 def worker_launch_profile(conn: sqlite3.Connection, engine: str | None, model: str | None,
-                          light: bool) -> tuple[LaunchProfile, bool]:
+                          light: bool, effort: str | None = None) -> tuple[LaunchProfile, bool]:
     settings = dict(conn.execute("SELECT key, value FROM setting WHERE key IN "
                                  "('worker_engine', 'worker_model', 'worker_light_engine', 'worker_light_model')"))
     base_engine = settings.get("worker_engine", DEFAULT_LAUNCH.engine)
@@ -1407,12 +1413,12 @@ def worker_launch_profile(conn: sqlite3.Connection, engine: str | None, model: s
         # 사용량 정책 auto: 명시 모델이 없으면 설정 모델 대신 잔여량 단계의 모델·강도 (model_policy, 기본 off)
         from stoner import model_policy
         if choice := model_policy.for_launch(conn, engine, light):
-            return LaunchProfile(engine, choice.model, effort=choice.effort, note=model_policy.note(choice)), True
+            return LaunchProfile(engine, choice.model, effort=choice.effort if effort is None else effort, note=model_policy.note(choice)), True
     base_model = settings.get("worker_model") if engine == base_engine else None
     light_model = settings.get("worker_light_model") if engine == light_engine else None
     if model is None:
         model = (light_model if light else None) or base_model
-    profile = LaunchProfile(engine, model)
+    profile = LaunchProfile(engine, model, effort=effort)
     models = WORKER_MODELS[profile.engine]
     # New Codex IDs may ship before Stoner. Keep rejecting known cross-engine
     # mismatches. The original-request check in handoff_new still applies.
@@ -1687,7 +1693,7 @@ class OutsideRoot(ValueError):
 
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine=None,
-                model=None, light=False, bypass=False, tags=(), tag_new=None, approved_dir: str | None = None, approved_profile=False,
+                model=None, effort=None, light=False, bypass=False, tags=(), tag_new=None, approved_dir: str | None = None, approved_profile=False,
                 sender_verified: bool | None = None, reassign: bool = False, supersedes=(), goal_orchestrator=None,
                 lineage: dict[int, str | None] | None = None, scope=()) -> tuple[str, str]:
     """`send --to new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 일을 넘김. (메시지 ID, 기동 보고). 안 되면 ValueError.
@@ -1703,12 +1709,12 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     root = Path(store.work_root()).resolve()
     path = Path(cwd).expanduser().resolve() if cwd else root
     if approved_dir is not None:
-        # 승인 카드에는 요청 당시의 엔진·모델이 들어 있다. 예전 카드에는 모델 확인 표시가 없었다.
-        profile, preset = LaunchProfile(engine, model), approved_profile
+        # 승인 카드에는 요청 당시의 엔진·모델·추론 강도가 들어 있다. 예전 카드에는 모델 확인 표시가 없었다.
+        profile, preset = LaunchProfile(engine, model, effort=effort), approved_profile
     else:
-        profile, preset = worker_launch_profile(conn, engine, model, light)
+        profile, preset = worker_launch_profile(conn, engine, model, light, effort)
     engine = profile.engine
-    if profile.model is not None and not preset and profile.model != DEFAULT_MODELS[engine]:
+    if profile.model is not None and not preset and profile.model not in (DEFAULT_MODELS[engine], DEFAULT_MODEL_IDS.get(engine)):
         request = mailbox.verified_channel_request(conn, "handoff", sender, refs)
         active = request and conn.execute(
             "SELECT 1 FROM message WHERE id = ? AND state NOT IN ('completed', 'failed', 'declined') "

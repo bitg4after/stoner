@@ -9,6 +9,12 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - `stoner usage tokens` shows tokens per model from Claude transcripts, past sessions included: input, output, cache read and cache write, as totals and as averages per response and per user prompt, with sample counts. Subagents are listed separately. Split with `--by session|day`; filter with `--model`, `--session` and `--since`. It reads only the numbers and stores nothing. Codex is not covered.
+- `send --to new --effort low|medium|high|xhigh` (MCP `effort`) sets the reasoning effort of a new worker. `xhigh` is used only when you ask for it; the usage policy still stops at `high`. A level the engine does not support is refused before launch. The launch report and the one-time approval card show the level.
+- `--model` accepts the full IDs `claude-opus-5-6` and `claude-sonnet-5-6`. `claude-opus-5-6` is the model behind the default `opus`, so it needs no `model: <ID>` line in the original request.
+
+### Fixed
+
+- A worker approved from the one-time card for a folder outside the work root keeps the effort chosen by the usage policy. Before, it always started at `medium`.
 
 ## [0.2.20] - 2026-12-23
 

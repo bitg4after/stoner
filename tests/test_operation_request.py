@@ -383,6 +383,29 @@ def test_out_of_root_approval_keeps_profile_selected_at_request_time(env, launch
     assert env.conn.execute("SELECT engine FROM spawned_work WHERE session_id = ?", (sid,)).fetchone() == ("codex",)
 
 
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+def test_out_of_root_approval_keeps_and_shows_effort(env, launcher, monkeypatch, surface):
+    profiles = []
+    spawn = ingress.spawn
+    monkeypatch.setattr(ingress, "spawn", lambda *a, **kw: (profiles.append(kw["profile"]), spawn(*a, **kw)))
+    if surface == "cli":
+        send_fails(monkeypatch, "밖에서 할 일", "--kind", "handoff", "--to", f"new:{env.outside}", "--effort", "xhigh")
+    else:
+        mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send", "arguments": {
+            "to": f"new:{env.outside}", "kind": "handoff", "body": "밖에서 할 일", "session": "disp", "effort": "xhigh"}}})
+    cycle(env, T0 + 1)
+    assert "추론 강도: xhigh" in card(env)  # 승인하는 사람이 비용을 보고 정하게
+    type_in(env, group(1, code_of(env)), T0 + 30)
+    assert [p.effort for p in profiles] == ["xhigh"]
+
+
+def test_default_effort_and_explicit_medium_share_one_request(env, launcher, monkeypatch):
+    argv = ("밖에서 할 일", "--kind", "handoff", "--to", f"new:{env.outside}")
+    send_fails(monkeypatch, *argv)
+    send_fails(monkeypatch, *argv, "--effort", "medium")
+    only(env)  # 같은 기동이므로 카드 하나
+
+
 def test_replaced_launch_directory_fails_closed(env, launcher, monkeypatch):
     target = env.tmp / "elsewhere"
     target.mkdir()
