@@ -335,11 +335,23 @@ def _tab_ask(conn, session_id, now):
         conn, "session_id = ? AND state = 'recorded' AND mode IS NULL AND kind IN ('permission', 'choice') "
         "AND (created_at >= ? OR wait_key = ?) ORDER BY created_at DESC, rowid DESC LIMIT 2",
         (session_id, (since or 0) - remote.STALE_SLACK, tool_key))
+    closed = not rows
+    if closed:  # 채널 버튼은 만료됐지만 창은 아직 열려 있음 → 이 대기의 창이 하나로 정해질 때만 내용과 위험 표시를 남김
+        rows = remote._rows(
+            conn, f"session_id = ? AND (state = 'expired' OR {_PENDING}) AND answered_at IS NULL "
+            "AND kind IN ('permission', 'choice') AND COALESCE(mode, 'hook') = 'hook' AND (created_at >= ? OR wait_key = ?) "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 2",
+            (session_id, (since or 0) - remote.STALE_SLACK, tool_key))
+        rows = rows if len(rows) == 1 else []
     # 보기 질문의 _moved_on 은 채널 원문까지 읽음 (웹 연결은 못 읽게 막혀 있음) → 이 대기 뒤 기록인지만 봄
     if not rows or rows[0]["kind"] == "permission" and remote._moved_on(conn, rows[0]):
         return {**blank, "note": "tab"}
     row = rows[0]
     ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
+    if closed:
+        if row["danger"] == "비밀값":  # 가림 규칙이 못 잡는 모양이 있어 명령은 그 탭에서만 봄 (top.waiting_for 와 같게)
+            ask["summary"] = ""
+        return {**ask, "note": "tab"}
     # 화면 확인(remote._shows)이 그 창을 가려낼 수 있을 때만 웹 답: 같은 대기에 기록된 창이 하나이고 Bash 명령·파일 이름이
     # 있는 도구. 그 밖의 도구(MCP·WebFetch 등)는 확인 창 문구만 보므로 다른 창에 y 가 들어갈 수 있음 → 탭에서
     screenable = row["tool_name"] in ("Bash", *remote.SAFE_EDIT_TOOLS, "Read") and (row["summary"] or "").strip()
@@ -439,6 +451,9 @@ def _attach_ask(row, ask, writable, sid=None):
     # 회신 대기는 이유 줄에 이미 대기·질문이 있으면 그대로 (없을 때만 '사용자 답 대기')
     if not said and note in ASK_NOTES and (note != "reply" or not row["reason"]):
         said = t("Codex 화면에서 확인") if writable and note == "codex" else t(ASK_NOTES[note])
+    if ask.get("danger"):
+        from stoner import remote
+        said = " · ".join(filter(None, (top.t("⚠ 위험 확인 ({name})", name=remote.t(ask["danger"])), said)))
     row["reason"] = _text(" · ".join(filter(None, (row["reason"], said))))
     if not writable:
         ask.pop("token", None)

@@ -381,7 +381,7 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .task-ask-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
 .task-ask-actions input { flex: 0 1 9rem; }
 .task-ask-allow { border: 1px solid var(--accent); background: var(--sunken); font-weight: 650; }
-.task-ask-danger { color: var(--fg); font-weight: 650; }
+.task-ask-danger { color: var(--wait); font-weight: 650; }
 .task-ask [role="status"] { color: var(--muted); font-size: .85rem; }
 .tab-screen { display: flex; flex-direction: column; gap: .4rem; }
 .tab-screen > button { align-self: flex-start; }

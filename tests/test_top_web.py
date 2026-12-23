@@ -1575,6 +1575,37 @@ def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded,
     assert "Answer in the tab" in row["reason"]
 
 
+@pytest.mark.parametrize("state", ["sent", "expired"])
+def test_risky_command_stays_visible_after_its_channel_button_expires(browser_api, seeded, state):
+    """채널 버튼이 만료돼도 창은 열려 있음: 무엇을 허락하는지와 위험 표시가 웹에서 사라지면 안 됨. 답은 탭에서만."""
+    from stoner import remote
+
+    conn, _ = seeded
+    now = time.time()
+    asked = now - remote.ttl(conn) - 60
+    with conn:
+        _claude_session(conn, "tab-sid", now)
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (asked,))
+        task_id = tasks.add(conn, "Tab task", now, owner="tab-sid")
+        _open_wait(conn, "tab-sid", asked)
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, command, state, created_at) "
+                     "VALUES ('old1', 'tab-sid', 'permission', 'Bash', 'clean', 'rm -rf', 'rm -rf build/ && make', ?, ?)", (state, asked))
+
+    def row():
+        return next(row for row in _rows(browser_api) if row["id"] == str(task_id))
+
+    ask = row()["ask"]
+    assert (ask["summary"], ask["danger"], ask["note"]) == ("rm -rf build/ && make", "rm -rf", "tab") and "token" not in ask
+    assert "⚠" in row()["reason"] and "rm -rf build/" in row()["reason"]
+    with conn:  # 비밀값은 가림 규칙이 못 잡는 모양이 있어 명령을 보이지 않음
+        conn.execute("UPDATE remote_ask SET danger = '비밀값' WHERE token = 'old1'")
+    assert row()["ask"]["summary"] == "" and row()["ask"]["danger"] and "rm -rf" not in row()["reason"]
+    with conn:  # 같은 대기에 만료된 창이 둘이면 어느 것인지 몰라 내용을 보이지 않음
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                     "VALUES ('old2', 'tab-sid', 'permission', 'Bash', 'ls', ?, ?)", (state, asked + 1))
+    assert row()["ask"]["summary"] == "" and row()["ask"]["note"] == "tab"
+
+
 def test_web_needs_you_explains_codex_prompts_and_plain_waits(browser_api, seeded):
     conn, task_id = seeded
     now = time.time()
