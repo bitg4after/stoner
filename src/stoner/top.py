@@ -756,15 +756,13 @@ def waiting_for(conn, sid: str, now: float) -> str:
     """열린 확인창이 묻는 것 한 줄 (도구 · 명령이나 질문). 그 창의 기록을 찾지 못하면 빈 글.
     세션에는 답이 끝난 옛 질문이나 앞 창의 기록도 남아 있어 지금 대기의 도구 ID, 없으면 대기 시작 시각으로 고름."""
     from stoner import remote, top_web_data
-    wait = conn.execute("SELECT since, reason, tool_use_id, reply_id FROM session_wait WHERE session_id = ? AND cleared_at IS NULL",
+    wait = conn.execute("SELECT since, reason, tool_use_id FROM session_wait WHERE session_id = ? AND cleared_at IS NULL",
                         (sid,)).fetchone()
     if wait and wait[1] == lanes.REPLY_REASON:
-        reply = _asking_reply(conn, sid, wait[3])
-        text = top_web_data._question_text(reply)
-        return top_web_data.question_line(text, top_web_data._decisions(text)) if reply else ""
+        return _asking_reply(conn, sid)[1]
     if not wait or wait[1] not in ("permission", "question"):
         return ""
-    since, reason, key, _ = wait
+    since, reason, key = wait
     rows = remote._rows(conn, "session_id = ? AND kind = ? AND state <> 'reissued' AND answered_at IS NULL "
                         "AND (wait_key = ? OR (created_at >= ? AND (wait_key IS NULL OR ? IS NULL))) "
                         "ORDER BY wait_key IS ? DESC, created_at DESC, rowid DESC LIMIT 1",
@@ -779,11 +777,16 @@ def waiting_for(conn, sid: str, now: float) -> str:
     return t("⚠ 위험 확인 ({name})", name=remote.t(row["danger"])) + " · " + said if row["danger"] else said
 
 
-def _asking_reply(conn, sid: str, reply_id: str | None) -> str | None:
-    """회신으로 물은 대기의 회신 본문. 그 세션이 보낸 회신일 때만."""
-    row = reply_id and conn.execute("SELECT body FROM message WHERE id = ? AND kind = 'reply' AND sender = ?",
-                                    (reply_id, sid)).fetchone()
-    return row[0] if row else None
+def _asking_reply(conn, sid: str) -> tuple[str | None, str]:
+    """회신으로 물은 대기: (회신 ID, 묻는 말 한 줄). 그 세션이 보낸 회신일 때만. 묻는 말을 못 찾으면 빈 글."""
+    from stoner import top_web_data
+    row = conn.execute("SELECT m.id, m.body FROM session_wait w JOIN message m ON m.id = w.reply_id WHERE w.session_id = ? "
+                       "AND w.cleared_at IS NULL AND w.reason = ? AND m.kind = 'reply' AND m.sender = w.session_id",
+                       (sid, lanes.REPLY_REASON)).fetchone()
+    if not row:
+        return None, ""
+    text = top_web_data._question_text(row[1])
+    return row[0], top_web_data.asked_line(text, top_web_data._decisions(text))
 
 
 def _asked_about(conn, task) -> bool:
@@ -816,10 +819,12 @@ def wait_detail(conn, sid: str, label: str, reason: str, now: float, cols: int) 
     if reason in ("permission", "question"):
         asked = waiting_for(conn, sid, now) or t("그 세션 탭에서 확인")
         lines += [x for raw in asked.splitlines() for x in (memo.wrap("  " + raw, cols, "    ") if cols else ["  " + raw])]
-    elif reason == lanes.REPLY_REASON and (asked := waiting_for(conn, sid, now)):
-        lines += memo.wrap("  " + asked, cols, "    ") if cols else ["  " + asked]
-        (reply_id,) = conn.execute("SELECT reply_id FROM session_wait WHERE session_id = ?", (sid,)).fetchone()
-        lines.append(Item("  " + t("회신 #{ref} 전문  (Enter 로 열기)", ref=reply_id), "message", reply_id))
+    elif reason == lanes.REPLY_REASON:
+        reply_id, asked = _asking_reply(conn, sid)
+        if asked:
+            lines += memo.wrap("  " + asked, cols, "    ") if cols else ["  " + asked]
+        if reply_id:
+            lines.append(Item("  " + t("회신 #{ref} 전문  (Enter 로 열기)", ref=reply_id), "message", reply_id))
     return lines
 
 
@@ -1883,7 +1888,10 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     task = row.task
     state = row.shown_state
     owner_title = row.owner_title
-    waits = wait_detail(conn, task.owner, wait_label(row, now), row.wait_reason, now, cols) if row.wait_reason else []
+    if row.wait_reason == lanes.REPLY_REASON and not _asked_about(conn, task):  # 같은 세션의 다른 할 일에 대한 질문
+        waits = ["", heading(wait_label(row, now))]
+    else:
+        waits = wait_detail(conn, task.owner, wait_label(row, now), row.wait_reason, now, cols) if row.wait_reason else []
 
     def body(text: str) -> list[str]:
         return [x for raw in text.splitlines() for x in (memo.wrap("  " + raw, cols, "    ") if cols else ["  " + raw])]
@@ -2105,18 +2113,20 @@ def priority_widths(section: Section, style: str, w: int) -> list[int] | None:
 
 
 def narrow_messages(section: Section, style: str, w: int) -> tuple[list[Item], list[str], list[int] | None]:
-    """시각 열까지 들어가지 않는 폭이면 전달·제목·시각만. 보낸 쪽·받는 쪽은 상세에 있음."""
+    """시각 열까지 들어가지 않는 폭이면 방향·종류를 빼고 시각을 넣음. 보낸 쪽 → 받는 쪽도 안 들어가는 폭이면 그것도 뺌
+    (상세에 있음)."""
     widths = priority_widths(section, style, w)
     rows = [it.cells for it in section.items if it.cells]
     if not widths or len(widths) > 4:
         return section.items, section.headers, widths
     clock = max([cell_width(*row[4], style) for row in rows] + [width(section.headers[4]) if style == "table" else 0])
-    preview = w - widths[0] - clock - 2
-    if preview < 16:
-        return section.items, section.headers, widths
-    items = [Item(it.text, it.kind, it.ref, it.bold, [it.cells[i] for i in (0, 1, 4)], it.sub, it.sep) if it.cells else it
-             for it in section.items]
-    return items, [section.headers[i] for i in (0, 1, 4)], [widths[0], preview, clock]
+    for keep, trailing, least in (((0, 1, 2, 4), [*widths[2:3], clock], 18), ((0, 1, 4), [clock], 16)):
+        preview = w - widths[0] - sum(trailing) - len(trailing) - 1
+        if len(trailing) == len(keep) - 2 and preview >= least:
+            items = [Item(it.text, it.kind, it.ref, it.bold, [it.cells[i] for i in keep], it.sub, it.sep) if it.cells else it
+                     for it in section.items]
+            return items, [section.headers[i] for i in keep], [widths[0], preview, *trailing]
+    return section.items, section.headers, widths
 
 
 BOARD_WIDE = 104  # 할 일 목록이 이보다 좁으면 묶음 이름과 대기 이유를 따로 한 줄씩 그림

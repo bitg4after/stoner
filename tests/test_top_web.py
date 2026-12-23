@@ -2045,6 +2045,12 @@ def test_unverified_question_stays_hidden_and_unmatched_wait_names_the_session(b
     ("Why now?\nBecause.\n**Merge it?**", [], "Merge it?"),
     ("Done.\nWaiting for you.", [], "Done."),
     ("Report", ["First decision"], "First decision"),
+    ("## 결과\n\n테스트 40건 통과.\n\npush 승인이 필요합니다.", [], "push 승인이 필요합니다."),
+    ("비교를 마쳤습니다.\n\n24개로 진행할까요.", [], "24개로 진행할까요."),
+    ("정리했습니다.\n\n24개로 할까요?!", [], "24개로 할까요?!"),
+    ("Work is done.\n\nOnce you approve, I will push the branch.", [], "Once you approve, I will push the branch."),
+    ("왜 느렸을까?\n원인은 잠금입니다.\n\n운영 배포 승인 부탁드립니다.", [], "운영 배포 승인 부탁드립니다."),
+    ("처리량을 비교했습니다. " * 10 + "24개로 할까요?", [], "24개로 할까요?"),
     ("x" * 120 + "?", [], "x" * 100 + "…"),
     ("", [], ""),
 ])

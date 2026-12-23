@@ -2544,11 +2544,24 @@ def test_reply_question_is_shown_only_on_its_own_task(db, cols):
     asking = "".join(texts[next(i for i, x in enumerate(texts) if "회신 질문 대기" in x) + 1:][:3])
     assert "24개로 할까요?" in asking and "abc_credential" not in asking and ("message", reply) in [(getattr(x, "kind", None), getattr(x, "ref", None)) for x in detail]
     text = top.once("/r", 200)
-    assert "회신 질문 대기 20분" in text and "회신 질문 대기 20분 · 24개로" not in text
+    assert "회신 질문 대기 20분" in text and "24개로" not in text
+    links = {}
+    for tid, in conn.execute("SELECT id FROM task WHERE handoff_id IN (?, ?) ORDER BY id", (asked, other)).fetchall():
+        links[tid] = [x.ref for x in top.detail(conn, "task", str(tid), now, "/r", cols=60)[1] if getattr(x, "ref", None) == reply]
+    assert [bool(found) for found in links.values()] == [True, False]  # 다른 할 일 상세에는 그 회신을 붙이지 않음
+    # 묻는 말을 찾지 못하면 다음 할 일을 그대로 둠
+    with conn:
+        conn.execute("UPDATE message SET body='정리했습니다.' WHERE id=?", (reply,))
+        conn.execute("UPDATE task SET next_step='리뷰 반영하기' WHERE handoff_id=?", (asked,))
+    app.active = 1
+    app.reload()
+    app.draw(screen := FakeScreen(40, cols))
+    body = "".join(screen.line(y) for y in range(40))
+    assert ("리뷰 반영" if cols >= 80 else "다음:") in body and "정리했습니다" not in body
 
 
 @pytest.mark.parametrize("style", ["badge", "panel", "table"])
-@pytest.mark.parametrize("cols", [48, 60, 80, 100, 132])
+@pytest.mark.parametrize("cols", [48, 60, 80, 100, 132, 145, 170])
 def test_message_list_always_has_the_time(db, cols, style, monkeypatch):
     conn, _ = db
     now = time.time()
@@ -2571,9 +2584,14 @@ def test_message_list_always_has_the_time(db, cols, style, monkeypatch):
         app.reload()
         app.draw(english := FakeScreen(30, cols))
         assert any("12:34" in english.line(y) for y in range(30))
-    today, older = (next(line for line in lines if word in line) for word in ("오늘 온", "그저께"))
-    assert "12:34" in today and time.strftime("%m-%d", time.localtime(noon - 2 * 86400)) in older
-    assert today.rstrip(" │").endswith("12:34") or cols >= 80  # 좁은 폭에서는 마지막 열
+    # 넓은 화면은 옆 미리보기에도 제목이 나옴 → 시각이 붙은 목록 줄을 찾음
+    day = time.strftime("%m-%d", time.localtime(noon - 2 * 86400))
+    today = next(line for line in lines if "오늘 온" in line and "12:34" in line)
+    assert any("그저께" in line and day in line for line in lines)
+    if cols >= 100:
+        assert "→" in today.split("12:34")[0]  # 보낸 쪽 → 받는 쪽이 들어가던 폭에서는 그대로
+    if cols <= 80:
+        assert today.rstrip(" │").endswith("12:34")  # 좁은 폭에서는 마지막 열
 
 
 def test_same_row_handles_repeats_and_missing_rows():
