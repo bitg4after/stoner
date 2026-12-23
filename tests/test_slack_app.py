@@ -292,7 +292,7 @@ def remote_env(fake, conn, ch, monkeypatch):
     from stoner import adapters, remote
     keys = []
     monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "SURF")
-    monkeypatch.setattr(remote, "_screen", lambda s: "│ uv run pytest -q │\n│ Do you want to proceed? │")
+    monkeypatch.setattr(remote, "_screen", lambda s: "╭────╮\n│ Bash command │\n│   uv run pytest -q │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯")
     monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a) or True)
     connect(conn, ch, fake)
     with conn:
