@@ -414,6 +414,16 @@ def test_reopened_or_unreadable_pr_keeps_the_tab(env, said, monkeypatch):
     assert len(asked) == 3 and env["closed"] == []
 
 
+def test_printed_close_command_names_one_session(env):
+    """Codex 세션 ID 는 앞 8자가 시각이라 1분 안에 뜬 둘이 같음 → 안내한 명령이 '여러 세션과 맞음' 으로 거부됐음."""
+    conn = env["conn"]
+    a, b = "01a2a558-1111-7000-8000-000000000001", "01a2a558-2222-7000-8000-000000000002"
+    session(conn, a)
+    session(conn, b)
+    assert tabs.find(conn, tabs._short(conn, a)) == [a] and tabs.find(conn, tabs._short(conn, b)) == [b]
+    assert tabs._short(conn, WORK) in (WORK[:8], WORK)
+
+
 def test_web_list_never_asks_github(env, said, monkeypatch):
     """웹 목록은 몇 초마다 새로 읽힘 → 닫힌 PR 도 기록만 보고, 실제로 닫을 때 다시 확인."""
     conn = env["conn"]

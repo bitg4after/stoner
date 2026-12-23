@@ -406,6 +406,11 @@ def _check_blocking(conn, now: float, sids: list[str]) -> set[str]:
         url for sid in sids for url, in conn.execute(f"SELECT sp.url {_BLOCKING_PR} AND sp.session_id = ?", (sid,)))))
 
 
+def _short(conn, sid: str) -> str:
+    """`stoner close` 가 한 세션으로 알아듣는 가장 짧은 앞부분 (8자 이상). Codex ID 는 앞자리가 시각이라 비슷한 때 뜬 것끼리 겹침."""
+    return next((sid[:n] for n in range(8, len(sid)) if len(find(conn, sid[:n])) == 1), sid)
+
+
 def stale_lines(conn, now: float) -> list[str]:
     """stoner close --stale: 닫을 수 있는 세션 ID 와 안 닫는 완료 탭의 이유."""
     tabs = done_tabs(conn, now, fresh=True)
@@ -413,7 +418,7 @@ def stale_lines(conn, now: float) -> list[str]:
     kept = [x for x in tabs if x["session"] not in ready_ids]
     names = {x["session"]: x["name"] for x in tabs}
     lines = ([t("닫을 수 있음 ({n}개) — 아직 안 닫음", n=len(ready_ids)), *(f"  {names[sid]}" for sid in ready_ids),
-              t("닫기: stoner close {ids}", ids=" ".join(sid[:8] for sid in ready_ids))]
+              t("닫기: stoner close {ids}", ids=" ".join(_short(conn, sid) for sid in ready_ids))]
              if ready_ids else [t("닫을 수 있음 (0개)")])
     if kept:
         lines.append(t("자동으로는 안 닫음 ({n}개) — stoner 가 띄운 탭은 확인한 뒤 닫기: stoner close <ID>", n=len(kept)))
