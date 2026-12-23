@@ -19,7 +19,7 @@ from stoner import i18n, store
 from stoner.channels import ChannelError
 
 _EN = {
-    "⌛ 답 없이 만료된 실행 요청 {n}건": "⌛ {n} run requests expired unanswered",
+    "⌛ 실행되지 않고 끝난 요청 {n}건": "⌛ {n} run requests ended without running",
     "… 그 밖에 {n}건": "… and {n} more",
     "다시 받으면 파일을 새로 읽어 내용과 새 코드를 올림. 실행은 그때 따로 승인":
         "Getting them again re-reads each file and posts its content with a new code. You approve each run then",
@@ -30,10 +30,16 @@ _EN = {
     "🔁 다시 올리는 중": "🔁 posting again",
     "{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션에 다시 등록하라고 알림":
         "{name} — not posted: the file changed or is gone. The session that registered it was told to register it again",
-    "{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션은 끝남 → dispatcher 에게 다시 등록을 부탁":
+    "{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션은 끝나서 dispatcher 에게 다시 등록해 달라고 알림":
         "{name} — not posted: the file changed or is gone, and the session that registered it has ended. "
-        "Ask the dispatcher to register it again",
+        "The dispatcher was asked to register it again",
+    "{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션이 끝나 알릴 곳이 없음":
+        "{name} — not posted: the file changed or is gone, the session that registered it has ended, and there is no dispatcher to tell",
     "{name} — 지금은 못 올림: {why}": "{name} — cannot be posted now: {why}",
+    "⏳ 열린 요청 {n}건을 먼저 처리한 뒤 다시 받기 (한 번에 {max}건까지)":
+        "⏳ handle the {n} open requests first, then get these again (at most {max} at a time)",
+    "🔁 {n}건 중 {now}건 먼저 다시 올리는 중 (한 번에 {max}건까지, 약 {sec}초)":
+        "🔁 posting {now} of {n} again first (at most {max} at a time, about {sec}s)",
     "나머지 {n}건은 대기: 한 번에 {max}건까지. 위 요청을 처리한 뒤 다시 받기":
         "{n} more are waiting: at most {max} at a time. Get them again after handling the ones above",
     "사용자가 다시 받음 → 새 요청 #{new} (다시 등록하지 않아도 됨)": "the user asked for it again → new request #{new} (no need to register again)",
@@ -49,6 +55,7 @@ _EN = {
 t = i18n.translator(_EN)
 
 WINDOW = 86400.0            # 이보다 오래전에 만료된 것은 안 보여 줌
+SKIPPED = "skipped"
 RETRY_SEC = 60.0            # 안내 글을 못 올렸으면(대화 인원·채널 오류) 이만큼 뒤에 다시
 SHOWN_MAX = 8               # 안내 글에 보이는 줄 수
 CARD_KEY = "run_again_post"  # 안내 글 위치 (listen 이 다시 떠도 새 글 대신 그 글을 고침). 권한과 무관한 표시용
@@ -89,19 +96,19 @@ def reset() -> None:
 
 
 def expired(conn, now: float, hidden=False) -> list[dict]:
-    """다시 받을 수 있는 만료 요청 (오래된 순). 같은 파일로 더 나중에 등록한 요청이 있으면 뺌 (이미 처리됐거나 다시 올라감).
+    """다시 받을 수 있는 요청 (오래된 순): 만료된 것과 listen 이 다시 떠 코드가 사라진 것. 같은 파일로 더 나중에 등록한 요청이 있으면 뺌 (이미 처리됐거나 다시 올라감).
     승인 글을 못 올려 거부된 것은 사용자가 본 적이 없으므로 '나중 요청' 으로 치지 않음. hidden: 안내를 닫은 것도."""
     from stoner import userrun
     return userrun._rows(
-        conn, "state = 'expired' AND finished_at > ? "
+        conn, "(state = 'expired' OR state = 'canceled' AND error IN (?, ?)) AND finished_at > ? "
         "AND NOT EXISTS (SELECT 1 FROM user_run n WHERE n.path = user_run.path AND n.rowid > user_run.rowid AND n.state != 'refused') "
         "AND NOT EXISTS (SELECT 1 FROM watchdog w WHERE w.ref = user_run.id AND (w.kind = ? OR w.kind = ? AND NOT ?)) "
-        "ORDER BY created_at", (now - WINDOW, SKIP_KIND, HIDE_KIND, hidden))
+        "ORDER BY created_at", (userrun.GONE, userrun._EN[userrun.GONE], now - WINDOW, SKIP_KIND, HIDE_KIND, hidden))
 
 
-def _mark(conn, kind: str, ids, now: float) -> None:
-    conn.executemany("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts) VALUES (?, ?, ?, 0)",
-                     [(kind, i, now) for i in ids])
+def _mark(conn, kind: str, ids, now: float, note: str | None = None) -> None:
+    conn.executemany("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, tried) VALUES (?, ?, ?, 0, ?)",
+                     [(kind, i, now, note) for i in ids])
 
 
 def _name(row: dict) -> str:
@@ -111,7 +118,7 @@ def _name(row: dict) -> str:
 
 def _text(rows: list[dict], button: bool) -> str:
     from stoner import userrun
-    lines = [t("⌛ 답 없이 만료된 실행 요청 {n}건", n=len(rows))]
+    lines = [t("⌛ 실행되지 않고 끝난 요청 {n}건", n=len(rows))]
     lines += [f"· {userrun._clock(r['created_at'])} `{_name(r)}` — {userrun._plain(r['summary'])[:60]}" for r in rows[-SHOWN_MAX:]]
     if len(rows) > SHOWN_MAX:
         lines.append(t("… 그 밖에 {n}건", n=len(rows) - SHOWN_MAX))
@@ -139,8 +146,24 @@ def again(conn, now: float):
     ids = [r["id"] for r in expired(conn, now, hidden=True)]
     if not ids:
         return userrun.Hit(t("다시 받을 만료된 요청 없음"))
+    if full := _full(conn, now):
+        return userrun.Hit(full)
+    # 닫아 둔 것도 다시 받겠다고 했으므로, 한도를 넘겨 남는 것이 안내 글에 다시 보이게
+    conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(HIDE_KIND, i) for i in ids])
     _want(ids)
-    return userrun.Hit(_posting(len(ids)))
+    return userrun.Hit(_posting(conn, len(ids), now))
+
+
+def _open(conn, now: float) -> int:
+    from stoner import userrun
+    marks = ",".join("?" * len(userrun.OPEN))
+    return conn.execute(f"SELECT COUNT(*) FROM user_run WHERE state IN ({marks}) AND expires_at > ?", (*userrun.OPEN, now)).fetchone()[0]
+
+
+def _full(conn, now: float) -> str | None:
+    from stoner import userrun
+    n = _open(conn, now)
+    return t("⏳ 열린 요청 {n}건을 먼저 처리한 뒤 다시 받기 (한 번에 {max}건까지)", n=n, max=userrun.MAX_PENDING) if n >= userrun.MAX_PENDING else None
 
 
 def _want(ids) -> None:
@@ -148,9 +171,13 @@ def _want(ids) -> None:
         _wanted[:] = [*_wanted, *(i for i in ids if i not in _wanted)]
 
 
-def _posting(n: int) -> str:
+def _posting(conn, n: int, now: float) -> str:
     from stoner import userrun
-    return (t("🔁 {n}건 다시 올리는 중 (한 건씩, 약 {sec}초)", n=n, sec=int((min(n, userrun.MAX_PENDING) - 1) * PACE_SEC) + 3))
+    first = min(n, max(1, userrun.MAX_PENDING - _open(conn, now)))
+    sec = int((first - 1) * PACE_SEC) + 3
+    if first < n:
+        return t("🔁 {n}건 중 {now}건 먼저 다시 올리는 중 (한 번에 {max}건까지, 약 {sec}초)", n=n, now=first, max=userrun.MAX_PENDING, sec=sec)
+    return t("🔁 {n}건 다시 올리는 중 (한 건씩, 약 {sec}초)", n=n, sec=sec)
 
 
 def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: str = ""):
@@ -163,6 +190,8 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
             return tap(t("이미 처리됐거나 바뀐 버튼"), m)
         if not userrun.markup_ok(m, card.shown, data):
             return tap(t("버튼이 바뀜 — 봇 토큰 유출 의심"), m)
+    if act == "y" and (full := _full(conn, now)):
+        return userrun.Hit(None, callback=full)  # 버튼은 그대로 둠
     store.set_setting(conn, CARD_KEY, "")  # DB 가 잠겨 실패하면 버튼은 살아 있어 다시 누를 수 있음
     if act == "n":
         _mark(conn, HIDE_KIND, card.ids, now)
@@ -172,7 +201,7 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
         return userrun.Hit(None, callback=t("⌛ 안내를 닫음. 다시 받으려면 입력: `/run again`"),
                            edit=t("⌛ 안내를 닫음. 다시 받으려면 입력: `/run again`"))
     _want(card.ids)
-    return userrun.Hit(None, callback=t("🔁 다시 올리는 중"), edit=_posting(len(card.ids)))
+    return userrun.Hit(None, callback=t("🔁 다시 올리는 중"), edit=_posting(conn, len(card.ids), now))
 
 
 # ---------- 관리 회차 (ingress.run_flush, userrun.flush 앞) ----------
@@ -184,21 +213,30 @@ def _register(conn, ch, cfg, now: float, log) -> bool:
     with _lock():
         wanted = list(_wanted)
         notes = list(_notes)
+    if now < _next_at <= now + RETRY_SEC:
+        return bool(wanted)
     if not wanted:
-        if notes:  # 마지막 요청의 승인 글이 올라간 다음 회차 → 결과와 남은 안내가 맨 아래에 옴
-            _try(lambda: ch.reply(cfg.chat, "\n".join(notes), None), log)
+        # 마지막 요청의 승인 글이 올라간 다음 회차 → 결과와 남은 안내가 맨 아래에 옴. 목록에서 뺀 요청의 이유는 DB 에서
+        # 읽음: 알리기 전에 채널이 끊기거나 listen 이 다시 떠도 말없이 사라지지 않게
+        skipped = conn.execute("SELECT ref, tried FROM watchdog WHERE kind = ? AND alerted_at IS NULL AND tried IS NOT NULL "
+                               "ORDER BY since", (SKIP_KIND,)).fetchall()
+        lines = [*(x[1] for x in skipped), *notes]
+        if lines:
+            _next_at = now + RETRY_SEC
+            if userrun.crowd(ch, cfg.chat) or not _try(lambda: ch.reply(cfg.chat, "\n".join(lines), None), log):
+                return False  # 파일 이름이 있어 둘만 있는 대화에만. 잠시 뒤 다시
+            _next_at = 0.0
+            with conn:
+                conn.executemany("UPDATE watchdog SET alerted_at = ? WHERE kind = ? AND ref = ?",
+                                 [(now, SKIP_KIND, ref) for ref, _ in skipped])
             with _lock():
                 del _notes[:len(notes)]
                 _repost = True
         return False
-    if now < _next_at <= now + PACE_SEC:
-        return True
     row = next((r for r in expired(conn, now, hidden=True) if r["id"] == wanted[0]), None)
     note = None
     if row:
-        marks = ",".join("?" * len(userrun.OPEN))
-        if conn.execute(f"SELECT COUNT(*) FROM user_run WHERE state IN ({marks}) AND expires_at > ?",
-                        (*userrun.OPEN, now)).fetchone()[0] >= userrun.MAX_PENDING:
+        if _open(conn, now) >= userrun.MAX_PENDING:
             with _lock():
                 _wanted.clear()
                 _notes.append(t("나머지 {n}건은 대기: 한 번에 {max}건까지. 위 요청을 처리한 뒤 다시 받기", n=len(wanted),
@@ -209,34 +247,40 @@ def _register(conn, ch, cfg, now: float, log) -> bool:
     with _lock():
         if wanted[0] in _wanted:
             _wanted.remove(wanted[0])
-        if note:
+        if note and note is not SKIPPED:
             _notes.append(note)
+        last = not _wanted
+    if last:  # 다 올렸으면 '모두 승인' 묶음 글을 기다리지 않고 바로 (하나씩 시작한 뒤에 뜨지 않게)
+        from stoner import batch
+        batch.repost()
     return True
 
 
 def _again(conn, cfg, row: dict, now: float, log) -> str | None:
-    """요청 하나를 새로 등록. 안 올렸으면 사용자에게 보일 이유."""
-    from stoner import remote, userrun
+    """요청 하나를 새로 등록. 안 올렸으면 사용자에게 보일 이유 (목록에서 뺀 것은 이유를 DB 에 적고 SKIPPED)."""
+    from stoner import userrun
     try:
         same = userrun.inspect(cfg, row["path"])[2] == row["sha256"]
     except (ValueError, OSError):
         same = False
+    target = userrun.reader(conn, row["requester"])
     if not same:
-        ended = not conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (row["requester"],)).fetchone()
-        target = remote.live_dispatcher(conn) if ended else row["requester"]
+        ended = conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NOT NULL", (target,)).fetchone()
+        note = (t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션이 끝나 알릴 곳이 없음", name=_name(row)) if ended
+                else t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션에 다시 등록하라고 알림", name=_name(row))
+                if target == row["requester"]
+                else t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션은 끝나서 dispatcher 에게 다시 등록해 달라고 알림", name=_name(row)))
         with conn:
-            _mark(conn, SKIP_KIND, [row["id"]], now)
-            if target:
-                userrun._tell(conn, target, row["id"], t("사용자가 다시 받으려 했지만 파일이 바뀌거나 없어져 안 올림 → 필요하면 다시 등록: {path}",
-                                                        path=row["path"]), now, wake=True)
+            _mark(conn, SKIP_KIND, [row["id"]], now, note)
+            userrun._tell(conn, target, row["id"], t("사용자가 다시 받으려 했지만 파일이 바뀌거나 없어져 안 올림 → 필요하면 다시 등록: {path}",
+                                                    path=row["path"]), now, wake=True)
         log(f"run #{row['id']} again: 파일이 바뀜")
-        return (t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션은 끝남 → dispatcher 에게 다시 등록을 부탁", name=_name(row)) if ended
-                else t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션에 다시 등록하라고 알림", name=_name(row)))
+        return SKIPPED
     try:
         with conn:
             new = userrun.request(conn, row["path"], row["summary"], row["requester"], now, tell_output=bool(row["tell_output"]),
                                   profile=row["run_env"])
-            userrun._tell(conn, row["requester"], row["id"],
+            userrun._tell(conn, target, row["id"],
                           t("사용자가 다시 받음 → 새 요청 #{new} (다시 등록하지 않아도 됨)", new=new), now)
     except sqlite3.OperationalError:
         raise
@@ -299,7 +343,7 @@ def flush(conn, ch, now: float, log) -> None:
         ext = None
     if ext is None:
         if old and edit:
-            _try(lambda: edit(cfg.chat, old, t("⌛ 답 없이 만료된 실행 요청 {n}건", n=len(rows)) + " ↓"), log)
+            _try(lambda: edit(cfg.chat, old, t("⌛ 실행되지 않고 끝난 요청 {n}건", n=len(rows)) + " ↓"), log)
         ext = userrun.post_code(ch, cfg.chat, text, buttons)
     if ext:
         _save(conn, Card(card_id, nonce, cfg.chat, ext, ids, userrun.markup_of(buttons)), ext)

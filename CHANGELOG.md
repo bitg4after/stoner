@@ -8,11 +8,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
-- Run requests that expired while you were away can be asked for again in one go. The approval chat keeps one notice listing what expired in the last 24 hours with a button, and `/run again` does the same. It approves nothing: each file is read again and posted as a new request with its full content and a new code, and a file that has changed since is not posted.
+- Run requests that expired while you were away can be asked for again in one go. The approval chat keeps one notice listing what expired, or lost its code to a listen restart, in the last 24 hours with a button, and `/run again` does the same. It approves nothing: each file is read again and posted as a new request with its full content and a new code, and a file that has changed since is not posted.
 
 ### Changed
 
 - Telegram replies, buttons and approval cards go out faster: `stoner listen` keeps its connection to Telegram open instead of connecting again for every call. Six calls in a row took 2.2 s instead of 4.8 s on one Mac. A message that was fully sent but got no answer is not repeated on the spot, and proxy setups work as before.
+
+### Fixed
+
+- A run request approved in a batch that expired while an earlier run was still going is no longer reported as "the user did not enter the code". It says it was approved but expired before its turn, and it can be asked for again. The approval itself is not extended.
 
 ## [0.2.22] - 2026-12-23
 
