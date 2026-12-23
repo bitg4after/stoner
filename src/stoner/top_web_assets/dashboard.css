@@ -98,6 +98,7 @@ input, select {
 #answered strong { grid-column: 2; font-size: .87rem; font-weight: 600; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #answered button > span:not(.answered-track) { grid-column: 2; grid-row: 2; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere; }
 #answered small { grid-column: 3; grid-row: 1; color: var(--muted); font-size: .8rem; }
+#answered q { grid-column: 2 / -1; grid-row: 3; color: var(--muted); font-size: .87rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The dots carry the colour. --done and --wait are too weak for text in light palettes. */
 .answered-track { grid-row: 1 / span 2; display: flex; align-items: center; }
 .answered-track i {

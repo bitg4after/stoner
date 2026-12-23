@@ -2662,9 +2662,11 @@ def answered(browser_api, seeded, monkeypatch):
     assert status == 200
 
     def progress():
-        raw = browser_api("/api/responses")[2]
-        assert b"PRIVATE_ANSWER" not in raw and b"PRIVATE_REPLY" not in raw
-        return json.loads(raw)["answered"]
+        shared, raw = browser_api("/api/responses", operator=False)[2], browser_api("/api/responses")[2]
+        assert b"PRIVATE_ANSWER" not in shared and b"PRIVATE_REPLY" not in shared + raw
+        items = json.loads(raw)["answered"]
+        assert all(item.pop("said") == "PRIVATE_ANSWER" for item in items)  # 답한 사람의 브라우저에만
+        return items
 
     def task_row(ref=tid):
         return next(row for row in _rows(browser_api) if row["id"] == str(ref))
@@ -2948,8 +2950,10 @@ def test_answer_page_shows_the_stopped_work_moving_again(browser_api, seeded, di
     expect(page.locator("#answered-news")).to_contain_text("Waiting to be read")
     expect(row).to_have_attribute("data-stage", "sent")
     expect(row).to_contain_text("Visible task")
+    expect(row.locator("q")).to_have_text("Yes, start with 24")
     page.reload()  # it does not depend on this page's memory
     expect(row).to_have_attribute("data-stage", "sent")
+    expect(row.locator("q")).to_have_text("Yes, start with 24")
     expect(page.locator("#answered-news")).to_be_empty()  # already there when the page opened
     row.focus()
     mid, = conn.execute("SELECT id FROM message WHERE sender='user' AND to_value='web-sid' ORDER BY created_at DESC").fetchone()

@@ -2111,8 +2111,8 @@ const answeredItems = () => {
 const followingAnswers = () => active === "responses" && answeredItems().some(
   item => ["sent", "read"].includes(item.stage) && Date.now() / 1000 - item.sentAt < 60);
 
-function answerSent(id, title) {
-  justSent.unshift({id, title, name:"", stage:"sent", sentAt:Date.now() / 1000});
+function answerSent(id, title, said) {
+  justSent.unshift({id, title, said, name:"", stage:"sent", sentAt:Date.now() / 1000});
   renderAnswered();
 }
 
@@ -2145,12 +2145,13 @@ function renderAnswered() {
       track.className = "answered-track";
       track.setAttribute("aria-hidden", "true");
       track.append(node("i"), node("i"), node("i"));
-      row.append(track, node("strong"), node("span"), node("small"));
+      row.append(track, node("strong"), node("span"), node("small"), node("q"));
       answeredRows.set(item.id, row);
     }
-    const [, title, said, when] = row.children;
+    const [, title, said, when, answer] = row.children;
     const minutes = Math.floor((Date.now() / 1000 - item.sentAt) / 60);
-    for (const [part, text] of [[title, item.title], [said, says[item.stage](item)],
+    answer.hidden = !item.said;
+    for (const [part, text] of [[title, item.title], [said, says[item.stage](item)], [answer, item.said || ""],
       [when, minutes < 1 ? tr("방금", "just now") : tr(`${minutes}분 전`, `${minutes}m ago`)]]) {
       if (part.textContent !== text) part.textContent = text;
     }

@@ -622,7 +622,7 @@ const conversation = (() => {
         if (responding) {
           draft.answered = true;
           if (row.managed || payload.waitSince == null) responseNotice(draft.response.title + " · " + draft.feedback);
-          else answerSent(result.id, draft.response.title);
+          else answerSent(result.id, draft.response.title, payload.body.slice(0, 200));
         }
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {

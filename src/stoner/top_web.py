@@ -633,6 +633,8 @@ class Handler(BaseHTTPRequestHandler):
                 from stoner import top_history
                 conn, rows = server.dashboard._connection(), snapshot["rows"]
                 snapshot = {**snapshot, "rows": top_history.with_questions(conn, view, rows)}
+                if snapshot.get("answered"):
+                    snapshot["answered"] = top_history.with_said(conn, snapshot["answered"])
                 if view == "tasks":
                     snapshot["previews"] = top_history.task_previews(conn, rows)
         except Unavailable as e:

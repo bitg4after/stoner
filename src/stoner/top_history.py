@@ -318,6 +318,13 @@ def with_message_previews(conn, rows):
     return [{**row, "preview": web.question_line(texts[row["id"]])} if texts.get(row["id"]) else row for row in rows]
 
 
+def with_said(conn, answered):
+    """Copies of the just-answered items with what the user wrote, for the operator's browser only."""
+    marks = ",".join("?" for _ in answered)
+    said = dict(conn.execute(f"SELECT id,text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE id IN ({marks})", [item["id"] for item in answered]))
+    return [{**item, "said": " ".join(said[item["id"]].split())[:200]} if said.get(item["id"]) else item for item in answered]
+
+
 def with_questions(conn, view, rows):
     """Copies of rows that wait for a reply, with the worker's question. For the operator's browser only: the text
     comes from the same screened projection as timeline, so rows shared with other clients stay unchanged.
