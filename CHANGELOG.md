@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `stoner usage tokens` shows tokens per model from Claude transcripts, past sessions included: input, output, cache read and cache write, as totals and as averages per response and per user prompt, with sample counts. Subagents are listed separately. Split with `--by session|day`; filter with `--model`, `--session` and `--since`. It reads only the numbers and stores nothing. Codex is not covered.
+
 ## [0.2.20] - 2026-12-23
 
 **When upgrading:** once `stoner listen` restarts on 0.2.20 it checks local work every 5 minutes and, without any setting, also reads GitHub, Jira and Slack through integrations already in use on this machine. Changes go to the dispatcher inbox. Set `STONER_WATCH=local` in the listen environment to keep the checks local, or `STONER_WATCH=off` to turn them off.

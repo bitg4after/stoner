@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 추가
+
+- `stoner usage tokens` 가 Claude 대화 기록에서 모델별 토큰 사용량을 지난 세션까지 집계함. 입력·출력·캐시 읽기·캐시 쓰기를 총량과 응답당·사용자 입력당 평균으로 표본 수와 함께 표시함. 서브에이전트는 따로 표시함. `--by session|day` 로 나누고 `--model`·`--session`·`--since` 로 거름. 숫자만 읽고 저장하지 않음. Codex 는 포함 안 함.
+
 ## [0.2.20] - 2026-12-23
 
 **업그레이드할 때:** `stoner listen` 이 0.2.20 으로 다시 시작되면 5분마다 로컬 작업을 확인하고, 따로 설정하지 않아도 이 컴퓨터에서 이미 쓰는 연동을 찾아 GitHub·Jira·Slack 도 조회함. 바뀐 내용은 dispatcher 받은 편지함으로 감. 로컬만 확인하려면 listen 실행 환경에 `STONER_WATCH=local`, 모두 끄려면 `STONER_WATCH=off` 로 설정.
