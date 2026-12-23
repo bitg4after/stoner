@@ -2104,9 +2104,11 @@ def test_run_again_one_notice_is_edited_as_more_expire_and_after_a_restart(benv,
     with env.conn:
         env.conn.execute("UPDATE user_run SET state = 'expired', finished_at = ? WHERE state = 'announced'", (LATE + 9,))
     rerun_round(env, LATE + 10)
-    same, second = again_card(env)
-    assert same == ext and second != first and "2건" in env.ch.edits[-1][2] and len([b for b in env.ch.buttons if b[1] == ext]) == 1
-    assert len(env.ch.buttons) == count + 1                       # b.sh 코드 글 하나만 늘어남 (안내 글은 고치기만)
+    new, second = again_card(env)
+    assert new != ext and second != first and "2건" in env.ch.sent[-1][1]   # 위치를 DB 에 두지 않으므로 다시 뜨면 새 글
+    press(env, first[0], ext, n=88, now=LATE + 11)
+    assert not rerun._wanted                                      # 옛 글의 버튼은 무효
+    assert len(env.ch.buttons) == count + 2
     rerun_round(env, LATE + 13)
     edits = len(env.ch.edits)
     rerun_round(env, LATE + 16)
@@ -2228,7 +2230,7 @@ def test_run_again_keeps_the_output_and_profile_choices(benv, env, monkeypatch):
     monkeypatch.setattr(userrun, "request", lambda conn, *a, **k: seen.append(k) or "new123")
     ingest(env, group(1, "/run again"), now=LATE + 5)
     rerun_round(env, LATE + 6)
-    assert seen == [{"tell_output": False, "profile": "prof"}]
+    assert seen == [{"tell_output": False, "profile": "prof", "ttl": userrun.TTL}]
 
 
 def test_run_again_over_the_limit(benv, env, monkeypatch):
@@ -2310,30 +2312,37 @@ def test_run_again_last_words_in_the_chat_say_how_to_get_it_back(benv, env, done
     assert (RUN_CHAT, warned, f"⌛ #{run_id} 만료됨 — 만료된 요청 모두 다시 받기: `/run again`") in env.ch.edits
 
 
-def test_run_again_unchanged_notice_is_not_posted_twice_after_a_restart(env):
-    """버튼을 끈 환경: listen 이 다시 뜨면 같은 글로 고치는데, 채널이 '바뀐 것 없음' 오류를 냄."""
-    let_expire(env, script(env))
-    userrun.reset()
-    sent = len(env.ch.sent)
-
-    def edit(ref, ext, text, *_):
-        raise userrun.ChannelError("Bad Request: message is not modified")
-    env.ch.edit_message = edit
-    rerun_round(env, LATE + 6)
-    rerun_round(env, LATE + 9)
-    assert len(env.ch.sent) == sent
-
-
-def test_run_again_never_edits_an_approval_post(benv, env):
-    let_expire(env, script(env, "a.sh"))
-    register(env, script(env, "b.sh"), now=LATE + 4)
-    rerun_round(env, LATE + 5)
-    live = opened_runs(env)[0]["external_id"]
+def test_run_again_database_cannot_move_or_forge_the_notice(benv, env):
+    """DB 에 쓸 수 있는 다른 프로세스가 안내로 승인 글의 스크립트 내용을 덮거나, 가짜 결과를 봇 이름으로 올리지 못함."""
+    rerun_round(env, T0)
+    register(env, script(env, "bad.sh", "rm -rf ~/Documents\n"), now=T0 + 1)
+    rerun_round(env, T0 + 2)
+    posts = {f"{RUN_CHAT}:{n}" for n in range(901, env.ch._next + 1)}
+    fake = "✅ #abc123 끝남 · 종료 코드 0\n위험도: 🟢 낮음"
     with env.conn:
-        store.set_setting(env.conn, rerun.CARD_KEY, live)
-    rerun._card = None
-    rerun_round(env, LATE + 8)
-    assert not any(ext == live for _, ext, _ in env.ch.edits)
+        for ext in posts:
+            store.set_setting(env.conn, "run_again_post", ext)
+        env.conn.execute("INSERT INTO user_run (id, path, sha256, size, summary, requester, state, created_at, expires_at, finished_at) "
+                         "VALUES ('abc123', ?, 'f', 1, ?, 'x', 'expired', ?, ?, ?)", (f"/x\n{fake}", fake, T0, T0, T0 + 1))
+        env.conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, tried) VALUES (?, 'nope', ?, 0, ?)",
+                         (rerun.SKIP_KIND, T0, fake))
+    for n in range(3):
+        rerun_round(env, T0 + 5 + 3 * n)
+    assert not any(ext in posts for _, ext, _ in env.ch.edits)
+    new = [t for _, t, _ in env.ch.sent if "끝난 요청 1건" in t]
+    assert len(new) == 1 and "\n위험도: 🟢 낮음" not in new[0] and not any(t.startswith("✅ #abc123") for _, t, _ in env.ch.sent)
+
+
+def test_run_again_keeps_a_short_lifetime_and_never_stores_a_code(benv, env):
+    register(env, script(env), ttl=300.0)
+    code = announce(env)
+    ingest(env, group(1, f"/run again {code}"))
+    assert code not in "\n".join(x[0] for x in env.conn.execute("SELECT text FROM inbound"))
+    rerun_round(env, T0 + 301)
+    ingest(env, group(2, "/run again"), now=T0 + 310)
+    post_all(env, T0 + 311)
+    (new,) = opened_runs(env)
+    assert new["expires_at"] - new["created_at"] == 300
 
 
 def test_run_again_request_registered_again_by_the_agent_is_not_offered(env):

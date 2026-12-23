@@ -15,7 +15,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import i18n, store
+from stoner import i18n
 from stoner.channels import ChannelError
 
 _EN = {
@@ -58,7 +58,6 @@ WINDOW = 86400.0            # 이보다 오래전에 만료된 것은 안 보여
 SKIPPED = "skipped"
 RETRY_SEC = 60.0            # 안내 글을 못 올렸으면(대화 인원·채널 오류) 이만큼 뒤에 다시
 SHOWN_MAX = 8               # 안내 글에 보이는 줄 수
-CARD_KEY = "run_again_post"  # 안내 글 위치 (listen 이 다시 떠도 새 글 대신 그 글을 고침). 권한과 무관한 표시용
 SKIP_KIND = "run-again-skip"  # watchdog 기록 종류: 파일이 바뀌거나 없어져 다시 올릴 수 없는 요청
 HIDE_KIND = "run-again-hide"  # 안내를 닫은 요청: 안내 글에는 안 나오지만 `/run again` 으로는 받을 수 있음
 PACE_SEC = 15.0             # 한 건씩 올리는 간격: 한 건이 글 4~6개라 한꺼번에 올리면 채널 전송 한도에 걸리고 다른 회신도 늦어짐
@@ -113,13 +112,13 @@ def _mark(conn, kind: str, ids, now: float, note: str | None = None) -> None:
 
 def _name(row: dict) -> str:
     from stoner import userrun
-    return userrun._plain(Path(row["path"]).name)
+    return userrun._plain(userrun._clean(Path(row["path"]).name, 80))  # DB 값: 줄바꿈·긴 글로 다른 글처럼 꾸미지 못하게
 
 
 def _text(rows: list[dict], button: bool) -> str:
     from stoner import userrun
     lines = [t("⌛ 실행되지 않고 끝난 요청 {n}건", n=len(rows))]
-    lines += [f"· {userrun._clock(r['created_at'])} `{_name(r)}` — {userrun._plain(r['summary'])[:60]}" for r in rows[-SHOWN_MAX:]]
+    lines += [f"· {userrun._clock(r['created_at'])} `{_name(r)}` — {userrun._plain(userrun._clean(r['summary'], 60))}" for r in rows[-SHOWN_MAX:]]
     if len(rows) > SHOWN_MAX:
         lines.append(t("… 그 밖에 {n}건", n=len(rows) - SHOWN_MAX))
     return "\n".join([*lines, "", t("다시 받으면 파일을 새로 읽어 내용과 새 코드를 올림. 실행은 그때 따로 승인"),
@@ -192,9 +191,8 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
             return tap(t("버튼이 바뀜 — 봇 토큰 유출 의심"), m)
     if act == "y" and (full := _full(conn, now)):
         return userrun.Hit(None, callback=full)  # 버튼은 그대로 둠
-    store.set_setting(conn, CARD_KEY, "")  # DB 가 잠겨 실패하면 버튼은 살아 있어 다시 누를 수 있음
     if act == "n":
-        _mark(conn, HIDE_KIND, card.ids, now)
+        _mark(conn, HIDE_KIND, card.ids, now)  # DB 가 잠겨 실패하면 버튼은 살아 있어 다시 누를 수 있음
     with _lock():
         _card = None if _card is card else _card  # 1회용
     if act == "n":
@@ -220,7 +218,7 @@ def _register(conn, ch, cfg, now: float, log) -> bool:
         # 읽음: 알리기 전에 채널이 끊기거나 listen 이 다시 떠도 말없이 사라지지 않게
         skipped = conn.execute("SELECT ref, tried FROM watchdog WHERE kind = ? AND alerted_at IS NULL AND tried IS NOT NULL "
                                "ORDER BY since", (SKIP_KIND,)).fetchall()
-        lines = [*(x[1] for x in skipped), *notes]
+        lines = [*filter(None, (_skip_note(conn, *x) for x in skipped)), *notes]
         if lines:
             _next_at = now + RETRY_SEC
             if userrun.crowd(ch, cfg.chat) or not _try(lambda: ch.reply(cfg.chat, "\n".join(lines), None), log):
@@ -256,6 +254,19 @@ def _register(conn, ch, cfg, now: float, log) -> bool:
     return True
 
 
+def _skip_note(conn, ref: str, told: str) -> str | None:
+    """목록에서 뺀 요청의 이유 한 줄. DB 에는 누구에게 알렸는지만 두고 글은 여기서 만듦 (DB 글을 그대로 올리지 않음)."""
+    from stoner import userrun
+    rows = userrun._rows(conn, "id = ?", (ref,))
+    if not rows:
+        return None
+    if told == "dispatcher":
+        return t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션은 끝나서 dispatcher 에게 다시 등록해 달라고 알림", name=_name(rows[0]))
+    if told == "nobody":
+        return t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션이 끝나 알릴 곳이 없음", name=_name(rows[0]))
+    return t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션에 다시 등록하라고 알림", name=_name(rows[0]))
+
+
 def _again(conn, cfg, row: dict, now: float, log) -> str | None:
     """요청 하나를 새로 등록. 안 올렸으면 사용자에게 보일 이유 (목록에서 뺀 것은 이유를 DB 에 적고 SKIPPED)."""
     from stoner import userrun
@@ -266,10 +277,7 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
     target = userrun.reader(conn, row["requester"])
     if not same:
         ended = conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NOT NULL", (target,)).fetchone()
-        note = (t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션이 끝나 알릴 곳이 없음", name=_name(row)) if ended
-                else t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션에 다시 등록하라고 알림", name=_name(row))
-                if target == row["requester"]
-                else t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션은 끝나서 dispatcher 에게 다시 등록해 달라고 알림", name=_name(row)))
+        note = "nobody" if ended else "session" if target == row["requester"] else "dispatcher"
         with conn:
             _mark(conn, SKIP_KIND, [row["id"]], now, note)
             userrun._tell(conn, target, row["id"], t("사용자가 다시 받으려 했지만 파일이 바뀌거나 없어져 안 올림 → 필요하면 다시 등록: {path}",
@@ -279,7 +287,7 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
     try:
         with conn:
             new = userrun.request(conn, row["path"], row["summary"], row["requester"], now, tell_output=bool(row["tell_output"]),
-                                  profile=row["run_env"])
+                                  profile=row["run_env"], ttl=row["expires_at"] - row["created_at"])
             userrun._tell(conn, target, row["id"],
                           t("사용자가 다시 받음 → 새 요청 #{new} (다시 등록하지 않아도 됨)", new=new), now)
     except sqlite3.OperationalError:
@@ -289,14 +297,6 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
         return t("{name} — 지금은 못 올림: {why}", name=_name(row), why=e)
     log(f"run #{row['id']} again → {new}")
     return None
-
-
-def _place(conn, chat: str) -> str | None:
-    """전에 올린 안내 글의 external_id (이 대화의 것만)."""
-    saved = store.get_setting(conn, CARD_KEY, "")
-    if saved.rpartition(":")[0] != chat or conn.execute("SELECT 1 FROM user_run WHERE external_id = ?", (saved,)).fetchone():
-        return None  # 승인 글을 안내로 덮어쓰지 않음 (이 값은 다른 프로세스가 고칠 수 있음)
-    return saved
 
 
 def flush(conn, ch, now: float, log) -> None:
@@ -320,12 +320,14 @@ def flush(conn, ch, now: float, log) -> None:
         if card and card.ids == ids and not fresh or now < _held_until <= now + RETRY_SEC and not fresh:
             return
         _held_until = now + RETRY_SEC  # 아래에서 끝까지 가면 풀림
-    old = card.external_id if card else _place(conn, cfg.chat)
+    # 글 위치는 메모리에만 둠: DB 에 두면 다른 프로세스가 그 값을 바꿔 승인 글의 스크립트 내용을 이 안내로 덮게 할 수 있음.
+    # listen 이 다시 뜨면 새 글 하나 (옛 글의 버튼은 무효, `/run again` 은 그대로 됨)
+    old = card.external_id if card and card.thread_ref == cfg.chat else None
     edit = getattr(ch, "edit_message", None)
     if not rows:
         if old and edit:
             _try(lambda: edit(cfg.chat, old, t("⌛ 다시 받을 만료된 요청 없음")), log)
-        _save(conn, None, "")
+        _save(None)
         _held_until = 0.0
         return
     if userrun.crowd(ch, cfg.chat):  # 다른 사람이 있는 대화에는 파일 이름을 올리지 않음
@@ -346,18 +348,15 @@ def flush(conn, ch, now: float, log) -> None:
             _try(lambda: edit(cfg.chat, old, t("⌛ 실행되지 않고 끝난 요청 {n}건", n=len(rows)) + " ↓"), log)
         ext = userrun.post_code(ch, cfg.chat, text, buttons)
     if ext:
-        _save(conn, Card(card_id, nonce, cfg.chat, ext, ids, userrun.markup_of(buttons)), ext)
+        _save(Card(card_id, nonce, cfg.chat, ext, ids, userrun.markup_of(buttons)))
         _held_until = 0.0
         log(f"run again: {len(rows)}건 안내")
 
 
-def _save(conn, card: Card | None, ext: str) -> None:
+def _save(card: Card | None) -> None:
     global _card
     with _lock():
         _card = card
-    if store.get_setting(conn, CARD_KEY, "") != ext:
-        with conn:
-            store.set_setting(conn, CARD_KEY, ext)
 
 
 def _try(call, log) -> bool:
@@ -365,7 +364,5 @@ def _try(call, log) -> bool:
         call()
         return True
     except ChannelError as e:
-        if "not modified" in str(e):
-            return True  # 이미 그 글임 (listen 이 다시 떠 같은 내용으로 고칠 때)
         log(f"run again: {e}")
         return False
