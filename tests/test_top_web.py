@@ -1662,7 +1662,7 @@ def test_closed_prompt_is_gone_once_the_session_moved_on(closed_prompt):
 
 
 @pytest.mark.parametrize("browser_api", [True, False], indirect=True)
-@pytest.mark.parametrize("command", ["mysql -u root --password hunter2", "rm -rf dist && mysql -u root --password hunter2 shop"])
+@pytest.mark.parametrize("command", ["./db-shell password hunter2", "rm -rf dist && ./db-shell password hunter2 shop"])
 def test_commands_with_secrets_reach_only_the_prompt_that_can_answer_them(browser_api, closed_prompt, command):
     """가림 규칙이 못 잡는 비밀값: 답할 수 있는 창에는 보이고, 목록·읽기 전용·만료된 창에는 안 보임."""
     from stoner import remote
@@ -2192,10 +2192,10 @@ def test_the_shared_token_alone_cannot_act_as_the_user(browser_api, closed_promp
     conn, now, _ = closed_prompt
     keys = []
     monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
-    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "│ Bash command │\n│   mysql --password hunter2 shop │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │")
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "│ Bash command │\n│   ./db-shell password hunter2 shop │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │")
     monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a) or True)
     with conn:
-        _closed_prompt(conn, now, created_at=now - 5, summary="mysql --password hunter2 shop", command="mysql --password hunter2 shop",
+        _closed_prompt(conn, now, created_at=now - 5, summary="./db-shell password hunter2 shop", command="./db-shell password hunter2 shop",
                        danger=remote.SECRET)
     ours, = [row["ask"] for row in _rows(browser_api, "responses") if row.get("ask", {}).get("token")]
     assert "hunter2" in ours["summary"] and ours["keys"]
@@ -5501,3 +5501,17 @@ def test_focus_moves_to_the_session_tab_like_tui_g(browser_api, seeded, monkeypa
     assert browser_api("/api/sessions/nobody/focus", method="POST", same_origin=True, payload={})[0] == 404
     assert browser_api("/api/sessions/web-sid/focus", method="POST", same_origin=True, payload={"x": 1})[0] == 400
     assert len(ran) == 1
+
+
+def test_text_colors_are_readable_in_every_palette():
+    """밝은 테마의 주황 12px 글자는 2:1 안팎이라 안 읽혔음. 바탕·고른 줄 어디에서도 4.5 이상이고, 충분한 색은 그대로 둠."""
+    from stoner import palettes
+    rgb = lambda color: tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))  # noqa: E731
+    for name, _, dark, colors in palettes.PALETTES:
+        named, inks = dict(zip(palettes.KEYS, colors.split())), palettes.inks(colors, dark)
+        for key, ink in inks.items():
+            for back in ("bg", "surface", "sunken"):
+                assert palettes.contrast(rgb(ink), rgb(named[back])) >= palettes.READABLE, (name, key, back)
+    assert palettes.inks(palettes.PALETTES[1][3], True)["wait-ink"] == "#fab387"
+    css = top_web._assets(5, "en", True)["/dashboard.css"][1].decode()
+    assert css.count("--wait-ink:") == len(palettes.PALETTES) + 1
