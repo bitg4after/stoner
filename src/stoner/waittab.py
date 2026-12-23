@@ -65,6 +65,7 @@ SETTINGS = {ENABLED: ("on", "off 면 사용자 응답을 기다리는 탭을 옮
             AFTER: ("next", "herdr 에서 답한 뒤 화면: next = 대기 workspace 의 다음 대기 탭 (없으면 되돌린 탭), "
                             "follow = 되돌린 탭을 따라감 (기본 next)")}
 PREFIX = "⏳ "
+TOGETHER_SEC = 5.0  # 한 응답에서 함께 부른 도구의 PermissionRequest 는 이 안에 모두 옴
 CLEAR_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
 TIMEOUT = 3
 
@@ -155,6 +156,24 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
     return True
 
 
+def _finish(conn, session_id: str, now: float, keys: list[str]) -> bool:
+    """끝난 도구의 확인 창 기록에 표시 (remote._rivals·_moved_on). 함께 부른 다른 도구의 창이 아직 답을 기다리면
+    대기를 그 창의 것으로 넘기고 True: hook 이 뒤바뀐 순서로 기록돼도 남은 창의 대기가 풀리지 않게."""
+    with conn:
+        ended = conn.execute(
+            "UPDATE remote_ask SET closed_at = ? WHERE token = (SELECT r.token FROM remote_ask r JOIN agent_session s USING (session_id) "
+            "WHERE r.session_id = ? AND r.wait_key IN (?, ?) AND r.closed_at IS NULL AND r.answer IS NOT 'n' "
+            "AND r.created_at >= COALESCE(s.last_prompt_at, 0) - 1 "
+            "ORDER BY r.answered_at IS NULL, r.created_at LIMIT 1) RETURNING COALESCE(origin_at, created_at)",
+            (now, session_id, *keys)).fetchone()
+        return ended is not None and conn.execute(
+            "UPDATE session_wait SET tool_use_id = r.wait_key FROM (SELECT wait_key FROM remote_ask WHERE session_id = ?1 "
+            "AND kind = 'permission' AND (mode IS NULL OR mode = 'away-key') AND wait_key NOT IN (?2, ?3) AND answered_at IS NULL "
+            "AND closed_at IS NULL AND state <> 'reissued' AND ABS(created_at - ?4) < ?5 ORDER BY created_at LIMIT 1) r "
+            "WHERE session_id = ?1 AND cleared_at IS NULL AND tool_use_id IN (?2, ?3)",
+            (session_id, *keys, ended[0], TOGETHER_SEC)).rowcount > 0
+
+
 def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *, event: str | None = None,
           tool_use_id: str | None = None, input_key: str | None = None) -> bool:
     """대기를 풀고 옮긴 탭을 되돌림. 풀 것도 되돌릴 것도 없으면 False.
@@ -162,12 +181,8 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
     그 도구는 tool_use_id 또는 (Claude 처럼 확인 창 입력에 ID 가 없으면) 도구 이름·입력 키(input_key)로 맞춤."""
     now = time.time() if now is None else now
     if event in ("PostToolUse", "PostToolUseFailure") and (done := [k for k in (tool_use_id, input_key) if k]):
-        # 함께 부른 도구 가운데 끝난 것의 확인 창에 표시 → 남은 창과 헷갈리지 않게 (remote._is_open·_moved_on)
-        with conn:
-            conn.execute("UPDATE remote_ask SET closed_at = ?1 WHERE token = (SELECT token FROM remote_ask WHERE session_id = ?2 "
-                         "AND wait_key IN (?3, ?4) AND closed_at IS NULL AND created_at >= COALESCE((SELECT since FROM session_wait "
-                         "WHERE session_id = ?2), 0) - 1 ORDER BY answered_at IS NULL, created_at DESC LIMIT 1)",
-                         (now, session_id, *(done + done)[:2]))
+        if _finish(conn, session_id, now, (done + done)[:2]):
+            return False
     # Read the restore record under the same lock as the asynchronous move.
     result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key),
                      wait=0.3 if event else 5.0)

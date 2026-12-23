@@ -1515,6 +1515,95 @@ def test_unknown_dialog_is_denied_only_when_it_is_the_only_request(env):
     assert not remote._is_open(conn, row, screen, deny=True)
 
 
+def test_an_open_dialog_from_before_a_stop_still_counts(env):
+    """Stop 이 대기를 풀어도 앞 창이 떠 있을 수 있음 (뒤에서 도는 하위 에이전트의 창)."""
+    from stoner import waittab
+    conn, calls = env
+    calls["screen"] = EDIT
+    _request(100.0, "Edit", {"file_path": "/lab/proj/a.py", "old_string": "x", "new_string": "y"})
+    waittab.clear(conn, "s1", 110.0, event="Stop")
+    token = _request(120.0, "Edit", {"file_path": "/lab/proj/a.py", "old_string": "z", "new_string": "w"})
+    text, _ = remote._answer(conn, _row(conn, token), "y", 121.0)
+    assert "다른 요청이 열려 있어" in text and calls["keys"] == []
+
+
+def _row(conn, token):
+    return remote._rows(conn, "token = ?", (token,))[0]
+
+
+def test_the_wait_moves_to_the_dialog_left_open_when_hooks_arrive_in_the_other_order(env):
+    conn, calls = env
+    ch = ButtonChannel()
+    calls["screen"] = SCREENS["parallel"]
+    second = _request(100.0, "Bash", {"command": "touch two.txt"})
+    first = _request(100.1, "Bash", {"command": "touch one.txt"})
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    calls["screen"] = SCREENS["parallel-second"]
+    _finish(120.0, "Bash", {"command": "touch one.txt"})
+    remote.flush(conn, ch, 121.0, CHAT)
+    assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id = 's1'").fetchone() == (None,)
+    assert state(conn, first) == "stale"
+    with conn:
+        text, _ = remote._answer(conn, _row(conn, second), "y", 122.0)
+    assert "허용함" in text
+    _finish(130.0, "Bash", {"command": "touch two.txt"})
+    assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id = 's1'").fetchone() == (130.0,)
+
+
+def test_pending_gives_a_button_for_the_dialog_on_screen(env):
+    conn, calls = env
+    first = _request(100.0, "Bash", {"command": "touch one.txt"})
+    second = _request(100.1, "Bash", {"command": "touch two.txt"})
+    calls["screen"] = SCREENS["parallel"]
+    assert "touch one.txt" in command(conn, 1, "/pending", 120.0)
+    assert state(conn, first) == "reissued" and state(conn, second) == "recorded"
+
+
+def test_a_tool_with_an_unknown_dialog_can_only_be_denied(env):
+    conn, calls = env
+    calls["screen"] = SCREENS["parallel"].replace(" Bash command", " Use skill")
+    row = _row(conn, _request(100.0, "Skill", {"skill": "x"}))
+    text, buttons = remote.compose(conn, row)
+    assert "허용은 탭에서" in text and [b[0] for b in sum(buttons, [])] == ["거부"]
+    text, _ = remote._answer(conn, row, "y", 110.0, "channel")
+    assert "보내지 않음" in text and "/pending" not in text and calls["keys"] == []
+    text, _ = remote._answer(conn, row, "n", 111.0, "channel")
+    assert "거부함" in text and calls["keys"][-1][-1] == "escape"
+
+
+def test_an_unreadable_screen_does_not_close_a_waiting_button(env):
+    conn, calls = env
+    ch = ButtonChannel()
+    tokens = [_request(100.0 + i / 10, "Bash", {"command": f"touch {x}.txt"}) for i, x in enumerate(("one", "two", "three"))]
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'sent', sent_at = 101 WHERE token = ?", (tokens[1],))
+    calls["screen"] = SCREENS["parallel-second"]
+    _finish(120.0, "Bash", {"command": "touch one.txt"})
+    calls["screen"] = ""
+    remote.flush(conn, ch, 121.0, CHAT)
+    assert state(conn, tokens[1]) == "sent"
+
+
+@pytest.mark.parametrize("closed", ["tool", "screen"])
+def test_away_says_the_dialog_is_already_closed(env, closed):
+    conn, calls = env
+    ch = ButtonChannel()
+    with conn:
+        store.set_setting(conn, remote.AWAY, "on")
+    token = _request(100.0, "Bash", {"command": "rm -rf build"})
+    calls["screen"] = "⏺ done\n❯ "
+    if closed == "tool":
+        _finish(103.0, "Bash", {"command": "rm -rf build"})
+        remote.flush(conn, ch, 104.0, CHAT)
+    else:
+        remote.flush(conn, ch, 104.0, CHAT)
+        assert ch.sent == []
+        remote.flush(conn, ch, 100.0 + remote.DENY_WAIT + 1, CHAT)
+    text = str(ch.sent[-1])
+    assert "이미 닫혀" in text and "거부함" not in text and state(conn, token) == "done"
+
+
 def test_away_does_not_say_denied_when_the_dialog_stays_open(env):
     conn, calls = env
     ch = ButtonChannel()
@@ -1526,7 +1615,7 @@ def test_away_does_not_say_denied_when_the_dialog_stays_open(env):
     assert ch.sent == [] and calls["keys"] == [] and state(conn, token) == "queued"
     remote.flush(conn, ch, 100.0 + remote.DENY_WAIT + 1, CHAT)
     text = str(ch.sent[-1])
-    assert "닫지 못해" in text and "거부함" not in text and calls["keys"] == []
+    assert "닫지 못함" in text and "거부함" not in text and calls["keys"] == []
 
 
 def test_away_escape_is_not_sent_to_a_different_dialog(away_on):

@@ -28,6 +28,8 @@ _FILE_TITLE = re.compile(r"^(?:create|edit|overwrite|write|update)\s+(?:file|not
 _NOTEBOOK_ACTION = re.compile(r"^(?:Replace|Insert|Delete)\b")
 _KNOWN_TITLE = re.compile(r"^(?:Bash command|Read file|Fetch|Ready to code)\b")
 _NAME = re.compile(r"^[A-Za-z_$][\w$]*$")
+_LINES = re.compile(r" · lines? [\d-]+$")  # Read 의 읽을 범위
+_CODE = re.compile(r"<U\+[0-9A-F]{4,6}>")
 WRAP_SLACK = 8  # 창 너비에서 여백을 뺀 만큼 차 있어야 접힌 줄로 봄
 
 
@@ -96,9 +98,10 @@ def _width(text: str) -> int:
 def _same(recorded: str, shown: list[str], width: int) -> bool:
     """명령 칸 전체가 기록과 같은지. 줄바꿈과 빈칸을 구분함: 기록에 줄바꿈이 없는 곳에서 화면 줄이 바뀌면 그 줄이 꽉 차
     있을 때만 (접힌 것). 'a⏎rm b' 와 'a rm b' 는 다른 명령."""
-    left = [line for line in (x.expandtabs(8).rstrip() for x in recorded.split("\n")) if line.strip()]
-    shown = [line for line in (x.rstrip() for x in shown) if line.strip()]
-    if not left or not shown:
+    recorded = "".join(f"<U+{ord(ch):04X}>" if unicodedata.category(ch) == "Cf" else ch for ch in recorded)  # 안 보이는 글자의 표시
+    left = [x.expandtabs(8).rstrip() for x in recorded.strip("\n").split("\n")]
+    shown = [x.rstrip() for x in shown]
+    if not any(left) or not any(shown):
         return False
     for line in left:
         if not shown or not line.startswith(shown[0]):
@@ -117,6 +120,15 @@ def _same(recorded: str, shown: list[str], width: int) -> bool:
                 return False
             last, line = piece, line[len(piece):]
     return not shown
+
+
+def _squash(text: str) -> str:
+    """빈칸·줄바꿈·안 보이는 글자를 뺌."""
+    return "".join(ch for ch in _CODE.sub("", text) if not ch.isspace() and unicodedata.category(ch)[0] != "C")
+
+
+def _alike(recorded: str, shown: list[str], width: int) -> bool:
+    return _squash(recorded) == _squash("".join(shown))
 
 
 def _loose(recorded: str, shown: list[str]) -> bool:
@@ -138,9 +150,9 @@ def _letters(text: str) -> str:
 
 
 def _command(row: dict) -> tuple[str, str]:
-    """(명령, 에이전트 설명). 명령 원문이 없는 옛 기록은 요약에서. 잘린 요약은 화면과 달라 같은 창으로 안 봄."""
+    """(명령, 에이전트 설명). 명령 원문이 없으면(옛 기록·아주 긴 명령) 요약에서."""
     from stoner import remote
-    summary = row.get("summary") or ""
+    summary = row.get("full_summary") or row.get("summary") or ""
     command = row.get("command")
     for mark in (remote._EN["에이전트 설명: {desc}"], "에이전트 설명: {desc}"):
         lead, found, desc = summary.rpartition("\n\n" + mark.removesuffix("{desc}"))
@@ -161,14 +173,16 @@ def _value(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _mcp(tool: str, summary: str, dialog: Dialog) -> bool:
+def _mcp(tool: str, summary: str, dialog: Dialog, same) -> bool | None:
+    name = _letters(tool.removeprefix("mcp__"))  # 창에는 'lab — Note It Tool: (MCP)' 처럼 보임
+    label = " ".join(dialog.head) if dialog.framed else next(iter(dialog.head), "")
+    if not dialog.title.startswith("Tool use") or _letters(label) not in (name + "toolmcp", name + "mcp"):
+        return False
     try:
         given = json.loads(summary or "{}")
     except ValueError:
-        return False  # 잘린 기록
-    name = _letters(tool.removeprefix("mcp__"))  # 창에는 'lab — Note It Tool: (MCP)' 처럼 보임
-    label = " ".join(dialog.head) if dialog.framed else next(iter(dialog.head), "")
-    if not isinstance(given, dict) or not dialog.title.startswith("Tool use") or _letters(label) not in (name + "toolmcp", name + "mcp"):
+        return None  # 잘린 기록이라 견줄 수 없음
+    if not isinstance(given, dict):
         return False
     if not given:
         return not dialog.framed
@@ -178,12 +192,12 @@ def _mcp(tool: str, summary: str, dialog: Dialog) -> bool:
             return False
         if body[0] == f"{key}:" and isinstance(given[key], str):  # 길거나 여러 줄인 글은 다음 줄부터 '  │ ' 뒤에
             end = next((i for i, line in enumerate(body[1:], 1) if not line.startswith("  │")), len(body))
-            if not _same(given[key], [line[4:] for line in body[1:end]], dialog.width - 4):
+            if not same(given[key], [line[4:] for line in body[1:end]], dialog.width - 4):
                 return False
         else:
             end = len(body) if following is None else next(
                 (i for i, line in enumerate(body[1:], 1) if line == f"{following}:" or line.startswith(f"{following}: ")), len(body))
-            if not _same(f"{key}: {_value(given[key])}", body[:end], dialog.width):
+            if not same(f"{key}: {_value(given[key])}", body[:end], dialog.width):
                 return False
         body = body[end:]
     return not body
@@ -200,10 +214,24 @@ def _card(tool: str, row: dict, summary: str, body: list[str]) -> bool:
     return False
 
 
-def matches(row: dict, dialog: Dialog) -> bool | None:
-    """그 창이 기록한 요청의 창인지. 이 도구의 창 모양을 몰라 말할 수 없으면 None."""
+def known(tool: str) -> bool:
+    """창 모양을 아는 도구인지. 모르면 원격으로 허용할 수 없음."""
     from stoner import remote
-    tool, summary = row.get("tool_name") or "", (row.get("summary") or "").strip()
+    return tool in ("Bash", "Read", "WebFetch", "WebSearch", "계획 승인", remote._EN["계획 승인"], *remote.SAFE_EDIT_TOOLS) \
+        or tool.startswith("mcp__")
+
+
+def could_be(row: dict, dialog: Dialog) -> bool:
+    """그 창이 이 요청의 것일 수도 있는지: 화면으로 가리기 어려운 차이(빈칸·안 보이는 글자)와 잘린 기록은 같다고 봄.
+    다른 요청의 창에 키가 들어가지 않게 하는 데 씀."""
+    return matches(row, dialog) is not False or matches(row, dialog, _alike) is not False
+
+
+def matches(row: dict, dialog: Dialog, same=_same) -> bool | None:
+    """그 창이 기록한 요청의 창인지. 이 도구의 창 모양을 모르거나 기록이 잘려 말할 수 없으면 None."""
+    from stoner import remote
+    tool, summary = row.get("tool_name") or "", (row.get("full_summary") or row.get("summary") or "").strip()
+    unsure = None if row.get("truncated") else False
     title, head, question = dialog.title, dialog.head, dialog.question
     if dialog.card:
         return _card(tool, row, summary, dialog.body)
@@ -212,10 +240,11 @@ def matches(row: dict, dialog: Dialog) -> bool | None:
         command, desc = _command(row)
         if not title.startswith("Bash command") or not plain:
             return False
-        return _same(command, dialog.body, dialog.width) if dialog.framed else _loose(f"{command} {desc}", head) or _loose(command, head)
+        return (same(command, dialog.body, dialog.width) if dialog.framed else
+                _loose(f"{command} {desc}", head) or _loose(command, head)) or unsure
     if tool == "Read":
         shown = "".join(x.strip() for x in dialog.body if x.strip())
-        return title.startswith("Read file") and plain and _path(shown.removeprefix("Read(").removesuffix(")"), row)
+        return title.startswith("Read file") and plain and _path(_LINES.sub("", shown.removeprefix("Read(").removesuffix(")")), row)
     if tool in remote.SAFE_EDIT_TOOLS:
         end = next((i for i, line in enumerate(head) if _NOTEBOOK_ACTION.match(line)), len(head)) if tool == "NotebookEdit" else len(head)
         shown = "".join(head[:end]) if dialog.framed else next(iter(head), "")
@@ -225,11 +254,13 @@ def matches(row: dict, dialog: Dialog) -> bool | None:
         return title.startswith("Ready to code") and question.startswith("Would you like to proceed?")  # 계획 창은 한 번에 하나
     if tool == "WebFetch":
         end = next((i for i, line in enumerate(dialog.body) if line.startswith("prompt:")), len(dialog.body))
-        return title.startswith("Fetch") and "to fetch this content" in question and _same("url: " + summary, dialog.body[:end], dialog.width)
+        return title.startswith("Fetch") and "to fetch this content" in question and (
+            same("url: " + summary, dialog.body[:end], dialog.width) or unsure)
     if tool == "WebSearch":
-        return title.startswith("Tool use") and plain and _same(f"Web Search({_value(summary)})", dialog.body, dialog.width)
+        return title.startswith("Tool use") and plain and (
+            same(f"Web Search({_value(summary)})", dialog.body, dialog.width) or unsure)
     if tool.startswith("mcp__"):
-        return plain and _mcp(tool, summary, dialog)
+        return plain and _mcp(tool, summary, dialog, same)
     if _KNOWN_TITLE.match(title) or _FILE_TITLE.match(title) or "(MCP)" in " ".join(head):
         return False  # 다른 도구의 창
     return None

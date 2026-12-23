@@ -48,6 +48,9 @@ SAME = [
     ("borders", file("Write", "/lab/proj/rule.txt")),
     ("korean", bash(KOREAN + "\n")),
     ("mcp-long", mcp("mcp__lab__note_it", count=3, text=MEMO)),
+    ("invisible", bash("echo start \u200bend")),
+    ("blank-line", bash("touch q1.txt\n\ntouch q2.txt")),
+    ("read-range", file("Read", "/etc/services")),
     ("long-word", bash("echo " + "a" * 108 + " > long.txt")),
 ]
 OTHER = [
@@ -70,6 +73,9 @@ OTHER = [
     ("mcp-nested", mcp("mcp__lab__batch_it", tags=["a", "b", "c"], opts={"x": 1, "y": {"z": "한글"}}, flag=True, text="line one\nline two")),
     ("mcp-empty", mcp("mcp__lab__ping", text="x")),
     ("mcp", mcp("mcp__lab__ping")),
+    ("invisible", bash("echo start end")),
+    ("blank-line", bash("touch q1.txt\ntouch q2.txt")),  # 앞 줄이 \\ 로 끝나면 빈 줄 하나로 뜻이 달라짐
+    ("read-range", file("Read", "/etc/hosts")),
     ("mcp-long", mcp("mcp__lab__note_it", count=3, text=MEMO.replace(" 화면", "\n화면"))),
     ("mcp-long", mcp("mcp__lab__note_it", count=3, text=MEMO + " more")),
     ("mcp-long", mcp("mcp__lab__note_it", count=3)),
@@ -100,7 +106,7 @@ def test_the_open_dialog_never_matches_another_request(screen, row):
 
 
 def test_every_captured_screen_is_read_as_a_dialog():
-    assert len(SCREENS) == 18 and all(claude_dialog.read(screen) for screen in SCREENS.values())
+    assert len(SCREENS) == 21 and all(claude_dialog.read(screen) for screen in SCREENS.values())
 
 
 @pytest.mark.parametrize("change", [
@@ -171,3 +177,18 @@ def test_tools_without_a_known_dialog_say_so():
     skill = SCREENS["parallel"].replace(" Bash command", " Use skill")
     assert claude_dialog.matches(row, claude_dialog.read(skill)) is None and not remote._shows(row, skill)
     assert claude_dialog.matches(row, claude_dialog.read(SCREENS["parallel"])) is False
+
+
+def test_a_cut_record_is_neither_confirmed_nor_ruled_out():
+    dialog = claude_dialog.read(SCREENS["mcp"])
+    cut = {"tool_name": "mcp__lab__note_it", "summary": '{"count": 3, "te', "truncated": 1}
+    assert claude_dialog.matches(cut, dialog) is None and claude_dialog.could_be(cut, dialog)
+    full = mcp("mcp__lab__note_it", **json.loads(next(row for name, row in SAME if name == "mcp")["summary"]))
+    assert claude_dialog.matches({**cut, "full_summary": full["summary"]}, dialog) is True
+
+
+@pytest.mark.parametrize("other", ["echo start end", "echo start\nend", "echo  start end"])
+def test_a_rival_may_differ_in_what_the_screen_cannot_show(other):
+    dialog = claude_dialog.read(SCREENS["invisible"])
+    assert not claude_dialog.matches(bash(other), dialog) and claude_dialog.could_be(bash(other), dialog)
+    assert not claude_dialog.could_be(bash("echo start"), dialog)
