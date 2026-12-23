@@ -325,6 +325,8 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
     go("send require", tool("send", body="능력 확인", to="session:c2", session="c1", require=["ask"]))
     go("send require unknown", tool("send", body="x", to="session:c2", session="c1", require=["teleport"]))
     go("send require empty", tool("send", body="빈 요구", to="session:c2", session="c1", require=[]))
+    for option, value in (("engine", "codex"), ("model", "opus"), ("effort", "high"), ("light", True)):  # 새 세션 전용 → 거절
+        go(f"send {option} without new", tool("send", body="x", to="session:c2", session="c1", **{option: value}))
     if full:
         go("status", tool("status"))
         go("status ticket", tool("status", ticket="DP-1"))
