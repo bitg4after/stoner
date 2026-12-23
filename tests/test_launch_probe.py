@@ -1,5 +1,7 @@
 """탭을 띄우는 도구가 꺼져 있을 때: 띄운 것으로 기록하지 않음 (ingress.require_launcher). 가짜 herdr·cmux 만 씀."""
+import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 
@@ -52,12 +54,44 @@ def test_handoff_is_not_recorded_when_the_terminal_tool_is_off(tool, disp):
     assert len(spawned) == 1 and conn.execute("SELECT 1 FROM message WHERE id = ?", (msg_id,)).fetchone()
 
 
-def test_dispatcher_launch_is_checked_too(tool, disp):
+@pytest.mark.parametrize("path", ["command", "listen"])
+def test_dispatcher_launch_asks_before_it_locks_the_database(tool, disp, monkeypatch, path):
+    """쓰기 잠금을 쥔 채 물어서, 도구가 멎으면 그동안 모든 세션의 hook 이 DB 를 기다렸음."""
+    from stoner import failover
+    from stoner.channels import Inbound
     conn, spawned = disp
+    with conn:
+        store.approve_setting(conn, "dispatcher_command")
+    assert not conn.in_transaction
+    now, free = time.time(), []
+    real = ingress.require_launcher
+
+    def ask(template):
+        with closing(sqlite3.connect(store.db_path(), timeout=0)) as other:   # 다른 세션이 이때 쓸 수 있는지
+            other.execute("BEGIN IMMEDIATE")
+        free.append(template)
+        real(template)
+    monkeypatch.setattr(ingress, "require_launcher", ask)
+
+    def launch(n):
+        if path == "command":
+            m = Inbound("telegram", f"9:{n}", "9", "9", "me", "/dispatcher new", None, False, True)
+            monkeypatch.setattr(ingress, "_route", lambda conn, m, now: ingress.Routed("command", reply=failover.command(conn, "new", now)))
+            (_, r), = ingress.ingest(conn, [m], str(n), "telegram", now)
+            return r.reply
+        said = []
+        monkeypatch.setattr(ingress, "notify", lambda conn, ch, mid, text, log: said.append(text))
+        monkeypatch.setattr(ingress, "_waiting", lambda conn, now: [("abc", "x")])
+        with conn:
+            conn.execute("DELETE FROM session_role")
+        ingress.manage(conn, None, now, ingress.ManageState(), log=lambda x: None)
+        return "\n".join(said)
     tool("herdr", OFF)
-    with pytest.raises(OSError, match="no herdr server"):
-        ingress.spawn_dispatcher(conn, ingress.DISPATCHER_TEMPLATES["herdr"], "s", "/tmp", "hi", 1.0, ingress.DEFAULT_LAUNCH, ())
-    assert spawned == []
+    assert "no herdr server is running" in launch(1)
+    assert spawned == [] and len(free) == 1
+    tool("herdr", "echo '{}'")
+    launch(2)
+    assert len(spawned) == 1 and len(free) == 2
 
 
 @pytest.mark.parametrize("name, body, error", [
