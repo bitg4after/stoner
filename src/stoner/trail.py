@@ -44,10 +44,10 @@ _EN = {
     "시도 {n}회": "{n} attempt(s)", "자세히: stoner net status {id}": "details: stoner net status {id}",
     "감시": "watchdog",
     "깨우기 {n}회 (마지막 {when})": "{n} wake attempt(s) (last {when})", "한 일: {tried}": "tried: {tried}",
-    "사용자에게 알림 {when}": "user alerted {when}",
+    "못 깨웠다고 알림 {when}": "alerted: could not wake it {when}",
     "받고 확인 없음 알림 {when}": "alerted: delivered but no ack {when}",
-    "디스패처 이상 사건 (시작 {when})": "dispatcher incident (since {when})",
-    "답장": "reply", "넘김": "handed on",
+    "확인 창에서 멈춘 것을 알림 {when}": "alerted: stopped at a prompt {when}",
+    "답장": "reply", "넘김": "handed on", "알림": "alert",
     "로그": "log",
     "배달 +{lag}": "delivered +{lag}", "확인": "acked",
     "안 가져감 {ago}째": "not picked up for {ago}", "깨우기 {n}회": "{n} wake(s)", "알림 보냄": "alerted",
@@ -97,6 +97,14 @@ def _live(live):
     return live
 
 
+def _busy_text(conn, s: watchdog.Session, now: float) -> str | None:
+    """쉬는 중이 아니면 그 상태: 확인·질문 창에서 멈춤 (답해야 받음), 아니면 열린 턴."""
+    if watchdog.dialog_wait(conn, s.session_id, lambda: watchdog._claude_screen(
+            s, store.session_in_herdr(conn, s.session_id), watchdog.locate_surface)):
+        return watchdog.t("확인 창에서 멈춤 — 그 탭에서 답하면 메시지를 받음")
+    return watchdog.turn_open(conn, s, now)
+
+
 def _session_line(conn, sid: str, now: float, live) -> tuple[str, watchdog.Session | None, bool]:
     s = watchdog.load_session(conn, sid)
     if not s:
@@ -107,7 +115,7 @@ def _session_line(conn, sid: str, now: float, live) -> tuple[str, watchdog.Sessi
         parts.append(t("{new} 로 이어짐", new=s.continued_in[:8]))
     if s.agent == "claude":
         parts.append(t("깨우기 대기자 있음 ({when} 까지)", when=_when(s.waiter_until)) if s.waiter_live(now)
-                     else (alive and watchdog.turn_open(conn, s, now)) or t("깨우기 대기자 없음"))
+                     else (alive and _busy_text(conn, s, now)) or t("깨우기 대기자 없음"))
     return f"{s.name} ({s.agent}) — " + " · ".join(parts), s, alive
 
 
@@ -122,11 +130,13 @@ def _watch_lines(conn, refs: list[str]) -> list[str]:
             if tried:
                 parts.append(t("한 일: {tried}", tried=tried))
             if alerted_at:
-                parts.append(t("사용자에게 알림 {when}", when=_when(alerted_at, True)))
+                parts.append(t("못 깨웠다고 알림 {when}", when=_when(alerted_at, True)))
         elif kind == "stall":
             parts = [t("받고 확인 없음 알림 {when}", when=_when(alerted_at, True))]
+        elif kind == "approval-wait":
+            parts = [t("확인 창에서 멈춘 것을 알림 {when}", when=_when(alerted_at, True))]
         else:
-            parts = [t("디스패처 이상 사건 (시작 {when})", when=_when(since, True))]
+            continue  # 다른 감시(할 일·디스패처 등)의 내부 기록: 이 메시지의 배달과 무관
         out.append(f"  {t('감시')}  " + " · ".join(parts))
     return out
 
@@ -164,7 +174,7 @@ def _related(conn, m: mailbox.Message) -> list[str]:
     """이 메시지에 대한 답장(reply_to)과, 이 메시지를 ref 로 달아 넘긴 메시지 (lineage.related 와 같은 행)."""
     out = []
     for mid, kind, state, sender, to_type, to_value, created, reply_to in lineage.related(conn, m.id):
-        label = t("답장") if reply_to == m.id else t("넘김")
+        label = t("알림") if sender == "stoner" else t("답장") if reply_to == m.id else t("넘김")
         out.append(f"  {label}  #{mid} {_when(created, True)} [{kind}/{state}] {_who(sender)} → {_addr(to_type, to_value)}")
     return out
 
@@ -219,7 +229,7 @@ def message(conn: sqlite3.Connection, ref: str, now: float, live=None) -> str | 
             if not mailbox.wake_eligible(m):
                 line += " — " + t("event 는 쉬는 세션을 깨우지 않음 (다음 활동 때 전달)")
             elif s:
-                line += " — " + t("이유: {reason}", reason=watchdog.reason(s, alive, now, watchdog.turn_open(conn, s, now)))
+                line += " — " + t("이유: {reason}", reason=watchdog.reason(s, alive, now, _busy_text(conn, s, now)))
             lines.append(line)
     elif m.to_type in ("channel", "user", "net"):
         lines.append(_outbound_line(conn, m))
