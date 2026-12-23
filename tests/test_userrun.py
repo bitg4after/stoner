@@ -1800,11 +1800,13 @@ def test_typing_in_the_approval_group_does_not_start_a_relaxed_session(env):
     for n, text in enumerate(["/run", "hello", f"/run {code}"]):
         (_, r), = ingest(env, group(n, text))
         assert r.notice is None and approval_session.active("telegram", T0 + 1) is None
+    (_, r), = ingest(env, dm(0, f"/run {code}"))                  # 대화를 잘못 골라 거부된 말로도 열리지 않음
+    assert "거부" in env.ch.sent[-1][1] and r.notice is None
     (_, r), = ingest(env, dm(1, "/help"))
     assert "원격 승인 세션 시작" in r.notice and approval_session.active("telegram", T0 + 1)
     ingest(env, group(9, "/revoke", author="999"))                # 낯선 사람은 끝내지 못함
     assert approval_session.active("telegram", T0 + 1)
-    (_, r), = ingest(env, group(10, "/revoke"))
+    (_, r), = ingest(env, group(10, "/revoke@stoner_bot"))        # 그룹에서는 텔레그램이 봇 이름을 붙임
     assert "원격 승인 세션 끝냄" in env.ch.sent[-1][1] and r.notice is None and approval_session.active("telegram", T0 + 1) is None
 
 

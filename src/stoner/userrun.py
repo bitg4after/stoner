@@ -1268,7 +1268,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
     from stoner import ingress
     if m.author_id not in ingress.allowed_users(conn, m.channel):
         return None  # 낯선 사람: 평소처럼 거부 (답하지 않음)
-    if in_chat and text.lower() == "/revoke" and not (m.forwarded or m.callback_id or m.peer):
+    if in_chat and re.fullmatch(r"/revoke(?:@\w+)?", text, re.I) and not (m.forwarded or m.callback_id or m.peer):
         from stoner import approval_session  # 끝내기는 줄이는 쪽이라 승인 설정과 상관없이 여기서도 받음 (/run off 처럼)
         return Hit(approval_session.revoke(m.channel))
     word = arg.split()[0].lower() if arg else ""

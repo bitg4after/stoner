@@ -737,16 +737,17 @@ def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float) 
 
 
 APPROVAL_COMMANDS = ("revoke", "approval")
+NO_SESSION_COMMANDS = (*APPROVAL_COMMANDS, "run")  # run: 승인 전용 대화에 쓸 말을 잘못 보낸 것이거나 끄기
 
 
 def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     """받은 말 하나를 처리. 허용 사용자가 1:1 대화로 직접 보낸 말이면 원격 승인 세션을 시작함 (approval_session.py,
-    이미 있으면 그대로). 세션을 끝내거나 보는 명령(/revoke·/approval) 자체는 시작하지 않음."""
+    이미 있으면 그대로). 세션을 끝내거나 보는 명령(/revoke·/approval)과 `/run` 은 시작하지 않음."""
     from stoner import approval_session
     r = _route(conn, m, now)
     cmd = COMMAND_RE.match(m.text.strip())
     if (r.status in ("routed", "memo", "command") and not m.callback_id and not m.peer and not m.forwarded
-            and m.text.strip() and not (cmd and cmd.group(1).lower() in APPROVAL_COMMANDS)
+            and m.text.strip() and not (cmd and cmd.group(1).lower() in NO_SESSION_COMMANDS)
             and m.private and is_dm(m.channel, m.home_ref or m.thread_ref) and not _relay(conn, m)):
         r.notice = approval_session.touch(conn, m.channel, m.author_id, now)
     return r
