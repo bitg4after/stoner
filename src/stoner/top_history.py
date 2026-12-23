@@ -254,6 +254,14 @@ def with_questions(conn, view, rows):
     return result
 
 
+def with_board_questions(conn, cards):
+    """The same for the board: its cards carry the rows of the response list."""
+    rows = [row for card in cards for row in card.get("requests", ())]
+    shown = dict(zip((row["id"] for row in rows), with_questions(conn, "responses", rows)))
+    return [{**card, "requests": [shown[row["id"]] for row in card["requests"]]} if card.get("requests") else card
+            for card in cards]
+
+
 def timeline(conn, sid, now, *, task=None):
     session = conn.execute("SELECT agent FROM agent_session WHERE session_id=?", (sid,)).fetchone()
     if not session:

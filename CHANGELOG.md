@@ -10,6 +10,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - A session that stoner started but that never began, for example because it is stuck choosing whether to use a new MCP server, is reported after 3 minutes with what its screen shows (a Codex session after about an hour, without its screen). `stoner log --msg` says so instead of "zero recipients". `stoner close --stale` lists it too. Until now nothing said so and the work handed to it just waited. Turn it off with `stoner config set watchdog_unstarted_sec 0`.
 - Run requests that expired while you were away can be asked for again in one go. The approval chat keeps one notice listing what expired, or lost its code to a listen restart, in the last 24 hours with a button, and `/run again` does the same. It approves nothing: each file is read again and posted as a new request with its full content and a new code, and a file that has changed since is not posted.
+- The web "Needs you" page lists requests that wait for approval in the run approval conversation (`stoner run` and one-time approvals). It shows the request number and when it expires. You still approve or deny them only in that conversation.
+- A read-only `/api/board` returns one card per agent with the column it belongs in, for the upcoming agent board ([spec, in Korean](docs/spec/agent-board.md)).
 
 ### Changed
 
@@ -32,9 +34,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A run request approved in a batch that expired while an earlier run was still going is no longer reported as "the user did not enter the code". It says it was approved but expired before its turn, and it can be asked for again. The approval itself is not extended.
 - What happened to a run reaches both sides even when the network drops. A result that could not be sent is sent again later and `/run` lists recent runs. A request that could not be posted is tried for about ten minutes and can then be asked for again. The session that registered it is woken when you refuse, and a message about a run that did not happen says whether to register again. Requests canceled by several wrong codes can be asked for again. Pressing [Run] twice on a high-risk script says that nothing has run yet.
 - Data that another process writes to the database can no longer make `stoner listen` overwrite the script content of a request that is waiting for approval.
-
-### Fixed
-
 - A new worker is no longer recorded as started when the terminal tool (herdr or cmux) is off. `stoner send --to new` fails with the reason and how to switch tools, and leaves no message or task behind. Starting a dispatcher and reassigning a task check too. It used to look like a success although no tab opened, so the work just stopped.
 
 ## [0.2.22] - 2026-12-23
