@@ -316,7 +316,10 @@ function fitGoalHeadings() {
   const headings = ui.rows.querySelectorAll(".goal-heading > td");
   if (!headings.length) return;
   // A search can match an unassigned goal with no live session rows.
-  if (!ui.rows.querySelector("tr[data-id]")) ui.empty.hidden = ui.count.hidden = true;
+  if (!ui.rows.querySelector("tr[data-id]")) {
+    ui.empty.hidden = ui.count.hidden = true;
+    emptyNews("");
+  }
   const shown = [...ui.headers.querySelectorAll("th")].filter(th => getComputedStyle(th).display !== "none").length;
   for (const td of headings) if (shown && td.colSpan !== shown) td.colSpan = shown;
 }
@@ -1664,16 +1667,19 @@ ui.search.addEventListener("input", () => {
   topNav.save("list");
 });
 // An empty list says what belongs here, or that a filter hides it.
+function emptyNews(text) {  // write only a change, so that a refresh is not read out again
+  if (ui["empty-news"].textContent !== text) ui["empty-news"].textContent = text;
+}
 function renderEmpty(state, rows) {
   ui.empty.hidden = !state.data || rows.length > 0;
   if (ui.empty.hidden) {
-    ui["empty-news"].textContent = "";
+    emptyNews("");
     return;
   }
   const filtered = Boolean(state.search.trim() || state.filter || state.audience || state.status);
   const [title, hint] = filtered ? words().noMatch :
     words().emptyViews[listRows(state).some(isDispatcher) ? "onlyDispatcher" : active] || words().noMatch;
-  ui["empty-news"].textContent = title;
+  emptyNews(title);
   if (ui.empty.dataset.shown === title) return;  // keep the focus on the button through a refresh
   ui.empty.dataset.shown = title;
   ui.empty.replaceChildren(node("strong", title), hint);

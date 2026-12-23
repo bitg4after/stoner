@@ -88,17 +88,20 @@ _EN = {
         "No sessions are running\nStart claude or codex in a new tab and it appears here\nIf it does not, check the setup with stoner doctor",
     "최근 7일 동안 따로 만든 worktree 에서 한 작업 없음\n세션이 worktree 에서 일하면 여기에 보임":
         "No work in a separate worktree in the last 7 days\nWork appears here when a session uses a worktree",
-    "메시지 없음 — 나와 세션, 세션끼리 보낸 메시지가 보임": "No messages yet — messages to, from and between sessions appear here",
+    "메시지 없음\n나와 세션, 세션끼리 보낸 메시지가 보임": "No messages yet\nMessages to, from and between sessions appear here",
     "메모 없음": "No memos",
     "이 대상의 메시지 없음 — Tab 으로 바꾸기": "No messages here — press Tab to change the group",
     "찾기는 메모 탭에서만 됨 · 지난 대화는 stoner search <말>": "Search is in the Memos tab · past conversations: stoner search <words>",
     "이 화면에서 안 쓰는 키": "That key does nothing here",
-    "이 태그 할 일 없음 — t 로 태그 바꾸기": "No tasks with this tag — t to change tag",
+    "→ 로 목록에 들어간 뒤 누르세요": "Press → to enter the list first",
+    "이 태그의 열린 할 일 없음 — t 로 태그 바꾸기": "No open tasks with this tag — t to change tag",
     "이 태그의 이 상태 할 일 없음 — t 로 태그, f 로 상태 바꾸기": "No tasks with this tag in this state — t to change tag, f state",
+    "열린 메모 없음 — f 로 상태 바꾸기": "No open memos — f to change state",
     "이 상태 메모 없음 — f 로 상태 바꾸기": "No memos in this state — f to change state",
+    "이 대상의 이 상태 메모 없음 — Tab 으로 대상, f 로 상태 바꾸기": "None for this audience and state — Tab for audience, f for state",
     "이 대상의 메모 없음 — Tab 으로 바꾸기": "No memos for this audience — Tab to change it",
-    "아직 일어난 일 없음 — 세션 시작·끝, 메시지, PR 이 시간순으로 쌓임": "Nothing yet — session starts and ends, messages and PRs are listed here",
-    "이 종류의 이벤트 없음 — Tab·f 로 바꾸기": "No events of this kind — Tab or f to change it",
+    "아직 일어난 일 없음\n세션 시작·끝, 메시지, PR 이 쌓임": "Nothing yet\nSessions, messages and PRs are listed here",
+    "이 대상의 이벤트 없음": "No events for this audience",
     "맡은 세션   없음": "Owner       none", "다음 할 일  {text}": "Next        {text}",
     "원 요청": "Original request", "마지막 회신": "Last reply",
     "원 메시지 #{source}  ·  handoff #{handoff}": "source #{source}  ·  handoff #{handoff}",
@@ -893,7 +896,7 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
     if not items:
         items = [Item(text) for text in t(
             "이 태그의 이 상태 할 일 없음 — t 로 태그, f 로 상태 바꾸기" if tag_filter and state_filter else
-            "이 태그 할 일 없음 — t 로 태그 바꾸기" if tag_filter else
+            "이 태그의 열린 할 일 없음 — t 로 태그 바꾸기" if tag_filter else
             "이 상태 할 일 없음 — f 로 거르기 바꾸기" if state_filter else
             "열린 할 일 없음\ndispatcher 나 세션에 일을 맡기면 여기에 보임").split("\n")]
     shown = tasks.t("최근 완료") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
@@ -1140,8 +1143,8 @@ def feed_sections(conn, now: float, root: str, limits: dict[str, int] | None = N
     limits = {"이벤트": 30, "메시지": 30, "메모": 50, **(limits or {})}
     root = root.rstrip("/") + "/"
     msg_items = message_items(conn, now, limits["메시지"], msg_audience)
-    messages = Section(t("메시지"), msg_items or [Item(
-        t("메시지 없음 — 나와 세션, 세션끼리 보낸 메시지가 보임") if msg_audience == "all" else t("이 대상의 메시지 없음 — Tab 으로 바꾸기"))], tab=t("메시지 {n}", n=len(msg_items)),
+    messages = Section(t("메시지"), msg_items or [Item(text) for text in t(
+        "메시지 없음\n나와 세션, 세션끼리 보낸 메시지가 보임" if msg_audience == "all" else "이 대상의 메시지 없음 — Tab 으로 바꾸기").split("\n")], tab=t("메시지 {n}", n=len(msg_items)),
                        headers=[t("전달"), t("제목"), t("보낸 쪽 → 받는 쪽"), t("방향"), t("시각"), t("종류")],
                        priority_columns=True, meta={"messages": True})
     return (event_section(conn, root, limits["이벤트"], event_filter), messages,
@@ -1171,8 +1174,8 @@ def event_section(conn, root: str, limit: int, event_filter: str | None) -> Sect
     if event_filter in ("change", "system"):  # 사용자·에이전트는 위 가로 탭이 보여 줌
         title += " · " + t({"change": "변경만", "system": "시스템만"}[event_filter])
         tab = t({"change": "이벤트 · 변경", "system": "이벤트 · 시스템"}[event_filter])
-    none = "아직 일어난 일 없음 — 세션 시작·끝, 메시지, PR 이 시간순으로 쌓임" if event_filter in (None, "all") else "이 종류의 이벤트 없음 — Tab·f 로 바꾸기"
-    return Section(title, items or [Item(t(none))], tab=tab, priority_columns=True,
+    none = "아직 일어난 일 없음\n세션 시작·끝, 메시지, PR 이 쌓임" if event_filter in (None, "all") else "없음"
+    return Section(title, items or [Item(text) for text in t(none).split("\n")], tab=tab, priority_columns=True,
                    headers=[t("종류"), t("내용"), t("작업"), t("시각")], meta={"events": True})
 
 
@@ -1201,7 +1204,8 @@ def stream_section(conn, root: str, audience: str = "all", limit: int = STREAM_L
         day = time.strftime("%m-%d", time.localtime(ts))
         items.append(cell_item([(time.strftime("%H:%M", time.localtime(ts)) if day == today else day, "time"),
                                 (t(label), role), (text, tone)], kind, ref))
-    return Section(t("이벤트"), items or [Item(t("없음"))], selectable=False, meta={"stream": True})
+    none = "아직 일어난 일 없음\n세션 시작·끝, 메시지, PR 이 쌓임" if audience == "all" else "이 대상의 이벤트 없음"
+    return Section(t("이벤트"), items or [Item(text) for text in t(none).split("\n")], selectable=False, meta={"stream": True})
 
 
 def event_detail(conn, ref: str, root: str, cols: int) -> tuple[str, list]:
@@ -1507,8 +1511,11 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
             (report.ago(m.created_at, now), "time"), (memo_source(m, titles), "muted"),
         ], "memo", str(m.id)))
     if not rows:
-        items.append(Item(t("검색 결과 없음" if query else "이 대상의 메모 없음 — Tab 으로 바꾸기" if audience != "all" and state != "approved" else
-                            "이 상태 메모 없음 — f 로 상태 바꾸기" if state != "all" else "메모 없음")))
+        items.append(Item(t("검색 결과 없음" if query else "메모 없음" if state == "all" and audience == "all" else
+                            "이 대상의 메모 없음 — Tab 으로 바꾸기" if state == "all" else
+                            "이 대상의 이 상태 메모 없음 — Tab 으로 대상, f 로 상태 바꾸기" if audience != "all" and state != "approved" else
+                            "열린 메모 없음 — f 로 상태 바꾸기" if state == "open" else
+                            "이 상태 메모 없음 — f 로 상태 바꾸기")))
     title = t("메모")
     if state != "open":
         title += " · " + t({"done": "완료만", "all": "모든 상태", "approved": "승인"}[state])
@@ -2327,6 +2334,7 @@ class App:
 
     def __init__(self, root: str, interval: int):
         self.root, self.interval = root, interval
+        self.notice = False  # message 가 누른 키의 결과가 아니라 저절로 뜬 안내 → 키 안내를 가리지 않음
         self.sections: list[Section] = []
         self.style = "badge"
         self.active = 1  # 0 은 요약(선택 불가)
@@ -2409,7 +2417,7 @@ class App:
                 or (self.syncing is not None and self.syncing.poll() is None))
         idle = self.RESTART_IDLE_DETAIL if self.detail else self.RESTART_IDLE
         if busy or now - self.last_input < idle:
-            self.message = t("새 버전 받음 → 입력이 없으면 다시 실행")
+            self.message, self.notice = t("새 버전 받음 → 입력이 없으면 다시 실행"), True
             return False
         return True
 
@@ -3030,6 +3038,7 @@ class App:
 
     def handle(self, key: int, rows: int, *, text: str | None = None) -> bool:
         """False 면 종료."""
+        self.notice = False
         if self.typing is not None and self.editing.startswith("config:"):
             if text is None and 32 <= key <= 0x10FFFF and not curses.KEY_MIN <= key <= curses.KEY_MAX:
                 text = chr(key)
@@ -3269,7 +3278,9 @@ class App:
 
     def unused(self, key: int) -> None:
         """눌러도 아무 일이 없는 글자 키라고 알림."""
-        if key == ord("/"):
+        if self.on_tabs and not self.detail and 32 < key < 127:
+            self.message = t("→ 로 목록에 들어간 뒤 누르세요")
+        elif key == ord("/"):
             self.message = t("찾기는 메모 탭에서만 됨 · 지난 대화는 stoner search <말>")
         elif 32 < key < 127:
             self.message = t("이 화면에서 안 쓰는 키")
@@ -3780,7 +3791,7 @@ class App:
         hints = self.keys_hint()
         if not self.detail and not self.compose and not self.editing and self.typing is None:
             hints.insert(1, t("R 리포트"))
-        if self.message and x + sum(width(h) + 2 for h in hints) + width(self.message) + 12 > cols:
+        if self.message and not self.notice and not self.compose and self.typing is None and x + sum(width(h) + 2 for h in hints) + width(self.message) + 12 > cols:
             # 같이 안 들어가면 방금 누른 결과가 먼저 (다음 키를 누르면 키 안내가 돌아옴)
             put(stdscr, y, x, self.message, role_attr("warn"), cols - 1 - x)
             return

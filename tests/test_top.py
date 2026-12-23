@@ -327,7 +327,8 @@ def test_an_empty_filter_names_the_key_that_changes_it(db):
     both = top.task_section(conn, now, "review", "nope").items[0].text
     assert "t 로 태그" in both and "f 로 상태" in both
     assert "f 로 상태" in top.memo_section(conn, now, "/r/", 50, "done", "").items[-1].text
-    assert "Tab" in top.memo_section(conn, now, "/r/", 50, "open", "", "agent").items[-1].text
+    both = top.memo_section(conn, now, "/r/", 50, "done", "", "agent").items[-1].text
+    assert "Tab" in both and "f 로 상태" in both
 
 
 def test_keys_that_do_nothing_say_so(db):
@@ -335,16 +336,26 @@ def test_keys_that_do_nothing_say_so(db):
     app.reload()
     app.handle(ord("/"), 40)
     assert "stoner search" in app.message
-    for tabs in (False, True):
+    for tabs, said in (False, "이 화면에서 안 쓰는 키"), (True, "→ 로 목록에 들어간 뒤"):
         app.on_tabs, app.message = tabs, ""
         app.handle(ord("?"), 40)
-        assert "안 쓰는 키" in app.message
         scr = FakeScreen(20, 80)
         app.draw(scr)
-        assert "이 화면에서 안 쓰는 키" in scr.line(19)
+        assert said in scr.line(19)
     app.on_tabs, app.message = False, ""
     app.handle(ord("j"), 40)
     assert app.message == ""
+
+
+def test_a_new_version_notice_does_not_hide_the_keys(db, monkeypatch):
+    app = top.App("/r", 5)
+    app.reload()
+    monkeypatch.setattr(top.stale, "code_mtime", lambda: app.code_time + 10)
+    app.last_input = time.time()
+    assert not app.restart_due(time.time()) and "새 버전" in app.message
+    scr = FakeScreen(20, 80)
+    app.draw(scr)
+    assert "상세" in scr.line(19)
 
 
 def test_draw_left_tabs(db):
