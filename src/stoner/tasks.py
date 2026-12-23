@@ -711,13 +711,18 @@ _VIEW_SQL = (
 )
 
 
+# 배정과 그 후속 지시에 맡은 세션이 보낸 회신. 사용자가 그 질문에 답한 글에 온 회신까지: 빼면 답한 뒤에도 옛 질문이 '마지막 회신' 이었음
+_REPLIES = ("WITH root(id) AS (SELECT ?1 UNION SELECT f.message_id FROM task_followup f JOIN task t ON t.id = f.task_id WHERE t.handoff_id = ?1), "
+            "asked(id) AS (SELECT id FROM root UNION SELECT m.id FROM message m JOIN root ON m.reply_to = root.id WHERE m.kind = 'reply' AND m.sender = ?2), "
+            "told(id) AS (SELECT id FROM root UNION SELECT m.id FROM message m JOIN asked ON m.reply_to = asked.id WHERE m.sender = 'user' AND m.to_value = ?2) "
+            "SELECT {column} FROM message m JOIN told ON m.reply_to = told.id WHERE m.kind = 'reply' AND m.sender = ?2 "
+            "ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1")
+
+
 def _reply(conn, task: Task) -> str | None:
     # A delegated request can share its source thread with unrelated dispatcher updates.
     if task.handoff_id:
-        reply = conn.execute(
-            "SELECT body FROM message WHERE kind = 'reply' AND reply_to = ? AND sender = ? "
-            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (task.handoff_id, task.owner),
-        ).fetchone()
+        reply = conn.execute(_REPLIES.format(column="m.body"), (task.handoff_id, task.owner)).fetchone()
         return reply[0] if reply else None
     if task.source_id:
         from stoner import mailbox
@@ -852,9 +857,8 @@ def _stop(conn, task: Task, state: str, given, now: float) -> Stop | None:
     if not refused and (not began or began > (ended or 0)):  # 턴 기록이 없는 세션은 도는지 모름
         return Stop() if began else None
     asked = task.handoff_id or task.source_id
-    replied = conn.execute("SELECT MAX(created_at) FROM message WHERE kind = 'reply' AND reply_to = ? AND sender = ?",
-                           (asked, task.owner)).fetchone()[0] if asked else None
-    return Stop(given["at"] if refused else ended, refused, bool(asked), replied)
+    replied = conn.execute(_REPLIES.format(column="m.created_at"), (asked, task.owner)).fetchone() if asked else None
+    return Stop(given["at"] if refused else ended, refused, bool(asked), replied and replied[0])
 
 
 def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True, answer=None) -> Row:

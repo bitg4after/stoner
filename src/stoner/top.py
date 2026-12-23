@@ -3797,7 +3797,7 @@ class App:
         hints = self.keys_hint()
         if not self.detail and not self.compose and not self.editing and self.typing is None:
             hints.insert(1, t("R 리포트"))
-        if self.message and not self.notice and not self.compose and self.typing is None and x + sum(width(h) + 2 for h in hints) + width(self.message) + 12 > cols:
+        if self.message and not self.notice and self.typing is None and x + sum(width(h) + 2 for h in hints) + width(self.message) + 12 > cols:
             # 같이 안 들어가면 방금 누른 결과가 먼저 (다음 키를 누르면 키 안내가 돌아옴)
             put(stdscr, y, x, self.message, role_attr("warn"), cols - 1 - x)
             return

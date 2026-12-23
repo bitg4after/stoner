@@ -3152,6 +3152,20 @@ def test_today_line_matches_daily_report(db, monkeypatch, lang):
     assert app.sections[0].meta["today"] is None and top.t("에이전트 작업 현황") in screen.line(0)
 
 
+def test_the_reason_a_direct_input_was_refused_is_not_cut_off(db):
+    """입력창이 열려 있으면 결과 안내가 키 안내 뒤로 밀려 화면 밖으로 잘렸음."""
+    app = top.App("/r", 5)
+    app.reload()
+    app.compose = {"sid": "sess-1", "text": "막힘", "mode": "herdr"}
+    app.message = top.t("herdr·Orca 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기")
+    screen = FakeScreen(24, 100)
+    app.draw_status(screen, 23, 100)
+    assert app.message in screen.line(23)
+    app.message = ""
+    app.draw_status(screen, 23, 100)
+    assert "Enter" in screen.line(23)
+
+
 def test_top_ends_when_its_terminal_is_gone_even_if_the_parent_ignores_hangups(tmp_path):
     """닫힌 터미널에서는 입력 읽기가 바로 실패함. 이를 '입력 없음' 으로 보고 CPU 하나를 3시간 넘게 다 쓴 적이 있음."""
     import pty

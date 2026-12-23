@@ -268,6 +268,19 @@ def test_ended_owner_is_grouped_apart_from_saved_state(conn):
     assert section.meta["waiting"] == 1 and len(section.items) == 1
 
 
+def test_the_last_reply_is_the_one_after_my_answer(conn):
+    """회신으로 물은 질문에 답하면 다음 회신은 내 답에 달림. 처음 배정에 온 것만 세어, 답한 뒤에도 옛 질문이 '마지막 회신' 이었음."""
+    order = handoff(conn, channel_request(conn))
+    with conn:
+        asked = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, body="24 와 48 중 무엇으로 할까요?", reply_to=order, now=NOW - 400)
+        mine = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=WORK, body="24", reply_to=asked, now=NOW - 300)
+    assert tasks.detail(conn, only(conn).id, NOW).reply.startswith("24 와 48")
+    with conn:
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, body="24개로 만들었습니다", reply_to=mine, now=NOW - 200)
+        mailbox.send(conn, kind="reply", sender=OTHER, to_type="session", to_value=DISP, body="남의 회신", reply_to=mine, now=NOW - 100)
+    assert tasks.detail(conn, only(conn).id, NOW).reply == "24개로 만들었습니다"
+
+
 def test_a_stopped_task_says_why(conn):
     """새 눈은 '유휴·조용' 만 보고 끝난 일인지 막힌 일인지 몰라 하나씩 열어 봤음. 아는 것만 적고 끝났다고 단정하지 않음."""
     task_id = handoff(conn, channel_request(conn)) and only(conn).id
