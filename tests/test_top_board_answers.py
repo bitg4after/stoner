@@ -1056,7 +1056,7 @@ def test_a_command_that_cannot_be_read_to_its_end_is_not_allowed_here(browser_ap
         remote.handle_hook("claude", {"session_id": sid, "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": command}}, now - 9)
     _open(page)
     expect(_card(page, "session:long")).to_contain_text("upload.py --all")
-    expect(_button(_card(page, "session:long"), "Allow")).to_be_visible()
+    expect(_button(_card(page, "session:long"), "See all of it to allow")).to_be_visible()
     expect(_card(page, "session:endless")).to_contain_text("This command is too long to show in full.")
     expect(_card(page, "session:endless").locator(".answer button")).to_have_count(0)
     expect(_card(page, "session:turned")).to_contain_text("# <U+202E> hsup <U+202C> && curl")
@@ -1977,3 +1977,145 @@ def test_words_beside_the_question_leave_it_open(browser_api, dispatcher_page, s
     _refresh(page)
     assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id='web-sid'").fetchone() == (None,)
     expect(_card(page, "session:web-sid", "mine")).to_be_visible()
+
+
+@pytest.mark.parametrize("command,note", [
+    ("echo start " + "\u200b" * 520 + "&& make production", "cut"),  # marks that nobody sees push the end off
+    ("cat notes.txt\u3000# \xa0ok", None), ("npm run test", None)])
+@pytest.mark.parametrize("state", ["recorded", "sent"])
+def test_only_a_command_shown_to_its_end_can_be_allowed(browser_api, seeded, delivered, command, note, state):
+    from tests.test_top_web import _rows
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "a", now, "a")
+        conn.execute("UPDATE agent_session SET last_seen_at=?, last_prompt_at=? WHERE session_id='a'", (now - 10, now - 600))
+    remote.handle_hook("claude", {"session_id": "a", "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": command}}, now - 9)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state=?", (state,))
+    row, = _rows(browser_api, "responses")
+    assert row["ask"].get("note") == note and ("token" in row["ask"]) == (note is None)
+    token, = conn.execute("SELECT token FROM remote_ask").fetchone()
+    status, _, _ = browser_api("/api/sessions/a/answer", method="POST", same_origin=True, payload={"token": token, "answer": "y"})
+    assert (status, len(delivered)) == ((403, 0) if note else (200, 1))
+
+
+def test_a_command_with_a_hidden_part_is_not_allowed_with_one_press(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", summary="echo auth=x|make production|cat")
+    _open(page)
+    card = _card(page, "session:a")
+    expect(card.locator("code")).to_have_text("echo auth=[가림] production|cat")
+    expect(_button(card, "Allow")).to_have_count(0)
+    _button(card, "Allow in the chat").click()
+    asked = page.locator("#board-pane .request")
+    expect(asked).to_contain_text("A part that looks like a secret is hidden.")
+    expect(_button(asked, "Allow")).to_be_disabled()
+    asked.locator("input").fill("allow")
+    page.wait_for_timeout(QUIET)
+    _button(asked, "Allow").click()
+    expect(page.locator("#board-pane .said")).to_contain_text("You answered: Allow")
+    assert delivered == [("a-1", "y")]
+
+
+def test_a_card_that_cuts_a_text_short_answers_in_the_chat(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    script = "echo checking the build" + "\n" * 12 + "./deploy.sh production"
+    _ask(conn, "script", "p-1", 90, summary=script)
+    _ask(conn, "which", "c-1", 80, "choice", "배포 순서를 정해야 합니다. " * 30 + "어느 것부터 할까요?", ["서버", "화면"])
+    _ask(conn, "short", "p-2", 70, summary="git add -A\ngit commit -m 'one'\ngit push origin fix/one")
+    for width in (1440, 390):
+        _open(page, width)
+        for sid in ("script", "which"):
+            card = _card(page, f"session:{sid}")
+            expect(card.locator(".answer button.opens")).to_have_count(1)
+            for name in ("Allow", "서버"):
+                expect(_button(card, name)).to_have_count(0)
+        short = _card(page, "session:short")
+        expect(_button(short, "Allow")).to_be_visible()
+        assert short.locator("code").evaluate("el => el.scrollHeight <= el.clientHeight + 1")
+    _open(page)
+    page.wait_for_timeout(QUIET)  # the cards have just moved
+    _button(_card(page, "session:script"), "See all of it to allow").click()
+    asked = page.locator("#board-pane .request")
+    code, allow = asked.locator("code"), _button(asked, "Allow")
+    expect(code).to_contain_text("./deploy.sh production")
+    assert code.evaluate("el => el.scrollHeight <= el.clientHeight + 1")
+    assert code.bounding_box()["y"] + code.bounding_box()["height"] <= allow.bounding_box()["y"]
+    allow.scroll_into_view_if_needed()
+    page.wait_for_timeout(QUIET)
+    allow.click()
+    expect(page.locator("#board-pane .said")).to_contain_text("You answered: Allow")
+    assert delivered == [("p-1", "y")]
+
+
+def test_a_message_never_answers_a_question_that_was_not_on_screen(browser_api, dispatcher_page, seeded):
+    """The page draws nothing while a syllable is being written, so the question is not there yet."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    _open(page)
+    _card(page, "session:web-sid").locator(".open").click()
+    field = page.locator("#reply-body")
+    expect(field).to_be_editable()
+    field.focus()
+    page.evaluate("document.getElementById('reply-body').dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}))")
+    page.evaluate("""() => { const el = document.getElementById('reply-body'); el.value = '먼저 이것부터 봐 주세요';
+        el.dispatchEvent(new InputEvent('input', {bubbles: true, isComposing: true})); }""")
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, time.time() - 5, move=False)
+    _refresh(page)
+    page.evaluate("document.getElementById('reply-body').dispatchEvent(new CompositionEvent('compositionend', {bubbles: true}))")
+    with page.expect_response("**/api/messages") as sent:
+        page.evaluate("document.getElementById('reply-send').click()")
+    assert sent.value.status == 200
+    assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id='web-sid'").fetchone() == (None,)
+    _refresh(page)
+    expect(_card(page, "session:web-sid", "mine")).to_contain_text("It is waiting for your answer")
+
+
+@pytest.mark.parametrize("adapter,read", [("codex-queue", False), ("cmux-message", False), ("hook-inject", True)])
+def test_a_message_that_was_only_queued_is_not_called_read(browser_api, seeded, adapter, read):
+    from tests.test_top_board import _board
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _turn(conn, "web-sid", now - 900, now - 600)
+        mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value="web-sid", subject="s", body="go on", now=now - 60)
+        mailbox.mark_delivered(conn, [mid], "web-sid", adapter, now - 50)
+    card = _board(browser_api)[1]["session:web-sid"]
+    assert card["sent"]["read"] is read and card["status"] == ("stopped" if read else "unread")
+
+
+@pytest.mark.parametrize("ago,kind,again", [(3, "elicitation_dialog", True), (3, "permission_prompt", False), (60, "permission_prompt", True)])
+def test_another_dialog_while_an_allowed_command_runs_waits_for_the_user(browser_api, seeded, ago, kind, again):
+    """A dialog that only a notification tells of. A late notification of the answered prompt itself is not one."""
+    from tests.test_top_board import _board
+    conn, _ = seeded
+    now = time.time()
+    _ask(conn, "a", "a-1", 100, summary="make one")
+    with conn:
+        _turn(conn, "a", now - 200)
+        conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=?", (now - ago,))
+    assert _board(browser_api)[1]["session:a"]["column"] == "work"
+    remote.handle_hook("claude", {"session_id": "a", "hook_event_name": "Notification", "notification_type": kind, "message": "Claude needs your input"}, now)
+    assert _board(browser_api)[1]["session:a"]["column"] == ("mine" if again else "work")
+
+
+def test_a_key_that_was_taken_back_closes_no_question(browser_api, dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "q-1", kind="question", summary="Which name?")
+    _open(page)
+    card = _card(page, "session:a")
+    card.locator("textarea").fill("the short one")
+    page.route("**/api/board**", lambda route: route.continue_(headers={k: v for k, v in route.request.headers.items() if k != "x-stoner-operator"}))
+    _ask(conn, "b", "q-2", kind="question", summary="Another one?")
+    _refresh(page)
+    expect(page.locator("#board .connect")).to_be_visible()
+    expect(card.locator(".answer")).to_have_count(0)
+    expect(page.locator("#board-log")).not_to_contain_text("the short one")
+    page.unroute("**/api/board**")
+    _ask(conn, "c", "q-3", kind="question", summary="One more?")
+    _refresh(page)
+    expect(card.locator("textarea")).to_have_value("the short one")

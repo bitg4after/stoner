@@ -100,6 +100,9 @@ const board = (() => {
 
   // A command keeps its own scroll position, like a column.
   const code = (key, command) => make("code", {"data-scroll": "code:" + key}, command);
+  // Too long for a card. Such a text is cut short there, so its answer is given in the chat, below the whole text.
+  const twice = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7ff\uf900-\ufaff\uff00-\uff60]/g;
+  const long = says => (says || "").split("\n").reduce((lines, line) => lines + Math.max(1, Math.ceil((line.length + (line.match(twice) || []).length) / 38)), 0) > 6;
 
   function span(since) {
     const minutes = Math.max(0, Date.now() / 1000 - since) / 60, [day, hour, minute] = text().unit;
@@ -195,7 +198,8 @@ const board = (() => {
       const last = said.get(card.id) || (!isNow(card) && flying.get(card.id)), more = isNow(card) ? waiting(card).length : 0;
       // The next question of the same agent does not take the place of the one just answered: the hand is still there.
       const row = more > 0 && !last?.sent && waiting(card)[0], shown = last?.sent ? last.row : row || first(card);
-      const [says, command, detail] = shown ? question(shown, card.via) : [card.chores[0].text || words.ask.chore];
+      const [says, command, detail] = shown ? question(shown, card.via) : [card.chores[0].text || words.ask.chore], cut = long(command || says);
+      el.classList.toggle("long", cut);
       add(el, make("div", {class: "line"}, title, clock(during, card.since)),
         make("p", {class: "ask", id, tabindex: "-1", "data-key": "ask:" + card.id}, says),
         shown?.decisions ? make("ol", {}, shown.decisions.map(item => make("li", {}, item))) : command && code(card.id, command),
@@ -206,7 +210,7 @@ const board = (() => {
         last && make("p", {class: last.sent ? "said ok" : "said", role: "status", tabindex: "-1", "data-key": "state:" + card.id}, last.text,
           rested(card) && {running: make("span", {class: "live"}, words.back), stopped: make("span", {class: "halt"}, words.status.stopped)}[data.cards.find(({id}) => id === card.id)?.status]));
       if (tall.has(card.id)) el.style.minHeight = tall.get(card.id) + "px";
-      if (row && open !== card.id && !answers.unconnected(row)) el.append(answers.controls(row, card, {open: () => visit(card.id)}));
+      if (row && open !== card.id && !answers.unconnected(row)) el.append(answers.controls(row, card, {cut, open: () => visit(card.id)}));
       if (last?.sent && more) {
         el.append(make("div", {class: "row"}, button("another:" + card.id, words.another(more), () => {
           said.delete(card.id);
@@ -654,7 +658,7 @@ const board = (() => {
     }
     if (open !== id || turn !== asking) return;
     const field = document.getElementById("reply-body"), typed = talking && field.value.trim();
-    if (row) conversation.render({...row, ask: undefined, pending: 0, aside: waiting(shown).length > 0});
+    if (row) conversation.render({...row, ask: undefined, pending: 0, apart: true, aside: waiting(shown).length > 0});
     else conversation.render();
     talking = row ? sid : null;
     pane.classList.remove("loading");

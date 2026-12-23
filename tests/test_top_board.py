@@ -310,7 +310,7 @@ def test_a_stopped_agent_shows_whether_it_read_the_last_message(browser_api, see
         with conn:
             mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value="idle", body="Go on", now=now - ago)
             if read:
-                conn.execute("INSERT INTO delivery(message_id,session_id,adapter,status,delivered_at) VALUES(?,'idle','x','delivered',?)", (mid, now))
+                conn.execute("INSERT INTO delivery(message_id,session_id,adapter,status,delivered_at) VALUES(?,'idle','hook-inject','delivered',?)", (mid, now))
 
     assert card()["status"] == "stopped" and "sent" not in card()
     message(5000)  # from before it stopped

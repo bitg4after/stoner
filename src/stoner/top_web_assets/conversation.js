@@ -578,7 +578,7 @@ const conversation = (() => {
     const payload = direct ? {token: row.ask.token, answer: field.value.trim()} :
       draft.mode === "answer" ? {token: row.ask.token, text: field.value.trim()} :
       {...row.message, mode: draft.mode, body:field.value.trim()};
-    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""}, row.aside && {aside: true});
+    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""}, row.apart && {aside: true});
     if (!direct && draft.quote) payload.quote = draft.quote.id;
     const signature = JSON.stringify(payload);
     const retry = signature === draft.signature;

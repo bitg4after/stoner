@@ -285,10 +285,11 @@ def _sent(conn, sid, now, since):
     """The user's last message to the agent after that time, and whether it reached the agent. Without it, an agent
     that has just been answered or nudged looks as if nobody had done anything."""
     row = conn.execute(
-        "SELECT m.created_at, d.delivered_at, m.expires_at FROM message m LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = ? "
-        "WHERE m.to_type || ':' || m.to_value = ? AND m.sender = 'user' AND m.created_at > ? ORDER BY m.created_at DESC LIMIT 1",
+        "SELECT m.created_at, d.delivered_at, m.expires_at, d.adapter, d.acked_at, (SELECT last_prompt_at FROM agent_session WHERE session_id = ?1) "
+        "FROM message m LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = ?1 AND d.status = 'delivered' "
+        "WHERE m.to_type || ':' || m.to_value = ?2 AND m.sender = 'user' AND m.created_at > ?3 ORDER BY m.created_at DESC LIMIT 1",
         (sid, "session:" + sid, since)).fetchone()
-    return {"at": row[0], "read": row[1] is not None} if row and (row[1] or not row[2] or row[2] > now) else None
+    return {"at": row[0], "read": answers.was_read(row[1], *row[3:])} if row and (row[1] or not row[2] or row[2] > now) else None
 
 
 def _past_task(conn, sid, at):

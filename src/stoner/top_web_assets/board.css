@@ -87,11 +87,13 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .card.done h3 { font-weight: 400; }
 #board .card.mine { padding: .7rem .9rem .8rem; }
 #board .card.mine h3 { font-size: var(--small); font-weight: 500; color: var(--ink); }
-#board .ask { margin-top: .1rem; font-weight: 650; line-height: 1.42; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-line; }
-:is(#board, .request) code { display: block; position: relative; z-index: 1; margin-top: .4rem; padding: .45rem .6rem; max-height: 8.5rem; overflow: auto; border-radius: .35rem; background: var(--sunken); font: var(--small)/1.55 ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; cursor: text; }
-/* A long command always shows its scroll bar: the end of it matters before "Allow". */
-:is(#board, .request) code::-webkit-scrollbar { width: .55rem; }
-:is(#board, .request) code::-webkit-scrollbar-thumb { border-radius: .3rem; background: var(--rim); }
+#board .ask { margin-top: .1rem; font-weight: 650; line-height: 1.42; white-space: pre-line; overflow-wrap: anywhere; }
+#board .long .ask { display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
+:is(#board, .request) code { display: block; position: relative; z-index: 1; margin-top: .4rem; padding: .45rem .6rem; border-radius: .35rem; background: var(--sunken); font: var(--small)/1.55 ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; cursor: text; }
+/* A card that cuts a command short has no "Allow". The chat shows all of it, above the button. */
+#board .long code { max-height: 8.5rem; overflow: auto; }
+#board .long code::-webkit-scrollbar { width: .55rem; }
+#board .long code::-webkit-scrollbar-thumb { border-radius: .3rem; background: var(--rim); }
 #board-stage ::placeholder { color: var(--soft); opacity: 1; }
 
 /* Answering. The controls lie above the button that covers the whole card. */
@@ -148,7 +150,7 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 #board-pane .answer > .link { justify-self: start; border: 0; padding-inline: 0; background: none; }
 #board-pane .request + .request, #board-pane .said + .request { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
 #board-pane .ask { display: block; font-size: 1.08rem; white-space: pre-line; }
-#board-pane .request .ask { max-height: 40vh; overflow: auto; }
+#board-pane .request .ask { overflow-wrap: anywhere; }
 /* The field for the answer stays in view under a long question, so that nobody answers in the message box below it. */
 #board-pane .answer:has(.write) { position: sticky; bottom: -1rem; margin-bottom: -1rem; padding-block: .3rem 1rem; background: var(--tray); }
 /* The conversation, the request and the message box read from top to bottom as one chat. */

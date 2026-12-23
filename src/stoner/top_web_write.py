@@ -145,7 +145,8 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError
-        if remote.cut(row) and answer == "y":  # nobody has seen the rest of it
+        from stoner import top_web_data
+        if answer == "y" and top_web_data.unread(row):
             raise Rejected(403, "permissionAtTerminal")
         if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")

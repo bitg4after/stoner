@@ -269,14 +269,19 @@ def _task_references(conn, task, tags, jira_base):
     return [[label, url] for url, label in links.items()][:12]
 
 
-# Marks that change the order of the text around them, or cannot be seen: a command must not look like another one.
-_UNSEEN = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\ufeff]")
+# Marks that change the order of the text around them, or cannot be told from a space or nothing: a command must not look like another one.
+_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\xad\u061c\u115f\u1160\u1680\u180e\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\u3164\ufeff\uffa0"
+                     "\U000e0000-\U000e007f]")
+
+
+def _seen(text: str | None) -> str:
+    return _UNSEEN.sub(lambda m: f"<U+{ord(m[0]):04X}>", text or "")
 
 
 def _ask_fields(kind, tool, summary, options, danger, command, full=None):
     """full: the whole text when summary is only its beginning."""
     if kind == "permission":
-        summary, command = (_UNSEEN.sub(lambda m: f"<U+{ord(m[0]):04X}>", text) if text else text for text in (full or summary, command))
+        summary, command = _seen(full or summary), _seen(command)
     ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
            "options": [_text(str(option)) for option in (json.loads(options) if options else [])]}
     if danger:
@@ -284,6 +289,23 @@ def _ask_fields(kind, tool, summary, options, danger, command, full=None):
         ask["danger"] = _text(remote.t(danger) if danger != "?" else remote.t("내용 모름"))
         ask["secret"] = danger == remote.SECRET or remote.SECRET in remote.dangers(command or summary or "")  # 보이는 글만
     return ask
+
+
+def _request(row) -> dict:
+    ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"], row["full_summary"])
+    if row["kind"] == "permission" and incident.scrub_credentials(text := _asked(row)) != text:
+        ask["masked"] = True  # the user cannot read all of it here, so the board does not take one press for it
+    return ask
+
+
+def _asked(row) -> str:
+    return _seen(row["command"] or row["full_summary"] or row["summary"])
+
+
+def unread(row) -> bool:
+    """A permission whose end the page cannot show (_text). Nobody can allow it here, because nobody has read it."""
+    return row["kind"] == "permission" and (bool(row.get("truncated") and not row["full_summary"])
+                                            or len(incident.scrub_credentials(_asked(row))) > 4000)
 
 
 _PENDING = ("(state IN ('sent','forwarded') OR (state IN ('queued','posting') AND mode='hook') "
@@ -302,8 +324,8 @@ def _open_asks(conn, sid, now):
             continue
         if row["state"] == "done" and remote._moved_on(conn, row):
             continue
-        ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"], row["full_summary"])
-        if remote.cut(row):
+        ask = _request(row)
+        if unread(row):
             ask["note"] = "cut"
         else:
             ask["token"] = row["token"]
@@ -377,8 +399,8 @@ def _tab_ask(conn, session_id, now):
     row, others = _open_record(conn, session_id, reason, since, tool_key)
     if not row:
         return {**blank, "note": "tab"}
-    note = "cut" if remote.cut(row) else "tabMany" if others else "tab"
-    ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"], row["full_summary"])
+    ask = _request(row)
+    note = "cut" if unread(row) else "tabMany" if others else "tab"
     # 화면 확인(remote._shows)이 그 창을 가려낼 수 있을 때만 웹 답: 같은 대기에 기록된 창이 하나이고 Bash 명령·파일 이름이
     # 있는 도구. 그 밖의 도구(MCP·WebFetch 등)는 확인 창 문구만 보므로 다른 창에 y 가 들어갈 수 있음 → 탭에서
     screenable = row["tool_name"] in ("Bash", *remote.SAFE_EDIT_TOOLS, "Read") and (row["summary"] or "").strip()
