@@ -808,12 +808,22 @@ def answer_label(row: "Row", now: float) -> str:
 RUN_WAIT = "run"  # wait_reason: 이 세션이 낸 실행·작업 요청이 사용자 승인을 기다림
 
 
+def question_since(conn, sid, now: float) -> float | None:
+    """채널에 올린 글 질문이 아직 답을 기다리면 그 시각 (웹 '내 응답' 과 같은 조건, top_web_data._open_asks)."""
+    from stoner import remote
+    return conn.execute("SELECT MIN(created_at) FROM remote_ask WHERE session_id = ? AND state IN ('sent', 'forwarded') AND kind = 'question' "
+                        "AND answered_at IS NULL AND created_at >= ?", (sid, now - remote.QUESTION_TTL)).fetchone()[0]
+
+
 def approval_since(conn, sid, now: float) -> float | None:
-    """세션이 낸 요청 중 승인을 가장 오래 기다린 것의 시각 (웹 '내 응답' 의 _run_requests 와 같은 조건)."""
-    return conn.execute(
-        "SELECT MIN(at) FROM (SELECT COALESCE(announced_at, created_at) at FROM user_run WHERE requester = ?1 AND state = 'announced' "
-        "AND expires_at > ?2 UNION ALL SELECT created_at FROM operation_request WHERE requester = ?1 AND state = 'presented' "
-        "AND expires_at > ?2)", (sid, now)).fetchone()[0]
+    """세션(이어지기 전 세션 포함)이 낸 요청 중 승인을 가장 오래 기다린 것의 시각 (웹 '내 응답' 의 _run_requests 와 같은 조건).
+    디스패처는 여러 일을 들고 있어 어느 일의 요청인지 모름 → 보드처럼 할 일에는 표시하지 않음."""
+    waiting = conn.execute(
+        "SELECT COALESCE(announced_at, created_at), requester FROM user_run WHERE state = 'announced' AND expires_at > ?1 "
+        "UNION ALL SELECT created_at, requester FROM operation_request WHERE state = 'presented' AND expires_at > ?1", (now,)).fetchall()
+    from stoner import mailbox
+    found = [at for at, requester in waiting if sid in (requester, store.resolve_session(conn, requester))]
+    return min(found) if found and not mailbox.is_dispatcher(conn, sid) else None
 
 
 def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True, answer=None) -> Row:
@@ -848,8 +858,10 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
         if shown == "working" and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE) \
                 and not answers.woken(conn, task.owner, now):
             shown = IDLE
-        if shown != "waiting-user" and (asked := approval_since(conn, task.owner, now)):
-            shown, reason, since = "waiting-user", RUN_WAIT, asked
+        if shown != "waiting-user":  # a question that only a channel holds, or a request that waits for an approval
+            for waits, asked in (("question", question_since(conn, task.owner, now)), (RUN_WAIT, approval_since(conn, task.owner, now))):
+                if asked and shown != "waiting-user":
+                    shown, reason, since = "waiting-user", waits, asked
     # 권한·질문 창이 떠 있는 동안만 빼고 조용 판정 (손으로 waiting-user 로 둔 줄도 오래 그대로면 표시)
     last = max(task.updated_at, seen or 0, answer.read or 0 if answer else 0)
     # 안 읽은 답이 있으면 조용한 시간 대신 답이 어디까지 갔는지 보임 (answer_label)

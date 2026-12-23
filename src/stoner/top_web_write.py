@@ -142,6 +142,10 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     hook_wait = row["state"] in ("queued", "posting") and row.get("mode") == "hook"  # PreToolUse hook 이 답을 기다림 (#276)
     if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger and not hook_wait:
         raise Rejected(409, "conflict")
+    # The page of a session names no task. The record says which work it was for (top_history.given).
+    work = ref if isinstance(ref, int) else next(iter(conn.execute(
+        f"SELECT id FROM task WHERE owner = ? AND state IN ({','.join('?' * len(tasks.OPEN_STATES))}) ORDER BY updated_at DESC, id DESC LIMIT 1",
+        (owner, *tasks.OPEN_STATES)).fetchone() or ()), None)
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError
@@ -150,14 +154,14 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
             raise Rejected(403, "permissionAtTerminal")
         if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")
-        result = remote._answer(conn, row, answer, now, source="web")[0]
+        result = report(remote._answer(conn, row, answer, now, source="web")[0])
         what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]
         conn.execute(
             "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
             (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
-             json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "answer": answer,
-                         "danger": row["danger"], "result": incident.scrub_credentials(result)}, ensure_ascii=False)))
-        return report(result)
+             json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "work": work, "answer": answer,
+                         "danger": row["danger"], "result": result["result"], "answered": result["answered"]}, ensure_ascii=False)))
+        return result
     if row["danger"]:
         raise Rejected(403, "permissionAtTerminal")
     if row["kind"] == "choice":
@@ -169,7 +173,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         result = report(remote._type_answer(conn, row, answer, now))
     if result["answered"]:  # top_history.given
         conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'web_answer', '', ?, 'web')",
-                     (now, json.dumps({"token": row["token"], "session": row["session_id"], "task": ref})))
+                     (now, json.dumps({"token": row["token"], "session": row["session_id"], "work": work})))
     return result
 
 

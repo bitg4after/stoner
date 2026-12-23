@@ -95,7 +95,8 @@ def codex_approval_wait(conn, session_id: str) -> bool:
 def answered(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
     """The answer to the open wait (at, refused: the agent stopped there), when it came from outside its tab.
     The wait stays open until the tool ends, which can take long: without this, an allowed command looks like a new question.
-    An answer to another prompt of the same turn does not count, and another prompt that is still open keeps the wait."""
+    An answer to another prompt of the same turn does not count, and another prompt that may still be open keeps the wait. That includes
+    one that was closed as stale: a press that came before its dialog was drawn closes the request, and the dialog appears afterwards."""
     from stoner import remote
     row = conn.execute(
         "SELECT r.answered_at, r.answer, r.mode, r.kind, w.reason FROM session_wait w JOIN remote_ask r ON r.session_id = w.session_id "
@@ -103,8 +104,7 @@ def answered(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
         "AND r.kind IN ('permission', 'choice') AND r.answered_at >= w.since "
         "AND CASE WHEN w.tool_use_id IS NULL OR r.wait_key IS NULL THEN r.created_at >= w.since - ? ELSE r.wait_key = w.tool_use_id END "
         "AND NOT EXISTS (SELECT 1 FROM remote_ask o WHERE o.session_id = w.session_id AND o.kind IN ('permission', 'choice') "
-        "AND o.answered_at IS NULL AND o.closed_at IS NULL AND (o.state IN ('recorded', 'queued', 'posting', 'sent', 'forwarded', 'sending') "
-        "OR o.state = 'done' AND o.danger IS NOT NULL) AND o.created_at >= w.since - ?) "
+        "AND o.closed_at IS NULL AND o.state NOT IN ('reissued', 'skipped') AND NOT (o.state = 'done' AND (o.answered_at IS NOT NULL OR o.danger IS NULL)) AND o.created_at >= w.since - ?) "
         "ORDER BY r.answered_at DESC LIMIT 1", (session_id, remote.STALE_SLACK, remote.STALE_SLACK)).fetchone()
     if not row:
         return None
@@ -155,8 +155,8 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
         elif tool_use_id and tool_use_id != waited_tool:
             # 열린 대기에 새 확인 창(PermissionRequest, 다른 도구 키)이 옴: 앞 창의 대기가 정리 hook 누락으로 남은 것 →
             # 새 창이 대기를 이어받음 (since·탭 옮긴 기록은 그대로). Notification 은 tool_use_id 가 없어 여기에 안 옴
-            conn.execute("UPDATE session_wait SET tool_use_id = ?, reply_id = NULL WHERE session_id = ? AND cleared_at IS NULL",
-                         (tool_use_id, session_id))
+            conn.execute("UPDATE session_wait SET tool_use_id = ?, reason = ?, reply_id = NULL WHERE session_id = ? AND cleared_at IS NULL",
+                         (tool_use_id, reason, session_id))
         elif move and not tool_use_id and dispatcher_key is None and (given := answered(conn, session_id)) \
                 and (reason != given["reason"] or now - given["at"] >= LATE_SEC):
             # 답한 도구가 도는 동안 뜬 다른 창 (MCP 입력 요청 등). 답한 창의 늦은 알림이 아니면 새 대기

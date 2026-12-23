@@ -36,7 +36,7 @@ t = i18n.translator({
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
     "분류": "Class", "무엇이 바뀌었나": "What changed", "관련": "Related", "원래 종류": "Raw kind", "정확한 시각": "Exact time",
     "작업 요청": "Operation request", "실행 요청": "Run request", "묶음 승인": "Batch approval",
-    "가드 예외 사용": "Guard exception used", "웹 권한 답": "Web permission answer", "메모 완료": "Memo done",
+    "가드 예외 사용": "Guard exception used", "웹 권한 답": "Web permission answer", "웹 질문 답": "Web answer", "메모 완료": "Memo done",
     "메모 완료 해제": "Memo reopened", "Jira 상태 바뀜": "Jira status changed", "PR 새로 열림": "PR opened", "PR 머지됨": "PR merged", "PR 닫힘": "PR closed",
     "PR 상태 바뀜": "PR state changed", "worktree 정리": "Worktree cleaned",
     "웹에서 권한 허용": "Permission allowed on the web", "웹에서 권한 거부": "Permission denied on the web",
@@ -270,7 +270,7 @@ def _task_references(conn, task, tags, jira_base):
 
 
 # Marks that change the order of the text around them, or cannot be told from a space or nothing: a command must not look like another one.
-_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\xad\u061c\u115f\u1160\u1680\u180e\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\u3164\ufeff\uffa0"
+_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\xad\u061c\u115f\u1160\u1680\u180e\u034f\u17b4\u17b5\u2800\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\u3164\ufeff\uffa0"
                      "\U000e0000-\U000e007f]")
 
 

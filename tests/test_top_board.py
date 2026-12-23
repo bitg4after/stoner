@@ -533,3 +533,16 @@ def test_the_list_says_like_the_board_that_an_approval_waits(browser_api, seeded
     with conn:
         conn.execute("UPDATE user_run SET expires_at=? WHERE id='run1'", (now - 1,))
     assert tasks.board(conn, now)[0][0].shown_state == tasks.IDLE
+
+
+def test_an_approval_marks_the_work_of_the_session_that_asked(seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "before", now)
+        conn.execute("UPDATE agent_session SET continued_in='web-sid', ended_at=? WHERE session_id='before'", (now - 500,))
+        _run(conn, "run1", "before", now)
+    assert tasks.approval_since(conn, "web-sid", now) == pytest.approx(now - 40)
+    with conn:  # which of its tasks a dispatcher asks for is not known
+        conn.execute("INSERT INTO session_role(session_id, role, assigned_at) VALUES('web-sid', 'dispatcher', ?)", (now,))
+    assert tasks.approval_since(conn, "web-sid", now) is None

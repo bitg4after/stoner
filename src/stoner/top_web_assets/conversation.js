@@ -112,13 +112,15 @@ const conversation = (() => {
       drafts.delete(key);
     }
   }
+  // A choice has its own buttons. What is typed below it is another message, and the agent goes on waiting.
+  const beside = ({row, draft}) => row.aside || (row.ask?.kind === "choice" && draft.mode !== "answer" && row.message?.waitSince == null);
   function showQuote() {
     const {row, draft} = current;
     const label = draft.mode === "answer" || draft.response ? "" : row.apart ? draft.quote?.label : draft.quote?.label || (row.message?.quote && row.cells[1]) ||
       (row.binding?.question && (row.questionLine || row.question || row.ask?.summary || `${text().question} #${row.binding.question}`));
-    quote.hidden = !label && !row.aside;
+    quote.hidden = !label && !beside(current);
     quote.replaceChildren();
-    if (row.aside && !label) quote.append(node("small", text().notAnswer));
+    if (beside(current) && !label) quote.append(node("small", text().notAnswer));
     if (!label) return;
     quote.append(node("span", "↩ " + label));
     if (draft.quote) {
@@ -144,7 +146,7 @@ const conversation = (() => {
     field.readOnly = !enabled;
     mode.disabled = !enabled;
     field.maxLength = answering && webQuestion(row) ? 2000 : 4000;
-    field.placeholder = answering ? text().replyHint : row.aside ? text().aside : webQuestion(row) && !note ? text().chatHint : text().write;
+    field.placeholder = answering ? text().replyHint : beside(current) ? text().aside : webQuestion(row) && !note ? text().chatHint : text().write;
     field.setAttribute("aria-label", answering ? text().replyLabel(name) : field.placeholder);
     submit.disabled = !enabled || Boolean(blocked) || !field.value.trim() || field.value.length > field.maxLength;
     submit.textContent = draft.sending ? words().saving : answering ? words().answer :
@@ -315,7 +317,7 @@ const conversation = (() => {
       if (m.source) head.append(node("span", text()[m.source]));
       if (m.mine || row.managed) head.append(node("span", m.stage === "reply" ? text().replyStage : text()[m.stage] || ""));
       if (m.unverified) head.append(node("span", text().unverified));
-      const label = originals.get(m.id)?.body || m.text || m.subject || `${text()[m.stage] || text().other} #${m.id}`;
+      const label = m.kind === "answer" ? boardAnswers.label({kind: m.ask, said: m.text}) : originals.get(m.id)?.body || m.text || m.subject || `${text()[m.stage] || text().other} #${m.id}`;
       if (row.message?.to && m.canQuote && !row.message.quote && (!row.binding || root)) {
         const pick = node("button", "↩ " + text().reply);
         pick.type = "button";
@@ -331,7 +333,7 @@ const conversation = (() => {
         };
         head.append(pick);
       }
-      item.append(head, node("p", label));
+      item.append(head, ...(m.asked ? [node("blockquote", m.asked)] : []), node("p", label));
       return item;
     });
     if (timeline && !children.length) children.push(node("small", source === "terminal" ? text().noLog : text().noHistory));
@@ -649,7 +651,9 @@ const conversation = (() => {
   });
   const catchingUp = () => current?.draft.until > Date.now();
   const unsent = () => [...drafts.values()].some(draft => draft.sending || draft.body.trim());
-  const keep = () => [...drafts].filter(([key, draft]) => draft.body.trim() && !draft.sending && !draft.answered && !key.startsWith("codex:"));
+  // A message on its way keeps its request ID: sent again, it counts once.
+  const keep = () => [...drafts].filter(([key, draft]) => draft.body.trim() && !draft.answered && !key.startsWith("codex:"))
+    .map(([key, draft]) => [key, draft.sending ? {...draft, sending: false, error: true, uncertain: true, feedback: text().retry} : draft]);
   const restore = kept => { for (const [key, draft] of kept) if (!drafts.has(key)) drafts.set(key, draft); };
   return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft, unsent, keep, restore};
 })();
