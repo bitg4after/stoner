@@ -5,8 +5,14 @@
 버전 규칙: [Semantic Versioning](https://semver.org/lang/ko/). 형식: [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/).
 
 ## [Unreleased]
+
+## [0.2.20] - 2026-12-23
+
+**업그레이드할 때:** `stoner listen` 이 0.2.20 으로 다시 시작되면 5분마다 로컬 작업을 확인하고, 따로 설정하지 않아도 이 컴퓨터에서 이미 쓰는 연동을 찾아 GitHub·Jira·Slack 도 조회함. 바뀐 내용은 dispatcher 받은 편지함으로 감. 로컬만 확인하려면 listen 실행 환경에 `STONER_WATCH=local`, 모두 끄려면 `STONER_WATCH=off` 로 설정.
+
 ### 추가
 
+- `stoner listen` 이 작업 변화를 확인해 dispatcher 에게 묶어서 알림. 로컬에서는 담당 세션이 끝난 열린 할 일, 세션 PR 이 머지됐는데 대기 중인 할 일, 30일 동안 바뀌지 않은 메모를 확인함. GitHub PR 은 `gh` 가 있고 stoner 가 동기화한 PR 중 열려 있거나 최근 30일 안에 갱신된 것이 있을 때, Jira 는 `acli` 가 있고 Jira 상태가 확인된 열린 작업 단위가 있을 때, Slack 은 키체인에 `stoner.slack.user` 가 있을 때만 추가됨. 외부 소스마다 첫 조회에 성공하면 한 번 알림. 기존 로그인으로 읽기만 함. PR 저장소는 `STONER_WATCH_REPOS` 로 제한. listen 을 다시 설치해도 plist 의 `STONER_WATCH*` 값은 유지됨.
 - `stoner top`의 터미널과 웹에서 열린 목표별로 담당 세션과 워커를 묶어 표시합니다. 담당자가 미접속이거나 미배정이어도 핵심 결과 달성 수와 기한을 볼 수 있습니다. 웹에서는 **할 일** 옆의 **목표**를 눌러 목록을 엽니다.
 
 ### 변경
