@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import classify, digest, goals, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write
+from stoner import classify, digest, goals, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write, waittab
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
@@ -269,7 +269,19 @@ def _task_references(conn, task, tags, jira_base):
     return [[label, url] for url, label in links.items()][:12]
 
 
-def _ask_fields(kind, tool, summary, options, danger, command):
+# Marks that change the order of the text around them, or cannot be told from a space or nothing: a command must not look like another one.
+_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\xad\u061c\u115f\u1160\u1680\u180e\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\u3164\ufeff\uffa0"
+                     "\U000e0000-\U000e007f]")
+
+
+def _seen(text: str | None) -> str:
+    return _UNSEEN.sub(lambda m: f"<U+{ord(m[0]):04X}>", text or "")
+
+
+def _ask_fields(kind, tool, summary, options, danger, command, full=None):
+    """full: the whole text when summary is only its beginning."""
+    if kind == "permission":
+        summary, command = _seen(full or summary), _seen(command)
     ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
            "options": [_text(str(option)) for option in (json.loads(options) if options else [])]}
     if danger:
@@ -277,6 +289,23 @@ def _ask_fields(kind, tool, summary, options, danger, command):
         ask["danger"] = _text(remote.t(danger) if danger != "?" else remote.t("내용 모름"))
         ask["secret"] = danger == remote.SECRET or remote.SECRET in remote.dangers(command or summary or "")  # 보이는 글만
     return ask
+
+
+def _request(row) -> dict:
+    ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"], row["full_summary"])
+    if row["kind"] == "permission" and incident.scrub_credentials(text := _asked(row)) != text:
+        ask["masked"] = True  # the user cannot read all of it here, so the board does not take one press for it
+    return ask
+
+
+def _asked(row) -> str:
+    return _seen(row["command"] or row["full_summary"] or row["summary"])
+
+
+def unread(row) -> bool:
+    """A permission whose end the page cannot show (_text). Nobody can allow it here, because nobody has read it."""
+    return row["kind"] == "permission" and (bool(row.get("truncated") and not row["full_summary"])
+                                            or len(incident.scrub_credentials(_asked(row))) > 4000)
 
 
 _PENDING = ("(state IN ('sent','forwarded') OR (state IN ('queued','posting') AND mode='hook') "
@@ -295,8 +324,11 @@ def _open_asks(conn, sid, now):
             continue
         if row["state"] == "done" and remote._moved_on(conn, row):
             continue
-        ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
-        ask["token"] = row["token"]
+        ask = _request(row)
+        if unread(row):
+            ask["note"] = "cut"
+        else:
+            ask["token"] = row["token"]
         if row.get("origin_at") and row["origin_at"] < row["created_at"]:
             ask["reissued"] = {"since": row["origin_at"], "tokens": [old for (old,) in conn.execute(
                 "SELECT token FROM remote_ask WHERE session_id = ? AND state = 'reissued' "
@@ -358,6 +390,8 @@ def _tab_ask(conn, session_id, now):
     ).fetchone()
     if not wait or wait[0] not in ("permission", "question"):
         return None  # 턴 끝 질문(ask-text·ask-reply)은 할 일 회신 보기·메시지로 답함
+    if waittab.answered(conn, session_id):
+        return None
     reason, since, tool_key, agent = wait
     blank = {"kind": "permission" if reason == "permission" else "choice", "tool": "", "summary": "", "options": []}
     if agent == "codex":
@@ -365,12 +399,12 @@ def _tab_ask(conn, session_id, now):
     row, others = _open_record(conn, session_id, reason, since, tool_key)
     if not row:
         return {**blank, "note": "tab"}
-    note = "tabMany" if others else "tab"
-    ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
+    ask = _request(row)
+    note = "cut" if unread(row) else "tabMany" if others else "tab"
     # 화면 확인(remote._shows)이 그 창을 가려낼 수 있을 때만 웹 답: 같은 대기에 기록된 창이 하나이고 Bash 명령·파일 이름이
     # 있는 도구. 그 밖의 도구(MCP·WebFetch 등)는 확인 창 문구만 보므로 다른 창에 y 가 들어갈 수 있음 → 탭에서
     screenable = row["tool_name"] in ("Bash", *remote.SAFE_EDIT_TOOLS, "Read") and (row["summary"] or "").strip()
-    if (row["kind"] == "permission" and row["state"] == "recorded" and row["mode"] is None and not others and screenable
+    if (note != "cut" and row["kind"] == "permission" and row["state"] == "recorded" and row["mode"] is None and not others and screenable
             and now - row["created_at"] <= remote.ttl(conn)):
         ask["token"] = row["token"]
     else:
@@ -530,7 +564,7 @@ def _taskless_waits(conn, now, writable):
     ):
         if agent != "codex" and pid and not store._alive(pid):  # tasks._view_row 과 같은 종료 판정
             continue
-        if tasks.has_open_for_session(conn, sid):
+        if tasks.has_open_for_session(conn, sid) or waittab.answered(conn, sid):
             continue
         name = title or sid[:8]
         status = tasks.t(tasks.LABELS["waiting-user"])
@@ -581,6 +615,8 @@ def _session_now(conn, sid, now):
         f"SELECT id, title FROM task WHERE owner = ? AND state IN ({marks}) ORDER BY updated_at DESC, id DESC",
         (sid, *tasks.OPEN_STATES),
     ).fetchall()
+    if wait and (answer := waittab.answered(conn, sid)):
+        return (t("유휴"), "", open_tasks) if answer["refused"] else (t("진행 중"), "ok", open_tasks)
     if wait:
         reason, since = wait
         detail = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(reason, reason)),

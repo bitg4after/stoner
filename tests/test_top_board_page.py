@@ -1,3 +1,4 @@
+import re
 import time
 from pathlib import Path
 
@@ -86,7 +87,7 @@ def test_a_card_moves_to_the_column_that_the_ledger_gives_it(dispatcher_page, se
 
 
 @personal
-def test_opening_a_card_goes_to_the_page_that_has_it(dispatcher_page, seeded):
+def test_opening_a_card_shows_its_chat_or_the_page_that_has_it(browser_api, dispatcher_page, seeded):
     page, expect = dispatcher_page
     conn, tid = seeded
     now = time.time()
@@ -95,10 +96,17 @@ def test_opening_a_card_goes_to_the_page_that_has_it(dispatcher_page, seeded):
         _open_wait(conn, "asks", now - 70, reason="question")
         goals.add(conn, "no-lead", "Private outcome", "2099-01-31", ["Private result"], now)
     _open(page)
+    for key in ("session:asks", "session:web-sid"):
+        _card(page, key).locator(".open").press("Enter")
+        expect(_card(page, key)).to_have_class(re.compile(r"\bon\b"))
+        expect(page.locator("#board-pane #reply-compose")).to_be_visible()
+        assert "view=board" in page.url
+    server, page = browser_api.server, page.context.browser.new_page(viewport={"width": 1440, "height": 900})
+    page.goto(f"{server.origin}/#{server.token}")  # a browser that is not paired goes to the page with the work
+    _open(page)
     _card(page, "session:asks").locator(".open").click()
     expect(page.locator('#views [data-view="responses"]')).to_have_attribute("aria-current", "true")
     page.go_back()
-    expect(page.locator("#board")).to_be_visible()
     _card(page, "session:web-sid").locator(".open").press("Enter")
     assert f"view=tasks&id={tid}" in page.url
     page.go_back()
@@ -234,14 +242,16 @@ def test_text_being_copied_holds_only_its_own_column_and_not_for_long(dispatcher
 @personal
 def test_coming_back_to_the_board_shows_the_present_and_the_card_that_was_opened(dispatcher_page, seeded):
     page, expect = dispatcher_page
-    conn, tid = seeded
+    conn, _ = seeded
+    with conn:
+        free = tasks.add(conn, "Nobody has this", time.time())
     bare = page.url
     _open(page)
     page.go_back()  # the first address says nothing about the layout; it was the list
     assert page.url == bare
     expect(page.locator("#results")).to_be_visible()
     page.go_forward()
-    card = _card(page, "session:web-sid").locator(".open")
+    card = _card(page, f"task:{free}").locator(".open")
     card.press("Enter")
     expect(page.locator("#board")).to_be_hidden()
     page.go_back()
@@ -283,6 +293,34 @@ def test_a_command_that_may_hold_a_secret_is_shown_only_where_it_is_answered(dis
     card = _card(page, "session:tab-sid", "mine")
     expect(card).to_contain_text("may contain a secret")
     expect(page.locator("#board")).not_to_contain_text("hunter2")
+    card.get_by_role("button", name="See it and answer in the chat").click()
+    expect(page.locator("#board-pane .request")).to_contain_text("hunter2")
+    expect(page.locator("#board-pane .request").get_by_role("button", name="Deny", exact=True)).to_be_visible()
+    expect(page.locator("#board")).not_to_contain_text("hunter2")
+
+
+@personal
+def test_a_browser_that_is_not_connected_reads_how_to_connect_and_gets_no_buttons(dispatcher_page, browser_api, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        for n, command in enumerate(("ls", "rm -rf build")):
+            _claude_session(conn, f"s{n}", now - 60, f"Work {n}")
+            _open_wait(conn, f"s{n}", now - 60)
+            conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = ?", (f"key{n}", f"s{n}"))
+            conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,danger,state,created_at,wait_key) VALUES(?,?,'permission','Bash',?,?,'sent',?,?)",
+                         (f"t{n}", f"s{n}", command, "rm -rf" if n else None, now - 60, f"key{n}"))
+    other = page.context.browser.new_context(viewport={"width": 1440, "height": 900}).new_page()
+    other.goto(f"{browser_api.server.origin}/?view=board#{browser_api.server.token}")
+    mine = other.locator('#board [data-column="mine"]')
+    expect(mine.locator(".card")).to_have_count(2)
+    expect(mine.locator(".connect")).to_have_count(1)
+    expect(mine.locator(".connect")).to_contain_text("Connect another browser")
+    expect(mine.locator(".answer")).to_have_count(0)
+    _open(page)  # the connected one answers as before
+    expect(_card(page, "session:s0", "mine").get_by_role("button", name="Allow", exact=True)).to_be_visible()
+    expect(page.locator("#board .connect")).to_have_count(0)
 
 
 @personal
@@ -307,7 +345,8 @@ def test_requests_the_page_cannot_answer_and_chores_come_after_the_questions(dis
     assert [el.get_attribute("data-card") for el in review.all()] == ["session:older", "session:newer"]  # the longest wait first
     expect(page.locator('[data-column="done"] .none')).to_have_text("Nothing finished in the last day.")
     page.set_viewport_size({"width": 390, "height": 844})
-    expect(page.locator("#board .tabs .mine span")).to_have_text("2+1")  # a chore shows even with no question
+    expect(page.locator("#board .tabs .mine span")).to_have_text("2")
+    expect(page.locator("#board .tabs .mine small")).to_have_text("1 to do")
 
 
 @pytest.mark.parametrize("browser_api", [False], indirect=True)

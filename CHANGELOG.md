@@ -6,10 +6,23 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
+
+### Changed
+
+- Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
+- The web no longer allows a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `<U+202E>`.
+
 ### Fixed
 
 - During a remote approval session, a risky command whose text had to be partly hidden, such as `token=[hidden]`, still got an Allow button in the channel. The hidden part can hold another command. It now gets no button and says to check on the computer.
 - Reading a tab screen in the web dashboard needs a connected browser. The access token alone could show commands that the lists hide because they may hold secrets.
+- A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
+- A question that an agent asked in plain text takes one answer. A second window could answer it again.
+- A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. Closing or reloading the page now asks first.
+- When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
 
 ## [0.2.23] - 2026-12-24
 

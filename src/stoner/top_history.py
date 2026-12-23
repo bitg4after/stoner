@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+import time
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -12,6 +13,7 @@ from stoner import guard, mailbox, top_web_data as web, top_web_write
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ROWS = 120
+WORDS_BYTES, WORDS = 64 * 1024, 140  # what an agent said just before it asked: read at most, show at most
 
 
 def _path(agent, sid):
@@ -54,7 +56,6 @@ def _parts(row, agent, sid):
         if (
             row.get("sessionId") != sid
             or row.get("isSidechain")
-            or row.get("isMeta")
             or row.get("isCompactSummary")
             or not isinstance(row.get("message"), dict)
         ):
@@ -84,14 +85,23 @@ def _parts(row, agent, sid):
         if role == "user" and value.lstrip().startswith(("<", "# AGENTS.md", "[stoner ", "[Stoner ")):
             continue
         text.append(value)
+    if row.get("isMeta"):
+        text, tools = [], []
     if body := "\n".join(text).strip():
-        yield role, web._text(body)
+        yield role, web.incident.scrub_credentials(body)
+    elif role == "user" and content:
+        yield "hidden", ""  # a turn that no user wrote: an assignment, a notice or a command
     for name in tools:
         yield "tool", name
 
 
 @lru_cache(maxsize=6)
 def _tail(path, agent, sid, inode, length, modified):
+    return _read(path, agent, sid, inode, length, modified, MAX_BYTES)
+
+
+def _read(path, agent, sid, inode, length, modified, limit, turn=False):
+    """turn: whole texts, and where a turn began that no user wrote (_words)."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
@@ -116,9 +126,9 @@ def _tail(path, agent, sid, inode, length, modified):
                 and "subagent" in meta["source"]
             ):
                 return ()
-        offset = max(0, length - MAX_BYTES)
+        offset = max(0, length - limit)
         stream.seek(offset)
-        lines = stream.read(MAX_BYTES).splitlines()
+        lines = stream.read(limit).splitlines()
     result = []
     # A partial JSON line on either boundary is harmless. Start at the latest complete entry.
     for index in range(len(lines) - 1, int(offset > 0) - 1, -1):
@@ -128,6 +138,8 @@ def _tail(path, agent, sid, inode, length, modified):
                 continue
             stamp = _timestamp(raw)
             for n, (role, text) in reversed(list(enumerate(_parts(raw, agent, sid)))):
+                if role == "hidden" and not turn:
+                    continue
                 result.append(
                     {
                         "id": f"log-{stamp}-{index}-{n}",
@@ -135,7 +147,7 @@ def _tail(path, agent, sid, inode, length, modified):
                         "source": "terminal",
                         "mine": role == "user",
                         "kind": role,
-                        "text": text,
+                        "text": text if turn else text[:4000],
                     }
                 )
         except (KeyError, TypeError, OverflowError, OSError, ValueError, RecursionError):
@@ -155,6 +167,69 @@ def _terminal(agent, sid):
     except (OSError, RuntimeError, ValueError, RecursionError):
         pass
     return ()
+
+
+_paths = {}
+
+
+def _known_path(agent, sid, now):
+    """A file that was found keeps its place. One that is missing is looked for once a minute: a new session may not have written yet."""
+    path, again = _paths.get((agent, sid), (None, 0))
+    if (path and path.exists()) or now < again:
+        return path
+    if len(_paths) >= 1000:
+        _paths.clear()
+    path = _path(agent, sid)
+    _paths[agent, sid] = path, now + 60
+    return path
+
+
+@lru_cache(maxsize=128)
+def _words(path, agent, sid, inode, length, modified):
+    """The agent's own text in this turn, whoever began it. A session that waits does not write, so this is read once."""
+    for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES, turn=True)):
+        if row["kind"] in ("user", "hidden"):
+            break
+        if row["kind"] == "assistant":
+            return row["text"]
+    return ""
+
+
+def _shorten(text):
+    """The end of a text, from the start of a sentence: a warning usually comes last."""
+    text = " ".join(re.sub(r"\*\*|`|^\s*#+\s*", "", text, flags=re.MULTILINE).split())
+    if len(text) <= WORDS:
+        return text
+    kept = text[-WORDS:]
+    start = re.search(r"(?<=[.!?。])\s+", kept[:-1])
+    return "… " + (kept[start.end():] if start and start.end() < WORDS // 2 else kept.lstrip())
+
+
+def _before_asking(conn, card, row):
+    """What the answer depends on. A question on its own can mislead: "What shall we call the highest level?" needs the
+    names that were chosen for the others. For the operator's browser only, like the rest of this module."""
+    ask, sid = row.get("ask") or {}, card.get("session")
+    if question := row.get("question"):
+        if row.get("decisions"):
+            return ""
+        lines = question.splitlines()
+        line = (row.get("questionLine") or ask.get("summary") or "").rstrip("…")
+        at = next((i for i, text in enumerate(lines) if line and line in " ".join(text.strip("#*_ ").split())), None)
+        if at is None:
+            return _shorten(question)
+        first = " ".join(lines[at].strip("#*_ ").split())
+        return _shorten("\n".join([*lines[:at], first[:first.index(line)]]) if at or not first.startswith(line) else "\n".join(lines[1:]))
+    if not sid or ask.get("kind") not in ("permission", "choice", "question") or not ask.get("token"):
+        return ""
+    if guard.guarded(conn, sid) or mailbox.is_dispatcher(conn, sid) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
+        return ""
+    try:
+        if path := _known_path(card["agent"], sid, time.time()):
+            info = path.stat()
+            return _shorten(_words(path, card["agent"], sid, info.st_ino, info.st_size, info.st_mtime_ns))
+    except (KeyError, OSError, RuntimeError, ValueError, RecursionError):
+        pass
+    return ""
 
 
 def task_previews(conn, rows):
@@ -258,7 +333,11 @@ def with_board_questions(conn, cards):
     """The same for the board: its cards carry the rows of the response list."""
     rows = [row for card in cards for row in card.get("requests", ())]
     shown = dict(zip((row["id"] for row in rows), with_questions(conn, "responses", rows)))
-    return [{**card, "requests": [shown[row["id"]] for row in card["requests"]]} if card.get("requests") else card
+    def request(card, row):
+        says = _before_asking(conn, card, row)
+        return {**row, "says": says} if says else row
+
+    return [{**card, "requests": [request(card, shown[row["id"]]) for row in card["requests"]]} if card.get("requests") else card
             for card in cards]
 
 

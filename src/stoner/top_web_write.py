@@ -114,6 +114,16 @@ def _session_answer(conn, sid: str, payload: dict, now: float) -> dict:
 
 def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: float) -> dict:
     from stoner import remote
+
+    def report(result):
+        # The terminal can decline input while returning a normal, localized status message.
+        answered = conn.execute("SELECT 1 FROM remote_ask WHERE token=? AND state='done' AND answered_at IS NOT NULL",
+                                (payload["token"],)).fetchone()
+        # A key or a text that was reported as failed may still have arrived: the terminal can answer too late (remote.press, type_in).
+        late = result in (remote.t("키 입력 실패"), remote.t("입력 못 함 (쓰던 글이나 확인 창이 있음)"))
+        return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered),
+                **({"unsure": True} if late and not answered else {})}
+
     if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \
             or not all(isinstance(payload[key], str) for key in payload):
         raise ValueError
@@ -135,6 +145,9 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError
+        from stoner import top_web_data
+        if answer == "y" and top_web_data.unread(row):
+            raise Rejected(403, "permissionAtTerminal")
         if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")
         result = remote._answer(conn, row, answer, now, source="web")[0]
@@ -144,21 +157,15 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
             (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
              json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "answer": answer,
                          "danger": row["danger"], "result": incident.scrub_credentials(result)}, ensure_ascii=False)))
-        return {"id": str(ref), "result": incident.scrub_credentials(result)}
+        return report(result)
     if row["danger"]:
         raise Rejected(403, "permissionAtTerminal")
     if row["kind"] == "choice":
         options = json.loads(row["options"]) if row["options"] else []
         if not (answer.isdigit() and 1 <= int(answer) <= len(options)):
             raise ValueError
-        result = remote._answer(conn, row, answer, now, source="web")[0]
-    else:
-        result = remote._type_answer(conn, row, answer, now)
-        # The terminal can decline input while returning a normal, localized status message.
-        answered = conn.execute("SELECT 1 FROM remote_ask WHERE token=? AND state='done' AND answered_at IS NOT NULL",
-                                (row["token"],)).fetchone()
-        return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered)}
-    return {"id": str(ref), "result": incident.scrub_credentials(result)}
+        return report(remote._answer(conn, row, answer, now, source="web")[0])
+    return report(remote._type_answer(conn, row, answer, now))
 
 
 def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> int:
@@ -198,7 +205,7 @@ def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> i
 
 
 def _message(conn, payload: dict, now: float, request_id=None):
-    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince"} != {"to", "subject", "body"}:
+    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "aside"} != {"to", "subject", "body"}:
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
     reply_to, bound, quote = payload.get("replyTo"), payload.get("binding"), payload.get("quote")
@@ -209,6 +216,8 @@ def _message(conn, payload: dict, now: float, request_id=None):
     if payload.get("mode", "send") not in ("send", "note") or quote is not None and (not isinstance(quote, str) or not quote):
         raise ValueError
     since = payload.get("waitSince")
+    if payload.get("aside", True) is not True or "aside" in payload and since is not None:
+        raise ValueError
     if "waitSince" in payload and (type(since) not in (int, float) or not 0 < since < 2**63
                                    or payload.get("mode", "send") != "send" or quote is not None):
         raise ValueError
@@ -218,7 +227,7 @@ def _message(conn, payload: dict, now: float, request_id=None):
         raise ValueError
     return _enqueue(conn, payload, now, request_id, lambda receipt: top_message.send(
         conn, recipient, body, now, subject=subject.strip() or None, reply_to=reply_to, bound=bound,
-        quote=quote, note=payload.get("mode") == "note", receipt=receipt, wait_since=since),
+        quote=quote, note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside="aside" in payload),
         bound is not None or since is not None)
 
 

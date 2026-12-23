@@ -165,7 +165,7 @@ def check(conn, sid, reply_to=None, bound=None, quote=None):
 
 
 def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None,
-         dispatch=None, wait_since=None):
+         dispatch=None, wait_since=None, aside=False):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
     assignment.begin(conn)
     agent = check(conn, sid, reply_to, bound, quote)
@@ -175,7 +175,8 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         raise StaleTarget
     question = (quote or bound.get("question")) if bound else None
     # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
-    implied = wait_since is None and not note and (not quote or quote == (bound or {}).get("question"))
+    # aside: the board shows the question in its own box, and says that this text is not the answer.
+    implied = wait_since is None and not note and not aside and (not quote or quote == (bound or {}).get("question"))
     if implied:
         wait_since = asked_since(conn, sid, bound)
     parent = reply_to or quote
@@ -192,12 +193,11 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
                 raise StaleTarget
             if not implied:
                 parent, reference = question, reply_to
-            # Consume this wait atomically with the message. waittab.clear would commit early.
-            if not conn.execute(
-                waittab.DEFER_RESTORE_SQL + " AND since=? AND reason=? AND reply_id=?",
-                (now, sid, wait_since, lanes.REPLY_REASON, question),
-            ).rowcount:
-                raise StaleTarget
+        # Consume this wait atomically with the message: a second window, or this one after a reload, must not answer again.
+        # waittab.clear would commit early.
+        if not conn.execute(waittab.DEFER_RESTORE_SQL + " AND since=? AND reason=? AND reply_id IS ?",
+                            (now, sid, wait_since, *wait)).rowcount:
+            raise StaleTarget
     mid = mailbox.send(
         conn,
         kind="event",
