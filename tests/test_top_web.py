@@ -2352,8 +2352,41 @@ def test_a_later_prompt_does_not_bring_an_old_answer_back(answered):
     conn, _, mid, progress, task_row = answered
     _age_answer(conn, mid, 2400)
     _deliver(conn, mid, "codex-queue", at=time.time() - 2390)
-    _turn_state(conn, prompted=time.time())
+    _turn_state(conn, prompted=time.time(), ended=time.time() - 2000)  # 답을 읽은 턴은 이미 끝남
     assert progress() == [] and "answered" not in task_row()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_queued_answer_read_late_is_shown_from_then(answered):
+    conn, _, mid, progress, task_row = answered
+    _age_answer(conn, mid, 2400)
+    _deliver(conn, mid, "codex-queue", at=time.time() - 2390)
+    assert progress()[0]["stage"] == "late"
+    _turn_state(conn, prompted=time.time() - 60, ended=time.time() - 4000)
+    assert progress()[0]["stage"] == "working" and "working again" in task_row()["reason"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_long_woken_turn_stays_working_in_the_task_list(answered):
+    conn, _, mid, progress, task_row = answered
+    _age_answer(conn, mid, 1200)
+    _deliver(conn, mid, "claude-rewake", at=time.time() - 1190)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='web-sid'", (time.time() - 2,))
+    assert progress() == [] and task_row()["state"] == "working" and "answered" not in task_row()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("end", ["UPDATE agent_session SET ended_at=:now WHERE session_id='web-sid'",
+                                 "UPDATE task SET state='failed', done_at=:now"])
+def test_a_reply_after_the_answer_is_kept_when_the_work_ends(answered, end):
+    conn, _, mid, progress, _ = answered
+    _deliver(conn, mid)
+    with conn:
+        mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp", reply_to=mid,
+                     body="PRIVATE_REPLY", now=time.time() + 1)
+        conn.execute(end, {"now": time.time() + 2})
+    assert progress()[0]["stage"] == "replied"
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

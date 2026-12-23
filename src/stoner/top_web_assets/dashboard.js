@@ -1953,7 +1953,7 @@ function renderAnswered() {
     working: ({stopped}) => stopped ? tr(`${stopped} 멈춰 있던 일이 다시 움직입니다`, `Moving again after waiting ${stopped}`) :
       tr("답을 읽고 일하는 중입니다", "Read. The worker is on it"),
     replied: () => tr("작업자가 회신했습니다", "The worker replied"),
-    done: () => tr("작업자가 일을 마쳤습니다", "The worker finished the task")
+    done: () => tr("일이 끝났습니다", "The task is finished")
   };
   const news = [];
   const rows = items.map(item => {

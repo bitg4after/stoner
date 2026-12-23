@@ -794,12 +794,12 @@ def _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, *, web):
 
 def _answers(conn, now: float) -> dict:
     from stoner import answers
-    return {answer.task: answer for answer in answers.recent(conn, now) if answer.task is not None}
+    return {answer.task: answer for answer in answers.recent(conn, now, running=True) if answer.task is not None}
 
 
 def answer_label(row: "Row", now: float) -> str:
     """답한 뒤 그 일이 어떻게 되는지 한 줄 (answers.recent). 다른 대기가 떠 있거나 보일 것이 없으면 빈 글."""
-    if not row.answer or row.wait_reason or row.owner_ended:
+    if not row.answer or not row.answer.fresh or row.wait_reason or row.owner_ended:
         return ""
     return {"sent": t("답 보냄 · 읽기를 기다리는 중"), "late": t("⚠ 답을 {when}째 안 읽음", when=_dur(now - row.answer.sent)),
             "read": t("답 읽음"), "working": t("답 읽음 · 다시 시작함")}.get(row.answer.stage, "")
