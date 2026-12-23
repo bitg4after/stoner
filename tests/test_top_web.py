@@ -2316,6 +2316,43 @@ def test_terminal_text_response_never_carries_over_to_a_later_wait(browser_api, 
 
 
 @pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+def test_task_last_activity_matches_the_quiet_reason(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        conn.execute("UPDATE task SET created_at=?, updated_at=? WHERE id=?", (now - 9000, now - 7200, tid))
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='web-sid'", (now - 3300,))
+        store.set_setting(conn, "stale_sec", "1800")
+    row = next(r for r in _rows(browser_api) if r["id"] == str(tid))
+    assert row["quiet"] and "55m" in row["reason"]
+    assert row["cells"][4].startswith("55m")
+    assert row.get("stateEdit", {"version": now - 7200})["version"] == pytest.approx(now - 7200)  # 편집 충돌 검사는 그대로
+    with conn:  # 맡은 세션보다 할 일이 나중에 바뀌면 그 시각
+        conn.execute("UPDATE task SET updated_at=? WHERE id=?", (now - 600, tid))
+    row = next(r for r in _rows(browser_api) if r["id"] == str(tid))
+    assert row["cells"][4].startswith("10m") and not row["quiet"]
+
+
+def test_responses_count_only_tasks_without_a_prompt(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+
+    def own():
+        for view in ("sessions", "tasks"):  # 이 화면들을 먼저 열면 내 응답도 함께 만들어짐
+            assert browser_api(f"/api/{view}")[0] == 200
+        return json.loads(browser_api("/api/responses")[2])["ownActions"]
+
+    assert own() == 0
+    with conn:
+        tasks.add(conn, "Share the numbers", now, state="waiting-user")
+        tasks.add(conn, "Waits for a release", now, owner="web-sid", state="waiting-session")
+        conn.execute("UPDATE task SET state='waiting-user', manual_state_at=? WHERE id=?", (now, tid))
+    assert own() == 2 and not _rows(browser_api, "responses")
+    with conn:  # 같은 할 일에 답할 창이 열리면 내 응답에 나오므로 빼고 셈
+        _open_wait(conn, "web-sid", now - 30)
+    assert own() == 1 and len(_rows(browser_api, "responses")) == 1
+
+
 def test_response_list_and_session_share_unique_open_requests(browser_api, seeded, monkeypatch):
     conn, tid = seeded
     now = time.time()

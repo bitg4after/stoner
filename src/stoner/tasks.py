@@ -610,6 +610,7 @@ class Row:
     done_by: float | None = None
     tags: list[str] = field(default_factory=list)  # 할 일 태그 (task_tag)
     choices: dict | None = None
+    active_at: float | None = None  # 열린 할 일의 마지막 활동 (할 일 변경·맡은 세션 활동 중 늦은 쪽). 조용 판정과 같은 시각
 
     @property
     def latest_completion(self) -> float | None:
@@ -756,7 +757,7 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     choices = None
     if shown == "waiting-user" and record[len(COLUMNS)] in lanes.OPEN_STATES:
         choices = _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, web=not include_reply)
-    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices)
+    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, active_at=last)
 
 
 def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply: bool = True) -> Row | None:

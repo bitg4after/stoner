@@ -157,7 +157,7 @@ const labels = {
 };
 const views = ["tasks", "sessions", "responses", "work", "events", "messages", "memos", "settings", "docs", "report"];
 const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
-const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
+const taskStateGroups = {review: "working", "waiting-session": "working", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
 const keyColumn = {tasks: 2, sessions: 2, responses: 1, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 0};
 const element = id => document.getElementById(id);
@@ -1322,6 +1322,11 @@ function render() {
   ui.references.setAttribute("aria-label", words().references);
   ui.close.setAttribute("aria-label", words().close);
   ui.empty.textContent = words().empty;
+  const own = element("own-actions");
+  const ownCount = active === "responses" && state.data?.ownActions || 0;
+  own.hidden = !ownCount;
+  own.textContent = language === "ko" ? `답할 창 없이 직접 할 일 ${ownCount}건은 할 일에서 보기 ›` :
+    `${ownCount} to do yourself, with no prompt to answer. View in Tasks ›`;
   for (const button of ui.views.querySelectorAll("button[data-view]")) {
     const view = button.dataset.view;
     button.textContent = words().views[views.indexOf(view)];
@@ -1506,6 +1511,10 @@ function openView(view, id) {
   poll();
 }
 
+element("own-actions").onclick = () => {
+  Object.assign(states.tasks, {selected:null, search:"", filter:"", status:"waiting-user", info:false});
+  openView("tasks");
+};
 element("show-goals").onclick = () => {
   Object.assign(states.sessions, {selected:null, search:"", filter:"", info:false});
   openView("sessions");
