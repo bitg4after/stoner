@@ -1063,6 +1063,11 @@ def test_a_command_that_cannot_be_read_to_its_end_is_not_allowed_here(browser_ap
     token, = conn.execute("SELECT token FROM remote_ask WHERE session_id='endless'").fetchone()
     status, _, raw = browser_api("/api/sessions/endless/answer", method="POST", same_origin=True, payload={"token": token, "answer": "y"})
     assert (status, json.loads(raw)["error"]) == (403, "permissionAtTerminal")
+    with conn:  # the same for a prompt that a channel shows too
+        conn.execute("UPDATE remote_ask SET state='sent' WHERE session_id='endless'")
+    _refresh(page)
+    expect(_card(page, "session:endless")).to_contain_text("This command is too long to show in full.")
+    expect(_card(page, "session:endless").locator(".answer button")).to_have_count(0)
 
 
 def test_the_keyboard_comes_back_from_a_card_without_an_agent(dispatcher_page, seeded):
@@ -1952,7 +1957,7 @@ def test_a_chore_shows_no_stray_zero(dispatcher_page, seeded):
     assert "0" not in _card(page, "session:chore").evaluate("el => [...el.childNodes].filter(node => node.nodeType === 3).map(node => node.data)")
 
 
-def test_words_beside_the_question_leave_it_open(dispatcher_page, seeded):
+def test_words_beside_the_question_leave_it_open(browser_api, dispatcher_page, seeded):
     """The question has its own box in the chat. The field below it says that it is for something else."""
     page, expect = dispatcher_page
     conn, tid = seeded
@@ -1964,7 +1969,11 @@ def test_words_beside_the_question_leave_it_open(dispatcher_page, seeded):
     field.fill("By the way, the tests are slow today.")
     with page.expect_response("**/api/messages") as sent:
         page.locator("#reply-send").click()
-    assert sent.value.status == 200 and sent.value.request.post_data_json["aside"] is True
+    payload = sent.value.request.post_data_json
+    assert sent.value.status == 200 and payload["aside"] is True
+    since, = conn.execute("SELECT since FROM session_wait WHERE session_id='web-sid'").fetchone()
+    status, _, _ = browser_api("/api/messages", method="POST", same_origin=True, payload={**payload, "waitSince": since})
+    assert status == 400  # an answer and not an answer
     _refresh(page)
     assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id='web-sid'").fetchone() == (None,)
     expect(_card(page, "session:web-sid", "mine")).to_be_visible()
