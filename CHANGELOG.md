@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `send --to new --effort low|medium|high|xhigh` (MCP `effort`) sets the reasoning effort of a new worker. `xhigh` is used only when you ask for it; the usage policy still stops at `high`. A level the engine does not support is refused before launch. The launch report and the one-time approval card show the level.
+- `--model` accepts the full IDs `claude-opus-5-6` and `claude-sonnet-5-6`. `claude-opus-5-6` is the model behind the default `opus`, so it needs no `model: <ID>` line in the original request.
+
+### Fixed
+
+- A worker approved from the one-time card for a folder outside the work root keeps the effort chosen by the usage policy. Before, it always started at `medium`.
+
 ## [0.2.20] - 2026-12-23
 
 **When upgrading:** once `stoner listen` restarts on 0.2.20 it checks local work every 5 minutes and, without any setting, also reads GitHub, Jira and Slack through integrations already in use on this machine. Changes go to the dispatcher inbox. Set `STONER_WATCH=local` in the listen environment to keep the checks local, or `STONER_WATCH=off` to turn them off.

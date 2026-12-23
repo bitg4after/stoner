@@ -139,7 +139,8 @@ stoner 가 cmux 를 부를 때(dispatcher 띄우기·알림·`stoner top` 의 g 
 - 관리 세션의 추론 강도는 `medium`이다. 별도 지정이 없으면 Claude는 `opus`를, Codex 디스패처는 `gpt-6.2-sol`을 사용한다. Codex 작업 세션은 모델을 지정하지 않으면 `--model` 인수를 생략하고 Codex 자체 설정을 따른다.
 - 새 디스패처는 직전 엔진을 이어받으며 초기 엔진은 Claude다. 허용된 채널 사용자는 `/dispatcher new codex`로 엔진을 고르거나 `/dispatcher new claude <모델-ID>`처럼 모델을 지정할 수 있다.
 - 새 작업 세션의 엔진·모델은 CLI `--engine`·`--model` 또는 MCP `engine`·`model`, 경량 설정(`--light` 또는 `light: true`일 때), 일반 설정, 엔진 기본값 순으로 고른다. 설정 키는 `worker_engine`·`worker_model`, `worker_light_engine`·`worker_light_model`이다. 모델 설정은 짝이 되는 엔진에만 적용한다. 모델 ID 형식과 엔진 불일치를 검사하며 Codex에서만 미등록 ID를 경고와 함께 허용한다.
-- 설정과 종전의 허용값(Claude `opus`, Codex `gpt-6.2-sol`)에 없는 모델을 명시하려면 처리 중인 실제 사용자 요청 첫 줄에 `모델: <ID>` 또는 `model: <ID>`가 있어야 하며 해당 요청을 `--ref '#<ID>'` 또는 MCP `refs`로 인용한다. 폴더 밖 기동의 일회 승인 카드는 요청 당시의 엔진과 모델 선택을 유지한다. Codex의 기본 설정 사용도 하나의 선택으로 기록하며 승인 뒤 Stoner의 모델 설정을 다시 적용하지 않는다.
+- 새 작업 세션의 추론 강도는 CLI `--effort` 또는 MCP `effort`, 사용량 정책(`worker_model_policy auto`), `medium` 순으로 고른다. 명시할 수 있는 값은 두 엔진 모두 `low`·`medium`·`high`·`xhigh`이고, 정책은 `high`까지만 고른다. 엔진이 지원하지 않는 값은 기동과 메시지 기록 전에 거부한다.
+- 설정과 종전의 허용값(Claude `opus`와 그 전체 ID `claude-opus-5-6`, Codex `gpt-6.2-sol`)에 없는 모델을 명시하려면 처리 중인 실제 사용자 요청 첫 줄에 `모델: <ID>` 또는 `model: <ID>`가 있어야 하며 해당 요청을 `--ref '#<ID>'` 또는 MCP `refs`로 인용한다. 폴더 밖 기동의 일회 승인 카드는 요청 당시의 엔진·모델·추론 강도 선택을 유지하고 카드에 표시한다. Codex의 기본 설정 사용도 하나의 선택으로 기록하며 승인 뒤 Stoner의 모델 설정을 다시 적용하지 않는다.
 - 기동 보고는 역할, 엔진, 모델, 추론 강도를 표시한다. 작업 세션의 기동 보고는 `send` 결과로 호출자에게 반환한다. 채널 명령으로 디스패처를 기동하면 원래 채널 대화에 보고한다. Codex의 예약 ID는 세션 시작 hook이 실제 스레드 ID를 받으면 그 스레드로 연결된다.
 
 ## 작업 세션 띄우기 (`--to new`)

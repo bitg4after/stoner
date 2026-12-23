@@ -119,6 +119,19 @@ def test_auto_policy_light_and_explicit_model(conn_db, monkeypatch):
     assert (explicit.model, explicit.effort) == ("gpt-6.2-sol", None)
 
 
+def test_explicit_effort_overrides_policy_effort_only(conn_db, monkeypatch):
+    from stoner import ingress
+    _auto(conn_db, monkeypatch, 65)                        # 하향 단계: 모델은 정책대로, 강도만 명시한 값
+
+    profile, _ = ingress.worker_launch_profile(conn_db, "codex", None, False, "xhigh")
+
+    assert (profile.model, profile.effort) == ("gpt-6.3-astra", "xhigh")
+
+
+def test_policy_never_picks_xhigh():
+    assert {effort for tiers in model_policy.TIERS.values() for _, effort in tiers.values()} <= {"low", "medium", "high"}
+
+
 def test_policy_off_leaves_launch_unchanged(conn_db, monkeypatch):
     from stoner import ingress, usage
     monkeypatch.setattr(usage, "read_all", lambda now: pytest.fail("off 인데 사용량을 읽음"))

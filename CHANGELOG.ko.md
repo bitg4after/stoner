@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 추가
+
+- `send --to new --effort low|medium|high|xhigh`(MCP `effort`)로 새 작업 세션의 추론 강도를 지정. `xhigh` 는 명시했을 때만 쓰고 사용량 정책은 전처럼 `high` 까지만 고름. 엔진이 지원하지 않는 강도는 띄우기 전에 거부. 기동 보고와 일회 승인 카드에 강도가 표시됨
+- `--model` 에 전체 ID `claude-opus-5-6`·`claude-sonnet-5-6` 을 쓸 수 있음. `claude-opus-5-6` 은 기본값 `opus` 가 가리키는 모델이라 원본 요청에 `모델: <ID>` 줄이 없어도 됨
+
+### 수정
+
+- 작업 폴더 밖 기동을 일회 승인 카드로 허락한 작업 세션이 사용량 정책이 고른 강도를 유지함. 전에는 항상 `medium` 으로 시작했음
+
 ## [0.2.20] - 2026-12-23
 
 **업그레이드할 때:** `stoner listen` 이 0.2.20 으로 다시 시작되면 5분마다 로컬 작업을 확인하고, 따로 설정하지 않아도 이 컴퓨터에서 이미 쓰는 연동을 찾아 GitHub·Jira·Slack 도 조회함. 바뀐 내용은 dispatcher 받은 편지함으로 감. 로컬만 확인하려면 listen 실행 환경에 `STONER_WATCH=local`, 모두 끄려면 `STONER_WATCH=off` 로 설정.

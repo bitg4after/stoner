@@ -49,7 +49,7 @@ DEFAULTS = {
     LIGHT_LEFT: 10.0,
 }
 RULE_FIELDS = {DOWN_RULES: ("left_le", "reset_ge_h"), UP_RULES: ("left_ge", "reset_le_h")}
-TIERS = {
+TIERS = {  # 강도는 high 까지만: xhigh 는 비용 때문에 send --effort 로 명시했을 때만 (ingress.LAUNCH_EFFORTS)
     "codex": {"up": ("gpt-6.3-astra", "high"), "base": ("gpt-6.3-astra", "medium"),
               "down": ("gpt-6.3-astra", "low"), "light": ("gpt-6.2-sol", "medium")},
     "claude": {"up": ("opus", "high"), "base": ("opus", "medium"),

@@ -909,8 +909,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                     raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
-                                                  priority=args.priority, engine=args.engine, model=args.model, light=args.light,
-                                                  bypass=args.bypass, tags=args.tag, tag_new=args.tag_new,
+                                                  priority=args.priority, engine=args.engine, model=args.model,
+                                                  effort=args.effort, light=args.light, bypass=args.bypass, tags=args.tag, tag_new=args.tag_new,
                                                   sender_verified=verified, reassign=args.reassign, supersedes=args.supersedes, lineage=lineage,
                                                   scope=args.scope, goal_orchestrator=args.goal_orchestrator)
             except ValueError as e:
@@ -927,7 +927,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                     note = oprequest.refusal_note(oprequest.request_launch(
                         conn, sender, str(e.path), args.body, time.time(), subject=args.subject, ticket_key=args.ticket,
                         refs=tuple(args.ref or ()), priority=args.priority, engine=e.profile.engine, model=e.profile.model,
-                        profile_in_card=True, tags=tuple(args.tag or ()), sender_verified=verified))
+                        effort=e.profile.effort, profile_in_card=True, tags=tuple(args.tag or ()), sender_verified=verified))
                 raise failed(str(e) + note)
             print(msg_id)
             print(report)
@@ -939,6 +939,8 @@ def cmd_send(args: argparse.Namespace) -> None:
             to_value = str(root) if root else to_value
     if args.engine or args.model:
         raise failed("--engine, --model require --to new")
+    if args.effort:
+        raise failed("--effort requires --to new")
     if args.light:
         raise failed("--light requires --to new")
     if args.explain:
@@ -1968,6 +1970,8 @@ def _main() -> None:
                              "dispatcher 세션에서 session:<id> 하나에만. 없으면 dispatcher handoff 는 새 할 일"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new (overrides worker settings)")
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
+    send.add_argument("--effort", choices=["low", "medium", "high", "xhigh"],
+                      help="reasoning effort for --to new (default medium, or the usage policy's choice; xhigh only when given here)")
     send.add_argument("--bypass", action="store_true",
                       help=t("승인된 폴더에서 이 작업 세션의 권한 확인을 생략 (--to new)"))
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
