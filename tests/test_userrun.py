@@ -1,8 +1,10 @@
 """사용자 승인 원격 실행 (docs/spec/user-run-v1.md): 등록 → 승인 전용 대화 알림 → 사용자 코드 입력 → listen 이 실행.
 위협별 확인: 에이전트가 스스로 실행 못 함, 등록 뒤 바꿔치기, 재사용, 채널 위장, DB 조작."""
+import contextlib
 import hashlib
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -915,6 +917,88 @@ def test_run_interrupted_by_restart_is_marked_lost_not_rerun(env):
     assert row(env, run_id)["state"] == "lost" and "결과를 확인하지 못함" in env.ch.sent[-1][1]
     userrun.flush(env.conn, env.ch, T0 + 61, log=quiet)
     assert ran(env) == 0 and any("아직 돌고 있을 수 있음 → 다시 등록하지 말고" in b for b in told(env))
+
+
+@pytest.fixture
+def orphan(env):
+    """listen 이 스크립트를 띄우고 죽은 상태: 실제 자식 프로세스가 execute 를 돌리다 SIGKILL 됨. (스크립트가 만들 파일, 요청 ID, pid)."""
+    import signal
+    pids = []
+
+    def start(body):
+        flag, go = env.mark.with_name("half"), env.mark.with_name("go")
+        run_id = register(env, script(env, body=f"echo step 1\ntouch {flag}\nwhile [ ! -f {go} ]; do sleep 0.05; done\n{body}"))
+        m, r = type_code(env, announce(env))
+        listen = os.fork()
+        if listen == 0:
+            try:
+                userrun.execute(store.connect(), env.ch, r.run, m.external_id, log=quiet)
+            finally:
+                os._exit(0)
+        end = time.time() + 20
+        while time.time() < end and not (flag.exists() and row(env, run_id)["pid"]):
+            time.sleep(0.05)
+        os.kill(listen, signal.SIGKILL)
+        os.waitpid(listen, 0)
+        pids.append(row(env, run_id)["pid"])
+        userrun.reset()
+        return go, run_id, pids[-1]
+
+    yield start
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def rounds_until(env, done):
+    end = time.time() + 20
+    while time.time() < end and not done():
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+        time.sleep(0.05)
+    assert done()
+
+
+def test_script_survives_a_listen_restart_and_is_reported(env, orphan):
+    """배포 스크립트가 진행 상황을 찍는 순간 죽어 점검 화면만 켜진 채 남았고, 알림은 '아직 돌고 있을 수 있음' 이었음."""
+    go, run_id, _ = orphan(f"echo step 2\necho ran >> {env.mark}\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "running" and "계속 돌고 있음" in env.ch.sent[-1][1]
+    assert userrun.busy()                                         # 다른 스크립트가 겹쳐 돌지 않음
+    go.touch()
+    rounds_until(env, lambda: row(env, run_id)["state"] != "running")
+    assert ran(env) == 1                                          # 재시작 뒤의 출력(step 2)에서 죽지 않고 끝까지 감
+    assert row(env, run_id)["state"] == "lost" and "끝났지만" in env.ch.sent[-1][1]
+    assert "실제 상태를 먼저 확인" in told(env)[-1] and not userrun.busy()
+
+
+def test_script_from_before_a_restart_can_be_stopped(env, orphan):
+    _, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert "중단 신호 보냄" in userrun.stop()
+    rounds_until(env, lambda: row(env, run_id)["state"] != "running")
+    assert row(env, run_id)["state"] == "stopped" and "중단함" in env.ch.sent[-1][1]
+
+
+def test_time_limit_still_applies_after_a_restart(env, orphan):
+    _, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    cfg, _ = userrun.load(env.conn, "telegram")
+    userrun._watch_adopted(env.conn, env.ch, cfg, time.time() + cfg.timeout + 1, quiet)
+    rounds_until(env, lambda: row(env, run_id)["state"] != "running")
+    assert row(env, run_id)["state"] == "timeout"
+
+
+def test_another_process_with_the_same_number_is_not_adopted(env):
+    """재부팅 뒤 번호를 물려받은 남의 프로세스를 실행 중으로 보거나 멈추지 않게."""
+    p = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+    try:
+        now = time.time()
+        assert userrun._still_running({"pid": p.pid, "started_at": now}, now)
+        assert not userrun._still_running({"pid": p.pid, "started_at": now - 3600}, now)
+        assert not userrun._still_running({"pid": os.getpid() if os.getpgrp() != os.getpid() else None, "started_at": now}, now)
+    finally:
+        p.kill()
+        p.wait()
 
 
 def test_claim_that_never_reached_the_runner_is_closed_not_run(env):
