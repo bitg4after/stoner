@@ -5,6 +5,7 @@
   - 생김: dispatcher 가 채널 요청을 handoff 로 넘길 때 (`send --kind handoff --ref '#<id>'`, mailbox.verified_channel_request 로
     확인한 사용자 요청만) · dispatcher 가 받은 채널 요청을 accepted·working 으로 ack 할 때 ·
     dispatcher 가 refs 없이 넘긴 handoff (터미널 등 채널 밖에서 받은 요청, 넘긴 dispatcher 를 근거로 함)
+  - 생김 (직접 연 세션): 사용자가 터미널에서 직접 연 세션이 실제 작업을 시작했는데 맡은 줄이 없을 때 (add_direct, 감시기 회차)
   - 바뀜: 넘겨받은 세션의 ack (accepted·working → working, completed → done, failed, declined) · 그 handoff 에 대한 답장(note) ·
     `stoner task set` (MCP task) 으로 상태·다음 할 일 직접 지정
   - 선택 대기: 주인 세션에 권한 확인·질문 창이 떠 있거나 질문으로 끝난 글·회신이면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임.
@@ -501,6 +502,40 @@ def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: st
                          (mapped, done_at, now, task.id))
     elif mapped == "working":
         add(conn, _request_title(req[2]), now, owner=me, source_id=message_id, channel=req[0], title_origin="auto")
+
+
+def _direct_candidates(conn) -> list[tuple[str, str]]:
+    """할 일 줄을 새로 만들 직접 연 세션 (ID, 에이전트)."""
+    rows = conn.execute(
+        "SELECT session_id, agent, pid FROM agent_session s WHERE work_at IS NOT NULL AND last_prompt_at IS NOT NULL "
+        "AND ended_at IS NULL AND continued_in IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM spawned_work w WHERE w.session_id = s.session_id) ORDER BY work_at").fetchall()
+    # Codex 대화들은 데몬 pid 하나를 같이 씀 → pid 로는 못 봄 (_view_row 와 같음)
+    rows = [(sid, agent) for sid, agent, pid in rows if agent == "codex" or not pid or store._alive(pid)]
+    if not rows:
+        return []
+    # 끝난 줄·다른 세션에 넘긴 줄도 셈: 닫은 일이 다시 올라오지 않게
+    held = {store.resolve_session(conn, sid) for (sid,) in conn.execute(
+        "SELECT owner FROM task WHERE owner IS NOT NULL UNION SELECT session_id FROM assignment")}
+    return [(sid, agent) for sid, agent in rows if sid not in held and not _is_dispatcher(conn, sid)]
+
+
+def add_direct(conn: sqlite3.Connection, now: float) -> int:
+    """사용자가 직접 연 세션이 실제 작업(hook.did_work)을 시작하면 할 일 한 줄 (감시기 회차). 만든 수.
+    한 세션에 한 번만: 상태와 상관없이 그 세션의 줄이 있으면 안 만듦. 제목을 아직 모르면 다음 회차에."""
+    from stoner import assignment, runask, titles
+    found = [(sid, titles.meta_for(sid, agent)[0] or titles.first_prompt(sid, agent))
+             for sid, agent in _direct_candidates(conn)]  # 대화 기록은 쓰기 잠금 밖에서 읽음
+    found = [(sid, runask.mask(title)) for sid, title in found if title and title.strip()]
+    if not found:
+        return 0
+    with conn:
+        assignment.begin(conn)
+        still = {sid for sid, _ in _direct_candidates(conn)}  # 읽는 동안 다른 프로세스가 줄을 만들었을 수 있음
+        found = [f for f in found if f[0] in still]
+        for sid, title in found:
+            add(conn, title, now, owner=sid, title_origin="auto")
+    return len(found)
 
 
 def backfill_handoffs(conn: sqlite3.Connection, now: float) -> int:

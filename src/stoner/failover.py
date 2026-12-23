@@ -850,7 +850,8 @@ def run(channel: str, dry_run: bool = False, log=_log) -> int:
         auto_deny(conn, ch, now, log)
         check(conn, ch, now, log=log)
         close_old(conn, ch, now, log=log)
-        from stoner import lanes
+        from stoner import lanes, tasks
+        waittab._safe(lambda: tasks.add_direct(conn, now))  # 직접 연 세션이 작업을 시작함 → 할 일 한 줄
         waittab._safe(lambda: lanes.ask_replies(conn, now))  # 질문으로 끝난 handoff 회신 → 선택 대기 (레인 설정과 상관없이)
         waittab._safe(lambda: lanes.closed_with_question(conn, now))  # 닫은 턴이 질문으로 끝남 → 보낸 세션에 알림 (#236)
         waittab._safe(lambda: lanes.reconcile(conn, now))  # 작업 세션 탭을 상태 레인으로 (lanes.py). 실패해도 닫기는 계속

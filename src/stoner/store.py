@@ -809,7 +809,9 @@ MIGRATIONS = [("message", "batch_until", "REAL"),
               ("memo", "for_user", "INTEGER NOT NULL DEFAULT 0"),
               # 텔레그램 보기 답을 그 Claude 턴을 연 handoff 에만 묶음 (remote._choice_origin)
               ("agent_session", "choice_turn_request", "TEXT"), ("spawned_work", "handoff_id", "TEXT"),
-              ("agent_session", "claude_stop_pending", "INTEGER NOT NULL DEFAULT 0")]
+              ("agent_session", "claude_stop_pending", "INTEGER NOT NULL DEFAULT 0"),
+              # 처음 실제 작업(파일 수정·커밋 등)을 본 시각 (hook.did_work) → 직접 연 세션의 할 일 줄 (tasks.add_direct)
+              ("agent_session", "work_at", "REAL")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
@@ -1236,6 +1238,7 @@ def merge_session(conn, old: str, new: str, when: float) -> bool:
     conn.execute(
         "UPDATE agent_session AS n SET started_at = MIN(n.started_at, o.started_at), "
         "last_prompt_at = NULLIF(MAX(COALESCE(n.last_prompt_at, 0), COALESCE(o.last_prompt_at, 0)), 0), "
+        "work_at = COALESCE(o.work_at, n.work_at), "
         "title = COALESCE(n.title, o.title) FROM agent_session AS o WHERE o.session_id = ? AND n.session_id = ?",
         (old, new))
     conn.execute("UPDATE agent_session SET continued_in = ?, ended_at = COALESCE(ended_at, ?) WHERE session_id = ?",

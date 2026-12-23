@@ -117,6 +117,19 @@ def meta_for(session_id: str, agent: str) -> tuple[str | None, tuple[str, float]
     return title, successor
 
 
+def first_prompt(session_id: str, agent: str) -> str | None:
+    """대화 기록의 첫 사용자 글 (에이전트가 아직 제목을 안 지은 세션용)."""
+    from stoner import search_index
+    pattern, parse = {"claude": (f".claude/projects/*/{session_id}.jsonl", search_index._claude_line),
+                      "codex": (f".codex/sessions/*/*/*/*{session_id}.jsonl", search_index._codex_line)}.get(agent, (None, None))
+    found = glob.glob(str(Path.home() / pattern)) if pattern else []
+    if not found:
+        return None
+    state = {"sid": None, "cwd": None, "titles": {}}
+    with open(found[0], "rb") as f:
+        return next((r[2] for r in (parse(line, state) for line in f) if r and r[0] == "user"), None)
+
+
 def _work_titles(conn) -> dict[str, str]:
     """stoner 가 띄운 작업 세션 ID → 넘긴 일의 제목."""
     return dict(conn.execute("SELECT session_id, title FROM spawned_work WHERE title IS NOT NULL AND title != ''"))

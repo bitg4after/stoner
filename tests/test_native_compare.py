@@ -53,11 +53,11 @@ def dump(db: Path, tmp: Path) -> dict:
     out = {
         "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
         "session": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7]), r[8], t(r[9]), r[10], r[11], t(r[12]),
-                     label.get(r[13], r[13]), r[14])
+                     label.get(r[13], r[13]), r[14], t(r[15]))
                     for r in conn.execute(
             "SELECT session_id, agent, agent_version, env_stack, pid, started_at, last_seen_at, last_prompt_at, ended_at "
-            "IS NOT NULL, waiter_token, messaging_socket, continued_in, turn_ended_at, choice_turn_request, claude_stop_pending "
-            "FROM agent_session ORDER BY session_id")],
+            "IS NOT NULL, waiter_token, messaging_socket, continued_in, turn_ended_at, choice_turn_request, claude_stop_pending, "
+            "work_at FROM agent_session ORDER BY session_id")],
         "worktree": sorted((r[0], r[1], r[2], t(r[3])) for r in conn.execute(
             "SELECT session_id, worktree_path, touches, worked_at FROM session_worktree")),
         "pr": sorted(conn.execute("SELECT session_id, url FROM session_pr")),
