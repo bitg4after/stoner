@@ -1348,10 +1348,11 @@ def views(conn, view, now, root, processes, *, writable=False):
             results[view] = LISTS[view](conn, now, root)
         if view in ("tasks", "sessions", "work"):
             results["responses"] = _responses(conn, now, root, writable=writable)
+        answered = _answered(conn, now) if "responses" in results else []  # 걸린 시간의 말도 이 언어로
     badges = {"responseCount": len(results["responses"][1])} if "responses" in results else {}
     extras = {}
     if "responses" in results:  # 다른 화면을 읽을 때도 내 응답이 함께 저장됨
-        extras["responses"] = {"ownActions": _own_action_count(conn, now), "answered": _answered(conn, now)}
+        extras["responses"] = {"ownActions": _own_action_count(conn, now), "answered": answered}
     if view == "tasks":
         count, leads = goals.role_summary(conn)
         extras["tasks"] = {"goalCount": count}

@@ -1936,8 +1936,12 @@ function answerSent(id, title) {
   renderAnswered();
 }
 
+// What was read out, by answer. It outlives the rows, which go away with the view.
+const answeredTold = new Map();
+
 function renderAnswered() {
   const box = element("answered");
+  if (active !== "responses") element("answered-news").textContent = "";
   const items = active === "responses" ? answeredItems() : [];
   const tr = (ko, en) => language === "ko" ? ko : en;
   box.setAttribute("aria-label", tr("방금 답한 일", "Just answered"));
@@ -1948,7 +1952,8 @@ function renderAnswered() {
     read: () => tr("작업자가 답을 읽었습니다", "The worker read your answer"),
     working: ({stopped}) => stopped ? tr(`${stopped} 멈춰 있던 일이 다시 움직입니다`, `Moving again after waiting ${stopped}`) :
       tr("답을 읽고 일하는 중입니다", "Read. The worker is on it"),
-    replied: () => tr("작업자가 회신했습니다", "The worker replied")
+    replied: () => tr("작업자가 회신했습니다", "The worker replied"),
+    done: () => tr("작업자가 일을 마쳤습니다", "The worker finished the task")
   };
   const news = [];
   const rows = items.map(item => {
@@ -1970,8 +1975,10 @@ function renderAnswered() {
       if (part.textContent !== text) part.textContent = text;
     }
     // Read out a new stage only, not the time that changes every minute.
-    if (row.dataset.stage !== item.stage && row.dataset.next !== item.stage) news.push(item.title + ". " + says[item.stage](item));
-    row.dataset.next = item.stage;
+    // An answer that was already there when the page opened is not news.
+    const told = answeredTold.get(item.id);
+    if (told ? told !== item.stage : justSent.includes(item)) news.push(item.title + ". " + says[item.stage](item));
+    answeredTold.set(item.id, item.stage);
     // The page draws the earlier stage first, so the step to the next one is seen.
     requestAnimationFrame(() => { row.dataset.stage = item.stage; });
     row.disabled = !item.task && !item.session;

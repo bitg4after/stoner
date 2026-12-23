@@ -108,11 +108,11 @@ input, select {
   background: linear-gradient(to right, var(--done) 50%, var(--off) 50%) 100% 0 / 200% 100%; transition: background-position .45s;
 }
 #answered [data-stage] i:first-child,
-#answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"]) i:nth-child(-n+2),
-#answered :is([data-stage="working"], [data-stage="replied"]) i { background: var(--done); border-color: var(--done); }
-#answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"]) i:nth-child(2)::before,
-#answered :is([data-stage="working"], [data-stage="replied"]) i:nth-child(3)::before { background-position: 0 0; }
-#answered :is([data-stage="working"], [data-stage="replied"]) > span:not(.answered-track) { color: var(--done); }
+#answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"], [data-stage="done"]) i:nth-child(-n+2),
+#answered :is([data-stage="working"], [data-stage="replied"], [data-stage="done"]) i { background: var(--done); border-color: var(--done); }
+#answered :is([data-stage="read"], [data-stage="working"], [data-stage="replied"], [data-stage="done"]) i:nth-child(2)::before,
+#answered :is([data-stage="working"], [data-stage="replied"], [data-stage="done"]) i:nth-child(3)::before { background-position: 0 0; }
+#answered :is([data-stage="working"], [data-stage="replied"], [data-stage="done"]) > span:not(.answered-track) { color: var(--done); }
 #answered :is([data-stage="late"], [data-stage="ended"]) > span:not(.answered-track) { color: var(--wait); }
 #answered :is([data-stage="late"], [data-stage="ended"]) i:first-child { background: var(--wait); border-color: var(--wait); }
 @media (prefers-reduced-motion: no-preference) {

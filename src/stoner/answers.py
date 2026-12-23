@@ -24,18 +24,30 @@ class Answer:
     task: int | None
     sent: float
     read: float | None
-    stage: str              # sent → read → working → replied, 안 읽으면 late, 읽기 전에 세션이 끝나면 ended
+    stage: str              # sent → read → working → replied·done, 안 읽으면 late, 읽기 전에 세션이 끝나면 ended
     stopped: float | None   # 답하기 전까지 기다린 시간(초)
 
 
+def _working(conn, sid: str, adapter: str, delivered: float, seen: float, turn_ended: float | None, now: float) -> bool:
+    """답을 읽은 뒤 턴이 돌고 있는지. claude-rewake 로 깨어난 턴은 UserPromptSubmit 이 없어 view_state 가 모름
+    → 전달 뒤에 온 hook 으로 봄."""
+    if lanes.view_state(conn, sid, now) == lanes.RUNNING:
+        return True
+    if adapter != "claude-rewake" or (turn_ended or 0) >= delivered or seen <= delivered:
+        return False
+    waiting = conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
+    return not waiting and now - seen < lanes._num(conn, "lane_stuck_sec")
+
+
 def recent(conn, now: float | None = None) -> list[Answer]:
-    """최근 답 (새것부터, 같은 세션의 같은 일은 마지막 답만). 끝났거나 다른 세션으로 넘어간 일은 뺌."""
+    """최근 답 (새것부터, 같은 세션의 같은 일은 마지막 답만). 다른 세션으로 넘어갔거나, 답을 읽고 마친 것이 아닌데 닫힌 일은 뺌."""
     from stoner import tasks
     now = time.time() if now is None else now
     found, seen = [], set()
-    for payload, mid, sid, sent, parent, adapter, delivered, prompted, ended, pid, agent in conn.execute(
+    for payload, mid, sid, sent, parent, adapter, delivered, acked, prompted, turn_ended, last_seen, ended, pid, agent in conn.execute(
         "SELECT e.payload, m.id, m.to_value, m.created_at, m.reply_to, d.adapter, d.delivered_at, "
-        "s.last_prompt_at, COALESCE(s.ended_at, CASE WHEN s.continued_in IS NOT NULL THEN s.last_seen_at END), s.pid, s.agent "
+        "d.acked_at, s.last_prompt_at, s.turn_ended_at, COALESCE(s.last_seen_at, 0), "
+        "COALESCE(s.ended_at, CASE WHEN s.continued_in IS NOT NULL THEN s.last_seen_at END), s.pid, s.agent "
         "FROM event_log e JOIN message m ON m.id = json_extract(e.payload, '$.id') AND m.created_at = e.ts "
         "JOIN agent_session s ON s.session_id = m.to_value "
         "LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = m.to_value AND d.status = 'delivered' "
@@ -47,24 +59,29 @@ def recent(conn, now: float | None = None) -> list[Answer]:
             continue
         seen.add((sid, task))
         if task is not None:
-            row = conn.execute("SELECT state, owner, handoff_id FROM task WHERE id = ?", (task,)).fetchone()
-            if not row or row[0] not in tasks.OPEN_STATES or row[1] != sid:
+            row = conn.execute("SELECT state, owner, handoff_id, done_at FROM task WHERE id = ?", (task,)).fetchone()
+            if not row or row[1] != sid or row[0] not in (*tasks.OPEN_STATES, "done"):
                 continue
         read = None
         if delivered is not None:
-            read = delivered if adapter in SHOWS_BODY else prompted if (prompted or 0) >= delivered else None
+            # last_prompt_at 은 프롬프트마다 바뀌므로 읽었는지만 보고, 시각은 움직이지 않는 전달 시각으로
+            read = delivered if adapter in SHOWS_BODY or acked or (prompted or 0) >= delivered else None
         gone = ended is not None or (agent != "codex" and pid and not store._alive(pid))
-        if read is not None and (gone or now - read > SHOWN):
+        finished = task is not None and row[0] == "done"
+        if finished and (read is None or (row[3] or 0) < read):
+            continue
+        if read is not None and (gone and not finished or now - read > SHOWN):
             continue
         if read is None:
             stage = "ended" if gone else "late" if now - sent >= LATE else "sent"
-            if gone and ended is not None and now - ended > SHOWN:
+            if gone and now - (ended or max(last_seen, sent)) > SHOWN:
                 continue
         else:
             handoff = row[2] if task is not None else None
             replied = conn.execute("SELECT 1 FROM message WHERE kind = 'reply' AND sender = ? AND created_at >= ? "
                                    "AND reply_to IN (?, ?, ?) LIMIT 1", (sid, read, mid, parent, handoff)).fetchone()
-            stage = "replied" if replied else "working" if lanes.view_state(conn, sid, now) == lanes.RUNNING else "read"
+            stage = "done" if finished else "replied" if replied else \
+                "working" if _working(conn, sid, adapter, delivered, last_seen, turn_ended, now) else "read"
         stopped = sent - answered["since"]
         found.append(Answer(mid, sid, task, sent, read, stage, stopped if stopped >= STOPPED_MIN else None))
     return found

@@ -829,7 +829,8 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
         shown = "waiting-user" if reason else task.state
         if not reason and shown == "waiting-user":
             since = record[-1] or task.created_at  # manual_state_at
-        if shown == "working" and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE):
+        if shown == "working" and not (answer and answer.stage == "working") \
+                and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE):
             shown = IDLE
     # 권한·질문 창이 떠 있는 동안만 빼고 조용 판정 (손으로 waiting-user 로 둔 줄도 오래 그대로면 표시)
     last = max(task.updated_at, seen or 0, answer.read or 0 if answer else 0)

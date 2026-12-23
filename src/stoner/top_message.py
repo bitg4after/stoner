@@ -31,8 +31,18 @@ def binding(conn, task):
 
 
 def asked_since(conn, sid, bound):
-    """When the reply question that this answer is bound to started waiting. None when the answer cannot reach it."""
-    question = (bound or {}).get("question")
+    """When the question that this answer is bound to started waiting. None when the answer cannot reach it.
+    A question asked in plain text names no task, so it counts only when the session has that one open task."""
+    if not bound:
+        return None
+    question = bound.get("question")
+    if not question:
+        marks = ",".join("?" * len(tasks.OPEN_STATES))
+        row = conn.execute(
+            "SELECT since FROM session_wait WHERE session_id=? AND cleared_at IS NULL AND reason=? "
+            f"AND (SELECT group_concat(id) FROM task WHERE owner=? AND state IN ({marks})) = CAST(? AS TEXT)",
+            (sid, lanes.ASK_REASON, sid, *tasks.OPEN_STATES, bound["task"])).fetchone()
+        return row[0] if row else None
     row = question and quote_target(conn, question) == sid and conn.execute(
         "SELECT since FROM session_wait WHERE session_id=? AND cleared_at IS NULL AND reason=? AND reply_id=?",
         (sid, lanes.REPLY_REASON, question)).fetchone()
@@ -165,7 +175,7 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         raise StaleTarget
     question = (quote or bound.get("question")) if bound else None
     # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
-    implied = wait_since is None and not quote and not note
+    implied = wait_since is None and not note and (not quote or quote == (bound or {}).get("question"))
     if implied:
         wait_since = asked_since(conn, sid, bound)
     parent = reply_to or quote
@@ -173,7 +183,7 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     if wait_since is not None:
         wait = conn.execute("SELECT reason,reply_id FROM session_wait WHERE session_id=? AND since=? AND cleared_at IS NULL",
                             (sid, wait_since)).fetchone()
-        if not wait or wait[0] not in lanes.ASK_REASONS or quote or note:
+        if not wait or wait[0] not in lanes.ASK_REASONS or quote and not implied or note:
             raise StaleTarget
         if wait[0] == lanes.REPLY_REASON:
             # The assignment was checked above. Thread this response under the question itself,

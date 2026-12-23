@@ -2332,6 +2332,84 @@ def test_a_queued_answer_is_not_read_until_a_new_turn_starts(answered, adapter):
     assert progress()[0]["stage"] == "working"
 
 
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_woken_claude_worker_counts_as_working_after_its_first_tool(answered):
+    """쉬던 Claude 를 깨운 턴에는 UserPromptSubmit 이 없음: last_prompt_at 이 그대로."""
+    conn, _, mid, progress, task_row = answered
+    now = time.time()
+    _deliver(conn, mid, "claude-rewake", at=now - 120)
+    assert progress()[0]["stage"] == "read"
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='web-sid'", (now - 100,))
+    assert progress()[0]["stage"] == "working" and "working again" in task_row()["reason"]
+    with conn:
+        conn.execute("UPDATE agent_session SET turn_ended_at=? WHERE session_id='web-sid'", (now - 90,))
+    assert progress()[0]["stage"] == "read"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_later_prompt_does_not_bring_an_old_answer_back(answered):
+    conn, _, mid, progress, task_row = answered
+    _age_answer(conn, mid, 2400)
+    _deliver(conn, mid, "codex-queue", at=time.time() - 2390)
+    _turn_state(conn, prompted=time.time())
+    assert progress() == [] and "answered" not in task_row()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_answer_to_finished_work_says_so(answered):
+    conn, tid, mid, progress, _ = answered
+    _deliver(conn, mid)
+    with conn:
+        conn.execute("UPDATE task SET state='done', done_at=? WHERE id=?", (time.time() + 1, tid))
+    assert progress()[0]["stage"] == "done"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_waited_time_uses_the_page_language(answered, monkeypatch):
+    from stoner import i18n
+
+    _, _, _, progress, _ = answered
+    monkeypatch.setattr(i18n, "_cache", dict.fromkeys(i18n._cache, "ko") | {str(store.db_path()): "ko"})  # 서버가 뜬 뒤 언어를 바꿈
+    monkeypatch.delenv("STONER_LANG", raising=False)
+    assert i18n.lang() == "ko"
+    assert progress()[0]["stopped"] == "40m"
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+def test_answers_from_the_terminal_are_followed(seeded, quoted):
+    from stoner import answers, top_message
+
+    conn, tid = seeded
+    now = time.time()
+    if quoted:  # 물은 회신을 인용해 답함
+        hid, qid = _waiting_reply(conn, tid, now - 120)
+        extra = {"quote": qid, "reply_to": hid}
+    else:  # 글로 물은 대기. 이 세션의 열린 일은 하나
+        waittab.mark(conn, "web-sid", lanes.ASK_REASON, now - 120, move=False)
+        extra = {}
+    bound = top_message.binding(conn, tasks.get(conn, tid))
+    with conn:
+        mid, _ = top_message.send(conn, "web-sid", "24", now, bound=bound, **extra)
+    answer, = answers.recent(conn, now)
+    assert (answer.id, answer.task, round(answer.stopped)) == (mid, tid, 120)
+    open_wait = conn.execute("SELECT 1 FROM session_wait WHERE session_id='web-sid' AND cleared_at IS NULL").fetchone()
+    assert bool(open_wait) != quoted  # 글 질문의 대기는 다음 턴이 지움
+
+
+def test_a_plain_question_is_not_tied_to_one_of_several_tasks(seeded):
+    from stoner import answers, top_message
+
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        tasks.add(conn, "Another", now, owner="web-sid")
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, now - 120, move=False)
+    with conn:
+        top_message.send(conn, "web-sid", "24", now, bound=top_message.binding(conn, tasks.get(conn, tid)))
+    assert answers.recent(conn, now) == []
+
+
 def _age_answer(conn, mid, seconds):
     with conn:
         conn.execute("UPDATE event_log SET ts=ts-? WHERE kind='top_message' AND json_extract(payload, '$.id')=?", (seconds, mid))
@@ -2353,13 +2431,16 @@ def test_an_unread_answer_warns_and_a_late_reading_still_shows(answered):
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_answer_progress_stops_when_the_work_moves_on(answered):
-    conn, tid, _, progress, _ = answered
+    conn, tid, mid, progress, _ = answered
     with conn:
         conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (time.time(),))
     assert progress()[0]["stage"] == "ended"
     with conn:
         conn.execute("UPDATE agent_session SET ended_at=NULL, agent='claude', pid=999999 WHERE session_id='web-sid'")
     assert progress()[0]["stage"] == "ended"
+    _age_answer(conn, mid, 1200)  # 종료 기록 없이 죽은 세션도 계속 남지 않음
+    assert progress() == []
+    _age_answer(conn, mid, -1200)
     with conn:
         conn.execute("UPDATE task SET owner='other-sid' WHERE id=?", (tid,))
     assert progress() == []
@@ -2427,11 +2508,12 @@ def test_answer_page_shows_the_stopped_work_moving_again(browser_api, seeded, di
     page.locator("#reply-body").fill("Yes, start with 24")
     page.locator("#reply-body").press("Enter")
     row = page.locator("#answered button")
+    expect(page.locator("#answered-news")).to_contain_text("Waiting to be read")
     expect(row).to_have_attribute("data-stage", "sent")
     expect(row).to_contain_text("Visible task")
     page.reload()  # it does not depend on this page's memory
     expect(row).to_have_attribute("data-stage", "sent")
-    expect(page.locator("#answered-news")).to_contain_text("Waiting to be read")
+    expect(page.locator("#answered-news")).to_be_empty()  # already there when the page opened
     row.focus()
     mid, = conn.execute("SELECT id FROM message WHERE sender='user' AND to_value='web-sid' ORDER BY created_at DESC").fetchone()
     _deliver(conn, mid)
@@ -2443,6 +2525,10 @@ def test_answer_page_shows_the_stopped_work_moving_again(browser_api, seeded, di
     row.click()
     expect(page.locator("body")).to_have_attribute("data-page", "tasks")
     assert page.locator("#answered").is_hidden()
+    expect(page.locator("#answered-news")).to_be_empty()
+    page.go_back()
+    expect(row).to_have_attribute("data-stage", "working")
+    expect(page.locator("#answered-news")).to_be_empty()  # not read out again
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
