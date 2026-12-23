@@ -617,7 +617,7 @@ def run(conn, adapter: Adapter, quiet: bool = False, dry_run: bool = False, roun
 
 def _failed(conn, code: str, now: float, record: bool = True) -> int:
     """미리알림 호출 실패: health 기록(코드만, 본문 없음, 미리보기면 안 남김) + 안내. 종료 코드 1.
-    같은 오류는 한 시간에 한 줄만 기록 — 권한 창에 답할 때까지 5분마다 같은 줄이 쌓이지 않게."""
+    같은 오류는 시각이 바뀔 때마다 한 줄만 기록 (12시대에 한 번, 13시대에 한 번) — 권한 창에 답할 때까지 5분마다 같은 줄이 쌓이지 않게."""
     from stoner import health
     if record:
         health.observe(conn, "reminders_error", {"id": f"{code}@{int(now // 3600)}", "code": code}, now, source="reminders")

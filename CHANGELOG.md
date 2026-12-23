@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 
-- When Reminders sync gets no response, stoner now says to look for the macOS prompt asking whether stoner may control Reminders. macOS asks again after each Homebrew upgrade, and sync waits until you allow it. The same error is recorded once an hour instead of every 5 minutes.
+- When Reminders sync gets no response, stoner now says to look for the macOS prompt asking whether stoner may control Reminders. macOS asks again after each Homebrew upgrade, and sync waits until you allow it. The same error is recorded once per clock hour instead of every 5 minutes.
 
 ## [0.2.20] - 2026-12-23
 
