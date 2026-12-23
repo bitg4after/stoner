@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import classify, digest, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write
+from stoner import classify, digest, goals, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
@@ -743,8 +743,10 @@ def conversation(conn, sid, now):
 
 
 def _session_and_work(conn, now, root, processes, *, writable=False):
-    sessions, work, _, _, units, worktrees = top.session_work_sections(conn, now, root, None, 40, read_only=True, processes=processes)
-    session_items = {item.ref: item for item in sessions.items if item.ref}
+    sessions, work, live, _, units, worktrees = top.session_work_sections(conn, now, root, None, 40, read_only=True, processes=processes)
+    session_items = {item.ref: item for item in sessions.items if item.kind == "session"}
+    groups = sessions.meta["goals"]
+    leads = {g["owner"] for g in groups if g["owner"]}
     work_items = [item for item in work.items if item.ref]
     visible_work = {item.ref for item in work_items}
     jira_base = (os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")).rstrip("/")
@@ -754,6 +756,9 @@ def _session_and_work(conn, now, root, processes, *, writable=False):
     for sid, item in session_items.items():
         cells = [value for value, _ in item.cells]
         row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work, now, writable=writable)
+        if names := live[sid].get("goals"):
+            row["session"]["goals"] = [_text(name) for name in names]
+            row["filters"].append(top.t("목표 담당" if sid in leads else "목표 워커"))
         for uid in related:
             sessions_by_unit.setdefault(uid, []).append((sid, row["cells"][2]))
         session_rows.append(row)
@@ -772,7 +777,9 @@ def _session_and_work(conn, now, root, processes, *, writable=False):
                    links=[("sessions", sid, title) for sid, title in sessions_by_unit.get(uid, [])])
         row["references"] = _related_urls(prs, [units[uid]["ticket_key"]], jira_base)
         work_rows.append(row)
-    return _session_columns(), session_rows, _work_columns(), work_rows
+    summaries = [{**g, "name": _text(g["name"]), "owner": _text(g["owner"]) or None,
+                  "workers": [_text(sid) for sid in g["workers"]]} for g in groups]
+    return _session_columns(), session_rows, _work_columns(), work_rows, summaries
 
 
 WORK_COLUMNS = ("", "티켓", "제목", "상태", "정리", "PR", "마지막")
@@ -1232,7 +1239,7 @@ def views(conn, view, now, root, processes, *, writable=False):
         if view == "report":
             return {view: {"lang": lang, "palette": palette, "periods": _report(conn, now)}}
         if view in ("sessions", "work"):
-            session_columns, sessions, work_columns, work = _session_and_work(conn, now, root, processes, writable=writable)
+            session_columns, sessions, work_columns, work, groups = _session_and_work(conn, now, root, processes, writable=writable)
             results = {"sessions": (session_columns, sessions), "work": (work_columns, work)}
         elif view == "settings":
             results[view] = _settings(conn, lang, palette_name, writable)
@@ -1243,6 +1250,20 @@ def views(conn, view, now, root, processes, *, writable=False):
         if view in ("tasks", "sessions", "work"):
             results["responses"] = _responses(conn, now, root, writable=writable)
     badges = {"responseCount": len(results["responses"][1])} if "responses" in results else {}
+    extras = {}
+    if view == "tasks":
+        count, leads = goals.role_summary(conn)
+        extras["tasks"] = {"goalCount": count}
+        # Both task rows and taskless waits link to the session. Keep its name
+        # and the message recipient intact, even if a role changes mid-draft.
+        for row in results["tasks"][1]:
+            if row["state"] in tasks.OPEN_STATES or row["state"] == tasks.IDLE:
+                for view_name, sid, _ in row["links"]:
+                    if view_name == "sessions" and sid in leads:
+                        row["goalLead"] = _text(leads[sid])
+    elif view in ("sessions", "work"):
+        extras["sessions"] = {"goals": groups}
     return {key: {"lang": lang, "palette": palette, "columns": columns, "rows": rows, **badges,
+                  **extras.get(key, {}),
                   **({"tagOptions": list(tags.definitions(conn))} if key == "tasks" and writable else {})}
             for key, (columns, rows) in results.items()}

@@ -12,7 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, model_policy, updates, usage
+from stoner import adapters, agents, classify, goals, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, model_policy, updates, usage
 
 _EN = {
     "R 리포트": "R Report", "R/Esc 닫기": "R/Esc Close", "Tab 일간·주간": "Tab Day/Week",
@@ -87,6 +87,9 @@ _EN = {
     "맡은 세션 없음": "no owner session", "f 거르기": "f filter", "t 태그": "t tag",
     "태그        {tags}": "tags        {tags}",
     "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
+    "목표 {n}": "Goals {n}", "목표 담당": "Goal lead", "목표 워커": "Goal worker", "워커": "Worker",
+    "목표 #{name}": "Goal #{name}", "미배정": "Unassigned", "담당 미접속": "Lead offline",
+    "핵심 결과 {done}/{total} · 기한 {due}": "Key results {done}/{total} · Due {due}",
     "완료": "done", "승인": "Approval", "완료 기록": "Record", "기록": "Note", "대기 작업": "Pending",
     "완료만": "Done only", "모든 상태": "All states", "상태·종류": "State · Kind",
     "승인 근거 {source}": "Approval source {source}", "만료 시각 {date}": "Expires {date}",
@@ -532,7 +535,7 @@ def is_badge(role: str) -> bool:
 @dataclass
 class Item:
     text: str
-    kind: str | None = None  # session | unit | message | setting | pr | compose | None(선택 불가)
+    kind: str | None = None  # session | goal | unit | message | setting | pr | compose | None(선택 불가)
     ref: str | None = None
     bold: bool = False
     cells: list[tuple[str, str]] | None = None  # (글자, 역할) 열 목록. 스타일마다 색·정렬을 다르게 그림
@@ -751,6 +754,7 @@ def task_tags(conn, now: float) -> list[str]:
 def task_section(conn, now: float, state_filter: str | None = None, tag_filter: str | None = None) -> Section:
     """요청 할 일표 (tasks.board). 상태별로 묶고, 묶음 첫 줄에만 상태 이름을 보여 줌 (모든 줄이 선택 가능하게)."""
     open_rows, done_rows = tasks.board(conn, now, tag_filter)
+    _, leads = goals.role_summary(conn)
     groups = [(s, [r for r in open_rows if r.shown_state == s]) for s in tasks.VIEW_STATES] + [("done", done_rows)]
     items = []
     for state, rows in groups:
@@ -771,11 +775,14 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
             nxt = tasks.t("다음: {text}", text=task.next_step) if task.next_step else \
                 tasks.t("회신: {text}", text=task.note) if task.note else ""
             done = state == "done"
+            owner = r.owner_title or (task.owner or "-")[:8]
+            if not done and not r.owner_ended and task.owner in leads:
+                owner = f"◆ #{leads[task.owner]} · {owner}"
             item = cell_item([
                 (f"{label} {len(rows)}" if i == 0 else "", TASK_ROLE[state]),
                 (f"{tasks.DONE_MARK[task.state]} #{task.id}" if done else f"#{task.id}", "id"),
                 (task.title + (f"  {tasks._tag_label(r)}" if r.tags else ""), ""),
-                (fit(r.owner_title or (task.owner or "-")[:8], 24), "muted"),
+                (fit(owner, 24), "muted"),
                 (tasks.completion_label(r, now) if done else report.ago(task.updated_at, now), "time"),
                 (flag, "warn" if flag else ""),
             ], "task", str(task.id), bold=state == "waiting-user")
@@ -793,11 +800,28 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                          "idle": sum(r.shown_state == tasks.IDLE for r in open_rows)})
 
 
+def _group_sessions(groups, rows):
+    """Keep one actionable row per session. A shared worker sits under its earliest due goal."""
+    items = []
+    for group in groups:
+        name, owner = group["name"], group["owner"]
+        if owner and owner in rows:
+            item = rows.pop(owner)
+        else:
+            status = t("미배정") if group["status"] == "unassigned" else t("담당 미접속") if not owner else owner[:8]
+            item = Item("◇ " + t("목표 #{name}", name=name) + " · " + status, "goal", name, bold=True)
+        item.sub = t("핵심 결과 {done}/{total} · 기한 {due}", done=group["done"], total=group["total"], due=group["due"])
+        items.append(item)
+        for sid in group["workers"]:
+            if sid in rows:
+                items.append(rows.pop(sid))
+    return items + list(rows.values())
+
+
 def session_work_sections(conn, now: float, root: str, session_limit: int | None, work_limit: int, *,
                           read_only: bool = False, processes=None):
     """Session and work lists shared by the terminal and browser."""
     root = root.rstrip("/") + "/"
-    from stoner import agents
     procs = agents.live_sessions() if processes is None else processes
     units, wts, prs, sessions = report._load(conn, procs)
     categories = dict(conn.execute("SELECT id, jira_category FROM work_unit"))
@@ -806,23 +830,38 @@ def session_work_sections(conn, now: float, root: str, session_limit: int | None
     for sid, s in report.pathless_live(conn, procs).items():
         live.setdefault(sid, {**s, "paths": [], "looked": 0})
     names = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE ended_at IS NULL"))
-    roles = dict(conn.execute("SELECT session_id, role FROM session_role"))
+    roles = dict(conn.execute("SELECT session_id, role FROM session_role WHERE role NOT GLOB 'goal:*'"))
     unit_tags = tags.read_by_unit(conn) if read_only else tags.by_unit(conn)
     path_unit = {w["path"]: u for u, ws in wts.items() for w in ws if not w["is_base"]}
 
-    session_items = []
-    for sid, s in sorted(live.items(), key=lambda kv: -kv[1]["seen"])[:session_limit]:
+    groups = goals.session_groups(conn, live, now)
+    leads = {}
+    for group in groups:
+        owner = group["owner"]
+        if owner:
+            leads.setdefault(owner, len(leads))
+        for sid in ([owner] if owner else []) + group["workers"]:
+            live[sid].setdefault("goals", []).append(group["name"])
+    rows = {}
+    order = sorted(live, key=lambda sid: (leads.get(sid, len(leads)), -live[sid]["seen"]))
+    for sid in order[:session_limit]:
+        s = live[sid]
         touched = ", ".join(sorted({p.removeprefix(root) for p in s["paths"]})) or "-"
         if s["looked"]:
             touched += "  " + t("(참고 {n}곳)", n=s["looked"])
         mine = tags.label(sorted({n for p in s["paths"] for n in unit_tags.get(path_unit.get(p), [])}))
-        s["display_title"] = (f"[{roles[sid]}] " if sid in roles else "") + (names.get(sid) or "-") + (f" {mine}" if mine else "")
-        session_items.append(cell_item([
+        prefix = f"[{roles[sid]}] " if sid in roles else ""
+        if s.get("goals"):
+            label = ("◆ " + t("목표 담당")) if sid in leads else ("↳ " + t("워커"))
+            prefix = label + " " + tags.label(s["goals"]) + " · "
+        s["display_title"] = prefix + (names.get(sid) or "-") + (f" {mine}" if mine else "")
+        rows[sid] = cell_item([
             (sid[:8], "id"), (s["agent"], f"agent:{s['agent']}"),
-            (fit(s["display_title"], 36), ""),
+            (fit(s["display_title"], 56 if s.get("goals") else 36), "accent" if sid in leads else ""),
             (s["version"] or "?", "muted"),
             (s["env"] or "-", "muted"), (report.ago(s["seen"], now), "time"), (touched, ""),
-        ], "session", sid))
+        ], "session", sid, bold=sid in leads)
+    session_items = _group_sessions(groups, rows)
 
     def last_of(u):
         return max((w["last"] or 0 for w in wts[u]), default=0)
@@ -856,9 +895,10 @@ def session_work_sections(conn, now: float, root: str, session_limit: int | None
         ], "unit", u, bold=live_mark))
 
     none = [Item(t("없음"))]
-    session_section = Section(t("살아 있는 세션 {n}", n=len(live)), session_items or none, tab=t("세션 {n}", n=len(live)),
+    goal_count = " · " + t("목표 {n}", n=len(groups)) if groups else ""
+    session_section = Section(t("살아 있는 세션 {n}", n=len(live)) + goal_count, session_items or none, tab=t("세션 {n}", n=len(live)),
                               headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")],
-                              meta={"sessions": True})
+                              meta={"sessions": True, "goals": groups})
     work_section = Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
                            headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"], meta={"work": True})
     return session_section, work_section, live, active, units, wts
@@ -1524,6 +1564,9 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         return title, [line for raw in (top_docs.read(ref) or t("문서 없음")).splitlines() for line in memo.wrap(raw, cols)]
     if kind == "unit":
         return _unit_detail(conn, ref, now, root, expanded)
+    if kind == "goal":
+        goal = goals.get(conn, ref)
+        return t("목표 #{name}", name=ref), goals.render(conn, goal, now) if goal else [t("기록 없음")]
     if kind in ("session", "open_session"):
         row = conn.execute("SELECT agent, agent_version, env_stack, start_cwd, pid, started_at, last_seen_at, "
                            "last_prompt_at, ended_at, title, continued_in FROM agent_session WHERE session_id = ?",
@@ -1556,6 +1599,9 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
             t("상태          {state}", state=t("종료") if ended else t("활성")),
             place,
         ]
+        _, leads = goals.role_summary(conn)
+        if name := leads.get(ref):
+            lines.insert(2, Item("◆ " + t("목표 담당") + " #" + name + "  →", "goal", name, bold=True))
         # 대화를 백그라운드로 옮기면 같은 대화가 새 세션 ID 로 이어지고, 기록은 새 세션으로 합쳐 둠
         if continued:
             lines.append(Item(t("합쳐짐        → {sid}  (같은 대화가 이 세션 ID 로 이어짐, Enter 로 열기)", sid=continued[:8]),
@@ -1876,8 +1922,8 @@ def cell_width(text: str, role: str, style: str) -> int:
     return width(text) + (2 if style == "badge" and is_badge(role) and text.strip() else 0)
 
 
-def col_widths(items: list[Item], headers: list[str] | None, style: str, w: int) -> list[int] | None:
-    """열 너비: 마지막 열 빼고 내용(표 스타일이면 머리글 포함) 중 가장 긴 폭, 최대 32칸."""
+def col_widths(items: list[Item], headers: list[str] | None, style: str, w: int, *, goal_titles=False) -> list[int] | None:
+    """열 너비는 최대 32칸. 목표 역할이 붙은 세션은 제목도 읽히도록 56칸까지 쓴다."""
     rows = [it.cells for it in items if it.cells]
     if not rows:
         return None
@@ -1887,7 +1933,7 @@ def col_widths(items: list[Item], headers: list[str] | None, style: str, w: int)
         cand = [cell_width(r[i][0], r[i][1], style) for r in rows if i < len(r)]
         if headers and i < len(headers):
             cand.append(width(headers[i]))
-        widths.append(min(32, max(cand, default=0)))
+        widths.append(min(56 if goal_titles and i == 2 else 32, max(cand, default=0)))
     widths.append(max(1, w - sum(widths) - (n - 1)))
     return widths
 
@@ -2146,7 +2192,7 @@ class App:
             self.sections[0].meta["today"] = self.today_line(conn)
             self.stream = stream_section(conn, self.root, self.audience)
             for index, before in enumerate(previous):
-                if not before.priority_columns or (reset_cursor and index == self.active):
+                if not (before.priority_columns or before.meta.get("sessions") is True) or (reset_cursor and index == self.active):
                     continue
                 old_index = min(self.cursor[index], len(before.items) - 1)
                 selected = before.items[old_index]
@@ -2823,7 +2869,7 @@ class App:
                 self.reply_message(self.detail[3])
             elif key == ord("m") and line and line.kind in ("session", "open_session"):  # 작업 상세의 세션 줄
                 self.message_session(line.ref)
-            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("message", "event"):
+            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("message", "event", "goal"):
                 self.open_detail(line.kind, line.ref, push=True)
             elif key == ord("t") and (target := self.lineage_target(line)):
                 self.open_detail(*target, push=True)
@@ -3086,7 +3132,7 @@ class App:
             line = self.detail_line()
             extra = {"pr": [t("Enter/g PR 열기"), t("c PR 링크 복사")],
                      "session": [t("Enter/g 세션 이동"), t("m 메시지"), t("c ID 복사")],
-                     "open_unit": [t("→/Enter 작업 상세")],
+                     "open_unit": [t("→/Enter 작업 상세")], "goal": [t("→/Enter 상세")],
                      "open_session": [t("→/Enter 상세"), t("g pane 이동"), t("c ID 복사")],
                      "compose": [t("Enter 보내기")], "fold": [t("Enter/→ 펼치기·접기")],
                      "prod": [t("Enter 전체 ↔ 운영 PR 만")], "memo": [t("Enter 메모 열기"), t("e 고치기"), t("x 끝냄·되돌림")],
@@ -3273,7 +3319,8 @@ class App:
             (self.draw_preview if self.preview_shown else self.draw_stream)(stdscr, y0, x0 + w - pw, h, pw)
             w -= pw + 3
         widths = (priority_widths(sec, self.style, w) if sec.priority_columns else
-                  col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w))
+                  col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w,
+                             goal_titles=bool(sec.meta.get("goals"))))
         if self.style == "table" and sec.headers and widths:
             put_cells(stdscr, y0, x0, w, [(hd, "muted") for hd in sec.headers], "table", widths, base=curses.A_BOLD)
             put(stdscr, y0 + 1, x0, "─" * w, role_attr("muted"), w)

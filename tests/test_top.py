@@ -791,6 +791,120 @@ def test_memo_source_label():
     assert top.memo_source(Memo(3, "x", "abcdef123456", None, None, 0, None), {}) == "abcdef12"
 
 
+def test_open_goals_group_live_sessions_without_guessing_from_titles(db):
+    from stoner import agents, goals, tags, tasks
+    conn, _ = db
+    now = time.time()
+    live = agents.LiveSessions({sid: os.getpid() for sid in ("sess-1", "lead", "child", "other")}, {"claude"})
+    with conn:
+        for sid in ("lead", "child", "other"):
+            conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES "
+                         "(?,'claude',?,?,?,?)", (sid, os.getpid(), now, now + 3, "Release schedule" if sid == "lead" else "goal #launch orchestrator"))
+        for name in ("launch", "waiting", "closed", "absent"):
+            goals.add(conn, name, "Keep it simple", "2099-09-01", ["One", "Two", "Removed"], now)
+        goals.register_orchestrator(conn, "launch", "lead", now)
+        goals.register_orchestrator(conn, "absent", "gone", now)
+        goals.close(conn, "closed", "done", now)
+        goals.check(conn, "launch", 1, "done", now)
+        conn.execute("UPDATE goal_key_result SET removed_at=? WHERE goal='launch' AND seq=3", (now,))
+        tid = tasks.add(conn, "Tagged worker", now, owner="sess-1")
+        tags.add_task(conn, tid, ["launch", "waiting"], now, "manual")
+        old = tasks.add(conn, "Done", now, owner="other", state="done")
+        tags.add_task(conn, old, ["launch"], now, "manual")
+        mid = mailbox.send(conn, kind="handoff", to_type="session", to_value="child", sender="lead",
+                           body="Do a check", tags=["launch"], now=now, sender_verified=True)
+
+    def sessions(limit=None):
+        return top.session_work_sections(conn, now, "/r", limit, 10, processes=live, read_only=True)[0]
+
+    section = sessions()
+    rendered = top.render_text([section], 78)
+    assert "목표 담당 #launch" in rendered and "핵심 결과 1/2" in rendered and "2099-09-01" in rendered
+    assert "Release schedule" in rendered
+    assert "#absent" in rendered and "담당 미접속" in rendered and "#waiting" in rendered and "미배정" in rendered
+    assert "#closed" not in rendered and "gone" not in rendered
+    rows = [item for item in section.items if item.kind == "session"]
+    assert [i.ref for i in rows] == ["lead", "child", "sess-1", "other"]
+    assert rows[0].bold and "워커" in rows[1].text and "워커" in rows[2].text and "워커" not in rows[3].text
+    assert [i.ref for i in sessions(1).items if i.kind == "session"] == ["lead"]
+    with conn:
+        lead_task = tasks.add(conn, "Plan release", now, owner="lead")
+    board = {row.ref: row for row in top.task_section(conn, now).items}
+    assert "◆ #launch" in board[str(lead_task)].cells[3][0]
+    assert "◆" not in board[str(tid)].cells[3][0]
+    with conn:
+        tags.rename_tag(conn, "launch", "renamed", now + 1)
+        tags.remove_task(conn, tid, ["waiting"], now + 1)
+    rows = [i for i in sessions().items if i.kind == "session"]
+    assert "담당 #renamed" in rows[0].text and "워커" in rows[1].text and "#waiting" not in rows[2].text
+    with conn:
+        mailbox.ack(conn, mid, "child", now + 2, "completed")
+        goals.close(conn, "renamed", "done", now + 3)
+    assert "목표 담당" not in top.render_text([sessions()])
+    assert all("워커" not in i.text for i in sessions().items)
+
+
+def test_goal_worker_needs_an_open_tagged_task_or_current_verified_delegation(db):
+    from stoner import goals, tags, tasks
+    conn, _ = db
+    now = time.time()
+    live = {sid: {"seen": now} for sid in ("sess-1", "verified", "expired", "other", "unverified", "removed")}
+    with conn:
+        goals.add(conn, "launch", "Release", "2099-06-01", ["Review"], now)
+        goals.register_orchestrator(conn, "launch", "sess-1", now)
+        for sid in ("verified", "expired", "other", "unverified", "removed"):
+            mid = mailbox.send(conn, kind="handoff", to_type="session", to_value=sid,
+                               sender="other" if sid == "other" else "sess-1", sender_verified=sid != "unverified",
+                               body="Work", tags=["launch"], now=now, ttl=1 if sid == "expired" else 60)
+        task_id = tasks.add(conn, "Remove this tag", now, handoff_id=mid)
+        tags.add_task(conn, task_id, ["launch"], now, "manual")
+        tags.remove_task(conn, task_id, ["launch"], now + 1)
+    writes = conn.total_changes
+    assert goals.session_groups(conn, live, now + 2)[0]["workers"] == ["verified"]
+    assert goals.session_groups(conn, {}, now + 2)[0]["status"] == "offline"
+    assert conn.total_changes == writes
+
+
+def test_goal_role_transfer_keeps_the_selected_session_and_updates_its_detail(db, monkeypatch):
+    from stoner import agents, goals
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at) VALUES "
+                     "('next','claude',?,?,?)", (os.getpid(), now, now))
+        goals.add(conn, "launch", "Release", "2099-06-01", ["Review"], now)
+        goals.add(conn, "later", "Future", "2099-08-01", ["Prepare"], now)
+        goals.register_orchestrator(conn, "launch", "sess-1", now)
+    live = agents.LiveSessions({"sess-1": os.getpid(), "next": os.getpid()}, {"claude"})
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {"sess-1": {"pane_id": "p1"}})
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("sessions") is True)
+    app.on_tabs = False
+    assert app.selected().ref == "sess-1"
+    app.open_selected()
+    app.dcursor = next(i for i, line in enumerate(app.detail[1]) if isinstance(line, top.Item) and line.kind == "goal")
+    assert "#launch" in app.detail_line().text
+    app.handle(10, 40)
+    assert app.detail[2:] == ("goal", "launch") and "Review" in text(app.detail[1])
+    app.handle(27, 40)
+    assert app.detail[2:] == ("session", "sess-1")
+    with conn:
+        goals.register_orchestrator(conn, "launch", "next", now + 1, replace=True)
+    app.reload()
+    assert not any(isinstance(line, top.Item) and line.kind == "goal" for line in app.detail[1])
+    app.handle(27, 40)
+    assert app.selected().ref == "sess-1" and "목표 담당" not in app.selected().text
+    assert app.sections[app.active].items[0].ref == "next"
+    app.cursor[app.active] = 1
+    assert app.selected().kind == "goal"
+    app.handle(ord("m"), 40)
+    assert not app.compose
+    app.open_selected()
+    assert app.detail[2:] == ("goal", "later") and "Prepare" in text(app.detail[1])
+
+
 def test_session_without_worktree_is_listed_with_role(db, tmp_path):
     """git 저장소 밖에서 뜬 세션(stoner listen 이 띄운 dispatcher 등)도 살아 있으면 세션 목록에 나옴."""
     conn, _ = db

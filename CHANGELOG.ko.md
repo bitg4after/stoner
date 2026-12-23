@@ -5,6 +5,9 @@
 버전 규칙: [Semantic Versioning](https://semver.org/lang/ko/). 형식: [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/).
 
 ## [Unreleased]
+### 추가
+
+- `stoner top`의 터미널과 웹에서 열린 목표별로 담당 세션과 워커를 묶어 표시합니다. 담당자가 미접속이거나 미배정이어도 핵심 결과 달성 수와 기한을 볼 수 있습니다. 웹에서는 **할 일** 옆의 **목표**를 눌러 목록을 엽니다.
 
 ## [0.2.19] - 2026-12-22
 

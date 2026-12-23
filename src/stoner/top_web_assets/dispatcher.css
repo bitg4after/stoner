@@ -126,6 +126,10 @@ html[data-personal]:has(body:not(.worker-open)) { scroll-padding-bottom: var(--d
   #desk #desk-toggle { gap: .24rem; font-size: .78rem; padding-inline: .35rem; }
   #desk .desk-tools { gap: .14rem; }
 }
+/* Keep the navigation within the viewport before fitViews moves Memos into More. */
+@media (max-width: 430px) {
+  [data-personal] #views > button[data-view="memos"] { display: none; }
+}
 @media (max-width: 560px) {
   [data-personal] #views { flex: 1; justify-content: space-between; }
   [data-personal] #views > button, #more-views summary { padding-inline: .23rem; font-size: .83rem; }

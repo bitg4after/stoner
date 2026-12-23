@@ -191,6 +191,65 @@ def names(conn, state: str | None = "open") -> list[str]:
     return [r[0] for r in conn.execute(q + " ORDER BY due_at, name", args)]
 
 
+def role_summary(conn) -> tuple[int, dict[str, str]]:
+    """Open goal count and explicit lead labels for task lists. Never infer roles from titles."""
+    rows = conn.execute(
+        "SELECT g.name, s.session_id FROM goal g LEFT JOIN session_role r ON r.role='goal:' || g.name "
+        "LEFT JOIN agent_session s ON s.session_id=r.session_id AND s.ended_at IS NULL "
+        "WHERE g.state='open' ORDER BY g.name"
+    ).fetchall()
+    return len(rows), {sid: name for name, sid in rows if sid}
+
+
+def session_groups(conn, live, now: float) -> list[dict]:
+    """Open goals for Top. Only an explicit role identifies a lead, even on a pathless session."""
+    from stoner import tasks
+    groups = {}
+    for name, due, owner, done, total in conn.execute(
+        "SELECT g.name, g.due_at, r.session_id, count(k.done_at), count(k.seq) FROM goal g "
+        "LEFT JOIN session_role r ON r.role='goal:' || g.name "
+        "LEFT JOIN goal_key_result k ON k.goal=g.name AND k.removed_at IS NULL "
+        "WHERE g.state='open' GROUP BY g.name ORDER BY g.due_at, g.name"
+    ):
+        groups[name] = {
+            "name": name, "due": datetime.fromtimestamp(due).date().isoformat(), "done": done, "total": total,
+            "owner": owner if owner in live else None,
+            "status": "live" if owner in live else "offline" if owner else "unassigned",
+            "workers": [],
+        }
+    if not groups or not live:
+        return list(groups.values())
+
+    # A removed task tag or an old assignment must not come back via the original handoff.
+    marks = ",".join("?" for _ in tasks.OPEN_STATES)
+    linked = set(conn.execute(
+        "SELECT g.name, k.owner FROM goal g JOIN task_tag t ON t.tag=g.name JOIN task k ON k.id=t.task_id "
+        f"WHERE g.state='open' AND t.removed_at IS NULL AND k.state IN ({marks})", tasks.OPEN_STATES))
+    # A lead can delegate directly without creating a dispatcher task. Use the
+    # current role and a matching handoff tag together, never the message title.
+    # Match idx_message_addr for live recipients without scanning the full mailbox.
+    aliases = tags.aliases(conn)
+    for name, sid, tag in conn.execute(
+        "SELECT g.name, m.to_value, j.value FROM goal g JOIN session_role r ON r.role='goal:' || g.name "
+        "JOIN message m ON m.sender=r.session_id JOIN json_each(CASE WHEN json_valid(m.tags) THEN m.tags END) j "
+        "WHERE g.state='open' AND m.kind='handoff' AND m.to_type='session' AND m.tags IS NOT NULL "
+        "AND m.to_type || ':' || m.to_value IN (SELECT 'session:' || value FROM json_each(?)) "
+        "AND m.state IN ('submitted','accepted','working') "
+        "AND (m.state!='submitted' OR m.expires_at IS NULL OR m.expires_at>?) "
+        "AND NOT EXISTS (SELECT 1 FROM task WHERE handoff_id=m.id) "
+        "AND NOT EXISTS (SELECT 1 FROM message_unverified_sender WHERE message_id=m.id)", (json.dumps(list(live)), now)
+    ):
+        if aliases.get(tag, tag) == name:
+            linked.add((name, sid))
+    roles = {sid for sid, in conn.execute("SELECT session_id FROM session_role")}
+    for name, sid in linked:
+        if name in groups and sid in live and sid not in roles:
+            groups[name]["workers"].append(sid)
+    for group in groups.values():
+        group["workers"].sort(key=lambda sid: (-live[sid]["seen"], sid))
+    return list(groups.values())
+
+
 def workload(conn, name: str, units: list[str], since: float | None = None, until: float | None = None) -> dict:
     """태그가 붙은 작업량: 작업 수 · PR 수(머지) · 끝난 할 일 수 · 마지막 활동. since 를 주면 그 기간 안 것만 셈."""
     lo, hi = since or 0, until or 1e18
