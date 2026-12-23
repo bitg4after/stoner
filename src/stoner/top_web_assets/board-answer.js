@@ -249,9 +249,10 @@ const boardAnswers = (() => {
     return late.length > 0;
   }
 
-  // What was typed survives a reload in this tab. "allow" is typed again.
-  const store = () => [...entries.values()].filter(state => state.body.trim() && !state.sending && !state.done)
-    .map(({key, body, title, error, unsure, signature, request, said, card}) => ({key, body, title, error, unsure, signature, request, said, card, confirm: ""}));
+  // What was typed survives a reload in this tab. "allow" is typed again. An answer on its way keeps its request ID: sent again, it counts once.
+  const store = () => [...entries.values()].filter(state => !state.done && (state.sending || state.body.trim()))
+    .map(({key, body, title, error, unsure, signature, request, said, card, sending}) => ({key, body, title, signature, request, said, card, confirm: "",
+      error: sending ? text().retry : error, unsure: sending ? unsure || said : unsure}));
   const restore = kept => { for (const state of kept) if (!entries.has(state.key)) entries.set(state.key, state); };
 
   const done = row => Boolean(entries.get(key(row))?.done), sending = row => Boolean(entries.get(key(row))?.sending);

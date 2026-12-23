@@ -95,7 +95,7 @@ const board = (() => {
   const said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set(), log = [];
   const passed = new Set();  // the cards seen since the chat opened
   const gave = new Map(), RECENT = 3600;  // the last answer to each agent, which can still be corrected: [question, answer line, answer]
-  let open = null, shown = null, told = "", answeredIn = false, coming = null, asking = 0;  // the chat next to the board; told: what became of the last answer, coming: the card that "next question" opens
+  let open = null, shown = null, told = "", picked = null, answeredIn = false, coming = null, asking = 0;  // the chat next to the board; told: what became of the last answer, coming: the card that "next question" opens
   let talking = null, missed = false, stacked = false;  // the session whose conversation is shown; whether Back closes the chat
 
   // A command keeps its own scroll position, like a column.
@@ -529,6 +529,7 @@ const board = (() => {
     } else flying.delete(card.id);
     if (state.done) {
       const row = (card.requests || []).find(row => answers.key(row) === state.key), [asked, command] = row ? question(row) : [state.title];
+      picked = null;
       gave.set(card.id, [row?.ask.kind === "reply" && !row.questionLine && !row.ask.summary ? "" : command || asked, answers.saidText(state), state.said]);
       note(text().gave(name(card), ...gave.get(card.id)), "answer", card.id, state.said);
       keep(card, answers.saidText(state), true, row);
@@ -597,11 +598,13 @@ const board = (() => {
   }
   const head = make("header"), asks = make("div", {class: "requests"});
   pane.append(head, asks);
-  function show(id) {
-    if (open !== id) {
+  const last = id => picked || gave.get(id);
+  function show(id, answer = null) {  // answer: an earlier one from the history, which can be corrected too
+    if (open !== id || answer) {
       open = id;
       shown = null;
-      told = gave.get(id)?.slice(0, 2).filter(Boolean).join(" ") || "";
+      picked = answer;
+      told = last(id)?.slice(0, 2).filter(Boolean).join(" ") || "";
       answeredIn = false;
       coming = null;
       asks.replaceChildren();
@@ -622,7 +625,7 @@ const board = (() => {
     if (!open) return;
     const id = open;
     passed.clear();
-    open = shown = talking = null;
+    open = shown = talking = picked = null;
     asking++;
     answers.forget();
     pane.hidden = true;
@@ -696,7 +699,7 @@ const board = (() => {
     now?.answered && !(now.answered === "refused" && now.sent) && make("p", {class: "now"}, words.result[now.answered]), shown.sent && make("p", {class: "now"}, words.sent[shown.sent.read]),
     make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : quick("nudge", words.nudge, words.nudgeText)),
       shown.chores?.length && quick("did", words.did, words.didText(shown.chores[0].title)),
-      gave.has(open) && quick("change", words.change, words.changeText(...gave.get(open))),
+      last(open) && quick("change", words.change, words.changeText(...last(open))),
       unseen.size > 0 && layered() && button("fresh", words.fresh(unseen.size), reveal)),
     make("p", {class: "no-talk", hidden: true}, words.noTalk)].flat().filter(Boolean);
     const loaded = [...head.querySelectorAll(".quick")].some(el => !el.hidden), without = head.querySelector(".no-talk")?.hidden === false;
@@ -784,6 +787,12 @@ const board = (() => {
     if (old) log.splice(log.indexOf(old), 1);
     if (kind === "lost") history.classList.add("lost");
   }
+  history.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !history.open) return;
+    event.preventDefault();
+    history.open = false;
+    history.querySelector("summary").focus();
+  });
   history.addEventListener("toggle", () => { if (history.open) history.classList.remove("lost"); });
   document.addEventListener("click", event => {  // a press beside the open list closes it, and does nothing else
     if (!history.open || history.contains(event.target) || !event.detail) return;  // no detail: a key pressed this button
@@ -796,8 +805,8 @@ const board = (() => {
   function answersGiven() {
     const known = (data?.given || []).map(item => ({...item, said: answers.label(item)}));
     for (const {card, asked, said, at} of [...known].reverse()) if (Date.now() / 1000 - at < RECENT) gave.set(card, [asked, answers.saidText({said}), said]);
-    const mine = log.filter(([at, , kind, card, said]) => kind !== "answer" || !known.some(item => item.card === card && item.said === said && Math.abs(item.at - at) < 120));
-    return [...mine, ...known.map(({at, card, title, asked, said}) => [at, text().gave(title, asked, answers.saidText({said})), "answer", card])].sort((a, b) => b[0] - a[0]);
+    const mine = log.filter(([at, , kind, card, said]) => kind !== "answer" || !known.some(item => item.card === card && item.said.slice(0, 60) === said.slice(0, 60) && Math.abs(item.at - at) < 120));
+    return [...mine, ...known.map(({at, card, title, asked, said}) => [at, text().gave(title, asked, answers.saidText({said})), "answer", card, said, [asked, answers.saidText({said}), said]])].sort((a, b) => b[0] - a[0]);
   }
   function paintLog() {
     const lines = answersGiven();
@@ -805,13 +814,13 @@ const board = (() => {
     if (!lines.length) return;
     const [summary, list] = history.children;
     summary.replaceChildren(make("span", {}, lines[0][1]), make("b", {}, text().log));
-    list.replaceChildren(...lines.map(([at, line, , id]) => {
+    list.replaceChildren(...lines.map(([at, line, , id, , answer]) => {
       const card = id && data.cards.find(card => card.id === id);
       return make("li", {}, make("time", {}, new Date(at * 1000).toLocaleTimeString(language, {hour: "2-digit", minute: "2-digit"})),
         card && chats(card) ? button("log:" + id + at, line, () => {
           history.open = false;
-          show(id);
-        }, {class: "link"}) : line);
+          show(id, answer);
+        }) : line);
     }));
   }
 

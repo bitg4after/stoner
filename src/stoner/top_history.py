@@ -374,18 +374,20 @@ def given(conn, now):
     """What the user answered on the web in the last day, newest first. The page shows it again after a reload."""
     from stoner import remote, top_board
     found = []
+    # A press that the terminal refused is logged too, and the request may have been answered elsewhere since: only what was taken here counts.
     events = conn.execute(
-        "SELECT e.ts, json_extract(e.payload, '$.token'), json_extract(e.payload, '$.id'), m.to_value FROM event_log e "
-        "LEFT JOIN message m ON e.kind = 'top_message' AND m.id = json_extract(e.payload, '$.id') "
-        "WHERE e.ts > ? AND (e.kind IN ('web_approval', 'web_answer') OR e.kind = 'top_message' AND json_extract(e.payload, '$.answered.since') IS NOT NULL) "
-        "ORDER BY e.ts DESC LIMIT 60", (now - 86400,)).fetchall()
-    for at, token, mid, sid in events:
+        "SELECT e.ts, e.payload, m.to_value FROM event_log e LEFT JOIN message m ON e.kind = 'top_message' AND m.id = json_extract(e.payload, '$.id') "
+        "WHERE e.ts > ? AND (e.kind = 'web_answer' OR e.kind = 'web_approval' AND json_extract(e.payload, '$.answered') "
+        "OR e.kind = 'top_message' AND json_extract(e.payload, '$.answered.since') IS NOT NULL) ORDER BY e.ts DESC LIMIT 60", (now - 86400,)).fetchall()
+    for at, payload, sid in events:
+        payload = json.loads(payload)
+        token, mid, task = payload.get("token"), payload.get("id"), payload.get("work") if "token" in payload else payload["answered"]["task"]
         asked = kind = ""
         if token:
-            row = next(iter(remote._rows(conn, "token = ? AND state = 'done' AND answered_at IS NOT NULL", (token,))), None)
+            row = next(iter(remote._rows(conn, "token = ?", (token,))), None)
             if not row:
                 continue
-            ask, sid, kind, said = web._request(row), row["session_id"], row["kind"], row["answer"] or ""
+            ask, sid, kind, said = web._request(row), row["session_id"], row["kind"], payload.get("answer") or row["answer"] or ""
             asked = web.t("비밀값이 있을 수 있어 명령을 가림") if ask.get("secret") else ask["summary"]
             if kind == "choice" and said.isdigit() and 0 < int(said) <= len(ask["options"]):
                 said = ask["options"][int(said) - 1]
@@ -394,9 +396,9 @@ def given(conn, now):
             if not row:
                 continue
             said = row[0]
-        name = conn.execute("SELECT COALESCE((SELECT title FROM task WHERE owner = ?1 ORDER BY updated_at DESC LIMIT 1), "
-                            "(SELECT title FROM agent_session WHERE session_id = ?1))", (sid,)).fetchone()[0]
-        found.append({"card": "session:" + sid, "at": at, "title": top_board.title(name), "kind": kind,
+        name = conn.execute("SELECT COALESCE((SELECT title FROM task WHERE id = ?), (SELECT title FROM agent_session WHERE session_id = ?))",
+                            (task, sid)).fetchone()[0]
+        found.append({"card": "session:" + sid, "task": task, "at": at, "title": top_board.title(name), "kind": kind,
                       "asked": web._text(asked)[:300], "said": web._text(said)[:200]})
     return found
 
@@ -436,4 +438,11 @@ def timeline(conn, sid, now, *, task=None):
             # Follow-ups belong in the history. Only the current assignment is a reply target.
             item.update(root=roots[0], canQuote=False)
     terminal = _terminal(session[0], sid)
+    # The answers to its questions. One that was typed into the terminal stands there as the user's own words.
+    for item in given(conn, now):
+        if item["card"] == "session:" + sid and item["kind"] and not any(
+                row["mine"] and row.get("text", "").strip() == item["said"] and abs(row["time"] - item["at"]) < 120 for row in terminal):
+            history.append({"id": f"answer-{item['at']}", "time": item["at"], "mine": True, "kind": "answer", "source": "top", "stage": "", "parent": None,
+                            "canQuote": False, "text": item["said"], "asked": item["asked"], "ask": item["kind"],
+                            **({"root": roots[0]} if roots and item["task"] == task else {})})
     return {"rows": sorted([*history, *terminal], key=lambda row: row["time"]), "hasTerminal": bool(terminal)}

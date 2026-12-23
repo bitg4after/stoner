@@ -284,10 +284,19 @@ function keepDrafts() {
     else sessionStorage.removeItem(draftKey);
   } catch { /* no storage: leaving still asks */ }
 }
-document.addEventListener("visibilitychange", () => { if (document.hidden) keepDrafts(); });
+function takeDrafts() {  // the page has them now: a copy of this tab must not send them once more
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(draftKey) || "{}");
+    sessionStorage.removeItem(draftKey);
+    return kept;
+  } catch {
+    return {};
+  }
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) keepDrafts(); else takeDrafts(); });
 addEventListener("pagehide", keepDrafts);
 if (personal) try {
-  const kept = JSON.parse(sessionStorage.getItem(draftKey) || "{}");
+  const kept = takeDrafts();
   board.restore(kept.board || []);
   conversation.restore(kept.talk || []);
 } catch { /* written by another version */ }

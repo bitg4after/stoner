@@ -2205,3 +2205,129 @@ def test_who_is_stuck_longest_comes_first(dispatcher_page, seeded):
     _open(page)
     names = page.locator('[data-column="work"] .card .open').all_inner_texts()
     assert [name for name in names if name.startswith("Stuck")] == ["Stuck for 7200", "Stuck for 3600", "Stuck for 600"]
+
+
+def _given(browser_api):
+    return [(item["title"], item["asked"], item["said"]) for item in json.loads(browser_api("/api/board")[2])["given"]]
+
+
+def test_the_record_names_the_work_that_asked(browser_api, seeded):
+    from tests.test_top_web import _send_top
+    conn, tid = seeded
+    now = time.time()
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, now - 120, move=False)
+    row, = [card["requests"][0] for card in json.loads(browser_api("/api/board")[2])["cards"] if card.get("requests")]
+    status, _ = _send_top(browser_api, {**row["message"], "binding": row["binding"], "body": "gold"})
+    assert status == 200
+    with conn:
+        tasks.add(conn, "Unrelated work that came later", now + 5, owner="web-sid")
+    assert _given(browser_api) == [("Visible task", "", "gold")]
+
+
+def test_a_press_that_the_terminal_refused_is_no_answer(browser_api, seeded, monkeypatch):
+    """It was allowed elsewhere afterwards. The record must not say that the user pressed that here, nor what they pressed in vain."""
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", summary="make one")
+    screen = []
+    _real_terminal(monkeypatch, "something else", lambda *_: True)
+
+    def press(answer):
+        return json.loads(browser_api("/api/sessions/a/answer", method="POST", same_origin=True, payload={"token": "a-1", "answer": answer})[2])["answered"]
+    assert press("n") is False and _given(browser_api) == []
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=?", (time.time(),))
+    assert _given(browser_api) == [] and not screen
+
+
+def test_an_answer_on_its_way_is_not_forgotten_by_a_reload(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "p-1", summary="npm run test")
+    long = "a rather long answer " * 14
+    _ask(conn, "b", "q-1", 50, "question", "Which name?")
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:b").locator("textarea").fill(long)
+    page.wait_for_timeout(QUIET)  # the field has grown
+    _button(_card(page, "session:b"), "Send answer").click()
+    expect(_card(page, "session:b")).to_contain_text("You answered: a rather long")
+    _refresh(page)
+    page.route("**/answer", lambda route: None)  # it never comes back
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("Sending: Allow")
+    page.on("dialog", lambda dialog: dialog.accept())
+    page.reload()
+    expect(_card(page, "session:a")).to_contain_text("It is unknown whether this arrived.")
+    page.locator("#board-log summary").click()
+    assert page.locator("#board-log li", has_text="a rather long answer").count() == 1
+    assert page.evaluate("sessionStorage.getItem('stoner-top-unsent')") is None  # a copy of this tab starts empty
+
+
+def test_an_earlier_answer_is_corrected_from_the_history(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "c-1", 90, "choice", "Which way?", ["Quick", "Clean"])
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Quick").click()
+    expect(_card(page, "session:a")).to_contain_text("You answered: Quick")
+    _close(conn, "c-1", "done")
+    _ask(conn, "a", "p-1", 10, summary="npm run test")
+    page.reload()
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    page.locator("#board-log summary").click()
+    page.locator("#board-log").get_by_role("button", name="Which way?").click()
+    pane = page.locator("#board-pane")
+    expect(pane).to_contain_text("Which way? You answered: Quick")
+    pane.get_by_role("button", name="Write to change the answer").click()
+    expect(page.locator("#reply-body")).to_have_value(re.compile('I answered "Quick" to "Which way\\?"'))
+    thread = pane.locator("#reply-history article")  # the conversation has both questions and both answers
+    expect(thread.filter(has_text="Which way?")).to_contain_text("Quick")
+    expect(thread.filter(has_text="npm run test")).to_contain_text("Allow")
+    page.locator("#board-log summary").click()
+    page.keyboard.press("Escape")
+    expect(page.locator("#board-log ul")).to_be_hidden()
+    expect(pane).to_be_visible()
+
+
+def test_a_question_that_only_a_channel_holds_waits_in_the_list_too(browser_api, seeded):
+    from tests.test_top_web import _rows
+    conn, _ = seeded
+    _ask(conn, "a", "q-1", 300, "question", "Which name?")
+    row, = [row for row in _rows(browser_api) if row["cells"][2] == "Work of a"]
+    assert row["state"] == "waiting-user" and row["ask"]["token"] == "q-1"
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answered_at=?, answer='x'", (time.time(),))
+    row, = [row for row in _rows(browser_api) if row["cells"][2] == "Work of a"]
+    assert row["state"] != "waiting-user"
+
+
+def test_the_list_says_that_typed_words_do_not_choose(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "c-1", 90, "choice", "Which way?", ["Quick", "Clean"])
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.locator('#views [data-view="tasks"]').click()
+    _refresh(page)
+    page.locator("#results").get_by_text("Work of a").first.click()
+    expect(page.locator("#reply-quote")).to_have_text("This does not answer the question above.")
+    expect(page.locator("#reply-body")).to_have_attribute("placeholder", "Something else to tell it")
+
+
+def test_a_press_that_came_too_early_leaves_the_prompt_waiting(browser_api, seeded):
+    """Two prompts at once, recorded in the other order. The second is pressed before its dialog is drawn, so the server closes it."""
+    from tests.test_top_board import _board
+    conn, _ = seeded
+    now = time.time()
+    _ask(conn, "a", "b-1", 60, summary="make two")
+    _ask(conn, "a", "a-1", 59.9, summary="sleep 100")
+    with conn:
+        _turn(conn, "a", now - 100)
+        conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=? WHERE token='a-1'", (now - 20,))
+        conn.execute("UPDATE remote_ask SET state='stale', answer='y', answered_at=? WHERE token='b-1'", (now - 18,))
+    assert _board(browser_api)[1]["session:a"]["column"] == "mine"
+    with conn:  # the tool of that prompt has ended
+        conn.execute("UPDATE remote_ask SET closed_at=? WHERE token='b-1'", (now,))
+    assert _board(browser_api)[1]["session:a"]["column"] == "work"
