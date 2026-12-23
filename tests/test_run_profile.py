@@ -78,13 +78,15 @@ def pyhome(tmp_path):
     if sys.version_info[:2] != (3, 12):
         pytest.skip("M7 profiles support direct Python 3.12 only")
     base, prefix = Path(sys.base_prefix), tmp_path / "py312"
+    if base == Path("/usr"):
+        pytest.skip("system Python: its lib folder holds the whole OS")
     lib = Path("lib") / VER
     skipped = {"test", "site-packages", "idlelib", "tkinter", "turtledemo"}
     copy_into(prefix / "bin", [base / "bin" / VER])
     copy_into(prefix / "lib", [p for p in (base / "lib").iterdir() if p.name != VER])
     copy_into(prefix / lib, [p for p in (base / lib).iterdir() if p.name not in skipped])
     python = prefix / "bin" / VER
-    probe = subprocess.run([python, "-I", "-S", "-c", "import sys; print(sys.prefix)"], capture_output=True, text=True)
+    probe = subprocess.run([python, "-B", "-I", "-S", "-c", "import sys; print(sys.prefix)"], capture_output=True, text=True)
     if probe.returncode or Path(probe.stdout.strip()).resolve() != prefix.resolve():
         pytest.skip("the copied Python installation does not run from its own prefix")
     return SimpleNamespace(prefix=prefix, python=python, stdlib=prefix / lib)
