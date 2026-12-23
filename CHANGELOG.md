@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- A session that stoner started but that never began, for example because it is stuck choosing whether to use a new MCP server, is reported after 3 minutes with what its screen shows (a Codex session after about an hour, without its screen). `stoner log --msg` says so instead of "zero recipients". `stoner close --stale` lists it too. Until now nothing said so and the work handed to it just waited. Turn it off with `stoner config set watchdog_unstarted_sec 0`.
+
 ### Changed
 
 - Telegram replies, buttons and approval cards go out faster: `stoner listen` keeps its connection to Telegram open instead of connecting again for every call. Six calls in a row took 2.2 s instead of 4.8 s on one Mac. A message that was fully sent but got no answer is not repeated on the spot, and proxy setups work as before.
