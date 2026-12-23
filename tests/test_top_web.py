@@ -2333,6 +2333,16 @@ def test_task_last_activity_matches_the_quiet_reason(browser_api, seeded):
     assert row["cells"][4].startswith("10m") and not row["quiet"]
 
 
+def test_memo_list_uses_relative_time_and_keeps_the_exact_time_in_details(browser_api, seeded):
+    conn, _ = seeded
+    created = time.time() - 7200
+    with conn:
+        mid = memo.add(conn, "Relative memo", now=created)
+    row = next(r for r in _rows(browser_api, "memos") if r["id"] == str(mid))
+    assert row["cells"][3].startswith("2h")
+    assert any(time.strftime("%Y-%m-%d %H:%M", time.localtime(created)) in value for _, value in row["facts"])
+
+
 def test_responses_count_only_tasks_without_a_prompt(browser_api, seeded):
     conn, tid = seeded
     now = time.time()

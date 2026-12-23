@@ -5,7 +5,7 @@ const labels = {
     views: ["할 일", "세션", "내 응답", "작업", "이벤트", "메시지", "메모", "설정", "문서", "리포트"],
     navigation: "현황 화면", search: "현재 목록 검색", filter: "필터", all: "전체",
     taskStates: "할 일 상태", taskTag: "태그", allTags: "모든 태그",
-    stateLabels: {"": "ALL", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 조용", idle: "IDLE", review: "리뷰",
+    stateLabels: {"": "전체", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 조용", idle: "유휴", review: "리뷰",
       "waiting-session": "세션 대기", "owner-ended": "세션 종료", done: "완료", failed: "실패", declined: "거절"},
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
@@ -55,7 +55,7 @@ const labels = {
     moreWorktrees: n => `+${n}곳`,
     sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
     goals: "목표", goalLead: "목표 담당", goalWorker: "워커", otherSessions: "일반 세션",
-    keyResults: "핵심 결과", goalDue: "기한", offlineLead: "담당 미접속", noLead: "미배정",
+    keyResults: "핵심 결과", goalDue: "기한", overdue: days => `${days}일 지남`, offlineLead: "담당 미접속", noLead: "미배정",
     workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
     moreWorkedTrees: n => `작업한 곳 ${n}개 더 보기`, lookedTrees: n => `참고한 곳 ${n}개`,
     weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "리포트 발행",
@@ -81,7 +81,7 @@ const labels = {
     views: ["Tasks", "Sessions", "Needs you", "Work", "Events", "Messages", "Memos", "Settings", "Docs", "Report"],
     navigation: "Dashboard views", search: "Search this list", filter: "Filter", all: "All",
     taskStates: "Task status", taskTag: "Tag", allTags: "All tags",
-    stateLabels: {"": "ALL", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ Quiet", idle: "IDLE", review: "Review",
+    stateLabels: {"": "All", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ Quiet", idle: "Idle", review: "Review",
       "waiting-session": "Waiting for session", "owner-ended": "Session ended", done: "Done", failed: "Failed", declined: "Declined"},
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
@@ -131,7 +131,7 @@ const labels = {
     moreWorktrees: n => `+${n} more`,
     sessionRole: "Role", dispatcherRole: "Dispatcher", sessionTags: "Tags",
     goals: "Goals", goalLead: "Goal lead", goalWorker: "Worker", otherSessions: "Other sessions",
-    keyResults: "Key results", goalDue: "Due", offlineLead: "Lead offline", noLead: "Unassigned",
+    keyResults: "Key results", goalDue: "Due", overdue: days => `${days} day${days === 1 ? "" : "s"} overdue`, offlineLead: "Lead offline", noLead: "Unassigned",
     workedTrees: "Worked in", otherRepo: "Unclassified repository",
     moreWorkedTrees: n => `Show ${n} more worktrees`, lookedTrees: n => `Viewed ${n} worktrees`,
     weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish report",
@@ -566,6 +566,12 @@ function groupTaskRows(state, rows, built) {
   return [...pinned, ...items];
 }
 
+// Whole calendar days since a YYYY-MM-DD date, in the viewer's time zone.
+function daysPast(date) {
+  const now = new Date();
+  return Math.round((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - Date.parse(date + "T00:00:00Z")) / 86400000);
+}
+
 // Group headings never become message targets or keyboard stops. One session
 // can have several matching tasks, but it keeps a single row and draft.
 function groupSessions(state, rows, built) {
@@ -606,6 +612,11 @@ function groupSessions(state, rows, built) {
     results.append(meter);
     const date = node("time", words().goalDue + " " + goal.due);
     date.dateTime = goal.due;
+    const late = daysPast(goal.due);
+    if (late > 0) {
+      date.className = "goal-overdue";
+      date.textContent += " · " + words().overdue(late);
+    }
     line.append(results, date);
     for (const sid of members) {
       items.push(entries.get(sid));
@@ -1250,9 +1261,7 @@ function renderTaskStates(state) {
   const rows = listRows(state);
   const counts = new Map(primaryTaskStates.map(key => [key, rows.filter(row => taskMatches(row, key)).length]));
   const buttons = primaryTaskStates.map(key => {
-    const title = personal && !key && language === "ko" ? "전체" :
-      personal && key === "idle" && language === "ko" ? "유휴" : words().stateLabels[key];
-    const button = node("button", title);
+    const button = node("button", words().stateLabels[key]);
     button.type = "button";
     button.dataset.taskState = key;
     button.hidden = Boolean(personal && key && state.data && !counts.get(key) && state.status !== key);

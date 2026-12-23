@@ -225,7 +225,8 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal-heading span { display: inline-flex; align-items: center; gap: .5rem; }
 .goal-heading progress { width: 4.2rem; height: .4rem; accent-color: var(--accent); }
 .goal-heading time { margin-inline-start: auto; }
-.goal-vacancy { color: var(--wait); }
+.goal-vacancy, .goal-heading .goal-overdue { color: var(--wait); }
+.goal-overdue { font-weight: 650; }
 .session-identity { display: flex; gap: .45rem; align-items: baseline; }
 .session-identity .row-title { flex: 1; min-width: 0; }
 .goal-role {
@@ -274,10 +275,11 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 [data-view="work"] td[data-tone="warn"] ~ td:nth-child(5) { color: var(--wait); font-weight: 650; }
 :is([data-view="events"], [data-view="memos"], [data-view="messages"]) tr:not(.inline-detail) > :nth-child(1) { width: 6.4rem; }
 :is([data-view="events"], [data-view="memos"], [data-view="messages"]) tr:not(.inline-detail) > :nth-child(3) { width: 8.5rem; }
+[data-view="messages"] tr:not(.inline-detail) > :nth-child(3) { width: 15rem; overflow-wrap: anywhere; }
 [data-view="messages"] tr:not(.inline-detail) > :nth-child(4) { width: 7.5rem; }
 [data-view="messages"] tr:not(.inline-detail) > :last-child { width: 6rem; white-space: nowrap; }
 .results[data-view="messages"]:has(> aside:not([hidden])) tr:not(.inline-detail) > :nth-child(1) { display: none; }
-[data-view="memos"] tr:not(.inline-detail) > :last-child { width: 9rem; }
+[data-view="memos"] tr:not(.inline-detail) > :last-child { width: 6rem; white-space: nowrap; }
 [data-view="events"] tr:not(.inline-detail) > :nth-child(4) { width: 11rem; max-width: 11rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 [data-view="events"] tr:not(.inline-detail) > :last-child { width: 6rem; white-space: nowrap; }
 @media (max-width: 70rem) {
@@ -329,7 +331,7 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   }
 }
 
-#new-item, #edit-item, #edit-task-state, .dialog-actions button {
+#new-item, #toggle-sections, #dispatcher-archive, #edit-item, #edit-task-state, .dialog-actions button {
   padding: .42rem .7rem; border: 1px solid var(--line);
   border-radius: .35rem; background: var(--surface);
 }

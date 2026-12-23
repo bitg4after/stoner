@@ -10,6 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - **Needs you** in the `stoner top` web view now shows the question a worker asked in its reply above the answer box (personal browser only). It used to say only "Waiting for your reply", so you had to open the chat to read the question. Rows are titled with the task being decided instead of the session name, and the waiting reason in **Tasks** ends with the question.
 - The "Last" column of web tasks shows the last activity, not the last edit to the task. One row used to say both "quiet for 55 minutes" and "2 hours ago". Tasks waiting for another session no longer count as "Needs you", and the "Needs you" page says how many tasks you have to do yourself without a prompt to answer.
+- The web session list highlights goals past their due date with, for example, "2 days overdue". Task status reads "Idle" instead of `IDLE`, and memo times are relative like in other lists, with the exact time in the details. The sender and recipient column of messages is wider, and the "Dispatcher Q&A", "Saved replies" and "Expand all" buttons no longer look disabled.
 
 ## [0.2.20] - 2026-12-23
 
