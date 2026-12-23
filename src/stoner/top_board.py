@@ -10,7 +10,7 @@ session and response lists already show. The operator-only question text is adde
 import re
 from dataclasses import dataclass
 
-from stoner import goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web
+from stoner import assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web
 
 BACKLOG, WORK, MINE, REVIEW, DONE = COLUMNS = ("backlog", "work", "mine", "review", "done")
 _GOAL_PREFIX = re.compile(r"^\s*\[(?:goal|목표)\s+#[^\]]*\]\s*", re.IGNORECASE)
@@ -26,15 +26,19 @@ class Facts:
     crew: int = 0  # agents of its goal that still have work
     prs: int = 0  # open pull requests it created
     lead: bool = False  # leads an open goal
+    member: bool = False  # works for an open goal, perhaps on a lead's direct request without a task of its own
+    gone: bool = False  # it closed: only what it left open still counts
 
 
 def place(f: Facts) -> tuple[str, str] | None:
-    """(column, status) of a live agent, or None when it holds nothing. The first rule that matches wins."""
+    """(column, status) of an agent, or None when it holds nothing. The first rule that matches wins."""
     if f.asks:
         return MINE, "ask"
     if f.chores:
         return MINE, "chore"
-    if not (f.states or f.lead or f.prs):
+    if f.gone:
+        return (REVIEW, "review") if f.prs else None
+    if not (f.states or f.lead or f.member or f.prs):
         return None
     if f.lane == lanes.RUNNING:
         return WORK, "running"
@@ -65,17 +69,32 @@ def _sessions(conn) -> dict[str, dict]:
 
 
 def _open_prs(conn, now, live) -> dict[str, list[tuple[str, float]]]:
-    """Open pull requests by the session that created them, oldest first. sync only refreshes the state of the PRs of
-    closed sessions for SESSION_PR_DAYS, so an older one that still says OPEN proves nothing."""
-    found = {}
-    for sid, url, created in conn.execute(
-        "SELECT sp.session_id, sp.url, sp.created_at FROM session_pr sp JOIN pull_request p ON p.url = sp.url "
+    """Open pull requests by session, oldest first, each under one session: a live one before a closed one, then the
+    latest. sync refreshes the state for SESSION_PR_DAYS. After that, OPEN proves nothing without a recent check."""
+    owner = {}
+    for sid, url, created, checked in conn.execute(
+        "SELECT sp.session_id, sp.url, sp.created_at, p.updated_at FROM session_pr sp JOIN pull_request p ON p.url = sp.url "
         "WHERE p.state = 'OPEN' ORDER BY sp.created_at, sp.url"
     ):
         sid = store.resolve_session(conn, sid)
-        if sid in live or created >= now - sync.SESSION_PR_DAYS * 86400:
-            found.setdefault(sid, []).append((url, created))
+        if created < now - sync.SESSION_PR_DAYS * 86400 and not (sid in live and checked >= now - 2 * 86400):
+            continue
+        if url not in owner or sid in live or owner[url][0] not in live:
+            owner[url] = (sid, created)
+    found = {}
+    for url, (sid, created) in sorted(owner.items(), key=lambda item: (item[1][1], item[0])):
+        found.setdefault(sid, []).append((url, created))
     return found
+
+
+def _gone(conn, sid, live, now) -> bool:
+    """It closed, or never started. A session that stoner has just launched is not in the ledger yet."""
+    if sid in live:
+        return False
+    if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ?", (sid,)).fetchone():
+        return True
+    launched = conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
+    return bool(launched) and not assignment._launching(conn, sid, now)
 
 
 def _repo(conn, sid) -> str:
@@ -98,6 +117,7 @@ def snapshot(conn, now, responses) -> dict:
     groups = goals.session_groups(conn, live, now)
     named = {group["name"] for group in groups}
     leads = {group["owner"]: group["name"] for group in groups if group["owner"]}
+    members = {sid for group in groups for sid in group["workers"]}
     member = {sid: {group["name"] for group in groups if sid in (group["owner"], *group["workers"])} for sid in live}
     task_tags = tags.by_task(conn)
     prs = _open_prs(conn, now, live)
@@ -109,13 +129,18 @@ def snapshot(conn, now, responses) -> dict:
             asks.setdefault(sid, []).append(row)
         else:
             loose.append(row)
+    gone = {sid: _gone(conn, sid, live, now) for sid in {row.task.owner for row in opened if row.task.owner} | {*asks, *prs}}
+    # Work of a closed session goes back to the backlog, unless its card is still here for that work.
+    kept = {row.get("taskNumber") for sid, rows in asks.items() if gone[sid] for row in rows}
+    kept.update(task[0] for sid, links in prs.items() if gone[sid] for _, at in links if (task := _past_task(conn, sid, at)))
     held, vacant = {}, []
     for row in opened:
         sid = row.task.owner
-        if sid and not row.owner_ended and sid not in dispatchers:
+        ended = bool(sid) and (row.owner_ended or gone[sid])
+        if sid and sid not in dispatchers and (not ended or row.task.id in kept):
             held.setdefault(sid, []).append(row)
         else:
-            vacant.append(row)
+            vacant.append((row, ended))
 
     def goals_of(task_ids, sid=None):
         tagged = {tag for task_id in task_ids for tag in task_tags.get(task_id, ()) if tag in named}
@@ -130,19 +155,19 @@ def snapshot(conn, now, responses) -> dict:
                 "since": row.wait_since or row.task.created_at}
 
     def agent_card(sid, crew=None):
-        rows, info, waits = held.get(sid, []), live.get(sid, {}), asks.get(sid, [])
+        rows, info, waits = held.get(sid, []), live.get(sid) or _named(conn, sid), asks.get(sid, [])
         chores = [chore(row) for row in rows if row.task.id in own]
         links = prs.get(sid, [])
         placed = place(Facts(asks=bool(waits), chores=bool(chores), states=tuple(row.task.state for row in rows),
                              lane=lanes.view_state(conn, sid, now), crew=crew["total"] if crew else 0, prs=len(links),
-                             lead=sid in leads))
+                             lead=sid in leads, member=sid in members, gone=gone.get(sid, False)))
         if not placed:
             return None
         column, status = placed
         asked = next((row["taskNumber"] for row in waits if row.get("taskNumber")), None)
         first = chores[0]["task"] if chores and not waits else asked
         rows.sort(key=lambda row: (row.task.id != first, -row.task.updated_at, -row.task.id))
-        past = _past_task(conn, sid, links) if not rows and links and sid not in leads else ()
+        past = _past_task(conn, sid, links[-1][1]) if not rows and links and sid not in leads else ()
         since = {"ask": min((row["openedAt"] or now for row in waits), default=now),
                  "chore": min((item["since"] for item in chores), default=now),
                  "running": info.get("prompt"), "review": links[-1][1] if links else info.get("turn_ended")}.get(status)
@@ -174,7 +199,7 @@ def snapshot(conn, now, responses) -> dict:
         return made
 
     cards = {}
-    agents = dict.fromkeys((*held, *asks, *leads, *(sid for sid in prs if sid not in dispatchers)))
+    agents = dict.fromkeys((*held, *asks, *leads, *members, *(sid for sid in prs if sid not in dispatchers)))
     for sid in agents:
         if sid not in leads and (made := agent_card(sid)):
             cards[made["id"]] = made
@@ -189,21 +214,25 @@ def snapshot(conn, now, responses) -> dict:
 
     former = dict(conn.execute("SELECT role, session_id FROM session_role WHERE role GLOB 'goal:?*'"))
     covered = set()
-    for row in vacant:
+    for row, ended in vacant:
         task, key = row.task, f"task:{row.task.id}"
         fields = {"task": task.id, "title": title(task.title), "goals": goals_of([task.id])}
         if task.id in own:
             item = chore(row)
             cards[key] = card(key, MINE, "chore", item["since"], chores=[item], **fields)
             continue
-        status = "ended" if row.owner_ended else "dispatcher" if task.owner else "unassigned"
+        status = "ended" if ended else "dispatcher" if task.owner else "unassigned"
         covered.update(name for name in fields["goals"] if task.owner and former.get(f"goal:{name}") and
                        store.resolve_session(conn, former[f"goal:{name}"]) == task.owner)
+        # The next step of a task is private except where the task list shows it as well.
+        public = row.shown_state == "waiting-session" or (row.owner_ended and task.state == "waiting-user")
         cards[key] = card(key, BACKLOG, status, row.active_at or task.updated_at, **fields,
-                          note=web._text(task.next_step) if task.state in ("waiting-user", "waiting-session") else "")
+                          note=web._text(task.next_step) if public else "")
     for group in groups:
         name = group["name"]
-        if not group["owner"] and name not in covered:  # its lead's own work is already here to hand out again
+        lead = store.resolve_session(conn, former[f"goal:{name}"]) if former.get(f"goal:{name}") else None
+        starting = cards.get(f"session:{lead}", {}).get("status") == "starting"
+        if not group["owner"] and name not in covered and not starting:  # covered: its lead's own work is here to hand out again
             key = f"goal:{name}"
             cards[key] = card(key, BACKLOG, "goal", None, title=web._text(name), goals=[name], due=group["due"],
                               results=[group["done"], group["total"]], workers=len(group["workers"]))
@@ -213,9 +242,9 @@ def snapshot(conn, now, responses) -> dict:
         task, key = row.task, f"task:{row.task.id}"
         if task.id not in shown:
             repo = _repo(conn, task.owner) if task.owner else ""
-            agent = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (task.owner,)).fetchone()
             cards[key] = card(key, DONE, task.state, row.latest_completion, task=task.id, title=title(task.title),
-                              goals=goals_of([task.id]), repo=repo, session=task.owner, agent=web._text(agent[0]) if agent else "")
+                              goals=goals_of([task.id]), repo=repo, session=task.owner,
+                              agent=web._text(_named(conn, task.owner).get("agent")))
     for made in cards.values():
         made["goals"] = [web._text(name) for name in made["goals"]]
     resting = [sid for sid in live if f"session:{sid}" not in cards and sid not in dispatchers]
@@ -227,15 +256,25 @@ def snapshot(conn, now, responses) -> dict:
     }
 
 
-def _past_task(conn, sid, links):
-    """The finished task a pull request came from: the last one the session had taken by then."""
+def _past_task(conn, sid, at):
+    """The task a pull request came from: the last one the session had taken by then."""
     return conn.execute("SELECT id, title FROM task WHERE owner = ? ORDER BY created_at > ?, created_at DESC, id DESC LIMIT 1",
-                        (sid, links[-1][1])).fetchone() or ()
+                        (sid, at)).fetchone() or ()
 
 
-def managed(rows, session) -> dict:
-    """Card of the temporary Codex thread this dashboard runs itself (top_codex). Its requests are not in the ledger."""
+def _named(conn, sid) -> dict:
+    """Name and agent of a session that may have closed. Its times say nothing about now."""
+    row = conn.execute("SELECT title, agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    return {"title": row[0], "agent": row[1]} if row else {}
+
+
+def managed(rows, session, known=None) -> dict:
+    """Card of the temporary Codex thread this dashboard runs itself (top_codex). Its requests are not in the ledger.
+    known: the card of the same thread when its hooks registered it there as well."""
+    known = known or {}
+    rows = rows + known.get("requests", [])
     column = MINE if rows else WORK
-    return {"id": session["id"], "column": column, "status": "ask" if rows else
-            {"working": "running"}.get(session["state"], "stopped"), "since": None, "title": session["cells"][2], "goals": [],
-            "repo": "", "session": None, "agent": "codex", "managed": True, **({"requests": rows} if rows else {})}
+    return {"since": None, "title": session["cells"][2], "goals": [], "repo": "", **known,
+            "id": session["id"], "column": column, "status": "ask" if rows else
+            {"working": "running"}.get(session["state"], "stopped"), "session": None, "agent": "codex", "managed": True,
+            **({"requests": rows} if rows else {})}

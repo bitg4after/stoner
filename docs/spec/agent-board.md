@@ -48,8 +48,8 @@
 | 칸 | 들어오는 조건 | stoner에서 읽는 값 |
 |---|---|---|
 | 내 답 필요 | 권한 확인, 선택지, 글 질문, 회신 질문을 기다린다. 나에게 직접 해 달라고 한 일도 들어온다 | `session_wait`, `remote_ask`, `waiting-user`, 실행 승인 대기(`user_run`) |
-| 진행 중 | 턴이 열려 있다. 다른 에이전트를 기다리거나, 맡긴 일이 아직 끝나지 않은 목표 담당도 여기 있다 | `lanes.view_state`, `waiting-session`, `goals.session_groups` |
-| 검토·머지 대기 | 턴이 끝났고 그 세션이 만든 PR이 열려 있다. 할 일을 끝냈거나 세션이 닫혔어도 PR이 열려 있으면 여기 있다. 닫힌 세션의 PR은 상태를 새로 확인하는 14일 동안만 보인다 | `session_pr`, `pull_request.state`, `review` |
+| 진행 중 | 턴이 열려 있다. 다른 에이전트를 기다리거나, 맡긴 일이 아직 끝나지 않은 목표 담당도 여기 있다. 목표 담당이 할 일 없이 직접 일을 맡긴 에이전트도 카드가 된다 | `lanes.view_state`, `waiting-session`, `goals.session_groups` |
+| 검토·머지 대기 | 턴이 끝났고 그 세션이 만든 PR이 열려 있다. 할 일을 끝냈거나 세션이 닫혔어도 PR이 열려 있으면 여기 있다. 닫힌 세션의 PR은 상태를 새로 확인하는 14일 동안만 보인다. PR이 열려 있는 일은 백로그에 다시 넣지 않는다 | `session_pr`, `pull_request.state`, `review` |
 | 진행 중의 "멈춤" | 살아 있는데 턴이 끝났고, 질문도 PR도 없고, 할 일은 열려 있다 | `idle`, `quiet_since` |
 | 백로그 | 일하는 에이전트가 없다. 새로 적은 일, 맡았던 에이전트가 끝난 일, 담당 없는 목표 | 새 표, `owner-ended`, 목표 역할 |
 | 끝 | 하루 안에 끝남. 끝냄, 실패, 하지 않음을 글자로 적는다 | `done`, `failed`, `declined` |

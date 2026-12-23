@@ -24,6 +24,10 @@ from tests.test_top_web import _claude_session, _open_wait, _rows, browser_api, 
     (Facts(chores=True, states=("waiting-user", "working"), lane=lanes.RUNNING), (MINE, "chore")),
     (Facts(asks=True, chores=True, states=("working",), lane=lanes.RUNNING, prs=1), (MINE, "ask")),
     (Facts(asks=True), (MINE, "ask")),  # a session without work can still ask
+    (Facts(member=True, lane=lanes.RUNNING), (WORK, "running")),  # its lead asked it directly, without a task
+    (Facts(gone=True, states=("working",), lane=lanes.RUNNING, prs=1), (REVIEW, "review")),  # its last turn never ended
+    (Facts(gone=True, states=("waiting-session",), lead=True), None),
+    (Facts(gone=True, asks=True), (MINE, "ask")),  # a run approval outlives the session that asked
 ])
 def test_the_first_matching_rule_places_an_agent(facts, expected):
     assert place(facts) == expected
@@ -275,3 +279,132 @@ def test_temporary_codex_thread_has_one_card(browser_api, seeded):
     data, cards = _board(browser_api)
     assert cards["codex:thread-1"]["column"] == MINE and len(cards["codex:thread-1"]["requests"]) == 1
     assert data["responseCount"] == json.loads(browser_api("/api/responses")[2])["responseCount"] == 1
+
+
+def _end(conn, sid, now):
+    conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id=?", (now, sid))
+
+
+def _run(conn, rid, sid, now):
+    conn.execute("INSERT INTO user_run(id,path,sha256,size,summary,requester,state,created_at,expires_at,announced_at) "
+                 "VALUES(?,'/p','x',1,'s',?,'announced',?,?,?)", (rid, sid, now - 50, now + 600, now - 40))
+
+
+def test_work_of_a_closed_session_has_one_card(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _turn(conn, "web-sid", now - 300)  # closed in the middle of a turn
+        _pr(conn, "web-sid", 7, now - 200)
+        later = tasks.add(conn, "Taken after the pull request", now - 100, owner="web-sid")
+        _end(conn, "web-sid", now)
+        conn.execute("UPDATE task SET created_at=? WHERE id=?", (now - 900, tid))
+        _claude_session(conn, "asked", now, "Asked")
+        run = tasks.add(conn, "Deploy the site", now, owner="asked")
+        _run(conn, "run1", "asked", now)
+        _end(conn, "asked", now)
+    cards = _board(browser_api)[1]
+    card = cards["session:web-sid"]
+    assert (card["column"], card["task"], card["title"], card["agent"]) == (REVIEW, tid, "Visible task", "codex")
+    assert "more" not in card and f"task:{tid}" not in cards
+    assert (cards[f"task:{later}"]["column"], cards[f"task:{later}"]["status"]) == (BACKLOG, "ended")
+    assert (cards["session:asked"]["column"], cards["session:asked"]["title"]) == (MINE, "Deploy the site")
+    assert f"task:{run}" not in cards
+
+
+def test_a_lead_can_hand_out_work_without_a_task(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        for sid in ("lead", "helper"):
+            _claude_session(conn, sid, now, sid)
+        _turn(conn, "lead", now - 900, now - 800)
+        _turn(conn, "helper", now - 60)
+        goals.add(conn, "ship", "Ship it", "2099-06-09", ["Ready"], now)
+        goals.register_orchestrator(conn, "ship", "lead", now)
+        handoff = mailbox.send(conn, kind="handoff", sender="lead", to_type="session", to_value="helper", body="Part 1", now=now, tags=["ship"])
+        conn.execute("UPDATE message SET state='working' WHERE id=?", (handoff,))
+    data, cards = _board(browser_api)
+    assert (cards["session:helper"]["column"], cards["session:helper"]["status"]) == (WORK, "running")
+    assert cards["session:helper"]["goals"] == ["ship"] and cards["session:lead"]["status"] == "crew" and data["resting"] == 0
+
+
+def test_a_starting_lead_is_shown_once_until_its_launch_fails(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        goals.add(conn, "ship", "Ship it", "2099-06-09", ["Ready"], now)
+        goals.register_orchestrator(conn, "ship", "new-lead", now)
+        lead = tasks.add(conn, "Lead the launch", now, owner="new-lead")
+        tags.add_task(conn, lead, ["ship"], now, "manual")
+        conn.execute("INSERT INTO spawned_work(session_id,spawned_at,launch_expires_at) VALUES('new-lead',?,?)", (now, now + 60))
+    cards = _board(browser_api)[1]
+    assert (cards["session:new-lead"]["column"], cards["session:new-lead"]["status"]) == (WORK, "starting")
+    assert "goal:ship" not in cards
+    with conn:
+        conn.execute("UPDATE spawned_work SET launch_expires_at=?", (now - 1,))
+    cards = _board(browser_api)[1]
+    assert (cards[f"task:{lead}"]["column"], cards[f"task:{lead}"]["status"]) == (BACKLOG, "ended")
+    assert "session:new-lead" not in cards and "goal:ship" not in cards
+
+
+@pytest.mark.parametrize("browser_api", [False, True], indirect=True)
+def test_a_waiting_note_is_shown_only_where_the_task_list_shows_it(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "disp", now, "Dispatcher")
+        conn.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES('dispatcher','disp',?)", (now,))
+        for owner in ("web-sid", "disp"):
+            for state in ("waiting-session", "waiting-user"):
+                tasks.add(conn, "Job", now, owner=owner, state=state, next_step=f"NOTE_{owner}_{state}")
+        _end(conn, "web-sid", now)
+    for waiting in (False, True):
+        if waiting:
+            with conn:
+                _open_wait(conn, "disp", now)
+        listed, board = (browser_api(f"/api/{view}")[2].decode() for view in ("tasks", "board"))
+        for owner in ("web-sid", "disp"):
+            for state in ("waiting-session", "waiting-user"):
+                note = f"NOTE_{owner}_{state}"
+                assert note in listed or note not in board, (note, waiting)
+
+
+def test_a_pull_request_is_shown_once_while_its_state_is_known(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _pr(conn, "web-sid", 7, now - 500)
+        _claude_session(conn, "closed", now, "Closed")
+        conn.execute("INSERT INTO session_pr VALUES('closed','https://github.com/o/shop/pull/7',?)", (now - 100,))
+        _end(conn, "closed", now)
+        _claude_session(conn, "long", now, "Opened weeks ago")
+        _pr(conn, "long", 9, now - 20 * 86400)
+    cards = _board(browser_api)[1]
+    assert cards["session:web-sid"]["prs"] and "session:closed" not in cards and "session:long" not in cards
+    with conn:
+        conn.execute("UPDATE pull_request SET updated_at=? WHERE number=9", (now,))
+    assert _board(browser_api)[1]["session:long"]["column"] == REVIEW
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_temporary_codex_thread_registered_by_its_hooks_keeps_its_work(browser_api, seeded):
+    from stoner.top_codex import Thread
+    conn, tid = seeded
+    owner = browser_api.server.codex = Thread("/r/web", lambda frame: None)
+    owner.thread = "web-sid"
+    with conn:
+        _open_wait(conn, "web-sid", time.time())
+    data, cards = _board(browser_api)
+    assert "session:web-sid" not in cards and cards[owner.overlay("sessions", "en")[0]["id"]]["task"] == tid
+    assert sum(len(card.get("requests", ())) for card in cards.values()) == data["responseCount"] == 1
+
+
+def test_one_line_status_has_no_empty_fields(browser_api, seeded, monkeypatch, capsys):
+    from stoner import top_web
+    with seeded[0] as conn:
+        _run(conn, "run1", "unknown", time.time())
+    dashboard = browser_api.server.dashboard
+    monkeypatch.setattr(top_web, "Dashboard", lambda root, interval: dashboard)
+    top_web.responses_once(None, 120)
+    assert capsys.readouterr().out.splitlines()[-1] == "Run approval · just now"
