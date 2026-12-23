@@ -206,3 +206,11 @@ def test_reading_any_mix_of_dialog_lines_never_fails():
         if dialog:
             for row in rows:
                 claude_dialog.could_be(row, dialog)
+
+
+def test_a_deeply_nested_value_is_unknown_instead_of_an_error():
+    deep = '{"text": ' + "[" * 3000 + "]" * 3000 + "}"
+    dialog = claude_dialog.read(SCREENS["mcp"])
+    row = {"tool_name": "mcp__lab__note_it", "summary": deep}
+    assert claude_dialog.matches(row, dialog) is None and claude_dialog.could_be(row, dialog)
+    assert not remote._shows(row, SCREENS["mcp"])

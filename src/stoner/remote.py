@@ -1815,7 +1815,7 @@ def _is_open(conn, row: dict, screen: str, deny: bool = False) -> bool:
 def _rivals(conn, row: dict, screen: str) -> bool:
     """떠 있는 창의 것일 수도 있는 다른 열린 요청이 있는지 (같은 파일을 고치는 요청 둘, 빈칸만 다른 명령 등).
     마지막 프롬프트 뒤에 기록한 것을 모두 봄: 대기(session_wait)는 Stop 이나 새 창으로 바뀌어도 앞 창이 떠 있을 수 있음.
-    하위 에이전트의 창(머리글 ' · from the … agent')은 프롬프트를 넘겨서도 떠 있을 수 있어 더 옛것까지 봄.
+    하위 에이전트의 창(머리글 ' · from the … agent')은 프롬프트를 넘겨서도 떠 있을 수 있어 한 시간 전 것까지 봄.
     빼는 것은 답이 실제로 들어간 것(done + answered_at — 키 입력에 실패하면 done 이 안 됨)과 끝난 것뿐: 만료·넘어감·건너뜀으로
     닫은 요청의 창은 그대로 떠 있을 수 있음."""
     from stoner import claude_dialog, waittab
@@ -1824,9 +1824,10 @@ def _rivals(conn, row: dict, screen: str) -> bool:
     dialog = claude_dialog.read(screen)
     older = dialog is not None and " · from the " in dialog.title
     others = _rows(conn, "session_id = ?1 AND token <> ?2 AND kind = 'permission' AND (wait_key IS NOT ?3 OR cwd IS NOT ?4) "
-                   "AND NOT (state = 'done' AND answered_at IS NOT NULL) AND closed_at IS NULL AND state <> 'reissued' AND (?5 OR created_at >= "
+                   "AND NOT (state = 'done' AND answered_at IS NOT NULL) AND closed_at IS NULL AND state <> 'reissued' AND (created_at >= ?5 OR created_at >= "
                    "COALESCE((SELECT last_prompt_at FROM agent_session WHERE session_id = ?1), 0) - ?6)",
-                   (row["session_id"], row["token"], row.get("wait_key"), row.get("cwd"), older, STALE_SLACK))
+                   (row["session_id"], row["token"], row.get("wait_key"), row.get("cwd"),
+                    row["created_at"] - 3600 if older else float("inf"), STALE_SLACK))
     if row["tool_name"] in ("계획 승인", _EN["계획 승인"]) and not older:
         # 계획 창은 본 대화만 하나씩 띄움 → 새 계획이 왔으면 앞 계획의 창은 닫힌 것 ('계속 계획' 은 끝남 기록이 없음)
         others = [x for x in others if x["tool_name"] != row["tool_name"] or x["created_at"] > row["created_at"] - waittab.TOGETHER_SEC]

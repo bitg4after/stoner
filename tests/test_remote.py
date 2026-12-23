@@ -1728,6 +1728,15 @@ def test_a_finished_tool_closes_the_request_of_its_own_folder(env):
     assert _row(conn, first)["closed_at"] is None and _row(conn, second)["closed_at"] == 110.0
 
 
+def test_a_subagent_edit_is_not_blocked_by_a_request_of_hours_ago(env):
+    conn, calls = env
+    first, second = _two_edits()
+    with conn:
+        conn.execute("UPDATE remote_ask SET created_at = 9000 WHERE token = ?", (second,))
+        conn.execute("UPDATE agent_session SET last_prompt_at = 8000 WHERE session_id = 's1'")
+    assert remote._is_open(conn, _row(conn, second), SUBAGENT_EDIT)
+
+
 def test_an_odd_dialog_does_not_stop_the_listener(env):
     """화면 글자는 작업 세션이 만들 수 있음: 머리글이 없는 모양에도 flush·/pending·답이 끊기지 않게."""
     conn, calls = env

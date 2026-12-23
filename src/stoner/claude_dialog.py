@@ -145,10 +145,7 @@ def _path(shown: str, row: dict) -> bool:
     cwd, name = row.get("cwd") or "", os.path.expanduser(shown)
     if not name or not (cwd or os.path.isabs(name)):
         return False
-    try:
-        here = [os.path.realpath(os.path.join(cwd, x)) for x in (name, os.path.expanduser((row.get("summary") or "").strip()))]
-    except ValueError:  # 이름에 NUL
-        return False
+    here = [os.path.realpath(os.path.join(cwd, x)) for x in (name, os.path.expanduser((row.get("summary") or "").strip()))]
     return here[0] == here[1]
 
 
@@ -235,7 +232,15 @@ def could_be(row: dict, dialog: Dialog) -> bool:
 
 
 def matches(row: dict, dialog: Dialog, same=_same) -> bool | None:
-    """그 창이 기록한 요청의 창인지. 이 도구의 창 모양을 모르거나 기록이 잘려 말할 수 없으면 None."""
+    """그 창이 기록한 요청의 창인지. 이 도구의 창 모양을 모르거나 기록이 잘려 말할 수 없으면 None.
+    기록과 화면은 작업 세션이 만듦: 이상한 값(깊이 겹친 JSON·파일 이름의 NUL)에도 listen 이 끊기지 않게 모른다고 함."""
+    try:
+        return _matches(row, dialog, same)
+    except (ValueError, RecursionError, OSError):
+        return None
+
+
+def _matches(row: dict, dialog: Dialog, same) -> bool | None:
     from stoner import remote
     tool, summary = row.get("tool_name") or "", (row.get("full_summary") or row.get("summary") or "").strip()
     unsure = None if row.get("truncated") and not row.get("full_summary") else False

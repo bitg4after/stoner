@@ -1108,7 +1108,11 @@ def test_auto_deny_finds_the_prompt_on_screen_among_parallel_ones(env, monkeypat
     for i, name in enumerate(("one", "two")):
         remote.handle_hook("claude", {"session_id": "disp", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
                                       "tool_input": {"command": f"touch {name}.txt"}, "cwd": "/lab/proj"}, T0 + i / 10)
-    assert failover.auto_deny(conn, env["ch"], T0 + 10 * MIN, log=lambda *_: None) and keys == ["escape"]
+    with conn:  # 앞의 셋째 창에 방금 답함 → 이 창은 이제 막 뜸
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, closed_at) "
+                     "VALUES ('z', 'disp', 'permission', 'Bash', 'ls', 'recorded', ?, ?)", (T0 - 1, T0 + 9 * MIN))
+    assert not failover.auto_deny(conn, env["ch"], T0 + 11 * MIN, log=lambda *_: None) and keys == []
+    assert failover.auto_deny(conn, env["ch"], T0 + 20 * MIN, log=lambda *_: None) and keys == ["escape"]
     assert conn.execute("SELECT command FROM remote_ask WHERE answer = 'n'").fetchall() == [("touch one.txt",)]
 
 

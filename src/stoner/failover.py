@@ -465,10 +465,15 @@ def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
     rows = remote._rows(conn, f"session_id = ? AND kind = 'permission' AND {OPEN_ASK_SQL} "
                               "AND mode IS NOT ? AND created_at <= ? AND created_at > ? ORDER BY created_at DESC",
                         (role.session_id, remote.CODEX_WORKER, now - deny_sec, now - watchdog.WINDOW))
+    # 함께 부른 도구의 창은 앞 창에 답해야 뜸 → 요청한 때가 아니라 이 세션의 마지막 요청·답·끝남부터 셈 (방금 뜬 창을 거부하지 않게)
+    latest = conn.execute("SELECT MAX(MAX(COALESCE(origin_at, created_at), COALESCE(answered_at, 0), COALESCE(closed_at, 0))) "
+                          "FROM remote_ask WHERE session_id = ?", (role.session_id,)).fetchone()[0]
+    if latest and latest > now - deny_sec:
+        return False
     for row in rows[:AUTO_DENY_ROWS]:  # 함께 부른 도구는 창이 하나씩 떠서 마지막 요청의 창이 아닐 수 있음 → 화면과 맞는 것
         if not remote._deny_on_screen(conn, row):
             continue
-        what = f"{row.get('tool_name') or ''} {(row.get('summary') or '').splitlines()[0][:80]}".strip()
+        what = f"{row.get('tool_name') or ''} {next(iter((row.get('summary') or '').splitlines()), '')[:80]}".strip()
         ago = watchdog._ago(now - row["created_at"])
         with conn:
             conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = 'n' WHERE token = ?",
