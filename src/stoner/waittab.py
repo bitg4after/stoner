@@ -159,13 +159,18 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
 def _finish(conn, session_id: str, now: float, keys: list[str], cwd: str | None) -> bool:
     """끝난 도구의 확인 창 기록에 표시 (remote._rivals·_moved_on). 함께 부른 다른 도구의 창이 아직 답을 기다리면
     대기를 그 창의 것으로 넘기고 True: hook 이 뒤바뀐 순서로 기록돼도 남은 창의 대기가 풀리지 않게.
-    같은 명령이 여러 폴더에 있으면 그 폴더의 것부터 (cd 한 명령은 끝난 뒤 cwd 가 달라 조건이 아니라 순서로만 씀)."""
+    같은 명령이 여러 폴더에 있으면 그 폴더의 것. cd 한 명령은 끝난 뒤 cwd 가 달라 어느 것이 끝났는지 모름 → 표시하지 않음
+    (남은 창에 다른 요청의 답이 들어가지 않게)."""
     answered = "(state = 'done' AND answered_at IS NOT NULL)"
+    same = (f"FROM remote_ask WHERE session_id = ?2 AND wait_key IN (?3, ?4) AND closed_at IS NULL AND NOT ({answered} AND answer = 'n') "
+            "AND state <> 'reissued' AND created_at >= COALESCE((SELECT last_prompt_at FROM agent_session WHERE session_id = ?2), 0) - 1")
     with conn:
+        twins = conn.execute(f"SELECT DISTINCT cwd, command {same} AND ?1 = ?1", (now, session_id, *keys)).fetchall()
+        if len({c for c, _ in twins}) > 1 and (cwd not in {c for c, _ in twins}
+                                               or any(re.search(r"\b(cd|pushd|popd)\b", x or "") for _, x in twins)):
+            return False
         ended = conn.execute(
-            "UPDATE remote_ask SET closed_at = ?1 WHERE token = (SELECT token FROM remote_ask r WHERE session_id = ?2 "
-            f"AND wait_key IN (?3, ?4) AND closed_at IS NULL AND NOT ({answered} AND answer = 'n') AND state <> 'reissued' "
-            "AND created_at >= COALESCE((SELECT last_prompt_at FROM agent_session WHERE session_id = ?2), 0) - 1 "
+            f"UPDATE remote_ask SET closed_at = ?1 WHERE token = (SELECT token {same} "
             f"ORDER BY cwd IS ?5 DESC, state = 'skipped', {answered} DESC, created_at LIMIT 1) "
             "RETURNING COALESCE(origin_at, created_at), cwd", (now, session_id, *keys, cwd)).fetchone()
         if ended is None:

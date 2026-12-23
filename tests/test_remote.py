@@ -1720,6 +1720,39 @@ def test_a_new_plan_can_be_allowed_after_keep_planning(env):
     assert "허용함" in _tell(conn, second, "y", 161.0) and calls["keys"][-1][-1] == "1"
 
 
+def test_the_reminder_of_an_old_plan_cannot_allow_the_new_one(env):
+    """다시 발급한 버튼은 created_at 이 지금 → 처음 요청한 때(origin_at)로 비교해야 새 계획이 옛것으로 빠지지 않음."""
+    conn, calls = env
+    ch, calls["screen"] = ButtonChannel(), SCREENS["plan"]
+    _request(100.0, "ExitPlanMode", {"plan": "# v1"})
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Edit", "cwd": "/lab/proj",
+                           "tool_input": {"file_path": "/x/plan.md"}, "tool_response": {}, "tool_use_id": "t"}, 200.0)
+    second = _request(300.0, "ExitPlanMode", {"plan": "# v2"})
+    notify(306.0)
+    remote.flush(conn, ch, 307.0, CHAT)
+    sent = len(ch.sent)
+    remote.flush(conn, ch, 720.0, CHAT)
+    assert any("# v1" in x for x in ch.sent[sent:])  # 재알림이 옛 계획의 새 버튼을 보냄
+    press(conn, ch, ch.buttons[-1][0][0][1], f"{CHAT}:{ch._next}", 721.0)
+    assert calls["keys"] == []
+    assert "허용함" in _tell(conn, second, "y", 722.0) and calls["keys"][-1][-1] == "1"
+
+
+@pytest.mark.parametrize("ended_in", ["/lab/x", "/lab/a"])
+def test_a_cd_command_in_two_folders_closes_neither(env, ended_in):
+    conn, calls = env
+    command = f"cd {ended_in} && make"
+    first, second = (_request(100.0 + i / 10, "Bash", {"command": command}, cwd) for i, cwd in enumerate(("/lab/a", "/lab/b")))
+    _request(100.2, "Bash", {"command": "touch c.txt"}, "/lab/a")
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": ended_in,
+                           "tool_input": {"command": command}, "tool_response": {}, "tool_use_id": "t"}, 110.0)
+    calls["screen"] = dialog(command)  # 먼저 부른 것의 창
+    _tell(conn, second, "y", 111.0)
+    assert calls["keys"] == [] and _row(conn, first)["closed_at"] is None
+
+
 def test_a_finished_tool_closes_the_request_of_its_own_folder(env):
     conn, calls = env
     first, second = (_request(100.0 + i / 10, "Bash", {"command": "touch one.txt"}, cwd) for i, cwd in enumerate(("/lab/proj", "/lab/other")))

@@ -1753,14 +1753,14 @@ def deny_card(term: adapters.Term) -> bool:
     return _cmux("send-key", "--force", "--surface", term.id, "ctrl+x") and _cmux("send-key", "--force", "--surface", term.id, "d")
 
 
-def _deny_on_screen(conn, row: dict) -> bool:
+def _deny_on_screen(conn, row: dict, shared: bool = False) -> bool:
     """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 거부. 했으면 True.
     예전 형식은 Esc. 새 단축키 줄 창(card_shown)은 ctrl+x d 를 보내고 화면을 다시 읽어 창이 사라졌을 때만 True
     (입력창이 살아 있는 카드라 Esc 는 창을 닫지 못할 수 있음 — 안 닫혔는데 '거부함' 으로 알리지 않게)."""
     surface = _surface(conn, row["session_id"], row)
     if not surface or _passed(conn, row):
         return False
-    open_now, screen = _confirmed(conn, row, surface, deny=True)
+    open_now, screen = _confirmed(conn, row, surface, deny=True, shared=shared)
     if not open_now:
         return False
     if not card_shown(screen):
@@ -1798,9 +1798,10 @@ def _dialog_screen(term: adapters.Term) -> str:
     return _screen(term, DIALOG_LINES) if dialog_shown(screen) and claude_dialog.read(screen) is None else screen
 
 
-def _is_open(conn, row: dict, screen: str, deny: bool = False) -> bool:
+def _is_open(conn, row: dict, screen: str, deny: bool = False, shared: bool = False) -> bool:
     """이 화면에 키를 넣어도 이 요청에 답하는 것인지. 창이 기록과 같고, 그 창일 수 있는 다른 요청(_rivals)이 없을 때만.
-    deny: 창 모양을 모르는 도구나 잘린 창·기록도, 열린 요청이 이것 하나면 거부는 함 — 허용은 안 함."""
+    deny: 창 모양을 모르는 도구나 잘린 창·기록도, 열린 요청이 이것 하나면 거부는 함 — 허용은 안 함.
+    shared: 창이 기록과 같으면 다른 요청의 창일 수 있어도 됨 (디스패처 자동 거부만)."""
     from stoner import claude_dialog
     dialog = claude_dialog.read(screen)
     if dialog is None:
@@ -1809,7 +1810,7 @@ def _is_open(conn, row: dict, screen: str, deny: bool = False) -> bool:
         same = claude_dialog.matches(row, dialog) if deny or not dialog.card else False
     if same is False or same is None and not deny:
         return False
-    return not _rivals(conn, row, screen)
+    return shared and same is True or not _rivals(conn, row, screen)
 
 
 def _rivals(conn, row: dict, screen: str) -> bool:
@@ -1821,27 +1822,28 @@ def _rivals(conn, row: dict, screen: str) -> bool:
     from stoner import claude_dialog, waittab
     if conn is None:
         return False
-    dialog = claude_dialog.read(screen)
+    dialog, asked = claude_dialog.read(screen), row.get("origin_at") or row["created_at"]  # 다시 발급한 버튼도 처음 요청한 때로
     older = dialog is not None and " · from the " in dialog.title
     others = _rows(conn, "session_id = ?1 AND token <> ?2 AND kind = 'permission' AND (wait_key IS NOT ?3 OR cwd IS NOT ?4) "
                    "AND NOT (state = 'done' AND answered_at IS NOT NULL) AND closed_at IS NULL AND state <> 'reissued' AND (created_at >= ?5 OR created_at >= "
                    "COALESCE((SELECT last_prompt_at FROM agent_session WHERE session_id = ?1), 0) - ?6)",
                    (row["session_id"], row["token"], row.get("wait_key"), row.get("cwd"),
-                    row["created_at"] - 3600 if older else float("inf"), STALE_SLACK))
+                    asked - 3600 if older else float("inf"), STALE_SLACK))
     if row["tool_name"] in ("계획 승인", _EN["계획 승인"]) and not older:
         # 계획 창은 본 대화만 하나씩 띄움 → 새 계획이 왔으면 앞 계획의 창은 닫힌 것 ('계속 계획' 은 끝남 기록이 없음)
-        others = [x for x in others if x["tool_name"] != row["tool_name"] or x["created_at"] > row["created_at"] - waittab.TOGETHER_SEC]
+        others = [x for x in others if x["tool_name"] != row["tool_name"]
+                  or (x.get("origin_at") or x["created_at"]) > asked - waittab.TOGETHER_SEC]
     # cwd 를 모르는 옛 기록은 같은 폴더로 봄
     return any(dialog is None or claude_dialog.could_be({**x, "cwd": x.get("cwd") or row.get("cwd")}, dialog) for x in others)
 
 
-def _confirmed(conn, row: dict, term: adapters.Term, deny: bool = False) -> tuple[bool, str]:
+def _confirmed(conn, row: dict, term: adapters.Term, deny: bool = False, shared: bool = False) -> tuple[bool, str]:
     """(이 요청의 창이 떠 있는지, 마지막으로 읽은 화면). 누르기 직전에 한 번 더 읽음: 확인하는 사이 컴퓨터에서 답해 다음 창으로
     바뀌었을 수 있음."""
     screen = _dialog_screen(term)
-    if _is_open(conn, row, screen, deny):
+    if _is_open(conn, row, screen, deny, shared):
         screen = _dialog_screen(term)
-        return _is_open(conn, row, screen, deny), screen
+        return _is_open(conn, row, screen, deny, shared), screen
     return False, screen
 
 

@@ -470,14 +470,17 @@ def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
                           "FROM remote_ask WHERE session_id = ?", (role.session_id,)).fetchone()[0]
     if latest and latest > now - deny_sec:
         return False
-    for row in rows[:AUTO_DENY_ROWS]:  # 함께 부른 도구는 창이 하나씩 떠서 마지막 요청의 창이 아닐 수 있음 → 화면과 맞는 것
-        if not remote._deny_on_screen(conn, row):
+    # 함께 부른 도구는 창이 하나씩 떠서 마지막 요청의 창이 아닐 수 있음 → 화면과 맞는 것. 어느 요청의 창인지 가릴 수 없어도
+    # (같은 파일을 고치는 둘) 맞는 것이 있으면 거부함: 안 그러면 디스패처가 계속 멈춤
+    for shared, row in [(shared, row) for shared in (False, True) for row in rows[:AUTO_DENY_ROWS]]:
+        if not remote._deny_on_screen(conn, row, shared):
             continue
         what = f"{row.get('tool_name') or ''} {next(iter((row.get('summary') or '').splitlines()), '')[:80]}".strip()
         ago = watchdog._ago(now - row["created_at"])
         with conn:
             conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = 'n' WHERE token = ?",
-                         (now, row["token"]))
+                         # 가릴 수 없으면 답한 때를 비움: 이 요청의 창이 남아 있을 수 있어 _rivals 가 계속 셈
+                         (None if shared else now, row["token"]))
             remote._ledger(conn, now, row["token"])
             ingress.tell(conn, role.session_id, t("[stoner failover] 확인 창이 {ago} 동안 열려 있어 자동 거부함 ({what}). "
                                                   "확인이 필요한 일은 직접 하지 말고 채널로 사용자 확인을 받은 뒤 작업 세션에 "
