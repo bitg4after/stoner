@@ -779,7 +779,8 @@ function renderRows(state, preserveSelect = true) {
         } else if (row.reason && (active === "tasks" || (active === "responses" && row.reason !== text))) {
           const note = node("div", row.decisions ? words().decisions(row.decisions.length) + " · " + row.reason : row.reason);
           note.className = "task-reason";
-          note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user");
+          note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user" || row.answered === "late");
+          if (row.answered === "ok") note.dataset.answered = "";
           td.append(note);
         }
         if (active === "messages" && row.reply) button.textContent = "↳ " + button.textContent;
@@ -1383,6 +1384,7 @@ function render() {
   ui.references.setAttribute("aria-label", words().references);
   ui.close.setAttribute("aria-label", words().close);
   ui.empty.textContent = words().empty;
+  renderAnswered();
   const own = element("own-actions");
   const ownCount = active === "responses" && state.data?.ownActions || 0;
   own.hidden = !ownCount;
@@ -1530,7 +1532,7 @@ async function poll() {
     if (inFlight === request) {
       inFlight = null;
       timer = null;
-      if (!document.hidden && !authFailed && !(replaced && !unsent())) timer = setTimeout(poll, Math.min(interval * 1000, (dispatcher.catchingUp() || conversation.catchingUp()) ? 1500 : 2 ** 31 - 1));
+      if (!document.hidden && !authFailed && !(replaced && !unsent())) timer = setTimeout(poll, Math.min(interval * 1000, (dispatcher.catchingUp() || conversation.catchingUp() || followingAnswers()) ? 1500 : 2 ** 31 - 1));
     }
   }
 }
@@ -1920,6 +1922,79 @@ function responseNotice(message, body = "") {
   }
   notice.prepend(item);
   notice.hidden = false;
+}
+
+// What happens after an answer: sent, read, working again. It stays through a reload, and also covers terminal answers.
+const answeredRows = new Map();
+let justSent = [];
+const answeredItems = () => {
+  const known = states.responses.data?.answered || [];
+  justSent = justSent.filter(item => Date.now() / 1000 - item.sentAt < 60 && !known.some(other => other.id === item.id));
+  return [...justSent, ...known];
+};
+const followingAnswers = () => active === "responses" && answeredItems().some(
+  item => ["sent", "read"].includes(item.stage) && Date.now() / 1000 - item.sentAt < 60);
+
+function answerSent(id, title) {
+  justSent.unshift({id, title, name:"", stage:"sent", sentAt:Date.now() / 1000});
+  renderAnswered();
+}
+
+// What was read out, by answer. It outlives the rows, which go away with the view.
+const answeredTold = new Map();
+
+function renderAnswered() {
+  const box = element("answered");
+  if (active !== "responses") element("answered-news").textContent = "";
+  const items = active === "responses" ? answeredItems() : [];
+  const tr = (ko, en) => language === "ko" ? ko : en;
+  box.setAttribute("aria-label", tr("방금 답한 일", "Just answered"));
+  const says = {
+    sent: () => tr("보냈습니다. 읽기를 기다리는 중", "Sent. Waiting to be read"),
+    late: () => tr("아직 안 읽었습니다. 작업자 탭을 확인하세요", "Not read yet. Check the worker's tab"),
+    ended: () => tr("답을 읽기 전에 세션이 끝났습니다", "The session ended before reading it"),
+    read: () => tr("작업자가 답을 읽었습니다", "The worker read your answer"),
+    working: ({stopped}) => stopped ? tr(`${stopped} 멈춰 있던 일이 다시 움직입니다`, `Moving again after waiting ${stopped}`) :
+      tr("답을 읽고 일하는 중입니다", "Read. The worker is on it"),
+    replied: () => tr("작업자가 회신했습니다", "The worker replied"),
+    done: () => tr("일이 끝났습니다", "The task is finished")
+  };
+  const news = [];
+  const rows = items.map(item => {
+    let row = answeredRows.get(item.id);
+    if (!row) {
+      row = node("button");
+      row.type = "button";
+      const track = node("span");
+      track.className = "answered-track";
+      track.setAttribute("aria-hidden", "true");
+      track.append(node("i"), node("i"), node("i"));
+      row.append(track, node("strong"), node("span"), node("small"));
+      answeredRows.set(item.id, row);
+    }
+    const [, title, said, when] = row.children;
+    const minutes = Math.floor((Date.now() / 1000 - item.sentAt) / 60);
+    for (const [part, text] of [[title, item.title], [said, says[item.stage](item)],
+      [when, minutes < 1 ? tr("방금", "just now") : tr(`${minutes}분 전`, `${minutes}m ago`)]]) {
+      if (part.textContent !== text) part.textContent = text;
+    }
+    // Read out a new stage only, not the time that changes every minute.
+    // An answer that was already there when the page opened is not news.
+    const told = answeredTold.get(item.id);
+    if (told ? told !== item.stage : justSent.includes(item)) news.push(item.title + ". " + says[item.stage](item));
+    answeredTold.set(item.id, item.stage);
+    // The page draws the earlier stage first, so the step to the next one is seen.
+    requestAnimationFrame(() => { row.dataset.stage = item.stage; });
+    row.disabled = !item.task && !item.session;
+    row.onclick = () => item.task ? openView("tasks", item.task) : openView("sessions", item.session);
+    return row;
+  });
+  for (const id of [...answeredRows.keys()]) if (!items.some(item => item.id === id)) answeredRows.delete(id);
+  // Move only what changed, so that a focused row keeps its focus.
+  for (const old of [...box.children]) if (!rows.includes(old)) old.remove();
+  rows.forEach((row, index) => { if (!row.isConnected) box.insertBefore(row, box.children[index] || null); });
+  if (news.length) element("answered-news").textContent = news.join(" ");
+  box.hidden = !rows.length;
 }
 
 const askPanels = new Map();

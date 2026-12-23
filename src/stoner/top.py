@@ -217,6 +217,7 @@ _EN = {
     "티켓 없는 작업": "work has no ticket", "열기 {url}": "opened {url}", "열기 실패: {err}": "open failed: {err}",
     "복사됨 {text}": "copied {text}", "복사 실패: {err}": "copy failed: {err}",
     "열 수 없는 항목": "nothing to open", "보내기 취소": "send cancelled", "빈 메시지": "empty message",
+    "답 보냄 · 읽으면 할 일 목록에 표시됨": "Answer sent · the task list shows when it is read",
     "#{mid} 보냄 · 우편함 저장, 수신 미확인": "#{mid} queued · receipt pending",
     "대상 변경 또는 종료 · 전송 안 함 · 초안 유지": "Target changed or ended · not sent · draft kept",
     "저장 실패 · 초안 유지": "Could not save · draft kept",
@@ -850,6 +851,8 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 flag = wait_label(r, now)
             elif r.owner_ended:
                 flag = tasks.t("⚠ 세션 끝남")
+            elif said := tasks.answer_label(r, now):
+                flag = said
             elif r.quiet_since is not None:
                 flag = tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since))
             else:
@@ -866,7 +869,7 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 (task.title + (f"  {tasks._tag_label(r)}" if r.tags else ""), ""),
                 (fit(owner, 24), "muted"),
                 (tasks.completion_label(r, now) if done else report.ago(r.active_at or task.updated_at, now), "time"),
-                (flag, "warn" if flag else ""),
+                (flag, "" if not flag else "warn" if r.wait_reason or flag.startswith("⚠") else "ok"),
             ], "task", str(task.id), bold=state == "waiting-user")
             item.sub = nxt.replace("\n", " ") or None  # 회신·다음 단계는 그 할 일 바로 아래 '└' 줄로
             if r.wait_reason in ("permission", "question") or (
@@ -2830,6 +2833,8 @@ class App:
                     with conn:
                         mid, wake = top_message.send(conn, c["sid"], text, time.time(), subject=text[:40],
                                                      reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"))
+                    answered = conn.execute("SELECT json_extract(payload, '$.answered.task') FROM event_log WHERE kind = 'top_message' "
+                                            "AND summary = ? ORDER BY rowid DESC LIMIT 1", (mid,)).fetchone()[0]
                 else:
                     from stoner import guard
                     sid = c["sid"]
@@ -2851,7 +2856,9 @@ class App:
             if c["mode"] == "stoner":
                 if wake:
                     adapters.deliver_later(c["sid"])
-                self.message = t("#{mid} 보냄 · 우편함 저장, 수신 미확인", mid=mid)
+                # 질문에 답한 것은 목록이 읽음·다시 시작을 보여 줌 (tasks.answer_label)
+                self.message = t("답 보냄 · 읽으면 할 일 목록에 표시됨") if answered else \
+                    t("#{mid} 보냄 · 우편함 저장, 수신 미확인", mid=mid)
         if c["mode"] == "herdr":
             info = adapters.herdr_agents().get(c["sid"])
             handle = None if info else session_orca(c["sid"])

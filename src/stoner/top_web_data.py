@@ -387,6 +387,22 @@ def _own_action_count(conn, now) -> int:
     return sum(_own_action(r) and not (r.task.owner and _open_asks(conn, r.task.owner, now)) for r in opened)
 
 
+def _answered(conn, now) -> list[dict]:
+    """방금 답한 일이 어디까지 갔는지 (내 응답 화면). 읽기 전용 화면에도 가는 자료라 답과 회신의 본문은 넣지 않음."""
+    from stoner import answers
+    found = []
+    for answer in answers.recent(conn, now)[:3]:  # 답할 질문이 아래로 밀리지 않게
+        title, role = conn.execute("SELECT title, (SELECT role FROM session_role WHERE session_id = s.session_id ORDER BY role LIMIT 1) "
+                                   "FROM agent_session s WHERE session_id = ?", (answer.session,)).fetchone()
+        task = answer.task and tasks.get(conn, answer.task)
+        item = {"id": answer.id, "title": _text(" ".join(task.title.split()) if task else top.session_name(title, role) or answer.session[:8]),
+                "task": str(answer.task) if task else None, "session": answer.session, "sentAt": answer.sent, "stage": answer.stage}
+        if answer.stopped:
+            item["stopped"] = tasks._dur(answer.stopped)
+        found.append(item)
+    return found
+
+
 def _task_row(conn, r, now, jira_base, writable):
     task = r.task
     status = tasks.t(tasks.LABELS[r.shown_state])
@@ -398,6 +414,8 @@ def _task_row(conn, r, now, jira_base, writable):
                                when=tasks._dur(now - (r.wait_since or now))))
     if r.choices:
         reasons.append(r.choices.get("question") or reply_choices.heading())
+    if answered := tasks.answer_label(r, now):
+        reasons.append(answered)
     if r.quiet_since is not None:
         reasons.append(tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since)))
     active_at = r.active_at or task.updated_at
@@ -413,6 +431,8 @@ def _task_row(conn, r, now, jira_base, writable):
                facts=facts, links=[("sessions", task.owner, owner)])
     row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base),
                reason=_text(" · ".join(reasons)), quiet=r.quiet_since is not None)
+    if answered:
+        row["answered"] = "late" if answered.startswith("⚠") else "ok"
     if r.choices:
         _choice_hints(row, r.choices)
     if r.shown_state == "waiting-session":
@@ -1362,10 +1382,11 @@ def views(conn, view, now, root, processes, *, writable=False):
             results[view] = LISTS[view](conn, now, root)
         if view in ("tasks", "sessions", "work"):
             results["responses"] = _responses(conn, now, root, writable=writable)
+        answered = _answered(conn, now) if "responses" in results else []  # 걸린 시간의 말도 이 언어로
     badges = {"responseCount": len(results["responses"][1])} if "responses" in results else {}
     extras = {}
     if "responses" in results:  # 다른 화면을 읽을 때도 내 응답이 함께 저장됨
-        extras["responses"] = {"ownActions": _own_action_count(conn, now)}
+        extras["responses"] = {"ownActions": _own_action_count(conn, now), "answered": answered}
     if view == "tasks":
         count, leads = goals.role_summary(conn)
         extras["tasks"] = {"goalCount": count}

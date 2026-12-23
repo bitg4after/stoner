@@ -2513,6 +2513,49 @@ def test_refresh_keeps_the_chosen_event_task_and_work(db):
     assert app.detail[1][app.dcursor].ref == str(ids[1])  # 읽고 돌아와도 같은 이벤트
 
 
+def test_terminal_answer_ends_the_wait_and_shows_when_it_is_read(db, monkeypatch):
+    """터미널에서 회신 질문에 답하면 '선택 대기'가 바로 풀리고, 목록이 보냄 → 읽음 → 다시 시작을 보여 줌."""
+    from stoner import lanes
+    conn, _ = db
+    now = time.time()
+    monkeypatch.setattr(top.adapters, "push", lambda *a: None)
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value="sess-1", subject="파티션", body="정하기", now=now - 3000)
+        tid = top.tasks.add(conn, "파티션 수 정하기", now - 3000, owner="sess-1", handoff_id=hid)
+        asked = mailbox.send(conn, kind="reply", sender="sess-1", to_type="session", to_value="boss", reply_to=hid, body="24개로 할까요?", now=now - 2400)
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=? WHERE session_id='sess-1'", (now - 2500, now - 2400))
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,reply_id) VALUES('sess-1',?,?,?)", (now - 2400, lanes.REPLY_REASON, asked))
+
+    def shown(at=None):
+        row = top.tasks.detail(conn, tid, at or time.time())
+        return row.shown_state, row.quiet_since is not None, top.tasks.answer_label(row, at or time.time())
+
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 1
+    app.cursor[1] = next(i for i, it in enumerate(app.sections[1].items) if it.ref == str(tid))
+    assert shown()[0] == "waiting-user"
+    app.handle(ord("m"), 40)
+    app.compose["text"] = "네, 24개로 해 주세요"
+    app.send_compose()
+    assert app.message.startswith("답 보냄")
+    mid, parent = conn.execute("SELECT id, reply_to FROM message WHERE sender='user'").fetchone()
+    assert parent == hid and conn.execute("SELECT cleared_at IS NOT NULL FROM session_wait").fetchone() == (1,)
+    assert shown()[1:] == (False, "답 보냄 · 읽기를 기다리는 중")
+    app.reload()
+    app.draw(screen := FakeScreen(40, 132))
+    assert any("답 보냄" in screen.line(y) for y in range(40))
+    assert shown(time.time() + 600)[1:] == (False, "⚠ 답을 10분째 안 읽음")
+    with conn:  # 읽은 것만으로는 다시 일한다고 하지 않음
+        mailbox.mark_delivered(conn, [mid], "sess-1", "hook-inject", time.time())
+        conn.execute("UPDATE agent_session SET turn_ended_at=? WHERE session_id='sess-1'", (now - 2400,))
+    assert shown() == ("idle", False, "답 읽음")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=?, turn_ended_at=NULL WHERE session_id='sess-1'", (time.time(), time.time()))
+    assert shown() == ("working", False, "답 읽음 · 다시 시작함")
+    assert shown(time.time() + 3600)[2] == ""
+
+
 @pytest.mark.parametrize("cols", [48, 80, 132])
 def test_reply_question_is_shown_only_on_its_own_task(db, cols):
     from stoner import lanes
