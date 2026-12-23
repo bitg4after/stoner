@@ -307,6 +307,20 @@ def test_snapshot_failure_changes_nothing(conn, fake, capsys):
     assert json.loads(row[0])["code"] == "-1743" and row[1] == "reminders"
 
 
+def test_repeated_failure_is_recorded_once_an_hour(conn, fake, capsys, monkeypatch):
+    start = 1_800_000_000 // 3600 * 3600
+    fake.error = "timeout"
+    for at in range(0, 7200, 300):
+        monkeypatch.setattr(reminders.time, "time", lambda: float(start + at))
+        assert reminders.run(conn, fake, quiet=True) == 1
+    fake.error = "-600"  # 다른 오류는 따로 남김
+    assert reminders.run(conn, fake, quiet=True) == 1
+    codes = [json.loads(p)["code"] for (p,) in conn.execute("SELECT payload FROM event_log WHERE kind = 'reminders_error' ORDER BY id")]
+    assert codes == ["timeout", "timeout", "-600"]
+    err = capsys.readouterr().err
+    assert "미리알림' 제어를 묻는 창" in err or "may control Reminders" in err
+
+
 def test_failed_op_retried_next_round(conn, fake):
     mid = memo.add(conn, "재시도", NOW, notify=False, origin="top")
     fake.fail_ops = {mid}

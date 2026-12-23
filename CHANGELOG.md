@@ -17,6 +17,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - The board row added for a session you opened yourself is now open only while that session is running and has no other open task. It closes when the session ends and comes back when you resume it. Rows whose title, state, owner or next step was edited are left alone. The local watch no longer reports these rows as "owner session ended".
 - When a watched source (GitHub, Jira, Slack or local work) fails three times in a row, `stoner listen` tells the dispatcher once, and once more when it works again. A failing source is retried less often, so after a long outage its changes can arrive up to an hour late. Before, failures only went to the log every 5 minutes.
 - The Jira watch reads only open tickets assigned to you, instead of every ticket you ever finished. A ticket that leaves the list is reported with its final status.
+- When Reminders sync gets no response, stoner now says to look for the macOS prompt asking whether stoner may control Reminders. macOS asks again after each Homebrew upgrade, and sync waits until you allow it. The same error is recorded once per clock hour instead of every 5 minutes.
 
 ### Fixed
 
