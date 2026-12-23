@@ -56,7 +56,7 @@ token 같은 낱말 때문에만 가려지던 확인은 그 세션 자신의 wor
 
 개별 handoff에서 CLI `--engine`과 `--model` 또는 MCP `engine`과 `model`을 명시하면 우선 적용합니다. 경량 엔진이 비어 있으면 일반 엔진을, 경량 모델이 비어 있고 엔진이 같으면 일반 모델을 사용합니다. 모델을 따로 정하지 않으면 Claude 작업 세션은 `opus`를 사용하고 Codex 작업 세션은 Codex 자체 설정을 따릅니다. 기동 보고에 **기본 설정 사용**이 표시되면 Codex가 실행 시 모델을 고릅니다. 설정은 `stoner config unset <키>`로 지웁니다.
 
-작업 세션은 두 엔진 모두 추론 강도 `medium`으로 시작하며, Codex가 모델을 고를 때도 같습니다. 개별 handoff에서 `--effort low|medium|high|xhigh`(MCP `effort`)로 다른 강도를 고를 수 있고, `worker_model_policy`가 고른 강도보다 우선합니다. 엔진이 지원하지 않는 강도는 기동 전에 거부하고, 기동 보고에 적용한 강도가 표시됩니다. 예: `stoner send --kind handoff --to new --model claude-opus-5-6 --effort xhigh "…"`. 지속 모드(Persistent)가 필요하면 해당 Codex 세션에서 직접 켜세요.
+작업 세션은 두 엔진 모두 기본 추론 강도 `medium`으로 시작하며, Codex가 모델을 고를 때도 같습니다. 개별 handoff에서 `--effort low|medium|high|xhigh`(MCP `effort`)로 다른 강도를 고를 수 있고, `worker_model_policy`가 고른 강도보다 우선합니다. 엔진이 지원하지 않는 강도는 기동 전에 거부하고, 기동 보고에 적용한 강도가 표시됩니다. 자동 재배정으로 다시 띄운 세션은 기본 모델과 강도로 돌아갑니다. 예: `stoner send --kind handoff --to new --model claude-opus-5-6 --effort xhigh "…"`. 지속 모드(Persistent)가 필요하면 해당 Codex 세션에서 직접 켜세요.
 
 `stoner config set worker_model_policy auto` 이면 `--model` 을 명시하지 않은 새 작업 세션은 남은 사용량(`stoner usage`)에 따라 모델과 추론 강도를 고릅니다. 남은 양이 적고 초기화가 멀면 낮추고, 넉넉하고 초기화가 가까우면 올리며, `--light` 작업은 가벼운 단계를 씁니다. 기동 보고에 이유가 표시됩니다. 정책은 `xhigh` 를 고르지 않습니다. `suggest` 는 추천만 보여 줍니다. 규칙은 터미널 전용 키 `usage_down_rules`·`usage_up_rules`·`usage_down_on_pace`·`usage_light_left_pct` 입니다.
 

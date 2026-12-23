@@ -352,8 +352,9 @@ def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, sub
                "ticket_key": ticket_key, "refs": list(refs), "priority": priority, "engine": engine, "model": model,
                "tags": list(tags), "sender_process_verified": bool(sender_verified)}
     if profile_in_card:
+        from stoner import ingress
         payload["profile_in_card"] = True
-        payload["effort"] = effort
+        payload["effort"] = effort or ingress.LAUNCH_EFFORT  # 생략과 medium 명시는 같은 요청 (카드 하나)
     with conn:
         return _insert(conn, "launch", requester, str(p), f"new:{engine}", _launch_digest(payload), payload, now,
                        refs[0].lstrip("#") if refs else None)
@@ -623,10 +624,10 @@ def compose(conn, pin: Pin) -> str:
                 t("넘길 일 (앞 {shown}줄 / 전체 {n}줄):", shown=len(shown), n=len(lines)),
                 userrun._fence("\n".join(shown))]
         if pin.payload.get("profile_in_card") is True:
-            from stoner.ingress import LAUNCH_EFFORT, LaunchProfile
+            from stoner.ingress import LaunchProfile
             profile = LaunchProfile(pin.payload["engine"], pin.payload["model"])
             head.insert(3, t("작업 모델: {model}", model=profile.worker_model_label()))
-            head.insert(4, t("추론 강도: {effort}", effort=pin.payload.get("effort") or LAUNCH_EFFORT))
+            head.insert(4, t("추론 강도: {effort}", effort=pin.payload.get("effort") or ingress.LAUNCH_EFFORT))
     head += ["", t("승인하면 이 대상에만 한 번 실행. 아래 명령을 복사해 이 대화에 입력 (만료 {at}):", at=userrun._clock(pin.expires_at)),
              userrun.copyable(f"/run {pin.code}"), t("거절: `/run no {code}`", code=pin.code)]
     if pin.kind == "launch":

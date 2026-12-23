@@ -399,6 +399,13 @@ def test_out_of_root_approval_keeps_and_shows_effort(env, launcher, monkeypatch,
     assert [p.effort for p in profiles] == ["xhigh"]
 
 
+def test_default_effort_and_explicit_medium_share_one_request(env, launcher, monkeypatch):
+    argv = ("밖에서 할 일", "--kind", "handoff", "--to", f"new:{env.outside}")
+    send_fails(monkeypatch, *argv)
+    send_fails(monkeypatch, *argv, "--effort", "medium")
+    only(env)  # 같은 기동이므로 카드 하나
+
+
 def test_replaced_launch_directory_fails_closed(env, launcher, monkeypatch):
     target = env.tmp / "elsewhere"
     target.mkdir()
