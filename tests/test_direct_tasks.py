@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import hook, mailbox, store, tasks, titles
+from stoner import hook, ingress, mailbox, runask, store, tasks, titles, watcher
 from tests.test_native_compare import base_env, seed_db
 
 NOW = 1_800_000_000.0
@@ -199,3 +199,155 @@ def test_first_prompt_titles_unnamed_session(conn, monkeypatch, tmp_path, agent,
     f.write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in lines))
     assert tasks.add_direct(conn, NOW) == 1
     assert rows(conn)[0][0] == "배포 스크립트 고쳐줘"
+
+
+# ---------- #373 후속 ----------
+
+def end(conn, at=NOW + 10):
+    change(conn, "UPDATE agent_session SET ended_at = ? WHERE session_id = ?", at, DIRECT)
+
+
+def handoff(conn, body="넘긴 일", at=NOW + 30, **kw):
+    with conn:
+        return mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=DIRECT, body=body, now=at, **kw)
+
+
+def test_row_closes_when_session_ends_and_reopens_on_new_prompt(conn):
+    tasks.add_direct(conn, NOW)
+    assert tasks.close_direct(conn, NOW + 5) == 0
+    end(conn)
+    assert tasks.close_direct(conn, NOW + 60) == 1
+    assert tasks.close_direct(conn, NOW + 120) == 0
+    assert rows(conn) == [("릴레이 설정 정리", DIRECT, "done")]
+    assert tasks.board(conn, NOW + 60)[0] == []
+    change(conn, "UPDATE agent_session SET ended_at = NULL WHERE session_id = ?", DIRECT)  # claude -r: 열기만 함
+    assert tasks.close_direct(conn, NOW + 180) == 0
+    change(conn, "UPDATE agent_session SET last_prompt_at = ? WHERE session_id = ?", NOW + 200, DIRECT)
+    assert tasks.close_direct(conn, NOW + 240) == 1
+    assert rows(conn) == [("릴레이 설정 정리", DIRECT, "working")]
+    assert conn.execute("SELECT done_at, note FROM task").fetchone() == (None, None)
+
+
+@pytest.mark.parametrize("agent, closed", [("claude", 1), ("codex", 0)])  # Codex 는 데몬 pid 라 종료 근거가 아님
+def test_dead_process_closes_row(conn, agent, closed):
+    tasks.add_direct(conn, NOW)
+    change(conn, "UPDATE agent_session SET pid = 99999999, agent = ? WHERE session_id = ?", agent, DIRECT)
+    assert tasks.close_direct(conn, NOW + 60) == closed
+
+
+@pytest.mark.parametrize("touch", [{"state": "waiting-user"}, {"next_step": "내일 이어서"}, {"title": "직접 고친 제목"}])
+def test_row_someone_edited_stays_open(conn, touch):
+    tasks.add_direct(conn, NOW)
+    with conn:
+        tasks.update(conn, 1, NOW + 5, **touch)
+    end(conn)
+    assert tasks.close_direct(conn, NOW + 60) == 0
+
+
+def test_manually_finished_row_is_not_reopened(conn):
+    tasks.add_direct(conn, NOW)
+    with conn:
+        tasks.update(conn, 1, NOW + 5, state="done")
+    change(conn, "UPDATE agent_session SET last_prompt_at = ? WHERE session_id = ?", NOW + 20, DIRECT)
+    assert tasks.close_direct(conn, NOW + 60) == 0
+
+
+def test_handoff_and_manual_rows_stay_open_when_session_ends(conn):
+    with conn:
+        tasks.add(conn, "손으로 넣음", NOW, owner=DIRECT)
+    handoff(conn)
+    end(conn, NOW + 40)
+    assert tasks.close_direct(conn, NOW + 60) == 0
+    assert [r[2] for r in rows(conn)] == ["working", "working"]
+
+
+def test_watcher_reports_only_rows_that_do_not_close_themselves(conn):
+    tasks.add_direct(conn, NOW)
+    with conn:
+        tasks.add(conn, "손으로 넣음", NOW, owner=DIRECT)
+        old = tasks.add(conn, "옛 줄", NOW, owner=DIRECT)
+        conn.execute("UPDATE task SET title_origin = NULL WHERE id = ?", (old,))  # title_origin 이 없던 때 만든 줄
+    end(conn)
+    assert set(watcher.local(conn, NOW + 20)) == {"task #2", "task #3"}
+
+
+def test_unreadable_transcript_does_not_block_other_sessions(conn, monkeypatch):
+    def meta(sid, agent):
+        if sid == DIRECT:
+            raise PermissionError(sid)
+        return "다른 일", None
+    monkeypatch.setattr(titles, "meta_for", meta)
+    with conn:
+        store.insert_session(conn, "direct-session-2", "claude", "1", [], "/x", os.getpid(), NOW)
+        conn.execute("UPDATE agent_session SET last_prompt_at = ?, work_at = ? WHERE session_id = 'direct-session-2'", (NOW, NOW))
+    assert tasks.add_direct(conn, NOW) == 1
+    assert rows(conn) == [("다른 일", "direct-session-2", "working")]
+
+
+def test_former_dispatcher_gets_no_row(conn):
+    with conn:
+        conn.execute("DELETE FROM spawned_session")  # 직접 맡은 세션이거나 띄운 기록이 7일 뒤 지워짐
+        ingress.assign(conn, DISP, NOW - 500)
+        ingress.assign(conn, "new-dispatcher", NOW - 400)
+        store.insert_session(conn, "next", "claude", "1", [], "/x", os.getpid(), NOW)
+        store.merge_session(conn, DISP, "next", NOW)  # 그 뒤 다른 ID 로 이어져도
+    assert tasks.add_direct(conn, NOW) == 1
+    assert [r[1] for r in rows(conn)] == [DIRECT]
+
+
+def test_released_dispatcher_gets_no_row(conn):
+    with conn:
+        conn.execute("DELETE FROM spawned_session")
+        ingress.assign(conn, DISP, NOW - 500)
+        ingress.unassign(conn)
+    assert tasks.add_direct(conn, NOW) == 1
+    assert [r[1] for r in rows(conn)] == [DIRECT]
+
+
+def test_handoff_takes_over_the_automatic_row(conn):
+    tasks.add_direct(conn, NOW)
+    mid = handoff(conn, subject="리뷰 반영")
+    assert rows(conn) == [("리뷰 반영", DIRECT, "working")]
+    assert conn.execute("SELECT handoff_id FROM task").fetchone() == (mid,)
+    assert conn.execute("SELECT session_id, handoff_id FROM assignment").fetchall() == [(DIRECT, mid)]
+    with conn:
+        mailbox.ack(conn, mid, DIRECT, NOW + 50, state="completed")
+    assert rows(conn)[0][2] == "done"
+    handoff(conn, "둘째 일", NOW + 60)  # 이미 handoff 의 줄이면 전처럼 따로 한 줄
+    assert [r[0] for r in rows(conn)] == ["리뷰 반영", "둘째 일"]
+
+
+def test_existing_request_row_replaces_the_automatic_row(conn):
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", "U1")
+        request = mailbox.send(conn, kind="event", sender="external:telegram", to_type="session", to_value=DISP,
+                               body="배포해줘", now=NOW - 500, external_ok=True)
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, received_at) "
+                     "VALUES ('telegram', 'T1:1', 'T1', 'U1', '배포해줘', 'routed', ?, ?)", (request, NOW - 500))
+        tasks.add(conn, "배포해줘", NOW - 400, source_id=request, title_origin="auto")
+    assert tasks.add_direct(conn, NOW) == 1
+    mid = handoff(conn, refs=[f"#{request}"])
+    assert [(r[1], r[2]) for r in rows(conn)] == [(DIRECT, "working"), (DIRECT, "done")]
+    assert conn.execute("SELECT handoff_id FROM task WHERE id = 1").fetchone() == (mid,)
+    change(conn, "UPDATE agent_session SET last_prompt_at = ? WHERE session_id = ?", NOW + 50, DIRECT)
+    assert tasks.close_direct(conn, NOW + 60) == 0  # 합친 줄은 되살아나지 않음
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("비번은 hunter2 야", "hunter2"), ("서버 비밀번호: tiger", "tiger"), ("비번이 1234", "1234"), ("비번 hunter2 로 접속", "hunter2"),
+    ("비밀 번호는 '호랑이 셋'", "호랑이 셋"), ("pw는 abcd", "abcd"), ("비번은hunter2", "hunter2"), ("비번 P@ssword", "P@ssword"),
+    ("인증번호는 482913", "482913"), ("토큰은 a1b2c3d4e5 로 해", "a1b2c3d4e5"),
+])
+def test_korean_secret_sentence_is_masked_in_title(conn, monkeypatch, text, secret):
+    monkeypatch.setattr(titles, "meta_for", lambda sid, agent: (text, None))
+    assert tasks.add_direct(conn, NOW) == 1
+    title = rows(conn)[0][0]
+    assert secret not in title and runask.MASK in title
+
+
+@pytest.mark.parametrize("text", [
+    "비밀번호 재설정 화면 고쳐줘", "비밀번호는 8자 이상이어야 해", "비번이 틀렸다고 나와", "암호화는 AES로 바꿔줘", "비밀번호 UI 수정",
+    "비밀번호 DP-1459 반영", "PW=$HOME/x make", "토큰은 usage.py 에서 세고 있어", "토큰 사용량 표시", "인증번호가 안 와",
+])
+def test_ordinary_korean_sentence_is_not_masked(text):
+    assert runask.mask(text) == text

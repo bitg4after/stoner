@@ -73,6 +73,16 @@ EDIT_TRIES = 10                  # 이만큼 실패하면 포기하고 직접 �
 # userrun.redact_output 에 더해 명령 인자에 흔한 비밀값 모양. 가리는 데 쓰지 않고 '비밀값이 든 명령' 을 가려내는 데만 씀
 # (맞으면 대상 아님). 넓게 잡을수록 안전한 쪽 (원격 승인 대상이 줄 뿐)
 MASK = "[비밀값 가림]"
+# 한국어 문장 속 비밀값: "비번은 X" · "비밀번호: X" · "비번 X" · "pw는 X". 값에 영문·숫자가 있을 때만 ("비밀번호는 8자 이상",
+# "비번이 틀렸다고 나와" 같은 일반 문장은 남김). 토큰·키는 작업 얘기에도 흔해서 영문과 숫자가 섞인 긴 값만
+_KO_PASSWORD = r"(?:비번|비밀\s?번호|패스워드|암호|인증\s?(?:번호|코드))"
+_KO_SEP = r"(?:\s*(?:은|는|이|가)?\s*[=:]\s*|(?:은|는|이|가)\s*)"
+_KO_SECRETS = [
+    (re.compile(rf"(?i)({_KO_PASSWORD}{_KO_SEP}|(?<![a-z0-9_-])(?:password|passwd|pwd|pw)(?:은|는|이|가)\s*[=:]?\s*)"
+                r"(\"[^\"\n]+\"|'[^'\n]+'|(?!\d+(?:자|글자|개|번|회|일|분|시간|초))(?=\S*[a-z0-9])\S+)"), r"\1" + MASK),
+    (re.compile(rf"({_KO_PASSWORD}\s+)(?![A-Z]+-\d)(?=[!-~]*[\d!@#$%^&*])[!-~]{{4,}}"), r"\1" + MASK),
+    (re.compile(rf"(?i)((?:토큰|시크릿|비밀\s?키|api\s?키){_KO_SEP})(?=[!-~]*\d)(?=[!-~]*[a-z])[!-~]{{8,}}"), r"\1" + MASK),
+]
 _CMD_SECRETS = [
     (re.compile(r"(?i)(authorization\s*:\s*)([^'\"\n]+)"), r"\1" + MASK),
     (re.compile(r"(?i)(--(?:password|passwd|pass|token|secret|api[_-]?key)(?:=|\s+))('[^']*'|\"[^\"]*\"|\S+)"), r"\1" + MASK),
@@ -80,6 +90,7 @@ _CMD_SECRETS = [
     (re.compile(r"(\bsshpass\s+-p\s*)('[^']*'|\"[^\"]*\"|\S+)"), r"\1" + MASK),
     (re.compile(r"((?:^|\s)(?:-u|--user)(?:=|\s+)['\"]?[^\s:'\"]+:)([^\s'\"@]+)"), r"\1" + MASK),  # curl -u user:pass
     (re.compile(r"(://[^\s/:@'\"]+:)([^\s/@'\"]+)(@)"), r"\1" + MASK + r"\3"),          # scheme://user:pass@
+    *_KO_SECRETS,
 ]
 
 

@@ -6,6 +6,17 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- The board row added for a session you opened yourself now closes when that session ends, and reopens if you resume the session and send a prompt. Rows whose title, state or next step was edited stay open. The local watch no longer reports these rows as "owner session ended".
+
+### Fixed
+
+- A dispatcher handoff to a session you opened yourself uses the row that session already has instead of adding a second one.
+- One unreadable transcript no longer keeps other sessions from getting their board rows.
+- A session that used to be the dispatcher no longer gets a row of its own, even after its launch record is cleaned up. This applies to role changes made after the update.
+- Secrets in Korean sentences, such as "비번은 hunter2" or "비밀번호: hunter2", are masked in board titles, quoted dispatcher prompts and danger notices. A command that contains one can no longer be approved remotely.
+
 ## [0.2.20] - 2026-12-23
 
 **When upgrading:** once `stoner listen` restarts on 0.2.20 it checks local work every 5 minutes and, without any setting, also reads GitHub, Jira and Slack through integrations already in use on this machine. Changes go to the dispatcher inbox. Set `STONER_WATCH=local` in the listen environment to keep the checks local, or `STONER_WATCH=off` to turn them off.
