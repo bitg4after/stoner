@@ -29,6 +29,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A session that used to be the dispatcher no longer gets a row of its own, even after its launch record is cleaned up. This applies to role changes made after the update.
 - Secrets in Korean sentences, such as "비번은 hunter2" or "비밀번호: hunter2", are masked in the titles of automatic board rows, quoted dispatcher prompts and danger notices. A command that contains one can no longer be approved remotely.
 - A pull request that can no longer be looked up does not hold back other changes in the same repository.
+- In the documents tab of the terminal `stoner top`, a table with too many columns for the screen is shown as `header: value` lines per row. Its right-hand columns used to be cut off at 60 and 90 columns. A literal `\|` inside a cell no longer splits it, in the terminal and on the web.
+- If the documents tab cannot write a mermaid diagram file, for example on a full disk, `stoner top` says why instead of exiting. Diagram pages load no scripts or images from the network, and pages older than a week are removed when a new one is drawn.
+- The documents tab no longer hangs on a very long run of spaces below a table header.
 
 ## [0.2.20] - 2026-12-23
 

@@ -2425,6 +2425,125 @@ def test_docs_render_markdown_for_the_terminal():
     assert all(top.width(" │ ".join(c for c, _ in cells)) <= 40 for cells, _, _ in wide) and len(wide) > 3
 
 
+@pytest.mark.parametrize("cols", [24, 44, 60, 80, 112])
+def test_docs_table_with_many_columns_becomes_labelled_rows(cols):
+    from stoner import top_docs
+
+    head = [f"열{i}" for i in range(11)]
+    text = "| " + " | ".join(head) + " |\n|" + "---|" * 11 + "\n" + "".join(
+        f"| `행{r}` | " + " | ".join(f"내용 {r}-{i} 조금 긴 글" for i in range(1, 11)) + " |\n" for r in range(2))
+    rows = top_docs.terminal(text, cols)
+    lines = [sep.join(c for c, _ in cells) for cells, _, sep in rows]
+    assert all(top.width(line) <= cols for line in lines)
+    joined = "".join(lines).replace(" ", "")
+    assert all(f"내용{r}-{i}조금긴글" in joined for r in range(2) for i in range(1, 11))  # 잘린 칸 없음
+    assert lines[0] == "  열0: 행0" and lines[1].startswith("    열1: ")
+    alone = [sep.join(c for c, _ in cells) for cells, _, sep in top_docs.terminal(text.split("| `행0`")[0], cols)]
+    assert all(name in "".join(alone) for name in head)  # 머리글만 있어도 보임
+    small = top_docs.terminal("| a | b |\n|---|---|\n| 1 | 2 |\n", cols)
+    assert " │ ".join(c for c, _ in small[0][0]) == "  a │ b"  # 들어가는 표는 그대로
+
+
+def test_docs_table_keeps_escaped_pipes_in_their_cell():
+    from stoner import top_docs
+
+    text = "| a | b |\n|---|---|\n| `x \\| y` | 1 \\| 2 |\n"
+    assert [c for c, _ in top_docs.terminal(text)[2][0]] == ["  x | y", "1 | 2"]
+    assert "<td><code>x | y</code></td><td>1 | 2</td>" in top_docs.render(text, "README")
+    assert top_docs._cells("| a | |") == ["a", ""] and top_docs._cells("a | b") == ["a", "b"]
+
+
+def test_docs_table_rule_is_linear_and_needs_a_dash():
+    from stoner import top_docs
+
+    start = time.monotonic()
+    for text in ("| a |\n" + " " * 200_000 + "x", "| a |\n" + ":" * 200_000 + "x"):
+        top_docs.terminal(text, 80)
+        top_docs.render(text, "README")
+    assert time.monotonic() - start < 5
+    assert all(top_docs._is_rule(line) for line in ("|---|", " :-- | --: ", "|-|-|", "\t---\t"))
+    assert not any(top_docs._is_rule(line) for line in ("", "| |", "| a |", "|---|x"))
+
+
+def test_mermaid_page_failure_keeps_top_running(db, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from stoner import distribution, top_docs
+
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "home"))
+    (tmp_path / "README.md").write_text("```mermaid\nflowchart LR\n  a --> b\n```\n")
+    monkeypatch.setattr(distribution, "source_tree", lambda: tmp_path)
+    app = top.App("/r", 5)
+    app.reload()
+    app.open_detail("doc", "README")
+    app.dcursor = next(i for i, line in enumerate(app.detail[1]) if line.kind == "mermaid")
+    page = top_docs.mermaid_page("flowchart LR\n  a --> b")
+    before = page.read_text()
+
+    def full(self, *_a, **_k):
+        self.write_bytes(b"part")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(top, "open_url", lambda url: pytest.fail("opened a page that was not written"))
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", full)
+        assert app.handle(10, 40)
+    assert app.message == "그림 파일을 만들지 못함: No space left on device"
+    assert page.read_text() == before and [p.name for p in page.parent.iterdir()] == [page.name]
+
+
+def test_open_url_without_an_opener_reports_instead_of_raising(monkeypatch):
+    def missing(*_a, **_k):
+        raise FileNotFoundError(2, "No such file or directory")
+    monkeypatch.setattr(top.subprocess, "run", missing)
+    assert top.open_url("x") == "열기 실패: No such file or directory"
+
+
+def test_mermaid_pages_allow_only_bundled_scripts_and_old_ones_go(tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    import re
+
+    from stoner import top_docs
+
+    monkeypatch.setenv("STONER_HOME", str(tmp_path))
+    old = top_docs.mermaid_page("old")
+    keep = top_docs.mermaid_page("recent")
+    notes = old.parent / "notes.html"
+    notes.write_text("mine")
+    for path in (old, notes):
+        os.utime(path, (time.time() - 8 * 86400,) * 2)
+    body = top_docs.mermaid_page("new").read_text()
+    assert not old.exists() and keep.exists() and notes.exists()
+    policy = re.search(r'Content-Security-Policy" content="([^"]+)"', body)[1]
+    script = body.rsplit("<script>", 1)[1].split("</script>")[0]
+    digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    assert "default-src 'none'" in policy and f"script-src file: 'sha256-{digest}'" in policy
+    assert "unsafe-inline" not in policy.split("script-src")[1].split(";")[0]
+
+
+def test_shipped_docs_tables_have_no_stray_cells():
+    from pathlib import Path
+
+    from stoner import top_docs
+
+    root = Path(top_docs.__file__).parents[2]
+    bad = []
+    for path in [*root.glob("README*.md"), *root.glob("docs/**/*.md")]:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        fence, width = False, 0
+        for i, line in enumerate(lines, 1):
+            fence ^= line.lstrip().startswith("```")
+            if fence or not line.strip().startswith("|"):
+                width = 0
+                continue
+            cells = len(top_docs._cells(line))
+            width = width or cells
+            if cells > width:
+                bad.append(f"{path.relative_to(root)}:{i}")
+    assert not bad  # 코드 안의 | 는 \\| 로 적어야 칸이 나뉘지 않음
+
+
 def test_docs_mermaid_block_opens_in_browser(db, tmp_path, monkeypatch):
     import subprocess
     from pathlib import Path

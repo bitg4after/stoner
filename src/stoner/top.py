@@ -75,6 +75,7 @@ _EN = {
     "할 일 {n}": "Tasks {n}", "요청 할 일 {n}": "Requested tasks {n}", " · 거름: {state}": " · filter: {state}",
     "이 상태 할 일 없음 — f 로 거르기 바꾸기": "no tasks in this state — f to change filter",
     "⚠ 위험 확인 ({name})": "⚠ Risky ({name})", "그 세션 탭에서 확인": "check that session's tab",
+    "그림 파일을 만들지 못함: {err}": "Could not write the diagram file: {err}",
     "번호": "No.", "맡은 세션": "Owner", "표시": "Flags", "다음·회신": "Next / reply",
     "할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}": "tasks open {open} · waiting {wait} · idle {idle}",
     "할 일": "Tasks", "선택 대기": "waiting",
@@ -1933,7 +1934,10 @@ def open_ticket(unit_id: str) -> str:
 
 
 def open_url(url: str) -> str:
-    r = subprocess.run(["open", url], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["open", url], capture_output=True, text=True)
+    except OSError as e:
+        return t("열기 실패: {err}", err=e.strerror or e)
     return t("열기 {url}", url=url) if r.returncode == 0 else t("열기 실패: {err}", err=r.stderr.strip()[:60])
 
 
@@ -2963,7 +2967,10 @@ class App:
             elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("open_session", "open_unit"):
                 self.open_detail(line.kind.removeprefix("open_"), line.ref, push=True)
             elif key in (10, 13, curses.KEY_ENTER) and line and line.kind == "mermaid":
-                self.message = open_url(str(top_docs.mermaid_page(line.ref)))
+                try:
+                    self.message = open_url(str(top_docs.mermaid_page(line.ref)))
+                except OSError as e:  # 디스크 가득 참·권한 없음
+                    self.message = t("그림 파일을 만들지 못함: {err}", err=e.strerror or e)
             elif key in (10, 13, curses.KEY_ENTER):
                 if line and line.kind in ("pr", "session"):
                     self.go()
