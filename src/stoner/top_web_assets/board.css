@@ -247,6 +247,7 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 @media (max-width: 300px) {
   #views { flex-wrap: wrap; }
   #views { position: relative; }
+  #views #more-views > div { max-width: calc(100vw - 1rem); box-sizing: border-box; }
   #views #more-views { position: static; }  /* its menu hangs on the row, not on the button */
   #board .tabs { flex-wrap: wrap; }
   #board .tabs button { min-width: min-content; }
