@@ -190,7 +190,8 @@ class Dashboard:
 def _assets(interval: int, lang: str, writable: bool):
     css = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
     for name, _, dark, colors in palettes.PALETTES:
-        variables = ";".join(f"--{key}:{color}" for key, color in zip(palettes.KEYS, colors.split()))
+        named = {**dict(zip(palettes.KEYS, colors.split())), **palettes.inks(colors, dark)}
+        variables = ";".join(f"--{key}:{color}" for key, color in named.items())
         css += f'\nhtml[data-palette="{palettes.slug(name)}"]{{{variables};color-scheme:{"dark" if dark else "light"}}}'
     html = (ASSETS / "dashboard.html").read_text(encoding="utf-8")
     html = html.replace("@WRITE@", str(writable).lower()).replace("@FAVICON@", digest.FAVICON)
