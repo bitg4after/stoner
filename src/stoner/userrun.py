@@ -23,7 +23,6 @@ import json
 import os
 import re
 import secrets
-import select
 import signal
 import sqlite3
 import stat
@@ -132,6 +131,7 @@ _EN = {
         "🔄 #{id}: listen restarted. The script is still running → you will be told when it ends. Stop it: `/run stop`",
     "제한 시간을 넘어 중단됨. 출력: {log}": "stopped at the time limit. Output: {log}",
     "⏱ #{id} 제한 시간을 넘어 중단함": "⏱ #{id} stopped at the time limit",
+    " (출력이 더 있을 수 있음)": " (there may be more output)",
     "전달 프로세스가 시작하지 못함": "the relay process did not start",
     "⚠️ #{id} 결과를 모름 · 전달 프로세스가 죽어 중간에 멈췄을 수 있음 → 실제로 됐는지 확인 · {sec}":
         "⚠️ #{id} result unknown · the relay process died, so the script may have stopped half way → check whether it worked · {sec}",
@@ -1981,12 +1981,16 @@ class _Relay:
             finally:
                 os.close(feed)
                 os.close(output)
+            late = threading.Timer(RELAY_START, self.proc.kill)  # 멈춰 있으면 끝내서 아래 쓰기·읽기를 풂
+            late.start()
             try:
                 with self.proc.stdin as f:
                     f.write(content)
-                ready = select.select([self.proc.stdout], [], [], RELAY_START)[0] and os.read(self.proc.stdout.fileno(), 1)
+                ready = os.read(self.proc.stdout.fileno(), 1)
             except OSError:
                 ready = b""
+            finally:
+                late.cancel()
             if ready != b"+":
                 self.proc.kill()
                 self.proc.wait()
@@ -2169,10 +2173,12 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
         else:
             state, line = "failed", t("❌ #{id} 실패 · 종료 코드 {code} · {sec}", id=pin.id, code=code, sec=sec)
         line += f" · `{_plain(_clean(Path(pin.path).name, 60))}`"  # 잠금 화면에서도 무엇의 결과인지 보이게
-        _finish(conn, pin, state, clock(), exit_code=code, output=output)
+        _finish(conn, pin, state, clock(), exit_code=None if state == "lost" else code, output=output)
         # 출력은 전달 프로세스에게서 파이프로 받은 것 (기록 파일은 다른 프로세스가 덧붙일 수 있어 다시 읽지 않음)
         shown = tail_text(relay.tail(OUTPUT_WAIT)) or t("(출력 없음)")
         where = t("전체 출력: `{log}`", log=_plain(str(output)))
+        if relay.thread.is_alive():  # 남은 자식이 파이프를 쥐고 있거나 전달이 멈춤
+            where += t(" (출력이 더 있을 수 있음)")
         try:
             many = crowd(ch, pin.thread_ref)
         except ChannelError as e:  # 지금 끊김: 출력까지 남겨 두고, 다시 보낼 때 인원을 확인함

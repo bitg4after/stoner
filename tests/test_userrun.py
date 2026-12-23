@@ -1098,6 +1098,18 @@ def test_relay_that_cannot_start_is_not_a_success(env, monkeypatch):
     assert "실행 못 함" in env.ch.sent[-1][1] and len(os.listdir("/dev/fd")) == fds
 
 
+def test_relay_that_hangs_at_the_start_does_not_hold_the_slot(env, monkeypatch, tmp_path):
+    from stoner import distribution
+    stuck = tmp_path / "python"
+    stuck.write_text("#!/bin/sh\nexec /bin/sleep 60\n")
+    stuck.chmod(0o755)
+    monkeypatch.setattr(distribution, "python", lambda: str(stuck))
+    monkeypatch.setattr(userrun, "RELAY_START", 0.5)
+    register(env, script(env, body=": pad pad pad\n" * 15000))    # 파이프에 다 안 들어가는 크기
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "error" and not userrun.busy()
+
+
 def test_run_whose_relay_died_is_not_a_success(env):
     """전달 프로세스가 죽으면 뒷부분이 안 넘어가도 앞부분만 돌고 0 으로 끝날 수 있음."""
     go = env.mark.with_name("go")
@@ -1122,7 +1134,7 @@ def test_run_whose_relay_died_is_not_a_success(env):
         t.join(20)
     finally:
         userrun._Relay.__init__ = real
-    assert ran(env) == 0 and row(env, run_id)["state"] == "lost"
+    assert ran(env) == 0 and row(env, run_id)["state"] == "lost" and row(env, run_id)["exit_code"] is None
     assert "결과를 모름" in env.ch.sent[-1][1] and "종료 코드 0" not in env.ch.sent[-1][1]
 
 
