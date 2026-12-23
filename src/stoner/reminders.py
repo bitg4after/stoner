@@ -36,6 +36,9 @@ _EN = {
     "미리알림 권한 없음 → 시스템 설정 → 개인정보 보호 및 보안 → 자동화 에서 stoner(또는 터미널)의 '미리알림' 을 켤 것":
         "no permission for Reminders → System Settings → Privacy & Security → Automation: turn on 'Reminders' for stoner "
         "(or your terminal)",
+    "미리알림 응답 없음 → 화면에 stoner 의 '미리알림' 제어를 묻는 창이 떠 있으면 허용할 것 (stoner 업그레이드 뒤 다시 물음)":
+        "no response from Reminders → if macOS is asking whether stoner may control Reminders, allow it "
+        "(it asks again after a stoner upgrade)",
     "같은 이름의 미리알림 목록이 둘 이상 — 하나만 남기거나 stoner config set reminders_list 로 다른 이름":
         "more than one Reminders list has this name — keep one, or choose another name with stoner config set reminders_list",
     "만들기 {c} · 고치기 {u} · 지우기 {d} · 완료 가져옴 {p} · 지워짐 표시 {r} · 실패 {f}":
@@ -613,13 +616,17 @@ def run(conn, adapter: Adapter, quiet: bool = False, dry_run: bool = False, roun
 
 
 def _failed(conn, code: str, now: float, record: bool = True) -> int:
-    """미리알림 호출 실패: health 기록(코드만, 본문 없음, 미리보기면 안 남김) + 안내. 종료 코드 1."""
+    """미리알림 호출 실패: health 기록(코드만, 본문 없음, 미리보기면 안 남김) + 안내. 종료 코드 1.
+    같은 오류는 한 시간에 한 줄만 기록 — 권한 창에 답할 때까지 5분마다 같은 줄이 쌓이지 않게."""
     from stoner import health
     if record:
-        health.observe(conn, "reminders_error", {"id": f"{int(now)}", "code": code}, now, source="reminders")
+        health.observe(conn, "reminders_error", {"id": f"{code}@{int(now // 3600)}", "code": code}, now, source="reminders")
         conn.commit()
     if code == PERMISSION_DENIED:
         print(t("미리알림 권한 없음 → 시스템 설정 → 개인정보 보호 및 보안 → 자동화 에서 stoner(또는 터미널)의 '미리알림' 을 켤 것"),
+              file=sys.stderr)
+    elif code == "timeout":
+        print(t("미리알림 응답 없음 → 화면에 stoner 의 '미리알림' 제어를 묻는 창이 떠 있으면 허용할 것 (stoner 업그레이드 뒤 다시 물음)"),
               file=sys.stderr)
     elif code == "9001":
         print(t("같은 이름의 미리알림 목록이 둘 이상 — 하나만 남기거나 stoner config set reminders_list 로 다른 이름"),

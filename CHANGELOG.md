@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- When Reminders sync gets no response, stoner now says to look for the macOS prompt asking whether stoner may control Reminders. macOS asks again after each Homebrew upgrade, and sync waits until you allow it. The same error is recorded once an hour instead of every 5 minutes.
+
 ## [0.2.20] - 2026-12-23
 
 **When upgrading:** once `stoner listen` restarts on 0.2.20 it checks local work every 5 minutes and, without any setting, also reads GitHub, Jira and Slack through integrations already in use on this machine. Changes go to the dispatcher inbox. Set `STONER_WATCH=local` in the listen environment to keep the checks local, or `STONER_WATCH=off` to turn them off.
