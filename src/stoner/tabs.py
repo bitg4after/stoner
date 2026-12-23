@@ -40,7 +40,9 @@ _EN = {
     "마지막 글이 질문으로 끝남": "its last message ends with a question",
     "커밋 안 한 변경 있음: {path}": "uncommitted changes: {path}",
     "맡은 요청이 아직 열려 있음": "an assigned request is still open",
-    "작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}": "created PR is open or its status is unknown: {url}",
+    "작성 PR 이 열려 있음: {url}": "the PR it created is open: {url}",
+    "작성 PR 상태를 확인하지 못함 (gh 로 읽지 못함): {url}": "could not read the PR it created with gh: {url}",
+    "작성 PR 상태를 아직 확인하지 않음: {url}": "the PR it created has not been checked yet: {url}",
     "지금 보고 있는 탭": "the tab is in view",
     "stoner 작업 공간 밖 탭 (개인 작업 공간은 닫지 않음)": "tab outside stoner workspaces (personal workspaces are not closed)",
     "끝난 탭이 아님": "not a finished tab",
@@ -165,16 +167,6 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
     s = watchdog.load_session(conn, sid)
     if not pid or not s or s.continued_in:
         return False, t("프로세스 없음 (이미 끝난 세션)")
-    if automatic:
-        from stoner import sync
-        # CLOSED can reopen after the last sync. MERGED is terminal.
-        closed_urls = conn.execute(
-            "SELECT sp.url FROM session_pr sp JOIN pull_request p ON p.url = sp.url "
-            "WHERE sp.session_id = ? AND p.state = 'CLOSED'", (sid,),
-        ).fetchall()
-        for url, in closed_urls:
-            if (sync.gh_pr(url, timeout=5) or {}).get("state") not in ("CLOSED", "MERGED"):
-                return False, t("작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}", url=url)
     unread = [m for m, _ in watchdog.undelivered(conn, now).get(sid, [])]
     if kind in ("work", None):
         left = [r[0] for r in conn.execute(
@@ -206,6 +198,16 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
                        else remote._cmux_close_args(term.id, workspaces))
             if not allowed:
                 return False, t("stoner 작업 공간 밖 탭 (개인 작업 공간은 닫지 않음)") if preview else sid
+    if automatic:
+        from stoner import sync
+        # CLOSED can reopen after the last check. MERGED is terminal. The network call comes after the local checks:
+        # the watch round repeats this for a tab that stays open for another reason.
+        for url, in conn.execute("SELECT sp.url FROM session_pr sp JOIN pull_request p ON p.url = sp.url "
+                                 "WHERE sp.session_id = ? AND p.state = 'CLOSED'", (sid,)).fetchall():
+            state = (sync.gh_pr(url, timeout=5) or {}).get("state")
+            if state not in ("CLOSED", "MERGED"):
+                return False, (t("작성 PR 이 열려 있음: {url}", url=url) if state
+                               else t("작성 PR 상태를 확인하지 못함 (gh 로 읽지 못함): {url}", url=url))
     if preview:
         return _background(term), sid
     if kind == "dispatcher" and role:
@@ -284,8 +286,46 @@ def _dirty(conn: sqlite3.Connection, sid: str) -> str | None:
     return None
 
 
-def ready(conn: sqlite3.Connection, sid: str, now: float, wait: float) -> str | None:
-    """끝난 작업 세션을 자동으로 닫아도 되는지 (close 의 판정 앞에 더 보는 것). 안 되면 이유, 되면 None."""
+# session_pr records observed creation. Links in messages and worktree visits do not assign ownership.
+_BLOCKING_PR = ("FROM session_pr sp LEFT JOIN pull_request p ON p.url = sp.url "
+                "WHERE (p.state IS NULL OR p.state NOT IN ('CLOSED', 'MERGED'))")
+PR_KIND = "pr-check"        # watchdog 기록 종류: 탭 닫기를 막는 PR 을 마지막으로 확인한 시각 (ref = PR 주소)
+PR_CHECK_SEC = 3600.0       # 같은 PR 은 이만큼 지나야 다시 확인
+PR_SEEN_DAYS = 14           # 이보다 오래 조용한 세션의 PR 은 감시기가 확인하지 않음
+
+
+def check_prs(conn: sqlite3.Connection, now: float, urls: list[str]) -> set[str]:
+    """이 PR 들을 지금 GitHub 에서 읽어 기록. 못 읽은 주소를 돌려줌. 탭 정리가 `stoner sync` 에 기대지 않게 함: 주기 sync 가
+    없는 기기에서는 머지된 PR 이 계속 '열림' 으로 남아 끝난 탭이 하나도 안 닫혔음 (2026-12-24)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from stoner import sync
+    if not urls:
+        return set()
+    with ThreadPoolExecutor(min(8, len(urls))) as pool:
+        fetched = list(zip(urls, pool.map(lambda url: sync.gh_pr(url, timeout=5), urls)))
+    with conn:
+        sync.record_prs(conn, now, fetched)
+        conn.executemany("INSERT INTO watchdog (kind, ref, since, attempts) VALUES (?, ?, ?, 0) "
+                         "ON CONFLICT(kind, ref) DO UPDATE SET since = excluded.since", [(PR_KIND, url, now) for url in urls])
+    return {url for url, pr in fetched if not pr}
+
+
+def check_due_pr(conn: sqlite3.Connection, now: float) -> None:
+    """감시기 회차마다 하나씩: 살아 있는 세션이 만든 PR 가운데 확인한 지 가장 오래된 것 (회차가 네트워크로 길어지지 않게 하나만)."""
+    row = conn.execute(
+        f"SELECT sp.url {_BLOCKING_PR} AND EXISTS (SELECT 1 FROM agent_session s WHERE s.session_id = sp.session_id "
+        "AND s.ended_at IS NULL AND s.last_seen_at > ?1) "
+        "AND COALESCE((SELECT since FROM watchdog w WHERE w.kind = ?2 AND w.ref = sp.url), 0) <= ?3 "
+        "ORDER BY COALESCE((SELECT since FROM watchdog w WHERE w.kind = ?2 AND w.ref = sp.url), 0), sp.created_at LIMIT 1",
+        (now - PR_SEEN_DAYS * 86400, PR_KIND, now - PR_CHECK_SEC)).fetchone()
+    if row:
+        check_prs(conn, now, [row[0]])
+
+
+def ready(conn: sqlite3.Connection, sid: str, now: float, wait: float, unread_prs=frozenset()) -> str | None:
+    """끝난 작업 세션을 자동으로 닫아도 되는지 (close 의 판정 앞에 더 보는 것). 안 되면 이유, 되면 None.
+    unread_prs: 방금 확인하려다 못 읽은 PR 주소 (check_prs)."""
     done = _done_at(conn, sid)
     if done is None:
         return t("끝난 일 없음")
@@ -299,33 +339,34 @@ def ready(conn: sqlite3.Connection, sid: str, now: float, wait: float) -> str | 
         return t("마지막 글이 질문으로 끝남")
     if tasks.has_open_for_session(conn, sid):
         return t("맡은 요청이 아직 열려 있음")
-    # session_pr records observed creation. Links in messages and worktree visits do not assign ownership.
-    pr = conn.execute(
-        "SELECT sp.url FROM session_pr sp LEFT JOIN pull_request p ON p.url = sp.url "
-        "WHERE sp.session_id = ? AND (p.state IS NULL OR p.state NOT IN ('CLOSED', 'MERGED')) LIMIT 1", (sid,),
-    ).fetchone()
+    pr = conn.execute(f"SELECT sp.url, p.state {_BLOCKING_PR} AND sp.session_id = ? LIMIT 1", (sid,)).fetchone()
     if pr:
-        return t("작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}", url=pr[0])
+        url, state = pr
+        if url in unread_prs:
+            return t("작성 PR 상태를 확인하지 못함 (gh 로 읽지 못함): {url}", url=url)
+        return t("작성 PR 이 열려 있음: {url}", url=url) if state else t("작성 PR 상태를 아직 확인하지 않음: {url}", url=url)
     path = _dirty(conn, sid)
     if path:
         return t("커밋 안 한 변경 있음: {path}", path=path)
     return None
 
 
-def done_tabs(conn, now: float, live=None) -> list[dict]:
+def done_tabs(conn, now: float, live=None, fresh=False) -> list[dict]:
     """완료 레인(✓·✗·↪) 세션마다 닫기 판정 — 닫지는 않음 (stoner close --stale · top 웹 '끝난 탭').
     {session, name, ok, reason, manual}: ok 는 자동 닫기와 같은 기준(ready·close)을 통과하고 지금 보고 있지 않음.
-    manual 은 stoner 가 띄우지 않은 세션 — 자동으로는 안 닫고 운영자가 하나씩 고를 때만 닫음. 지금 dispatcher 는 뺌."""
+    manual 은 stoner 가 띄우지 않은 세션 — 자동으로는 안 닫고 운영자가 하나씩 고를 때만 닫음. 지금 dispatcher 는 뺌.
+    fresh: 닫기를 막는 PR 의 상태를 지금 GitHub 에서 읽고 판정."""
     from stoner import agents, failover, ingress, lanes, remote
     wait = failover.setting(conn, "work_close_sec")
     live = agents.live_sessions() if live is None else live
     role = ingress.get_role(conn)
     out = []
-    for sid, pid in store.live_ids(conn, live).items():
-        if not pid or (role and sid == role.session_id) or lanes.lane_for(conn, sid, now) != lanes.DONE:
-            continue
+    done = [sid for sid, pid in store.live_ids(conn, live).items()
+            if pid and not (role and sid == role.session_id) and lanes.lane_for(conn, sid, now) == lanes.DONE]
+    unread_prs = _check_blocking(conn, now, done) if fresh else frozenset()
+    for sid in done:
         kind, _ = kind_of(conn, sid)
-        reason = ready(conn, sid, now, wait)
+        reason = ready(conn, sid, now, wait, unread_prs)
         ok = False
         if reason is None:
             seen, text = close(conn, sid, now, live, preview=True, automatic=True, explicit=not kind)
@@ -334,9 +375,14 @@ def done_tabs(conn, now: float, live=None) -> list[dict]:
     return sorted(out, key=lambda x: (not x["ok"], x["manual"], x["name"]))
 
 
+def _check_blocking(conn, now: float, sids: list[str]) -> set[str]:
+    return check_prs(conn, now, list(dict.fromkeys(
+        url for sid in sids for url, in conn.execute(f"SELECT sp.url {_BLOCKING_PR} AND sp.session_id = ?", (sid,)))))
+
+
 def stale_lines(conn, now: float) -> list[str]:
     """stoner close --stale: 닫을 수 있는 세션 ID 와 안 닫는 완료 탭의 이유."""
-    tabs = done_tabs(conn, now)
+    tabs = done_tabs(conn, now, fresh=True)
     ready_ids = [x["session"] for x in tabs if x["ok"] and not x["manual"]]
     kept = [x for x in tabs if x["session"] not in ready_ids]
     lines = [t("닫을 수 있음 ({n}개)", n=len(ready_ids)), *ready_ids]
@@ -354,7 +400,7 @@ def close_finished(conn, sid: str, now: float, live=None) -> tuple[bool, str]:
     live = agents.live_sessions() if live is None else live
     if lanes.lane_for(conn, sid, now) != lanes.DONE:
         return False, t("끝난 탭이 아님")
-    reason = ready(conn, sid, now, failover.setting(conn, "work_close_sec"))
+    reason = ready(conn, sid, now, failover.setting(conn, "work_close_sec"), _check_blocking(conn, now, [sid]))
     if reason:
         return False, reason
     return close(conn, sid, now, live, automatic=True, explicit=True)

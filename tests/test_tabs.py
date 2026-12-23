@@ -1,7 +1,7 @@
 """stoner close (tabs.py): stoner 가 띄운 세션 가운데 끝났고 쉬는 세션의 탭만 닫음."""
 import pytest
 
-from stoner import adapters, agents, cli, hook, ingress, mailbox, remote, store, tabs
+from stoner import adapters, agents, cli, failover, hook, ingress, mailbox, remote, store, tabs
 
 T0 = 1_000_000.0
 MIN = 60.0
@@ -290,6 +290,94 @@ def test_cached_closed_pr_requires_confirmation_before_auto_close(env, said, mon
     assert env["closed"] == []
 
 
+def _pr_row(conn, sid, url, state=None, seen=T0):
+    with conn:
+        conn.execute("INSERT INTO session_pr VALUES (?, ?, ?)", (sid, url, T0))
+        if state:
+            conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+                         "VALUES (?, 'project', ?, 'feature', 'main', ?, 'wt:gone', ?, ?)",
+                         (url, int(url.rsplit("/", 1)[1]), state, seen, seen))
+
+
+def _gh(monkeypatch, states):
+    from stoner import sync
+    asked = []
+
+    def gh_pr(url, **_):
+        asked.append(url)
+        number = int(url.rsplit("/", 1)[1])
+        return states.get(url) and {"number": number, "title": "t", "state": states[url], "baseRefName": "main",
+                                    "headRefName": "feature"}
+    monkeypatch.setattr(sync, "gh_pr", gh_pr)
+    return asked
+
+
+def test_stale_reads_pr_states_now_instead_of_trusting_the_last_sync(env, said, monkeypatch):
+    """주기 sync 가 없는 기기에서 일주일 전 머지된 PR 이 계속 '열림' 이라 닫을 수 있는 탭이 0개였음 (2026-12-24)."""
+    conn = env["conn"]
+    _, live = work(conn)
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    monkeypatch.setattr(remote, "_cmux_close_args", lambda sid, allowed: ["close-surface"])
+    monkeypatch.setattr(tabs, "_background", lambda term: True)
+    old, new = PR_URL, PR_URL.replace("56", "57")
+    _pr_row(conn, WORK, old, "OPEN")
+    _pr_row(conn, WORK, new)
+    states = {old: "MERGED", new: "MERGED"}
+    asked = _gh(monkeypatch, states)
+    assert "열려 있음" in tabs.done_tabs(conn, T0 + WAIT, live)[0]["reason"] and asked == []  # 웹 목록은 기록만 봄
+    assert tabs.stale_lines(conn, T0 + WAIT)[:2] == ["닫을 수 있음 (1개)", WORK] and sorted(asked) == [old, new]
+    assert env["closed"] == []
+
+
+@pytest.mark.parametrize("state, reason", [("OPEN", "작성 PR 이 열려 있음"), (None, "gh 로 읽지 못함")])
+def test_stale_says_whether_the_pr_is_open_or_could_not_be_read(env, said, monkeypatch, state, reason):
+    conn = env["conn"]
+    _, live = work(conn)
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    _pr_row(conn, WORK, PR_URL, "OPEN")
+    _gh(monkeypatch, {PR_URL: state})
+    lines = tabs.stale_lines(conn, T0 + WAIT)
+    assert lines[0] == "닫을 수 있음 (0개)" and reason in lines[2] and PR_URL in lines[2]
+
+
+def test_watch_round_checks_one_blocking_pr_and_then_closes_the_tab(env, said, monkeypatch):
+    conn = env["conn"]
+    _, live = work(conn)
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    urls = [PR_URL.replace("56", n) for n in ("56", "57")]
+    for url in urls:
+        _pr_row(conn, WORK, url, "OPEN")
+    states = {urls[0]: None, urls[1]: "MERGED"}
+    asked = _gh(monkeypatch, states)
+    monkeypatch.setattr(failover, "_notify", lambda *a, **k: None)
+    now = T0 + WAIT
+    rounds = [failover.close_done(conn, None, now + n * 3, live) for n in range(4)]
+    assert sorted(asked) == urls and rounds == [[]] * 4  # 회차마다 하나, 못 읽은 PR 도 한 시간 안에는 다시 안 물음
+    states[urls[0]] = "MERGED"
+    assert failover.close_done(conn, None, now + tabs.PR_CHECK_SEC + 10, live) == [WORK]
+    assert asked.count(urls[0]) == 2 and asked.count(urls[1]) == 1  # 머지된 PR 은 다시 안 물음
+
+
+def test_watch_round_does_not_ask_about_ended_sessions(env, said, monkeypatch):
+    conn = env["conn"]
+    work(conn)
+    _pr_row(conn, WORK, PR_URL, "OPEN")
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (T0, WORK))
+    asked = _gh(monkeypatch, {PR_URL: "MERGED"})
+    tabs.check_due_pr(conn, T0 + WAIT)
+    assert asked == []
+
+
+def test_closed_pr_is_not_asked_again_while_the_tab_is_busy(env, said, monkeypatch):
+    conn = env["conn"]
+    _, live = work(conn)
+    _pr_row(conn, WORK, PR_URL, "CLOSED")
+    env["screens"]["surf-7"] = "✻ Thinking… (esc to interrupt)"
+    asked = _gh(monkeypatch, {PR_URL: "CLOSED"})
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [] and asked == []
+
+
 def test_auto_close_rechecks_assignment_after_reading_terminal(env, said, monkeypatch):
     from stoner import tasks
 
@@ -538,7 +626,7 @@ def test_done_tabs_reports_each_finished_tab_without_closing(env, said, monkeypa
     mine = next(x for x in tabs.done_tabs(conn, now, live) if x["session"] == "mine-0001")
     assert not mine["ok"] and "보고 있는" in mine["reason"]
     monkeypatch.setattr(sys, "argv", ["stoner", "close", "--stale"])
-    monkeypatch.setattr(tabs, "done_tabs", lambda conn, now, live=None: list(found.values()))
+    monkeypatch.setattr(tabs, "done_tabs", lambda conn, now, **_: list(found.values()))
     cli.main()
     out = capsys.readouterr().out
     assert WORK in out and "busy-000" in out and "쉬는 중이 아니거나" in out and "top 웹" in out
