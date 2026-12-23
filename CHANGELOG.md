@@ -19,6 +19,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends.
+- If the terminal loses the key of an answer from the web and the prompt stays on the screen, the request opens again after about two seconds. No key is pressed a second time.
 - When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
 
 ## [0.2.22] - 2026-12-23
