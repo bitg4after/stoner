@@ -1154,6 +1154,7 @@ def test_an_answered_prompt_does_not_come_back_as_a_question(dispatcher_page, se
     page.wait_for_timeout(QUIET)
     _button(_card(page, "session:a"), answer).click()
     expect(_card(page, "session:a", "mine")).to_contain_text("You answered: " + answer)
+    expect(_card(page, "session:a", "mine")).to_contain_text("Working again" if answer == "Allow" else "Stopped")
     _refresh(page)
     assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id='a'").fetchone() == (None,)
     expect(page).to_have_title("stoner top")
@@ -1212,10 +1213,14 @@ def test_an_answer_that_ends_no_wait_is_open_again(dispatcher_page, seeded, monk
 def test_a_question_that_closes_while_its_answer_is_on_the_way(dispatcher_page, seeded, delivered, arrived):
     page, expect = dispatcher_page
     conn, _ = seeded
+    _ask(conn, "b", "b-1", 90)
     _ask(conn, "a", "a-1", kind="question", summary="Which name?")
     held = []
-    page.route("**/answer", lambda route: held.append(route))
     _open(page)
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:b"), "Allow").click()
+    expect(_card(page, "session:b")).to_contain_text("You answered: Allow")
+    page.route("**/answer", lambda route: held.append(route))
     card = _card(page, "session:a", "mine")
     card.locator("textarea").fill("blue")
     card.locator("textarea").press("Enter")
@@ -1225,6 +1230,8 @@ def test_a_question_that_closes_while_its_answer_is_on_the_way(dispatcher_page, 
     expect(page.locator("#board-log")).not_to_contain_text("was not sent")
     held[0].fulfill(json={"id": "1", "result": "Sent" if arrived else "Too late", "answered": arrived})
     expect(page.locator("#board-log")).to_contain_text("You answered: blue" if arrived else "Not delivered: blue. Too late")
+    page.mouse.move(5, 5)
+    expect(_card(page, "session:a", "mine")).to_have_count(0, timeout=7000)
     expect(page.locator("#board .clear")).to_have_count(1 if arrived else 0)
 
 

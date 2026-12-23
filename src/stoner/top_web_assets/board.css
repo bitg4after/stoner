@@ -42,7 +42,7 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .column.calm .body { background: color-mix(in srgb, var(--done) 7%, var(--bg)); box-shadow: inset 0 2px var(--done); }
 #board .card.sent { background: none; }
 #board .card.sent :is(.ask, code) { color: var(--soft); font-weight: 400; }
-#board .said .live { margin-inline-start: .9rem; color: var(--soft); font-weight: 400; white-space: nowrap; }
+#board .said :is(.live, .halt) { margin-inline-start: .9rem; color: var(--soft); font-weight: 400; white-space: nowrap; }
 #board-stage .ok::before { content: "✓"; margin-inline-end: .4rem; color: var(--done); font-weight: 800; }
 #board .clear { position: sticky; bottom: -.7rem; z-index: 2; margin-bottom: -.7rem; background: inherit; padding: .5rem .2rem .8rem; font-size: 1.16rem; font-weight: 650; }
 #board .clear span { display: block; color: var(--soft); font-size: 1rem; font-weight: 400; }

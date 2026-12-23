@@ -175,11 +175,11 @@ const board = (() => {
         make("p", {class: "ask", id, tabindex: "-1", "data-key": "ask:" + card.id}, says),
         row?.decisions ? make("ol", {}, row.decisions.map(item => make("li", {}, item))) : command && code(card.id, command),
         detail && make("p", {class: "now"}, detail),
-        row?.says && make("p", {class: "says"}, row.says),
+        asked(card) && (row || first(card)).says && make("p", {class: "says"}, (row || first(card)).says),
         !asked(card) && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]),
         // The answer has done its work: the agent goes on, and the card says so before it leaves. It stays as tall as it was.
         last && make("p", {class: last.sent ? "said ok" : "said", role: "status", tabindex: "-1", "data-key": "state:" + card.id}, last.text,
-          rested(card) && data.cards.some(({id, status}) => id === card.id && status === "running") && make("span", {class: "live"}, words.back)));
+          rested(card) && {running: make("span", {class: "live"}, words.back), stopped: make("span", {class: "halt"}, words.status.stopped)}[data.cards.find(({id}) => id === card.id)?.status]));
       if (tall.has(card.id)) el.style.minHeight = tall.get(card.id) + "px";
       if (row && open !== card.id) el.append(answers.controls(row, card, {open: () => visit(card.id)}));
       foot(...about, row && waiting(card).length > 1 && words.asks(waiting(card).length - 1));
