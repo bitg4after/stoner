@@ -790,7 +790,7 @@ MIGRATIONS = [("message", "batch_until", "REAL"),
               ("engine_receipt", "fallback_owner", "TEXT"), ("engine_receipt", "fallback_until", "REAL"),
               ("engine_receipt", "fallback_state", "TEXT"),
               # 이 확인 창과 함께 연 대기(session_wait.tool_use_id)의 키 (waittab.tool_key) — 그 창이 아직 열려 있는지 볼 때
-              ("remote_ask", "wait_key", "TEXT"),
+              ("remote_ask", "wait_key", "TEXT"), ("remote_ask", "closed_at", "REAL"),
               # dispatcher 가 올린 Codex 위험 확인창 (remote.escalate): 그 cmux 탭과 화면 확인창 본문 해시. 키는 같은 탭·같은 해시일 때만
               ("remote_ask", "escalated_surface", "TEXT"), ("remote_ask", "screen_hash", "TEXT"),
               ("remote_ask", "escalate_note", "TEXT"),

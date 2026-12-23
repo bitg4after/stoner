@@ -445,7 +445,7 @@ def _clear_wait_after_record(conn, session_id: str, event: str, payload: dict, n
         with timing.measure("waittab_clear"):
             from stoner import waittab
             waittab.clear(conn, session_id, now, event=event, tool_use_id=payload.get("tool_use_id"),
-                          input_key=waittab.input_key(payload))
+                          input_key=waittab.input_key(payload), cwd=payload.get("cwd"))
 
 
 def codex_stop_after_record() -> None:
