@@ -3517,6 +3517,40 @@ def test_task_expands_one_row_and_keeps_the_editor_during_refresh(browser_api, s
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_goal_past_its_due_date_is_marked(browser_api, seeded, dispatcher_page):
+    from stoner import goals
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    day = lambda n: time.strftime("%Y-%m-%d", time.localtime(now + n * 86400))  # noqa: E731
+    with conn:
+        for name, due in (("late", day(-1)), ("today", day(0)), ("ahead", day(3))):
+            goals.add(conn, name, "Ship", due, ["Ready"], now - 9 * 86400)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.locator("#show-goals").click()
+    late = page.locator('.goal-heading[data-goal="late"] time')
+    expect(late).to_have_text(f"Due {day(-1)} · 1 day overdue")
+    expect(late).to_have_class("goal-overdue")
+    for name in ("today", "ahead"):
+        expect(page.locator(f'.goal-heading[data-goal="{name}"] time')).not_to_contain_text("overdue")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_message_titles_keep_their_width_next_to_details(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    page.set_viewport_size({"width": 1001, "height": 800})
+    page.locator('#views [data-view="messages"]').click()
+    title = page.locator("#rows tr[data-id] .row-title").first
+    route = page.locator("#rows tr[data-id] > td:nth-child(3)").first
+    expect(route).to_be_visible()
+    wide = route.bounding_box()["width"]
+    title.click()
+    expect(page.locator("#detail")).to_be_visible()
+    assert route.bounding_box()["width"] < wide * .7
+    assert page.locator("#rows tr[data-id] > td:nth-child(2)").first.bounding_box()["width"] > 150
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_own_actions_link_opens_the_matching_tasks(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
     conn, _ = seeded

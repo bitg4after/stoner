@@ -275,7 +275,7 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 [data-view="work"] td[data-tone="warn"] ~ td:nth-child(5) { color: var(--wait); font-weight: 650; }
 :is([data-view="events"], [data-view="memos"], [data-view="messages"]) tr:not(.inline-detail) > :nth-child(1) { width: 6.4rem; }
 :is([data-view="events"], [data-view="memos"], [data-view="messages"]) tr:not(.inline-detail) > :nth-child(3) { width: 8.5rem; }
-[data-view="messages"] tr:not(.inline-detail) > :nth-child(3) { width: 15rem; overflow-wrap: anywhere; }
+.results[data-view="messages"]:not(:has(> aside:not([hidden]))) tr:not(.inline-detail) > :nth-child(3) { width: 15rem; }
 [data-view="messages"] tr:not(.inline-detail) > :nth-child(4) { width: 7.5rem; }
 [data-view="messages"] tr:not(.inline-detail) > :last-child { width: 6rem; white-space: nowrap; }
 .results[data-view="messages"]:has(> aside:not([hidden])) tr:not(.inline-detail) > :nth-child(1) { display: none; }

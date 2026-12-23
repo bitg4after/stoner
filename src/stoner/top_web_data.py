@@ -1171,7 +1171,7 @@ def _memos(conn, now, root, *, writable=False, ref=None):
         title, description = top_web_write.memo_parts(body)
         work = (uid or "").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/")
         facts = [(t("내용"), description)] if description else []
-        facts.append((t("시각"), _when(created)))
+        facts.append((t("정확한 시각"), _when(created)))
         if until is not None:
             facts.append((top.t("만료"), _when(until)))
         row = _row(mid, [status, title[:240] or t("승인" if approved else "채널 메모"), work, report.ago(created, now)],
