@@ -12,7 +12,20 @@ const labels = {
     count: (visible, total) => `${visible} / ${total}개 표시`,
     docCount: total => `문서 ${total}개`, itemCount: total => `${total}개`, changedCount: n => `바꾼 값 ${n}`,
     expandAll: "모두 펼치기", collapseAll: "모두 접기",
-    loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
+    loading: "연결 중…", live: "갱신 중", clearFilters: "검색어와 거르기 지우기",
+    noMatch: ["조건에 맞는 것이 없습니다", "검색어나 거르기를 바꿔 보세요."],
+    emptyViews: {
+      tasks: ["열린 할 일이 없습니다", "디스패처나 세션에 일을 맡기면 누가 하고 있고 어디까지 됐는지 여기에 나옵니다."],
+      sessions: ["켜진 세션이 없습니다", "터미널에서 claude 나 codex 를 켜면 여기에 나옵니다. 켰는데 안 보이면 stoner doctor 로 설치를 확인하세요."],
+      responses: ["답을 기다리는 질문이 없습니다", "작업자가 묻거나 허락을 기다리면 여기에 나옵니다."],
+      onlyDispatcher: ["디스패처 말고 켜진 세션이 없습니다", "디스패처에게 일을 맡기거나 터미널에서 claude 나 codex 를 켜면 여기에 나옵니다."],
+      work: ["최근 7일 동안 따로 만든 worktree 에서 한 작업이 없습니다", "세션이 worktree 에서 일하면 티켓과 브랜치별로 여기에 모입니다."],
+      events: ["아직 일어난 일이 없습니다", "세션 시작과 끝, 메시지, PR 같은 기록이 시간 순서로 쌓입니다."],
+      messages: ["주고받은 메시지가 없습니다", "나와 작업자, 작업자끼리 보낸 메시지가 여기에 쌓입니다."],
+      memos: ["메모가 없습니다", "나중에 볼 일이나 미리 허락한 범위를 적어 두면 여기에 나옵니다."],
+      docs: ["읽을 문서가 없습니다", "stoner 설명서가 여기에 나옵니다."]
+    },
+    close: "상세 닫기",
     auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
     replaced: "stoner가 업데이트되어 이 화면은 더 이상 갱신되지 않습니다. 새로 열린 창을 쓰세요.",
@@ -94,7 +107,20 @@ const labels = {
     count: (visible, total) => `Showing ${visible} of ${total}`,
     docCount: total => `${total} documents`, itemCount: total => `${total}`, changedCount: n => `${n} changed`,
     expandAll: "Expand all", collapseAll: "Collapse all",
-    loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
+    loading: "Connecting…", live: "Live", clearFilters: "Clear search and filters",
+    noMatch: ["Nothing matches", "Try another search or filter."],
+    emptyViews: {
+      tasks: ["No open tasks", "Give work to the dispatcher or a session, and see here who has it and how far it is."],
+      sessions: ["No sessions are running", "Start claude or codex in a terminal and it appears here. If it does not, check the setup with stoner doctor."],
+      responses: ["No question is waiting for you", "When a worker asks something or needs permission, it appears here."],
+      onlyDispatcher: ["Only the dispatcher is running", "Give it work, or start claude or codex in a terminal, and the session appears here."],
+      work: ["No work in a separate worktree in the last 7 days", "When a session works in a worktree, it is grouped here by ticket and branch."],
+      events: ["Nothing has happened yet", "Session starts and ends, messages and pull requests are listed here in order."],
+      messages: ["No messages yet", "Messages between you and the workers, and among workers, are kept here."],
+      memos: ["No memos", "Write down things for later, or what you allow in advance, and they appear here."],
+      docs: ["No documents to read", "The stoner guides appear here."]
+    },
+    close: "Close details",
     auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
     offline: "Cannot reach the local server. If it was restarted, open the new URL.",
     replaced: "stoner was updated, so this page no longer refreshes. Use the window that just opened.",
@@ -174,7 +200,7 @@ const editableTaskStates = ["working", "waiting-user", "review", "waiting-sessio
 const keyColumn = {tasks: 2, sessions: 2, responses: 1, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 0};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
-  "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
+  "results", "count", "empty", "empty-news", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
   "session-tags", "session-worktrees", "thread", "thread-title", "thread-steps", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
   "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "pr-panel", "pr-title", "pr-form", "pr-repos", "pr-load", "pr-status", "pr-results",
   "weekly-controls", "weekly-title", "weekly-summary",
@@ -290,7 +316,10 @@ function fitGoalHeadings() {
   const headings = ui.rows.querySelectorAll(".goal-heading > td");
   if (!headings.length) return;
   // A search can match an unassigned goal with no live session rows.
-  if (!ui.rows.querySelector("tr[data-id]")) ui.empty.hidden = ui.count.hidden = true;
+  if (!ui.rows.querySelector("tr[data-id]")) {
+    ui.empty.hidden = ui.count.hidden = true;
+    emptyNews("");
+  }
   const shown = [...ui.headers.querySelectorAll("th")].filter(th => getComputedStyle(th).display !== "none").length;
   for (const td of headings) if (shown && td.colSpan !== shown) td.colSpan = shown;
 }
@@ -835,7 +864,7 @@ function renderRows(state, preserveSelect = true) {
   }
   renderSectionToggle();
   refreshTaskSummaries();
-  ui.empty.hidden = !state.data || rows.length > 0;
+  renderEmpty(state, rows);
   const total = listRows(state).filter(row => !isDispatcher(row)).length;
   ui.count.hidden = !state.data || rows.length === total;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, total);
@@ -1378,7 +1407,6 @@ function render() {
   ui.stone.setAttribute("aria-label", words().stone);
   ui.references.setAttribute("aria-label", words().references);
   ui.close.setAttribute("aria-label", words().close);
-  ui.empty.textContent = words().empty;
   const own = element("own-actions");
   const ownCount = active === "responses" && state.data?.ownActions || 0;
   own.hidden = !ownCount;
@@ -1638,6 +1666,35 @@ ui.search.addEventListener("input", () => {
   renderRows(state);
   topNav.save("list");
 });
+// An empty list says what belongs here, or that a filter hides it.
+function emptyNews(text) {  // write only a change, so that a refresh is not read out again
+  if (ui["empty-news"].textContent !== text) ui["empty-news"].textContent = text;
+}
+function renderEmpty(state, rows) {
+  ui.empty.hidden = !state.data || rows.length > 0;
+  if (ui.empty.hidden) {
+    emptyNews("");
+    return;
+  }
+  const filtered = Boolean(state.search.trim() || state.filter || state.audience || state.status);
+  const [title, hint] = filtered ? words().noMatch :
+    words().emptyViews[listRows(state).some(isDispatcher) ? "onlyDispatcher" : active] || words().noMatch;
+  emptyNews(title);
+  if (ui.empty.dataset.shown === title) return;  // keep the focus on the button through a refresh
+  ui.empty.dataset.shown = title;
+  ui.empty.replaceChildren(node("strong", title), hint);
+  if (!filtered) return;
+  const clear = node("button", words().clearFilters);
+  clear.type = "button";
+  clear.addEventListener("click", () => {
+    Object.assign(states[active], {search: "", filter: "", audience: "", status: ""});
+    ui.search.value = "";
+    render();
+    topNav.save("list");
+    ui.search.focus();
+  });
+  ui.empty.append(clear);
+}
 function applyFilter(state, edit) {
   if (state.selected && !visibleRows(state).some(row => row.id === state.selected)) {
     Object.assign(state, {selected:null, info:false, source:"all"});

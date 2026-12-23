@@ -141,7 +141,7 @@ In `stoner top`, Messages shows delivery status and uses the first nonempty body
 
 You can also just ask an agent things like "what am I working on", "make a note of this" or "make the weekly report"; the skill and MCP tools run the commands above.
 
-### Choices on waiting tasks
+### Choices on tasks that need you
 
 When handing a decision back to the dispatcher, end the reply with a question and attach the options in order.
 
