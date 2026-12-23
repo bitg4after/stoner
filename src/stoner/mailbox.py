@@ -343,6 +343,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
                      "WHERE handoff_id = ? AND session_id = ? AND ended_at IS NULL", (msg_id, msg_id, to_value))
     if superseded:
         tasks.supersede(conn, superseded, msg_id, now)
+    if kind == "handoff" and to_type == "session" and to_value:
+        tasks.settle_direct(conn, now, to_value)  # 직접 연 세션이 일을 받음 → 자동으로 만든 줄은 접음 (두 줄이 되지 않게)
     if manual:  # 손 태그 → 이 handoff 의 할 일 줄 (worktree 없이 끝난 일도 태그를 가짐)
         for (tid,) in conn.execute("SELECT id FROM task WHERE handoff_id = ?", (msg_id,)).fetchall():
             tag_mod.add_task(conn, tid, manual, now, f"msg:{msg_id}")

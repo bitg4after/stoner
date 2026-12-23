@@ -8,14 +8,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 
-- The board row added for a session you opened yourself now closes when that session ends, and reopens if you resume the session and send a prompt. Rows whose title, state or next step was edited stay open. The local watch no longer reports these rows as "owner session ended".
+- The board row added for a session you opened yourself is now open only while that session is running and has no other open task. It closes when the session ends and comes back when you resume it. Rows whose title, state, owner or next step was edited are left alone. The local watch no longer reports these rows as "owner session ended".
 
 ### Fixed
 
-- A dispatcher handoff to a session you opened yourself uses the row that session already has instead of adding a second one.
+- A dispatcher handoff to a session you opened yourself no longer leaves two open rows. The automatic row folds away and returns when the handoff is finished, if the session is still running.
 - One unreadable transcript no longer keeps other sessions from getting their board rows.
 - A session that used to be the dispatcher no longer gets a row of its own, even after its launch record is cleaned up. This applies to role changes made after the update.
-- Secrets in Korean sentences, such as "비번은 hunter2" or "비밀번호: hunter2", are masked in board titles, quoted dispatcher prompts and danger notices. A command that contains one can no longer be approved remotely.
+- Secrets in Korean sentences, such as "비번은 hunter2" or "비밀번호: hunter2", are masked in the titles of automatic board rows, quoted dispatcher prompts and danger notices. A command that contains one can no longer be approved remotely.
 
 ## [0.2.20] - 2026-12-23
 

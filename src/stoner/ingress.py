@@ -509,18 +509,18 @@ def readdress(conn: sqlite3.Connection, new_sid: str, now: float, old_sid: str |
     return n
 
 
-DISPATCHER_LEFT = "dispatcher_left"  # 역할을 내놓은 세션 (event_log). spawned_session 은 직접 맡은 세션엔 없고 7일 뒤 지워짐
-
-
 def _left(conn, session_id: str, now: float) -> None:
+    """역할을 내놓은 세션을 남김. spawned_session 은 직접 맡은 세션엔 없고 7일 뒤 지워져서 나중에 알아볼 수 없음."""
     from stoner import health
-    health.observe(conn, DISPATCHER_LEFT, {"id": f"{session_id}@{now!r}", "session": session_id}, now, source="ingress")
+    health.observe(conn, health.DISPATCHER_LEFT, {"id": f"{session_id}@{now!r}", "session": session_id}, now)
 
 
 def former_dispatchers(conn: sqlite3.Connection) -> set[str]:
     """dispatcher 를 맡았다가 내놓은 세션 (이어진 세션이면 지금 ID)."""
-    rows = conn.execute("SELECT DISTINCT json_extract(payload, '$.session') FROM event_log WHERE kind = ?", (DISPATCHER_LEFT,))
-    return {store.resolve_session(conn, sid) for (sid,) in rows.fetchall()}
+    from stoner import health
+    rows = conn.execute("SELECT DISTINCT json_extract(payload, '$.session') FROM event_log WHERE kind = ?",
+                        (health.DISPATCHER_LEFT,)).fetchall()
+    return {store.resolve_session(conn, sid) for (sid,) in rows}
 
 
 def assign(conn: sqlite3.Connection, session_id: str, now: float, spawned: bool = False, role: str = ROLE,
