@@ -992,6 +992,29 @@ def test_time_limit_still_applies_after_a_restart(env, orphan):
     assert row(env, run_id)["state"] == "timeout"
 
 
+def test_number_taken_over_by_another_process_is_let_go_and_never_signalled(env, orphan, monkeypatch):
+    """이어받은 뒤 스크립트가 끝나고 번호가 다른 프로세스에 가면, 그 프로세스에 종료 신호를 보내거나 영영 기다리지 않게."""
+    _, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    proc, sent = userrun._slot.proc, []
+    monkeypatch.setattr(userrun.os, "killpg", lambda pid, sig: sent.append(sig))
+    real = userrun._born
+    monkeypatch.setattr(userrun, "_born", lambda p: None)          # 확인하지 못함: 신호를 보내지 않고 기다림
+    assert "잠시 뒤 다시" in userrun.stop() and sent == [] and proc.poll() is None
+    monkeypatch.setattr(userrun, "_born", lambda p: real(p) + 40)  # 같은 번호, 다른 시작 시각
+    assert userrun._kill(proc, 15) is False and sent == []
+    assert userrun.stop() == "실행 중인 것 없음"
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "lost" and not userrun.busy() and sent == []
+
+
+def test_waiting_turn_also_holds_back_an_upgrade(monkeypatch):
+    from stoner import batch
+    assert not userrun.busy()
+    monkeypatch.setattr(batch, "_queue", [("abc123", "me", None, "card")])
+    assert userrun.busy() == "#abc123"
+
+
 def test_slow_first_round_does_not_call_a_live_script_ended(env, orphan):
     """앞 단계가 1분 넘게 걸리면 (채널 시간 초과) 회차 시각이 낡아, 산 스크립트를 끝났다고 알리고 다른 스크립트를 띄울 수 있었음."""
     _, run_id, _ = orphan("true\n")
@@ -2555,6 +2578,18 @@ def test_run_again_one_press_posts_every_expired_request_again_for_a_new_approva
     assert isinstance(r.run, userrun.Pin)
     _, r = press(env, yes, ext, n=71, now=end + 1)              # 한 번만
     assert len(opened_runs(env)) == 1
+
+
+def test_run_again_button_works_once_even_before_the_new_posts_are_up(benv, env):
+    """같은 버튼이 두 번 오면(두 기기, 다시 전달된 누름) 두 번째는 아무 일도 하지 않음."""
+    let_expire(env, script(env, "a.sh"))
+    ext, (yes, _) = again_card(env)
+    press(env, yes, ext, now=LATE + 60)
+    wanted = list(rerun._wanted)
+    assert wanted and rerun._card is None
+    rerun._wanted.clear()
+    press(env, yes, ext, n=71, now=LATE + 61)
+    assert not rerun._wanted
 
 
 def test_run_again_typed_command_works_without_buttons(env):
