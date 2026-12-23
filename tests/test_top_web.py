@@ -2333,6 +2333,16 @@ def test_task_last_activity_matches_the_quiet_reason(browser_api, seeded):
     assert row["cells"][4].startswith("10m") and not row["quiet"]
 
 
+def test_memo_list_uses_relative_time_and_keeps_the_exact_time_in_details(browser_api, seeded):
+    conn, _ = seeded
+    created = time.time() - 7200
+    with conn:
+        mid = memo.add(conn, "Relative memo", now=created)
+    row = next(r for r in _rows(browser_api, "memos") if r["id"] == str(mid))
+    assert row["cells"][3].startswith("2h")
+    assert any(time.strftime("%Y-%m-%d %H:%M", time.localtime(created)) in value for _, value in row["facts"])
+
+
 def test_open_tasks_are_ordered_by_the_time_they_show(browser_api, seeded):
     conn, tid = seeded
     now = time.time()
@@ -3504,6 +3514,40 @@ def test_task_expands_one_row_and_keeps_the_editor_during_refresh(browser_api, s
     expect(find(f'#rows [data-id="{tid}"] + .inline-detail #reply-compose')).to_be_visible()
     editor.press("Escape")
     expect(find("#detail")).to_be_hidden()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_goal_past_its_due_date_is_marked(browser_api, seeded, dispatcher_page):
+    from stoner import goals
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    day = lambda n: time.strftime("%Y-%m-%d", time.localtime(now + n * 86400))  # noqa: E731
+    with conn:
+        for name, due in (("late", day(-1)), ("today", day(0)), ("ahead", day(3))):
+            goals.add(conn, name, "Ship", due, ["Ready"], now - 9 * 86400)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.locator("#show-goals").click()
+    late = page.locator('.goal-heading[data-goal="late"] time')
+    expect(late).to_have_text(f"Due {day(-1)} · 1 day overdue")
+    expect(late).to_have_class("goal-overdue")
+    for name in ("today", "ahead"):
+        expect(page.locator(f'.goal-heading[data-goal="{name}"] time')).not_to_contain_text("overdue")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_message_titles_keep_their_width_next_to_details(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    page.set_viewport_size({"width": 1001, "height": 800})
+    page.locator('#views [data-view="messages"]').click()
+    title = page.locator("#rows tr[data-id] .row-title").first
+    route = page.locator("#rows tr[data-id] > td:nth-child(3)").first
+    expect(route).to_be_visible()
+    wide = route.bounding_box()["width"]
+    title.click()
+    expect(page.locator("#detail")).to_be_visible()
+    assert route.bounding_box()["width"] < wide * .7
+    assert page.locator("#rows tr[data-id] > td:nth-child(2)").first.bounding_box()["width"] > 150
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
