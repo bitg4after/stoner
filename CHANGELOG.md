@@ -23,6 +23,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A running script keeps going when `stoner listen` restarts. It used to die at its next line of output, which could leave a deploy half done, while the message said it might still be running. The new listen now watches it and tells you when it ends; `/run stop` and the time limit still apply, and no other script starts meanwhile. The exit code is not known; output after the restart goes to the output file. An automatic upgrade waits for the run to end before restarting listen.
 - The web keeps showing the command and its risk label for a permission request that is still open after its channel button expires (10 minutes by default). Before, the command and the `rm -rf` warning disappeared and only "Answer in the tab" was left, so you could answer without knowing what you allowed. They are shown only when the record is known to be the open prompt. Commands that look like they contain a secret appear only in a prompt that you can answer there, and not in lists, the read-only view or an expired prompt. An old question no longer hides the prompt that is open now. The Tasks and Needs you lists also show "⚠ Risky", as the terminal does.
 
+### Fixed
+
+- `stoner listen` finds the tabs of sessions that stoner started, so it can read their screens and wake them. It could not find any of them, so it reported sessions running a long command as "idle with no waiter" and could not wake the ones that were idle. `stoner log --msg` now says when a working session will get the message and when a session is stopped at a prompt, and no longer lists stoner's own alerts as replies or unrelated records as a dispatcher incident.
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed
