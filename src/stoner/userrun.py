@@ -44,6 +44,7 @@ _EN = {
     "pipefail 과 head 파이프라인은 SIGPIPE 로 실패할 수 있음": "head in a pipefail pipeline may fail with SIGPIPE",
     "고정 /dev/fd 경로는 실행 환경에서 달라질 수 있음": "a fixed /dev/fd path may differ in the run environment",
     "실행 PATH에서 찾을 수 없는 명령: {names}": "commands missing from the run PATH: {names}",
+    "⌛ #{id} 만료됨 — 다시 받기: `/run again`": "⌛ #{id} expired — get it again: `/run again`",
     "실행 요청 #{id}이 5분 이내 만료됩니다": "Run request #{id} expires in five minutes or less",
     "묶음 승인 모으기 시간 (초, 기본 120)": "batch approval collection window (seconds, default 120)",
     "on 이면 사용자 승인 원격 실행을 씀 (기본 off, 터미널에서 승인 필요)":
@@ -389,6 +390,7 @@ class Pin:
     shown: str = field(default="", repr=False)  # 지금 코드 글에 단 버튼 (markup_of). 누를 때 채널이 알려 준 버튼과 같아야 함
 
     expiry_warned: bool = False
+    warning_ext: str | None = None  # 만료 임박 글: 만료되면 다시 받는 방법으로 고침
     env: runprofile.Pins | None = field(default=None, repr=False)  # M7: 알릴 때 고정한 실행기·도우미·표준 라이브러리
 
 
@@ -1185,6 +1187,11 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
             _close(conn, ch, row, "canceled", off, t("실행 안 됨 — 취소: {why}", why=off), now, log)
         elif (pin.expires_at if pin else row["expires_at"]) <= now:
             _close(conn, ch, row, "expired", t("만료"), t("실행 안 됨 — 만료 (사용자가 코드를 입력하지 않음)"), now, log)
+            if pin and pin.warning_ext and (edit := getattr(ch, "edit_message", None)):
+                try:  # 자리를 비운 사이 대화 맨 아래에 남는 글이라, 지난 경고 대신 다시 받는 방법을 보임
+                    edit(pin.thread_ref, pin.warning_ext, t("⌛ #{id} 만료됨 — 다시 받기: `/run again`", id=pin.id))
+                except ChannelError as e:
+                    log(f"run #{pin.id}: {e}")
         elif pin is None and row["state"] == "announced":
             gone_why = t("listen 이 다시 시작돼 코드가 사라짐 → 다시 등록 필요")
             _close(conn, ch, row, "canceled", gone_why, t("실행 안 됨 — 취소: {why}", why=gone_why), now, log, wake=True)
@@ -1192,7 +1199,7 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
             _announce(conn, ch, cfg, row, now, log)
         elif not pin.expiry_warned and pin.expires_at - now <= 300 and pin.thread_ref == cfg.chat:
             if pin.channel == ch.name and not crowd(ch, pin.thread_ref):
-                ch.reply(pin.thread_ref, t("실행 요청 #{id}이 5분 이내 만료됩니다", id=pin.id), pin.external_id)
+                pin.warning_ext = ch.reply(pin.thread_ref, t("실행 요청 #{id}이 5분 이내 만료됩니다", id=pin.id), pin.external_id)
                 pin.expiry_warned = True
     _post_notes(ch, log)
     from stoner import oprequest  # S9 일회 승인: 실행·만료·카드 (실패해도 run 관리는 계속)
