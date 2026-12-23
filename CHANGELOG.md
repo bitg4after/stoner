@@ -12,7 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- `stoner listen` finds the tabs of sessions that stoner started, so it can read their screens and wake them. It could not find any of them, so it reported sessions running a long command as "idle with no waiter" and could not wake the ones that were idle. `stoner log --msg` now says when a working session will get the message.
+- `stoner listen` finds the tabs of sessions that stoner started, so it can read their screens and wake them. It could not find any of them, so it reported sessions running a long command as "idle with no waiter" and could not wake the ones that were idle. `stoner log --msg` now says when a working session will get the message and when a session is stopped at a prompt, and no longer lists stoner's own alerts as replies or unrelated records as a dispatcher incident.
 
 ## [0.2.22] - 2026-12-23
 

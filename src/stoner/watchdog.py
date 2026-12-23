@@ -44,14 +44,14 @@ _EN = {
     "작업 중 — 지금 도는 도구나 턴이 끝나면 메시지를 받음": "working: gets messages when the current tool or turn ends",
     "턴이 끝났다는 기록 없음 — 긴 작업 중이거나 Esc 로 멈춤 (마지막 활동 {ago} 전)":
         "no record that its turn ended: a long step or stopped with Esc (last activity {ago} ago)",
-    "쉬는 중인데 깨울 대기자 없음 (마지막 활동 {ago} 전, 대기자는 7일 뒤 끝남)":
-        "idle with no waiter (last activity {ago} ago; waiters end after 7 days)",
+    "쉬는 중이고 자동으로 못 깨움 — 그 탭에 아무 글이나 입력하면 받음 (마지막 활동 {ago} 전)":
+        "idle and could not be woken automatically — type anything in that tab and it gets the message (last activity {ago} ago)",
     "쉬는 중, 알림을 안 읽음": "idle, notice not read",
     "Codex 승인 대기 — /pending 으로 확인": "waiting for Codex approval — see /pending",
-    "확인 창 대기 — 답하면 전달 (hook-inject)": "waiting on a prompt — delivered once answered (hook-inject)",
+    "확인 창에서 멈춤 — 그 탭에서 답하면 메시지를 받음": "stopped at a prompt — gets the message once you answer in that tab",
     "Codex 작업 중 — 다음 훅에서 메시지를 받을 수 있음": "Codex is busy — it can pick up messages at the next hook",
-    "Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 배달 (hook-inject)":
-        "Codex is working (no approval prompt) — delivered at its next tool call (hook-inject)",
+    "Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 받음":
+        "Codex is working (no approval prompt) — gets it at its next tool call",
     "⏳ {name}: #{id} · {reason}": "⏳ {name}: #{id} · {reason}",
     "cmux 탭 찾음": "found cmux tab",
     "codex queue": "codex queue",
@@ -302,7 +302,7 @@ def reason(s: Session, alive: bool, now: float, turn: str | None = None) -> str:
     if s.waiter_live(now):
         return t("깨울 대기자가 있는데 안 가져감")
     if s.agent == "claude":
-        return t("쉬는 중인데 깨울 대기자 없음 (마지막 활동 {ago} 전, 대기자는 7일 뒤 끝남)",
+        return t("쉬는 중이고 자동으로 못 깨움 — 그 탭에 아무 글이나 입력하면 받음 (마지막 활동 {ago} 전)",
                  ago=_ago(now - s.last_seen_at))
     return t("쉬는 중, 알림을 안 읽음")
 
@@ -694,9 +694,9 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             prior = _watch(conn, "approval-wait", sid)
             if now - oldest >= wake_sec + alert_sec and (not prior or msgs[-1][1] > prior[3]):
                 text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=msgs[0][0],
-                         reason=t("확인 창 대기 — 답하면 전달 (hook-inject)") if claude_wait
+                         reason=t("확인 창에서 멈춤 — 그 탭에서 답하면 메시지를 받음") if claude_wait
                          else t("Codex 승인 대기 — /pending 으로 확인") if approval
-                         else t("Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 배달 (hook-inject)"))
+                         else t("Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 받음"))
                 managed = codex_wait and approval and _managed_worker(conn, sid)
                 with conn:
                     conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) "
@@ -718,7 +718,10 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             continue
         surf = locate(s) if not in_herdr and alive and (s.agent != "codex" or s.pid == live_pid) else None
         scr = screen(surf) if surf else (orca_screen(o) if not in_herdr and alive and (o := orca_term(s)) else None)
-        turn = turn_open(conn, s, now) if alive and not (scr and scr.strip()) else None  # 화면을 읽었으면 화면을 따름
+        # 화면을 읽었으면 화면을, herdr 가 쉬는 중이라고 하면 그것을 따름 (Esc 로 멈춘 턴은 끝 기록이 없음)
+        seen = bool(scr and scr.strip()) or in_herdr and (
+            adapters.herdr_agents().get(sid) or {}).get("agent_status") in ("idle", "done")
+        turn = turn_open(conn, s, now) if alive and not seen else None
         if alive and (busy(s, now, busy_sec, scr) or (turn and working(conn, s, now))):
             continue
         if w is None:
