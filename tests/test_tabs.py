@@ -414,6 +414,31 @@ def test_reopened_or_unreadable_pr_keeps_the_tab(env, said, monkeypatch):
     assert len(asked) == 3 and env["closed"] == []
 
 
+def test_web_list_never_asks_github(env, said, monkeypatch):
+    """웹 목록은 몇 초마다 새로 읽힘 → 닫힌 PR 도 기록만 보고, 실제로 닫을 때 다시 확인."""
+    conn = env["conn"]
+    _, live = work(conn)
+    _pr_row(conn, WORK, PR_URL, "CLOSED")
+    asked = _gh(monkeypatch, {PR_URL: "OPEN"})
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    for _ in range(3):
+        tabs.done_tabs(conn, T0 + WAIT, live)
+    assert asked == []
+    assert not tabs.close_finished(conn, WORK, T0 + WAIT, live)[0] and asked == [PR_URL] and env["closed"] == []
+
+
+@pytest.mark.parametrize("state, kept", [("announced", True), ("running", True), ("expired", False)])
+def test_tab_waiting_for_a_run_result_is_kept(env, said, state, kept):
+    conn = env["conn"]
+    _, live = work(conn)
+    with conn:
+        conn.execute("INSERT INTO user_run (id, path, sha256, size, summary, requester, state, created_at, expires_at) "
+                     "VALUES ('abc123', '/x.sh', 'f', 1, 's', ?, ?, ?, ?)", (WORK, state, T0, T0 + 10 * WAIT))
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == ([] if kept else [WORK])
+    if kept:
+        assert "#abc123" in tabs.ready(conn, WORK, T0 + WAIT, WAIT)
+
+
 def test_auto_close_rechecks_assignment_after_reading_terminal(env, said, monkeypatch):
     from stoner import tasks
 

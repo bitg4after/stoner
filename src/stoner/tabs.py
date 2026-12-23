@@ -44,6 +44,7 @@ _EN = {
     "마지막 글이 질문으로 끝남": "its last message ends with a question",
     "커밋 안 한 변경 있음: {path}": "uncommitted changes: {path}",
     "맡은 요청이 아직 열려 있음": "an assigned request is still open",
+    "실행 요청 #{id} 의 결과를 기다리는 중": "waiting for the result of run request #{id}",
     "작성 PR 이 열려 있음: {url}": "the PR it created is open: {url}",
     "작성 PR 상태를 확인하지 못함 (gh 로 읽지 못함): {url}": "could not read the PR it created with gh: {url}",
     "작성 PR 상태를 아직 확인하지 않음: {url}": "the PR it created has not been checked yet: {url}",
@@ -55,7 +56,7 @@ _EN = {
     "닫을 수 있음 ({n}개) — 아직 안 닫음": "can close ({n}) — not closed yet",
     "닫을 수 있음 (0개)": "can close (0)",
     "닫기: stoner close {ids}": "to close: stoner close {ids}",
-    "자동으로는 안 닫음 ({n}개) — 확인한 뒤 닫기: stoner close <ID>": "not closed automatically ({n}) — check, then: stoner close <ID>",
+    "자동으로는 안 닫음 ({n}개) — stoner 가 띄운 탭은 확인한 뒤 닫기: stoner close <ID>": "not closed automatically ({n}) — for a tab stoner started, check, then: stoner close <ID>",
 }
 t = i18n.translator(_EN)
 
@@ -361,6 +362,9 @@ def ready(conn: sqlite3.Connection, sid: str, now: float, wait: float, unread_pr
         return t("마지막 글이 질문으로 끝남")
     if tasks.has_open_for_session(conn, sid):
         return t("맡은 요청이 아직 열려 있음")
+    if run := conn.execute("SELECT id FROM user_run WHERE requester = ? AND (state = 'running' OR state IN ('requested', 'announced') "
+                           "AND expires_at > ?) LIMIT 1", (sid, now)).fetchone():
+        return t("실행 요청 #{id} 의 결과를 기다리는 중", id=run[0])
     pr = conn.execute(f"SELECT sp.url, p.state {_BLOCKING_PR} AND sp.session_id = ? LIMIT 1", (sid,)).fetchone()
     if pr:
         url, state = pr
@@ -391,7 +395,7 @@ def done_tabs(conn, now: float, live=None, fresh=False) -> list[dict]:
         reason = ready(conn, sid, now, wait, unread_prs)
         ok = False
         if reason is None:
-            seen, text = close(conn, sid, now, live, preview=True, automatic=True, explicit=not kind)
+            seen, text = close(conn, sid, now, live, preview=True, automatic=True, explicit=not kind, _prs_read=not fresh)
             ok, reason = (seen, None if seen else t("지금 보고 있는 탭")) if text == sid else (False, text)
         out.append({"session": sid, "name": remote._name(conn, sid), "ok": ok, "reason": reason, "manual": not kind})
     return sorted(out, key=lambda x: (not x["ok"], x["manual"], x["name"]))
@@ -412,7 +416,7 @@ def stale_lines(conn, now: float) -> list[str]:
               t("닫기: stoner close {ids}", ids=" ".join(sid[:8] for sid in ready_ids))]
              if ready_ids else [t("닫을 수 있음 (0개)")])
     if kept:
-        lines.append(t("자동으로는 안 닫음 ({n}개) — 확인한 뒤 닫기: stoner close <ID>", n=len(kept)))
+        lines.append(t("자동으로는 안 닫음 ({n}개) — stoner 가 띄운 탭은 확인한 뒤 닫기: stoner close <ID>", n=len(kept)))
         for x in kept:
             why = t("stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기") if x["ok"] else x["reason"]
             lines.append(f"  {x['name']} — {why}")
