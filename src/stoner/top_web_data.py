@@ -28,7 +28,7 @@ t = i18n.translator({
     "작업 경로": "Worktrees", "티켓": "Ticket",
     "Codex 화면에서 확인": "Review the Codex screen", "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
     "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
-    "내 액션 필요": "Needs your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
+    "내 액션 필요": "Needs your action", "내 액션": "your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
     "분류": "Class", "무엇이 바뀌었나": "What changed", "관련": "Related", "원래 종류": "Raw kind", "정확한 시각": "Exact time",
     "작업 요청": "Operation request", "실행 요청": "Run request", "묶음 승인": "Batch approval",
@@ -351,6 +351,17 @@ def _tab_ask(conn, session_id, now):
     return ask
 
 
+def _own_action(r) -> bool:
+    """세션이 묻는 것 없이 손으로 둔 대기: 답할 창이 없고 사용자가 직접 할 일."""
+    return r.shown_state == "waiting-user" and not r.wait_reason and not (r.choices or {}).get("options")
+
+
+def _own_action_count(conn, now) -> int:
+    """내 답 필요에는 있지만 내 응답에는 없는 할 일 수."""
+    opened, _ = tasks.board(conn, now, include_reply=False)
+    return sum(_own_action(r) and not (r.task.owner and _open_asks(conn, r.task.owner, now)) for r in opened)
+
+
 def _task_row(conn, r, now, jira_base, writable):
     task = r.task
     status = tasks.t(tasks.LABELS[r.shown_state])
@@ -364,10 +375,15 @@ def _task_row(conn, r, now, jira_base, writable):
         reasons.append(r.choices.get("question") or reply_choices.heading())
     if r.quiet_since is not None:
         reasons.append(tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since)))
-    facts = [(t("시각"), _when(task.created_at)), (t("마지막 활동"), _when(task.updated_at)), (t("태그"), tasks._tag_label(r))]
+    active_at = r.active_at or task.updated_at
+    if _own_action(r) and r.quiet_since is None and r.wait_since:  # 맡은 세션이 바빠도 얼마나 미뤄졌는지 보이게
+        reasons.append(tasks.t("{reason} 대기 {when}", reason=t("내 액션"), when=tasks._dur(now - r.wait_since)))
+    if r.owner_ended and task.state == "waiting-user" and task.next_step:  # 탭이 닫혀도 사용자가 할 일은 남음
+        reasons.append(_text(task.next_step))
+    facts = [(t("시각"), _when(task.created_at)), (t("마지막 활동"), _when(active_at)), (t("태그"), tasks._tag_label(r))]
     if r.choices:
         facts.insert(0, (reply_choices.heading(), reply_choices.display(r.choices)))
-    row = _row(task.id, [status, f"#{task.id}", task.title, owner, report.ago(task.updated_at, now)],
+    row = _row(task.id, [status, f"#{task.id}", task.title, owner, report.ago(active_at, now)],
                tone=top.TASK_ROLE.get(r.shown_state, "muted"), filters=[f"#{tag}" for tag in r.tags],
                facts=facts, links=[("sessions", task.owner, owner)])
     row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base),
@@ -378,7 +394,7 @@ def _task_row(conn, r, now, jira_base, writable):
         row["waitingNote"] = _text(task.next_step)
         row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
     ask = _first_ask(conn, row, task.owner, now) if task.owner and task.state in tasks.OPEN_STATES and not r.owner_ended else None
-    if not ask and r.shown_state == "waiting-user" and not r.wait_reason and not (r.choices or {}).get("options"):
+    if not ask and _own_action(r):
         # 세션 대기·질문 없이 손으로 둔 대기 (task set --state waiting-user): 답할 질문이 없어 '해야 할 일'(next)을 보임
         row["cells"][0] = t("내 액션 필요")
         ask = {"kind": "action", "tool": "", "summary": _text(task.next_step), "options": [],
@@ -1290,6 +1306,8 @@ def views(conn, view, now, root, processes, *, writable=False):
             results["responses"] = _responses(conn, now, root, writable=writable)
     badges = {"responseCount": len(results["responses"][1])} if "responses" in results else {}
     extras = {}
+    if "responses" in results:  # 다른 화면을 읽을 때도 내 응답이 함께 저장됨
+        extras["responses"] = {"ownActions": _own_action_count(conn, now)}
     if view == "tasks":
         count, leads = goals.role_summary(conn)
         extras["tasks"] = {"goalCount": count}

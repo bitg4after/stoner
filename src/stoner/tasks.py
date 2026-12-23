@@ -674,6 +674,7 @@ class Row:
     done_by: float | None = None
     tags: list[str] = field(default_factory=list)  # 할 일 태그 (task_tag)
     choices: dict | None = None
+    active_at: float | None = None  # 열린 할 일의 마지막 활동 (할 일 변경·맡은 세션 활동 중 늦은 쪽). 조용 판정과 같은 시각
 
     @property
     def latest_completion(self) -> float | None:
@@ -820,7 +821,7 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     choices = None
     if shown == "waiting-user" and record[len(COLUMNS)] in lanes.OPEN_STATES:
         choices = _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, web=not include_reply)
-    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices)
+    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, active_at=last)
 
 
 def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply: bool = True) -> Row | None:
@@ -855,7 +856,8 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *,
             open_rows.append(row)
         elif row.latest_completion is not None and row.latest_completion >= cutoff:
             done_rows.append(row)
-    open_rows.sort(key=lambda x: (VIEW_STATES.index(x.shown_state), -x.task.updated_at, -x.task.id))
+    open_rows.sort(key=lambda x: (VIEW_STATES.index(x.shown_state), -(x.active_at or x.task.updated_at),
+                                  -x.task.updated_at, -x.task.id))  # 같은 세션이 맡은 일은 활동 시각이 같음
     done_rows.sort(key=lambda x: (-(x.done_by if x.done_by is not None else x.task.updated_at), -x.task.id))
     return open_rows, done_rows[:RECENT_DONE_MAX]
 
@@ -885,7 +887,7 @@ def _line(row: Row, now: float) -> str:
         parts.append(t("{reason} 대기 {when}", reason=t(WAIT_LABEL.get(row.wait_reason, row.wait_reason)),
                        when=_dur(now - (row.wait_since or now))))
     elif row.quiet_since is None:
-        parts.append(report.ago(task.updated_at, now))
+        parts.append(report.ago(row.active_at or task.updated_at, now))
     if row.quiet_since is not None:
         parts.append(t("⚠ {when} 조용", when=_dur(now - row.quiet_since)))
     if row.choices:

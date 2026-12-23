@@ -840,7 +840,7 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 (f"{tasks.DONE_MARK[task.state]} #{task.id}" if done else f"#{task.id}", "id"),
                 (task.title + (f"  {tasks._tag_label(r)}" if r.tags else ""), ""),
                 (fit(owner, 24), "muted"),
-                (tasks.completion_label(r, now) if done else report.ago(task.updated_at, now), "time"),
+                (tasks.completion_label(r, now) if done else report.ago(r.active_at or task.updated_at, now), "time"),
                 (flag, "warn" if flag else ""),
             ], "task", str(task.id), bold=state == "waiting-user")
             item.sub = nxt.replace("\n", " ") or None  # 회신·다음 단계는 그 할 일 바로 아래 '└' 줄로

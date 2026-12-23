@@ -205,6 +205,11 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   align-self: center; margin-inline-end: auto; min-height: 2.15rem; border-radius: .4rem;
   padding: .3rem .6rem; border: 1px solid var(--line); background: var(--surface);
 }
+#own-actions {
+  margin: .8rem; padding: .3rem .6rem; border: 1px solid var(--line); border-radius: .4rem;
+  background: var(--surface); color: var(--accent); font-size: .87rem; text-align: start;
+}
+#own-actions:hover { background: var(--sunken); border-color: var(--accent); }
 #show-goals:hover { background: var(--sunken); border-color: var(--accent); }
 #heading small { display: inline-block; margin-inline-start: .7rem; vertical-align: middle; }
 #rows .goal-heading > td {
