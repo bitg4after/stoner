@@ -600,7 +600,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             snapshot = server.snapshot(view, since)
-            if view in ("tasks", "responses") and snapshot is not None and self._operator_key():
+            if view == "board" and snapshot is not None and self._operator_key():
+                from stoner import top_history
+                snapshot = {**snapshot, "cards": top_history.with_board_questions(server.dashboard._connection(), snapshot["cards"])}
+            elif view in ("tasks", "responses") and snapshot is not None and self._operator_key():
                 # Never mutate the cached rows shared with token-only clients.
                 from stoner import top_history
                 conn, rows = server.dashboard._connection(), snapshot["rows"]
@@ -696,12 +699,19 @@ class Server(HTTPServer):
 
     def snapshot(self, view, since):
         owner = self.codex
-        if not (owner and self.dashboard.writable and view in ("tasks", "sessions", "responses")):
+        if not (owner and self.dashboard.writable and view in ("tasks", "sessions", "responses", "board")):
             return self.dashboard.get(view, since)
         data = self.dashboard.get(view, "")
         revision = f"{data['revision']}.{owner.revision}"
         if revision == since:
             return None
+        if view == "board":
+            from stoner import top_board
+            threads = owner.overlay("sessions", data["lang"])
+            cards = [top_board.managed(owner.overlay("responses", data["lang"]) if owner.pending else [], thread)
+                     for thread in threads if owner.pending or not owner.closed]
+            return {**data, "revision": revision, "cards": cards + data["cards"],
+                    "responseCount": data["responseCount"] + len(owner.pending)}
         rows = [row for row in data["rows"] if view != "sessions" or row["id"] != owner.thread]
         return {**data, "revision": revision, "rows": owner.overlay(view, data["lang"]) + rows,
                 "responseCount": data.get("responseCount", 0) + len(owner.pending)}

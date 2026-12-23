@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- The web "Needs you" page lists requests that wait for approval in the run approval conversation (`stoner run` and one-time approvals). It shows the request number and when it expires. You still approve or deny them only in that conversation.
+- A read-only `/api/board` returns one card per agent with the column it belongs in, for the upcoming agent board ([spec, in Korean](docs/spec/agent-board.md)).
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed
