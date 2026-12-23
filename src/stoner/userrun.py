@@ -168,9 +168,9 @@ _EN = {
     "실행 승인은 지정한 승인 전용 대화에서만 받음": "run approvals are accepted only in the dedicated approval conversation",
     "이 대화 = {ref}\n승인 전용 대화로 쓰려면 터미널에서: stoner config set run_chat {ref}":
         "this conversation = {ref}\nto use it for run approvals, in a terminal: stoner config set run_chat {ref}",
-    "사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · "
+    "사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · /run again (만료된 요청 다시 받기) · "
     "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run allow (작업 단위 승인) · /run off (기능 끄기)":
-        "usage: /run <code> (run, or allow a risky prompt) · /run no <code> (deny a risky prompt) · /run (open requests) · "
+        "usage: /run <code> (run, or allow a risky prompt) · /run no <code> (deny a risky prompt) · /run (open requests) · /run again (get expired requests again) · "
         "/run cancel <ID> · /run stop (stop the run) · /run revoke <scope ID> · /run allow (work approval) · /run off (turn it off)",
     "사용법: /run revoke <범위 ID>": "usage: /run revoke <scope ID>",
     "/run always 는 작업 폴더 밖 새 작업 세션 카드의 코드에만 씀":
@@ -434,7 +434,8 @@ def reset() -> None:
         _retired.clear()
         _fails.clear()
         _slot, _swept, _shown = None, False, None
-    from stoner import batch, explain, oprequest, runask
+    from stoner import batch, explain, oprequest, rerun, runask
+    rerun.reset()
     runask.reset()
     explain.reset()
     batch.reset()
@@ -1273,7 +1274,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
     cfg, why = load(conn, m.channel)
     if m.private and cfg is None and not live and not button and word != "off":
         return None  # 이 기능을 안 쓰는 환경: /run 으로 시작하는 평소 말은 그대로 dispatcher 로
-    if not cmd or (arg and word not in ("cancel", "stop", "off", "help")):
+    if not cmd or (arg and word not in ("again", "cancel", "stop", "off", "help")):
         m.text = REDACTED  # 코드일 수 있는 글은 받은 글 기록에 남기지 않음
     if m.peer or (m.channel == "slack" and store.get_setting(conn, "slack_mode", "") == "relay"):
         return _refuse(t("직접 입력한 글만 받음 (전달·버튼·다른 사람의 메시지는 안 됨)"), m)
@@ -1295,7 +1296,12 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
     if not arg:
         from stoner import batch
         batch.repost()  # 묶음 승인 글도 맨 아래에 다시 (다음 관리 회차)
-        return Hit(pending_text(conn))
+        from stoner import rerun
+        rerun.repost()
+        return Hit("\n".join(filter(None, (pending_text(conn), rerun.line(conn, now)))))
+    if word == "again":  # 만료된 요청 다시 받기: 승인이 아니라 새 요청으로 다시 올림 (rerun.py)
+        from stoner import rerun
+        return Hit(_usage()) if len(arg.split()) > 1 else rerun.again(conn, now)
     if word == "cancel":
         ids = arg.split()[1:]
         if len(ids) != 1:
@@ -1330,7 +1336,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
 
 
 def _usage() -> str:
-    return t("사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · "
+    return t("사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · /run again (만료된 요청 다시 받기) · "
              "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run allow (작업 단위 승인) · /run off (기능 끄기)")
 
 
@@ -1343,10 +1349,10 @@ def _tap(why: str, m: Inbound) -> Hit:
 def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | None, in_chat: bool, data: str,
            now: float) -> Hit:
     """승인 대화 버튼 ([✅ 실행]·[⚠️ 정말 실행]·[❌ 거부]). 코드 입력과 같은 검증 + 버튼 글·1회용 nonce·최근 인원 확인.
-    데이터: rb:<r|a|b|g>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인,
-    g = M4 일회 예외 카드)."""
+    데이터: rb:<r|a|b|g|e>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인,
+    g = M4 일회 예외 카드, e = 만료된 요청 다시 받기)."""
     parts = data.split(":")
-    if len(parts) != 5 or parts[1] not in ("r", "a", "b", "g") or (
+    if len(parts) != 5 or parts[1] not in ("r", "a", "b", "g", "e") or (
             parts[4] not in ("y", "Y", "n") and not (parts[1] == "b" and re.fullmatch(r"n[0-9]{1,3}", parts[4]))):
         return _tap(t("stoner 가 올린 버튼이 아님"), m)
     if cfg is None:
@@ -1364,6 +1370,9 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
     if kind == "b":
         from stoner import batch
         return batch.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
+    if kind == "e":
+        from stoner import rerun
+        return rerun.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
     if kind == "g":  # M4 일회 예외 카드 (oprequest kind 'guard-exception')
         from stoner import oprequest
         return oprequest.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
