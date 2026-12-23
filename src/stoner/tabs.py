@@ -42,6 +42,8 @@ _EN = {
     "맡은 요청이 아직 열려 있음": "an assigned request is still open",
     "작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}": "created PR is open or its status is unknown: {url}",
     "지금 보고 있는 탭": "the tab is in view",
+    "아직 시작하지 않은 세션이라 탭을 확인할 수 없음 — 그 탭에서 직접 닫기":
+        "this session has not begun, so its tab cannot be verified — close it in the tab itself",
     "stoner 작업 공간 밖 탭 (개인 작업 공간은 닫지 않음)": "tab outside stoner workspaces (personal workspaces are not closed)",
     "끝난 탭이 아님": "not a finished tab",
     "stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기":
@@ -224,6 +226,10 @@ def close_ref(conn: sqlite3.Connection, ref: str, now: float, live=None) -> tupl
     from stoner import remote
     found = find(conn, ref)
     if len(found) != 1:
+        started = not found and len(ref) >= 8 and conn.execute(
+            "SELECT COALESCE(title, session_id) FROM spawned_work WHERE substr(session_id, 1, ?) = ?", (len(ref), ref)).fetchone()
+        if started:
+            return False, f"{started[0]} ({ref[:8]})", t("아직 시작하지 않은 세션이라 탭을 확인할 수 없음 — 그 탭에서 직접 닫기")
         return False, ref, t("세션 ID 앞부분이 여러 세션과 맞음") if found else t("모르는 세션")
     ok, text = close(conn, found[0], now, live)
     return ok, remote._name(conn, found[0]), text
@@ -345,7 +351,8 @@ def stale_lines(conn, now: float) -> list[str]:
         for x in kept:
             why = t("stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기") if x["ok"] else x["reason"]
             lines.append(f"  {x['name']} — {why}")
-    return lines
+    from stoner import unstarted
+    return lines + unstarted.listing(conn, now)
 
 
 def close_finished(conn, sid: str, now: float, live=None) -> tuple[bool, str]:

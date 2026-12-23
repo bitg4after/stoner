@@ -2119,6 +2119,12 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
         incident.record_exc("lease-failover")
     if asked := watchdog.expired_asks(conn, now):  # 답 없이 만료된 질문 → dispatcher 에 '다시 물을지' (채널 알림 아님)
         log(asked.splitlines()[0])
+    try:  # 띄웠는데 시작 창(MCP 고르기 등)에 멈춰 기록도 없는 세션: 위 감시는 세션 기록이 있어야 봄
+        from stoner import unstarted
+        alerts += unstarted.check(conn, now)
+    except Exception:  # 실패해도 감시 회차는 계속
+        from stoner import incident
+        incident.record_exc("unstarted")
     for a in alerts:
         log(a.text.splitlines()[0])
     if any(a.managed_approval for a in alerts) and remote.live_dispatcher(conn, live):
