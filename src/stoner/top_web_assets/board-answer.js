@@ -23,7 +23,7 @@ const boardParts = (() => {
 // The rules are in docs/spec/agent-board.md, "답하는 동안 지킬 것".
 const boardAnswers = (() => {
   const {add, make, button} = boardParts;
-  const QUIET = 500, STILL_OPEN = 30000;
+  const QUIET = 500, STILL_OPEN = 30000, OPENS = ".open, .opens", PRESSED = ".answer button, " + OPENS;
   const labels = {
     ko: {hint: "답을 입력하세요", to: name => `${name}의 질문에 답하기`, send: "답 보내기", sending: said => `보내는 중입니다: ${said}`,
       said: said => `보낸 답: ${said}`, allow: "허용", deny: "거부", openToAllow: "대화에서 허용하기", screen: "화면 읽고 답하기",
@@ -167,15 +167,15 @@ const boardAnswers = (() => {
     const far = (a, b) => Math.abs(a - b) > 3;
     // Scrolling moves a button too. When the user did that, only a change of its place in the content counts.
     // The page scrolls as well, for example to show a new message.
-    const moved = (was, now) => (far(was.x, now.x) || far(was.y, now.y)) &&
-      (far(was.left, now.left) || far(was.top, now.top) || performance.now() - byHand > 250);
+    const moved = (was, now, scrolls = true) => (far(was.x, now.x) || far(was.y, now.y)) &&
+      (far(was.left, now.left) || far(was.top, now.top) || (scrolls && performance.now() - byHand > 250));
     setInterval(() => {
       // Hidden or under the chat: the time starts again when they can be pressed.
       if (document.hidden || area.closest("[inert]") || !area.getClientRects().length) return known.clear();
       const now = performance.now(), next = new Map();
       let scrolled = false;
-      for (const el of area.querySelectorAll(".answer button:not(.opens)")) {
-        const at = look(el), was = known.get(id(el)), still = was && !moved(was, at);
+      for (const el of area.querySelectorAll(PRESSED)) {
+        const at = look(el), was = known.get(id(el)), still = was && !moved(was, at, !el.matches(OPENS));
         scrolled ||= still && (far(was.x, at.x) || far(was.y, at.y));
         next.set(id(el), {...at, born: was ? was.born : now, still: still ? was.still : now});
       }
@@ -187,6 +187,11 @@ const boardAnswers = (() => {
       return Boolean(was) && when - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, look(el)));
     };
     const answer = event => event.target.closest(".answer button:not(.opens)");
+    // Opening a card answers nothing, so it only waits when the card has just moved: then another one was meant.
+    const slipped = (el, when) => {
+      const was = known.get(id(el));
+      return Boolean(was) && ((was.still > was.born && when - was.still < QUIET) || moved(was, look(el), false));
+    };
     // A press counts from its beginning: the button may arrive while the finger is already down.
     area.addEventListener("pointerdown", event => {
       const el = answer(event);
@@ -195,12 +200,17 @@ const boardAnswers = (() => {
     area.addEventListener("click", event => {
       const el = answer(event), pointer = event.detail > 0, began = pointer && press;  // the focus follows a button that moves
       press = null;
-      if (!event.isTrusted || !el) return;
-      if (steady(el, event.timeStamp, pointer) && (!began || (began.el === id(el) && began.steady))) return;
+      if (!event.isTrusted) return;
+      const opens = !el && pointer && event.target.closest(OPENS);
+      if (opens && slipped(opens, event.timeStamp)) return refuse(event, opens);
+      if (!el || (steady(el, event.timeStamp, pointer) && (!began || (began.el === id(el) && began.steady)))) return;
+      refuse(event, el);
+    }, true);
+    function refuse(event, el) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      el.animate([{opacity: .35}, {opacity: 1}], {duration: QUIET, easing: "ease-in"});  // seen, but not taken
-    }, true);
+      (el.closest(".card .open") ? el.closest(".card") : el).animate([{opacity: .35}, {opacity: 1}], {duration: QUIET, easing: "ease-in"});  // seen, but not taken
+    }
     area.addEventListener("keydown", event => {
       if (event.repeat && event.key === "Enter" && event.target.closest(".answer button")) event.preventDefault();
     }, true);

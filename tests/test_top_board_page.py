@@ -299,7 +299,8 @@ def test_requests_the_page_cannot_answer_and_chores_come_after_the_questions(dis
     assert [el.get_attribute("data-card") for el in review.all()] == ["session:older", "session:newer"]  # the longest wait first
     expect(page.locator('[data-column="done"] .none')).to_have_text("Nothing finished in the last day.")
     page.set_viewport_size({"width": 390, "height": 844})
-    expect(page.locator("#board .tabs .mine span")).to_have_text("2+1")  # a chore shows even with no question
+    expect(page.locator("#board .tabs .mine span")).to_have_text("2")
+    expect(page.locator("#board .tabs .mine small")).to_have_text("1 to do")
 
 
 @pytest.mark.parametrize("browser_api", [False], indirect=True)

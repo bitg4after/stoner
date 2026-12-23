@@ -593,6 +593,7 @@ const conversation = (() => {
         draft.body = "";
         draft.quote = draft.request = draft.signature = draft.suggestion = null;
         draft.savedId = result.id;
+        atEnd = true;  // the next refresh shows what was just sent
         if (personal && !row.managed && draft.mode !== "note") draft.until = Date.now() + 45000;
         draft.feedback = row.managed ? text()[draft.mode === "answer" ? "decided" : draft.mode === "queue" ? "queued" : "waiting"] : `#${result.id} · ${text().saved}`;
         if (responding) {
