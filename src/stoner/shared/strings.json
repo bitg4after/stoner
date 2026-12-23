@@ -355,6 +355,10 @@
     "ko": "[stoner] 이 입력의 원문 ID: #{id} — 이 입력으로 생긴 일을 handoff 로 넘길 때 --ref '#{id}' 를 붙이면 받는 세션에 사용자 원문으로 보임",
     "en": "[stoner] ID of this input: #{id} — add --ref '#{id}' when handing off work from this input, so the receiving session sees the user's own words"
   },
+  "guard.unchecked": {
+    "ko": "차단 (권한 확인 생략 세션): 맥이 바쁘거나 명령이 커서 제한 시간 안에 확인하지 못함. 실행하지 않았으니 잠시 뒤 그대로 다시 할 것. 계속 막히면 명령을 작게 나누거나 dispatcher 에 알릴 것",
+    "en": "Blocked (worker with permission prompts skipped): this call could not be checked in time because the Mac is busy or the command is large. It did not run. Try the same call again shortly. If it keeps happening, split the command into smaller ones or tell the dispatcher"
+  },
   "hook.codex_session": {
     "ko": "[stoner] 이 세션 ID: {session_id} (stoner MCP 도구의 session, CLI 의 --from·--session 으로 넘길 것)"
   },

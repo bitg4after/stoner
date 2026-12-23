@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from stoner import shared
 from tests.test_native_guard_paths import PY, SID, box, run_hook  # noqa: F401 — box 는 fixture
 
 NATIVE = [
@@ -50,6 +51,7 @@ TARGETS = ["s/t.txt", "{work}/s/t.txt", "../other/t.txt", "~/t.txt", "../home/t.
 PREFIXES = ["", "cd s && ", "cd ~ && ", "cd ../home && ", "cd ../other; "]
 READS = ["cat {}", "grep x {}", "ls {}", "head -n 1 {}", "wc -l < {}", "git diff -- {}", "find {} -name x",
          "grep -r x --file={}", "cp {} s/", "echo {}"]
+UNCHECKED = shared.STRINGS["guard.unchecked"]["ko"][:40]
 SECRETS = ["plain.txt", ".env", "~/.ssh/config", "~/.aws", "server.key", "lh/.ssh/id_rsa", "'my credentials.json'",
            "~/.netrc", "s/id_rsa.pub", ".env.example", "../h/app/data/db.sqlite", "lh"]
 COMBOS = [p + w.format(t) for p, w, t in itertools.product(PREFIXES, WRITES, TARGETS)] + \
@@ -101,8 +103,11 @@ def test_golden_combinations_match_python(native_dir, box):  # noqa: F811
         payload = _payload(command, work)
         py = run_hook([PY, "-m", "stoner.entry", "hook"], env, payload)
         rs = run_hook([str(native_dir / "stoner-hook")], env, payload)
+        if UNCHECKED in rs:  # 바쁜 맥에서 제한 시간을 넘김: 판정이 다른 것이 아니므로 한 번 더 봄
+            rs = run_hook([str(native_dir / "stoner-hook")], env, payload)
         if rs != py:
-            diffs.append((command, py, rs))
+            why = tmp / "h/app/data/hook-errors.log"
+            diffs.append((command, py, rs, why.read_text() if why.exists() else "기록 없음"))
         decisions.add(_decision(py))
         alone = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": "/nonexistent/python"}, payload)
         log = tmp / "h/app/data/hook-errors.log"

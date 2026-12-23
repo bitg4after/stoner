@@ -1214,6 +1214,61 @@ def test_check_in_time_gives_no_answer_when_the_check_runs_long(monkeypatch):
     assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
 
 
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_unchecked_call_is_denied_only_when_prompts_are_skipped(monkeypatch, lang):
+    """권한 생략 세션은 무응답이면 그대로 실행됨 → 제한 시간을 넘기거나 DB 잠금으로 판정하지 못하면 거부. 보통 세션은 전과 같음."""
+    import sqlite3
+    from stoner import shared, store
+    monkeypatch.setenv("STONER_LANG", lang)
+    monkeypatch.setattr(guard, "WATCHDOG_SECONDS", 0.3)
+    call = {"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "Bash", "tool_input": {"command": "rm -rf ~/x"}}
+    bypass = {**call, "permission_mode": "bypassPermissions"}
+
+    def denied(out):
+        spec = json.loads(out)["hookSpecificOutput"]
+        assert spec["hookEventName"] == "PreToolUse"
+        return spec["permissionDecision"] == "deny" and spec["permissionDecisionReason"] == shared.STRINGS["guard.unchecked"][lang]
+
+    monkeypatch.setattr(guard, "check", lambda p: time.sleep(5))
+    assert guard.check_in_time(call) is None
+    assert guard.check_in_time({**call, "permission_mode": "default"}) is None
+    assert denied(guard.check_in_time(bypass))
+
+    def locked(p):
+        store.connect().close()
+        holder = sqlite3.connect(store.db_path(), isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            sqlite3.connect(store.db_path(), timeout=0).execute("BEGIN IMMEDIATE")
+        finally:
+            holder.close()
+
+    monkeypatch.setattr(guard, "check", locked)
+    assert denied(guard.check_in_time(bypass))
+    with pytest.raises(sqlite3.OperationalError):
+        guard.check_in_time(call)
+
+    def broken(p):
+        raise sqlite3.OperationalError("no such column: x")
+
+    monkeypatch.setattr(guard, "check", broken)
+    with pytest.raises(sqlite3.OperationalError):  # 바쁜 것이 아닌 오류는 기록하고 무응답 (전과 같음)
+        guard.check_in_time(bypass)
+
+
+def test_unknown_user_home_does_not_stop_the_check(tmp_path):
+    """`~없는사용자/…` 낱말이 하나 들면 Path.expanduser 의 오류로 판정 전체가 끝나 통과했음."""
+    ghost = "~no_such_user_zz/y"
+    assert guard._norm(ghost, str(tmp_path)) == tmp_path.resolve() / ghost
+    assert not guard._install_path(tmp_path, ghost, str(tmp_path))
+    payload = {"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "Bash", "cwd": str(tmp_path),
+               "permission_mode": "bypassPermissions"}
+    for command in [f"touch /etc/zz-hook-test; echo {ghost}", f"echo {ghost} && cat ~/.ssh/id_rsa"]:
+        out = guard.check({**payload, "tool_input": {"command": command}})
+        assert out and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny", command
+    assert guard.check({**payload, "tool_input": {"command": f"echo {ghost}"}}) is None
+
+
 def test_check_in_time_keeps_callers_timer_and_cannot_be_swallowed(monkeypatch):
     """#157 리뷰: 감시 시계는 이미 걸린 타이머(남은 시간·반복 주기)를 되살리고, 마감 신호는 `except Exception` 에 흡수되지
     않음 (grant 조회 등의 예외 처리 안에서 걸려도 마감에 끝남)."""

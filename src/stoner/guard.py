@@ -6,6 +6,7 @@
 stoner 자기 보호(self_protect: stoner DB·설정, 설치된 코드·실행 파일·launchd 등록, listen 재시작·환경변수, 키체인의
 채널 토큰)는 0.2.9 부터 확인창(ask)·거부(deny)를 띄우지 않음. 그 판정은 자동 허용(읽기 전용 빠른 허용·같은 종류 허용)에서
 빼는 데만 쓰고, 걸린 호출은 Claude Code 평소 권한 판정에 맡김. 판정이 늦거나 오류로 끝나도 확인 대신 무응답.
+단, 권한 확인 생략(bypassPermissions) 세션은 무응답이 곧 실행이라, 제한 시간 안에 판정하지 못하면 거부 (unchecked).
 Bash 는 실제로 실행되는 글자만 판정 (shellscan.py: 메시지 명령의 본문·heredoc 글은 빼고 그 안의 $(…)·변수는 남김).
 명령에 적힌 글자로 판정하므로 변수·인코딩으로 감춘 명령까지 잡지는 못함. 사용자 확인·승인 단계를 대신하지 않고 더하는 장치임.
 표시가 없는 세션의 읽기만 하는 Bash 명령(readonly.py: stoner query·log·status 와 ls·grep·git log 등)은 확인 창 없이 허용
@@ -18,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import shlex
 import time
 from pathlib import Path
@@ -322,9 +324,15 @@ def _home() -> Path:
     return Path.home()
 
 
+def _expand(raw: str) -> Path:
+    """`~`·`~user` 를 풂. 없는 사용자면 셸·Rust hook(py::expanduser)처럼 글자 그대로 둠 — Path.expanduser 는 오류를 내서, 그런
+    낱말 하나(`echo ~nobody/x`)가 든 명령은 판정 전체가 오류로 끝나 통과했음."""
+    return Path(os.path.expanduser(raw))
+
+
 def _norm(raw: str, cwd: str | None) -> Path:
     raw = raw.replace("$HOME", str(_home())).replace("${HOME}", str(_home()))
-    p = Path(raw).expanduser()
+    p = _expand(raw)
     if not p.is_absolute() and cwd:
         p = Path(cwd) / p
     try:
@@ -929,7 +937,7 @@ def _install_path(path: Path, raw: str = "", cwd: str | None = None) -> bool:
         return True
     if path.name.startswith(LAUNCHD_PREFIX) and _under(path, _home() / "Library/LaunchAgents"):
         return True
-    plain = Path(raw.replace("$HOME", str(_home())).replace("${HOME}", str(_home()))).expanduser() if raw else path
+    plain = _expand(raw.replace("$HOME", str(_home())).replace("${HOME}", str(_home()))) if raw else path
     if not plain.is_absolute() and cwd:
         plain = Path(cwd) / plain
     return bool({str(path), str(plain)} & _launchers())  # 링크를 따라간 경로와 적힌 그대로의 경로 둘 다
@@ -1651,10 +1659,32 @@ def _bypass_reason(tool, tool_input, cwd, session_id, work_dirs) -> str | None:
     return guard_bypass.reason(tool, tool_input, cwd, session_id, work_dirs)
 
 
+class Unjudged(Exception):
+    """권한 생략 세션의 호출을 제한 시간 안에 판정하지 못해 거부함 (사건 기록용: stoner doctor 에서 횟수를 봄)."""
+
+
+def unchecked(payload) -> str | None:
+    """제한 시간 안에 판정하지 못했을 때의 답. 보통 세션은 무응답: Claude Code 평소 권한 판정이 이어받음. 권한 생략 세션은 이어받을
+    판정이 없어 무응답이면 그대로 실행되므로 거부. Rust hook 의 unchecked_deny 와 같은 문구."""
+    if not bypass_mode(payload):
+        return None
+    from stoner import i18n, incident
+    incident.record_exc("hook", Unjudged("제한 시간 안에 판정하지 못해 거부함"))
+    with i18n.using_language(i18n.lang(timeout=0.1)):  # DB 가 잠겨 여기 왔을 수 있으니 언어 설정을 오래 기다리지 않음
+        reason = shared.text("guard.unchecked")
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
+                                              "permissionDecisionReason": reason}}, ensure_ascii=False)
+
+
+def _db_locked(e: sqlite3.OperationalError) -> bool:
+    return (getattr(e, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def check_in_time(payload: dict) -> str | None:
-    """check 를 감시 시계(WATCHDOG_SECONDS) 안에서: 넘으면 판정을 멈추고 무응답(= Claude Code 평소 권한 판정)으로 끝냄.
-    hook timeout(5초)에 걸려 도구 호출이 늦어지지 않게 함. 예전에는 여기서 확인(ask, 'stoner 데이터·설정 보호')을 띄웠으나
-    stoner 자기 보호 확인창은 0.2.9 에서 뺌.
+    """check 를 감시 시계(WATCHDOG_SECONDS) 안에서: 넘으면 판정을 멈추고 unchecked 로 답함 (보통 세션은 무응답 = Claude Code 평소
+    권한 판정, 권한 생략 세션은 거부). hook timeout(5초)에 걸리면 답을 못 내고 도구가 그대로 실행되므로 그 전에 끝냄.
+    DB 잠금을 끝까지 기다리다 실패한 것도 권한 생략 세션이면 같은 답. 예전에는 여기서 확인(ask, 'stoner 데이터·설정 보호')을
+    띄웠으나 stoner 자기 보호 확인창은 0.2.9 에서 뺌.
 
     SIGALRM 이라 주 스레드에서만 시계를 걺: hook 프로세스(stoner hook)는 늘 주 스레드에서 부름. 다른 스레드나 setitimer 가
     없는 곳에서는 시계 없이 check 를 그대로 부르며, 그때 보장은 `**` 판정 마감(MAX_GUARD_SECONDS)과 Rust hook 의 감시
@@ -1672,12 +1702,16 @@ def check_in_time(payload: dict) -> str | None:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)  # 판정이 끝난 직후 울려도 아래 except 가 받음
     except _Overtime:
-        return None
+        pass  # 답은 시계를 끄고 나서 만듦
+    except sqlite3.OperationalError as e:
+        if not (bypass_mode(payload) and _db_locked(e)):
+            raise
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
         if prev_left > 0:
             signal.setitimer(signal.ITIMER_REAL, max(prev_left - (time.monotonic() - started), 1e-6), prev_every)
+    return unchecked(payload)
 
 
 def check(payload: dict) -> str | None:

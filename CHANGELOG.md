@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- In worker sessions started with permission prompts skipped, a command that the guard could not check in time (busy Mac, locked database) ran anyway. It is now refused with a "try again shortly" message, and `stoner doctor` counts it under recent incidents. Other sessions are unchanged: Claude Code decides.
+- A word such as `~nosuchuser/…` in a command ended the whole guard check with an error, so the command passed unchecked.
+
 ## [0.2.23] - 2026-12-24
 
 ### Added

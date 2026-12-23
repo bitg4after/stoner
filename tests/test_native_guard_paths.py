@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import store
+from stoner import shared, store
 from tests.test_native_compare import PY, base_env, seed_db
 
 SID = "u1"
@@ -393,3 +393,95 @@ def test_native_hook_waits_for_the_deadline_answer(native_dir, box):
     for _ in range(3):
         out = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": str(slow)}, payload)
         assert out == "", out
+
+
+def _reason(out: str) -> str:
+    return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_native_hook_denies_unchecked_calls_when_prompts_are_skipped(native_dir, box):
+    """권한 생략 세션은 무응답이면 그대로 실행됨 → 시간·자원이 모자라 판정하지 못하면 거부하고, 사건으로 남김. 보통 세션은 전과 같이
+    무응답. 설치가 깨진 것(Python 없음·스스로 비정상 종료)은 다시 해도 같으므로 두 세션 모두 무응답 그대로."""
+    import resource
+    import time
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook")]
+    call = bash("rm -rf ~/x", work)
+    bypass = {**call, "permission_mode": "bypassPermissions"}
+
+    def fake(name, body):
+        path = tmp / name
+        path.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\n")
+        path.chmod(0o755)
+        return {**env, "STONER_PYTHON": str(path)}
+
+    slow = fake("slowpy", "exec sleep 20")
+    for lang in ("ko", "en"):
+        started = time.monotonic()
+        out = run_hook(hook, {**slow, "STONER_LANG": lang}, bypass)
+        assert time.monotonic() - started < 5
+        assert decision(out) == "deny" and _reason(out) == shared.STRINGS["guard.unchecked"][lang]
+    assert "제한 시간 안에 판정하지 못해 거부함" in (tmp / "h/app/data/hook-errors.log").read_text()
+    assert decision(run_hook(hook, slow, {**call, "tool_input": {"command": "cat ../h/app/data/db.sqlite"}})) is None
+
+    killed = fake("killedpy", "kill -9 $$")
+    assert decision(run_hook(hook, killed, bypass)) == "deny"
+    for broken in (fake("brokenpy", "exit 1"), {**env, "STONER_PYTHON": "/nonexistent/python"}):
+        assert decision(run_hook(hook, broken, bypass)) is None
+
+    # 프로세스를 더 띄울 수 없음 (EAGAIN)
+    r = subprocess.run([*hook, "claude"], input=json.dumps(bypass), capture_output=True, text=True, env=env, timeout=30,
+                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NPROC, (1, 1)))
+    assert decision(r.stdout) == "deny", (r.stdout, r.stderr)
+
+
+def test_locked_db_denies_only_when_prompts_are_skipped(native_dir, box):
+    """DB 가 끝까지 잠겨 있으면 판정할 수 없음: 권한 생략 세션은 두 hook 모두 5초 안에 거부, 보통 세션은 무응답."""
+    tmp, work, env = box
+    db = env["STONER_DB"]
+    call = bash("rm -rf ~/x", work)
+    for mode, want in (("bypassPermissions", "deny"), ("default", None)):
+        for cmd in ([PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]):
+            holder = sqlite3.connect(db, isolation_level=None)
+            holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+            holder.execute("PRAGMA journal_mode=DELETE")
+            holder.execute("BEGIN EXCLUSIVE")
+            try:
+                got, took = _timed(cmd, env, {**call, "permission_mode": mode})
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
+                reset = sqlite3.connect(db)
+                reset.execute("PRAGMA journal_mode=WAL")
+                reset.close()
+            assert got == want and took < 5, (mode, cmd[0], got, took)
+
+
+def test_deadline_deny_never_waits_on_a_blocked_reader(native_dir, box):
+    """호출자가 출력을 읽지 않아 막혀 있어도 마감 거부를 쓰느라 5초를 넘기지 않음."""
+    import time
+    tmp, work, env = box
+    slow = tmp / "slowpy"
+    slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
+    slow.chmod(0o755)
+    rd, wr = os.pipe()
+    os.set_blocking(wr, False)
+    try:
+        while True:
+            os.write(wr, b"x" * 4096)
+    except BlockingIOError:
+        pass
+    os.set_blocking(wr, True)
+    started = time.monotonic()
+    p = subprocess.Popen([str(native_dir / "stoner-hook"), "claude"], stdin=subprocess.PIPE, stdout=wr,
+                         stderr=subprocess.DEVNULL, env={**env, "STONER_PYTHON": str(slow)})
+    os.close(wr)
+    p.stdin.write(json.dumps({**bash("rm -rf ~/x", work), "permission_mode": "bypassPermissions"}).encode())
+    p.stdin.close()
+    try:
+        p.wait(timeout=8)
+        waited = time.monotonic() - started
+    finally:
+        p.kill()
+        os.close(rd)
+    assert waited < 5, waited
