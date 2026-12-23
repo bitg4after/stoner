@@ -1151,7 +1151,7 @@ def _sweep_lost(conn: sqlite3.Connection, ch, now: float, log) -> None:
 
 def _say(ch, row: dict, text: str, log) -> None:
     try:
-        ch.reply(row["thread_ref"], text, None)
+        ch.reply(row["thread_ref"], f"{text}\n`{_plain(_clean(Path(row['path']).name, 60))}`", None)  # 무엇의 결과인지
     except ChannelError as e:
         log(f"run #{row['id']}: {e}")
 
@@ -1181,8 +1181,8 @@ def _lose(conn: sqlite3.Connection, ch, row: dict, now: float, log, state: str =
         _say(ch, row, said, log)
 
 
-def _watch_adopted(conn: sqlite3.Connection, ch, cfg: Config | None, now: float, log) -> None:
-    """이어받은 실행이 끝났는지. 제한 시간은 처음 시작한 때부터 셈."""
+def _watch_adopted(conn: sqlite3.Connection, ch, now: float, log) -> None:
+    """이어받은 실행이 끝났는지. 제한 시간은 처음 시작한 때부터 세고, 도는 사이 원격 실행을 꺼도(/run off) 그대로 적용함."""
     global _slot
     with _lock:
         slot = _slot
@@ -1190,7 +1190,8 @@ def _watch_adopted(conn: sqlite3.Connection, ch, cfg: Config | None, now: float,
         return
     rows = _rows(conn, "id = ?", (slot.id,))
     if slot.proc.poll() is None:
-        over = now - (rows[0]["started_at"] or now) - cfg.timeout if rows and cfg else 0
+        limit = _num(conn, TIMEOUT_KEY, TIMEOUT, TIMEOUT_MIN, TIMEOUT_MAX)
+        over = now - (rows[0]["started_at"] or now) - limit if rows else 0
         if over > 0:
             slot.late = True
             _kill(slot.proc, signal.SIGKILL if over > KILL_WAIT else signal.SIGTERM)
@@ -1237,7 +1238,7 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
     실행은 하지 않음 (실행은 channel_command 가 받은 코드로만)."""
     cfg, why = load(conn, ch.name)
     _sweep_lost(conn, ch, now, log)
-    _watch_adopted(conn, ch, cfg, now, log)
+    _watch_adopted(conn, ch, now, log)
     _sweep_unstarted(conn, ch, now, log)
     marks = ",".join("?" * len(OPEN))
     rows = _rows(conn, f"state IN ({marks}) ORDER BY created_at", OPEN)

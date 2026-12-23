@@ -966,6 +966,7 @@ def test_script_survives_a_listen_restart_and_is_reported(env, orphan):
     rounds_until(env, lambda: row(env, run_id)["state"] != "running")
     assert ran(env) == 1                                          # 재시작 뒤의 출력(step 2)에서 죽지 않고 끝까지 감
     assert row(env, run_id)["state"] == "lost" and "끝났지만" in env.ch.sent[-1][1]
+    assert "job.sh" in env.ch.sent[-1][1]                          # 잠금 화면에서도 무엇이 끝났는지 보이게
     assert "실제 상태를 먼저 확인" in told(env)[-1] and not userrun.busy()
 
 
@@ -980,8 +981,9 @@ def test_script_from_before_a_restart_can_be_stopped(env, orphan):
 def test_time_limit_still_applies_after_a_restart(env, orphan):
     _, run_id, pid = orphan("true\n")
     userrun.flush(env.conn, env.ch, time.time(), log=quiet)
-    cfg, _ = userrun.load(env.conn, "telegram")
-    userrun._watch_adopted(env.conn, env.ch, cfg, time.time() + cfg.timeout + 1, quiet)
+    store.set_setting(env.conn, userrun.ENABLED, "off")           # 도는 사이 /run off 를 해도 제한 시간은 그대로
+    env.conn.commit()
+    userrun.flush(env.conn, env.ch, time.time() + userrun.TIMEOUT_MAX + 1, log=quiet)
     rounds_until(env, lambda: row(env, run_id)["state"] != "running")
     assert row(env, run_id)["state"] == "timeout"
 
