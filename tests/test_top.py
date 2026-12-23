@@ -902,10 +902,61 @@ def test_session_list_shows_what_each_session_waits_for(db, cols):
     worker = next(i for i, line in enumerate(lines) if "Release worker" in line)
     assert worker > lead and "↳" in lines[worker] and "권한 확인 대기 47분" in lines[worker + 1]
     if cols >= 80:
-        assert "Bash · git push" in lines[worker + 1] and "#later" in lines[worker] and "claude" in lines[worker]
+        assert "Bash · git push" in lines[worker + 1] and "claude" in lines[worker]
+        assert ("↳ 워커 #launch #later · Release worker" if cols == 132 else "↳ #later · Release worker") in lines[worker]
+        assert ("sess-1" in lines[worker]) == (cols == 132)  # 넓은 본문에서는 ID 까지
     assert any("plain" in line for line in lines)  # 제목 없는 세션은 ID 로
     text = top.once("/r", 200)
     assert "권한 확인 대기 47분" in text and "git push" not in text
+
+
+@pytest.mark.parametrize("cols", [48, 80, 200])
+def test_waiting_goal_lead_keeps_progress_before_a_long_request(db, cols):
+    from stoner import goals
+    conn, _ = db
+    now = time.time()
+    app, _ = _board_app(conn, now)
+    command = "git push origin " + "very-long-branch-" * 8
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES('lead','claude',?,?,?,'담당')",
+                     (os.getpid(), now, now))
+        goals.add(conn, "launch", "Ship", "2099-01-01", ["Ready"], now)
+        goals.register_orchestrator(conn, "launch", "lead", now)
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('lead',?,'permission')", (now - 600,))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,command,state,created_at) "
+                     "VALUES('tok-lead','lead','permission','Bash',?,?,'sent',?)", (command, command, now - 600))
+    app.reload()
+    app.active = 2
+    screen = FakeScreen(40, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(40)]
+    line = lines[next(i for i, text in enumerate(lines) if "담당" in text and "#launch" in text) + 1]
+    assert "권한 확인 대기 10분 · 핵심 결과 0/1" in line
+    if cols >= 80:
+        assert "2099-01-01" in line
+    # 목록에서 잘린 명령은 상세에 끝까지 (할 일이 없는 세션도)
+    _, detail = top.detail(conn, "session", "lead", now, "/r", cols=60)
+    texts = [getattr(x, "text", x) for x in detail]
+    assert "권한 확인 대기 10분" in " ".join(texts) and command.replace(" ", "") in "".join(texts).replace(" ", "")
+    app.open_detail("session", "lead")
+    app.draw(screen)
+    assert screen.getmaxyx()[1] == cols
+    body = "".join(screen.line(y).split("│")[-1] for y in range(40)).replace(" ", "")
+    assert command.replace(" ", "") in body  # 처음 열 때도 화면 폭에 맞게 접힘
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at=? WHERE session_id='lead'", (now,))
+    _, detail = top.detail(conn, "session", "lead", now, "/r", cols=60)
+    assert "권한 확인 대기" not in " ".join(getattr(x, "text", x) for x in detail)
+
+
+def test_compact_sessions_keep_the_worktree_when_it_fits():
+    item = top.Item("", "session", "a", cells=[("id", ""), ("claude", ""), ("제목", ""), ("1", ""), ("cmux", ""), ("방금", ""), ("repo-x", "")])
+    item.brief = "제목"
+    for w, headers in ((40, ["제목"]), (60, ["제목", "에이전트", "마지막"]), (80, ["제목", "에이전트", "마지막", "worktree"])):
+        rows, shown = top.narrow_sessions([item], w)
+        assert shown == headers and len(rows[0].cells) == len(headers)
+    item.cells[6] = ("-", "")
+    assert len(top.narrow_sessions([item], 80)[1]) == 3
 
 
 @pytest.mark.parametrize("style", ["badge", "panel", "table"])

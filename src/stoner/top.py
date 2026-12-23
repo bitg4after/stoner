@@ -794,6 +794,15 @@ def wait_lines(conn, sid: str, now: float) -> tuple[str, str | None] | None:
     return label, f"{label} · {asked}" if asked else None
 
 
+def wait_detail(conn, sid: str, label: str, reason: str, now: float, cols: int) -> list:
+    """상세 화면의 대기 구역: 이유와 묻는 내용 전체. 기록이 없으면 그 탭을 보라고 안내."""
+    lines = ["", heading(label)]
+    if reason in ("permission", "question"):
+        asked = waiting_for(conn, sid, now) or t("그 세션 탭에서 확인")
+        lines += [x for raw in asked.splitlines() for x in (memo.wrap("  " + raw, cols, "    ") if cols else ["  " + raw])]
+    return lines
+
+
 def task_tags(conn, now: float) -> list[str]:
     """할 일 탭 t 로 도는 태그: 지금 보드 줄에 붙은 태그"""
     open_rows, done_rows = tasks.board(conn, now)
@@ -862,8 +871,9 @@ def _group_sessions(groups, rows):
             status = t("미배정") if group["status"] == "unassigned" else t("담당 미접속") if not owner else owner[:8]
             item = Item("◇ " + t("목표 #{name}", name=name) + " · " + status, "goal", name, bold=True)
         progress = t("핵심 결과 {done}/{total} · 기한 {due}", done=group["done"], total=group["total"], due=group["due"])
-        item.ask = f"{item.ask} · {progress}" if item.ask else None
-        item.sub = f"{item.sub} · {progress}" if item.sub else progress
+        said, item.sub = item.sub, f"{item.sub} · {progress}" if item.sub else progress
+        if item.ask:  # 이유 · 진행 · 묻는 내용. 긴 명령이 진행과 기한을 밀어내지 않게
+            item.ask = item.sub + item.ask.removeprefix(said)
         items.append(item)
         for sid in group["workers"]:
             if sid in rows:
@@ -919,7 +929,7 @@ def session_work_sections(conn, now: float, root: str, session_limit: int | None
         if sid in leads:
             rows[sid].brief = f"◆ {tags.label(s['goals'])} · {name}"
         elif s.get("goals"):  # 첫 목표 아래에 놓임. 다른 목표만 덧붙임
-            rows[sid].brief = f"↳ {name}" + (f" {tags.label(s['goals'][1:])}" if s["goals"][1:] else "")
+            rows[sid].brief = "↳ " + (f"{tags.label(s['goals'][1:])} · " if s["goals"][1:] else "") + name
         else:
             rows[sid].brief = prefix + name
         if not read_only and (waits := wait_lines(conn, sid, now)):
@@ -1656,6 +1666,8 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
                 else t("cmux         {where}", where=t("cmux 에서 못 찾음 (창이 닫혔을 수 있음)"))
         else:
             place = t("위치          herdr·Orca·cmux 밖 세션")
+        wait = None if ended or continued else conn.execute(
+            "SELECT reason, since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (ref,)).fetchone()
         lines = [
             Item(t("세션 ID      {ref}", ref=ref), "session", ref),
             t("제목          {title}", title=title or "-"),
@@ -1666,6 +1678,7 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
               seen=report.ago(seen, now), prompt=report.ago(prompt, now)),
             t("상태          {state}", state=t("종료") if ended else t("활성")),
             place,
+            *(wait_detail(conn, ref, _wait_label(*wait, now), wait[0], now, cols) if wait else []),
         ]
         _, leads = goals.role_summary(conn)
         if name := leads.get(ref):
@@ -1813,15 +1826,10 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     task = row.task
     state = row.shown_state
     owner_title = row.owner_title
-    waits = []
-    if row.wait_reason:
-        asked = waiting_for(conn, task.owner, now) if row.wait_reason in ("permission", "question") else ""
-        waits = ["", heading(wait_label(row, now))]
+    waits = wait_detail(conn, task.owner, wait_label(row, now), row.wait_reason, now, cols) if row.wait_reason else []
 
     def body(text: str) -> list[str]:
         return [x for raw in text.splitlines() for x in (memo.wrap("  " + raw, cols, "    ") if cols else ["  " + raw])]
-    if waits:
-        waits += body(asked or t("그 세션 탭에서 확인")) if row.wait_reason in ("permission", "question") else []
     lines = [t("#{id}  {state}  ·  채널 {channel}", id=task.id, state=tasks.t(tasks.LABELS[state]), channel=task.channel or "-"),
              t("만듦 {created}  ·  마지막 변경 {updated}  ·  끝남 {done}", created=report.ago(task.created_at, now),
                updated=report.ago(task.updated_at, now), done=tasks.completion_label(row, now))]
@@ -2069,11 +2077,14 @@ def narrow_board(items: list[Item], w: int) -> tuple[list[Item], list[str]]:
 
 
 def narrow_sessions(items: list[Item], w: int) -> tuple[list[Item], list[str]]:
-    """좁은 세션 목록: 제목이 먼저, 폭이 되면 에이전트·마지막. ID·버전·환경·worktree 는 상세에 있음."""
+    """좁은 세션 목록: 제목이 먼저, 폭이 되면 에이전트·마지막, 더 되면 worktree. ID·버전·환경은 상세에 있음."""
     keep = (1, 5) if w >= 48 else ()
-    result = [Item(it.text, it.kind, it.ref, it.bold, [(it.brief or it.cells[2][0], it.cells[2][1])] + [it.cells[i] for i in keep],
+    if w >= 72 and any(it.cells and it.cells[6][0] != "-" for it in items):
+        keep += (6,)
+    result = [Item(it.text, it.kind, it.ref, it.bold, [(it.brief or it.cells[2][0], it.cells[2][1])]
+                   + [(fit(it.cells[i][0], 20), it.cells[i][1]) if i == 6 else it.cells[i] for i in keep],
                    it.ask or it.sub, it.sep) if it.cells else it for it in items]
-    return result, [t("제목")] + ([t("에이전트"), t("마지막")] if keep else [])
+    return result, [t("제목")] + ([t("에이전트"), t("마지막"), t("worktree")][:len(keep)])
 
 
 def narrow_widths(items: list[Item], headers: list[str], style: str, w: int, flex: int = 1) -> list[int] | None:
@@ -3374,7 +3385,7 @@ class App:
                 self.detail_w = w
                 if self.detail[2] == "report":
                     self.detail = (title, self.report_rows(), "report", self.detail[3])
-                elif self.detail[2] in {"memo", "message", "event", "doc", "tool", "task"}:
+                elif self.detail[2] in {"memo", "message", "event", "doc", "tool", "task", "session", "open_session"}:
                     self.rewrap_detail()
             self.draw_detail(stdscr, y0, x0, h, w)
         else:
