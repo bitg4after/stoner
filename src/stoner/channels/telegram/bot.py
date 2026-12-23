@@ -52,6 +52,11 @@ def system_ca() -> str | None:
     return None
 
 
+def trust_source() -> tuple:
+    """tls_context 가 지금 무엇을 믿는지. 이어 쓰는 연결이 이 값이 다를 때 맺은 것이면 버림 (channels/keepalive.py)."""
+    return os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"), system_ca()
+
+
 def tls_context() -> ssl.SSLContext | None:
     """Bot API 통신의 TLS 설정: 시스템 CA 묶음만 믿음. 사용자가 묶음을 정했거나 시스템 묶음이 없으면 None (Python 기본)."""
     if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
@@ -215,7 +220,8 @@ class Telegram:
                                      headers={"Content-Type": ctype})
         try:
             # 조회(get…)만 끊긴 뒤 다시 보내도 됨. 글 보내기는 이미 갔을 수 있음 (keepalive.py)
-            with self._http.urlopen(req, timeout=timeout, context=tls_context, repeatable=method.startswith("get")) as resp:
+            with self._http.urlopen(req, timeout=timeout, context=tls_context, trust=trust_source(),
+                                    repeatable=method.startswith("get")) as resp:
                 data = json.loads(resp.read())
         except urllib.error.HTTPError as e:
             # 오류 본문의 description 만 씀. 예외 문자열·URL 에는 토큰이 들어 있을 수 있음
