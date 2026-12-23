@@ -107,7 +107,7 @@ def _session_line(conn, sid: str, now: float, live) -> tuple[str, watchdog.Sessi
         parts.append(t("{new} 로 이어짐", new=s.continued_in[:8]))
     if s.agent == "claude":
         parts.append(t("깨우기 대기자 있음 ({when} 까지)", when=_when(s.waiter_until)) if s.waiter_live(now)
-                     else t("깨우기 대기자 없음"))
+                     else (alive and watchdog.turn_open(conn, s, now)) or t("깨우기 대기자 없음"))
     return f"{s.name} ({s.agent}) — " + " · ".join(parts), s, alive
 
 
@@ -219,7 +219,7 @@ def message(conn: sqlite3.Connection, ref: str, now: float, live=None) -> str | 
             if not mailbox.wake_eligible(m):
                 line += " — " + t("event 는 쉬는 세션을 깨우지 않음 (다음 활동 때 전달)")
             elif s:
-                line += " — " + t("이유: {reason}", reason=watchdog.reason(s, alive, now))
+                line += " — " + t("이유: {reason}", reason=watchdog.reason(s, alive, now, watchdog.turn_open(conn, s, now)))
             lines.append(line)
     elif m.to_type in ("channel", "user", "net"):
         lines.append(_outbound_line(conn, m))

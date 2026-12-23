@@ -17,7 +17,7 @@ from stoner import adapters, health, i18n, mailbox, store
 from stoner.proc import TRUSTED_PS, run, start_id
 
 SELF_KIND = "self-addressed"  # watchdog 기록 종류: 보낸 세션 자신에게 간 메시지마다 한 번 (#233)
-APP_WAKE_ASK = ("⏰ {name} 가 메시지 {n}건 ({ids}) 을 {ago}째 안 가져감 — 쉬는 중이고 깨울 대기자 없음, stoner 의 깨우기 수단은 "
+APP_WAKE_ASK = ("⏰ {name} 가 메시지 {n}건 ({ids}) 을 {ago}째 안 가져감 — {why}, stoner 의 깨우기 수단은 "
                 "안 통함.\nClaude 데스크톱 앱에서 열린 세션이면 앱의 세션 메시지로 그 세션에 짧은 입력(예: 'stoner inbox 확인')을 "
                 "보내 깨워 주세요. 세션 ID: {sid}\n{wait} 안에 안 가져가면 사용자에게 알림.")
 SELF_NOTICE = "⚠️ #{id} ({kind}) 가 보낸 세션 {name} 자신에게 가서 아무에게도 배달되지 않음 — --to 로 받을 곳(예: role:dispatcher)을 정해 다시 보낼 것"
@@ -40,6 +40,10 @@ _EN = {
         "off turns it off",
     "세션 종료됨 (프로세스 없음)": "session ended (no process)",
     "깨울 대기자가 있는데 안 가져감": "a waiter exists but did not pick it up",
+    "쉬는 중이고 깨울 대기자 없음": "idle with no waiter",
+    "작업 중 — 지금 도는 도구나 턴이 끝나면 메시지를 받음": "working: gets messages when the current tool or turn ends",
+    "턴이 끝났다는 기록 없음 — 긴 작업 중이거나 Esc 로 멈춤 (마지막 활동 {ago} 전)":
+        "no record that its turn ended: a long step or stopped with Esc (last activity {ago} ago)",
     "쉬는 중인데 깨울 대기자 없음 (마지막 활동 {ago} 전, 대기자는 7일 뒤 끝남)":
         "idle with no waiter (last activity {ago} ago; waiters end after 7 days)",
     "쉬는 중, 알림을 안 읽음": "idle, notice not read",
@@ -73,7 +77,7 @@ _EN = {
     "할 수 있는 것: 다른 세션에 넘기기 · 세션 다시 열기 (claude --resume {sid})":
         "Options: hand it to another session · reopen it (claude --resume {sid})",
     "✅ {name} 가 메시지를 가져감": "✅ {name} picked up its messages",
-    APP_WAKE_ASK: "⏰ {name} has not picked up {n} message(s) ({ids}) for {ago}. It is idle with no waiter, and stoner's "
+    APP_WAKE_ASK: "⏰ {name} has not picked up {n} message(s) ({ids}) for {ago}: {why}. Stoner's "
                   "own wake routes did not work.\nIf it is open in the Claude desktop app, wake it with the app's "
                   "session message: send that session a short input (e.g. 'check stoner inbox'). Session ID: {sid}\n"
                   "If it still has not picked them up in {wait}, the user is alerted.",
@@ -193,8 +197,9 @@ def cmux_surfaces() -> list[dict]:
 
 
 def locate_surface(s: Session, *, surfaces=None) -> str | None:
-    """surface 기록이 없는 세션(기록 전에 뜬 세션 등)을 프로세스 tty 로 cmux 탭과 맞춤.
-    같은 tty 탭이 여럿이면 세션 제목으로 고르고, 그래도 하나가 아니면 모름."""
+    """세션의 cmux 탭을 프로세스 tty 로 찾음. 같은 tty 탭이 여럿이면 세션 제목으로 고르고, 그래도 하나가 아니면 모름.
+    맞는 tty 가 없으면 tty 가 비어 있는 탭(stoner 가 띄운 세션)을 프로세스 환경값으로 찾음 (adapters.cmux_surface_by_env).
+    이 길이 없던 동안 띄운 세션은 화면을 못 읽어, 긴 도구를 돌리는 중인데 '쉬는 중' 으로 알리고 정말 쉴 때는 못 깨웠음."""
     tty = tty_of(s.pid)
     if not tty:
         return None
@@ -202,6 +207,8 @@ def locate_surface(s: Session, *, surfaces=None) -> str | None:
     found = [x for x in tabs if x.get("tty") == tty and x.get("type", "terminal") == "terminal"]
     if len(found) > 1 and s.title:
         found = [x for x in found if x.get("title") == s.title]
+    if not found and not any(x.get("tty") == tty for x in tabs):
+        return adapters.cmux_surface_by_env(s.pid, tabs)
     return found[0].get("id") if len(found) == 1 else None
 
 
@@ -268,9 +275,30 @@ def _ago(sec: float) -> str:
     return t("{s}초", s=int(sec))
 
 
-def reason(s: Session, alive: bool, now: float) -> str:
+def turn_open(conn, s: Session, now: float) -> str | None:
+    """마지막 입력 뒤 턴이 끝났다는 기록이 없는 Claude 세션이면 그 상태를 적은 글, 아니면 None (lanes.judge 와 같은 신호).
+    도구 하나가 도는 동안에는 hook 이 없어 busy_sec 를 쉽게 넘기므로 lane_stuck_sec(기본 10분, Bash 도구의 최대 시간)까지는
+    일하는 중으로 봄. 그 뒤에는 Esc 로 멈춘 턴(끝 기록이 없음)과 구분되지 않음."""
+    if s.agent != "claude" or s.waiter_live(now) or not conn.execute(
+            "SELECT 1 FROM agent_session WHERE session_id = ? AND last_prompt_at > COALESCE(turn_ended_at, 0)",
+            (s.session_id,)).fetchone():
+        return None
+    if working(conn, s, now):
+        return t("작업 중 — 지금 도는 도구나 턴이 끝나면 메시지를 받음")
+    return t("턴이 끝났다는 기록 없음 — 긴 작업 중이거나 Esc 로 멈춤 (마지막 활동 {ago} 전)", ago=_ago(now - s.last_seen_at))
+
+
+def working(conn, s: Session, now: float) -> bool:
+    from stoner import lanes
+    return now - s.last_seen_at < lanes._num(conn, "lane_stuck_sec")
+
+
+def reason(s: Session, alive: bool, now: float, turn: str | None = None) -> str:
+    """turn: 턴이 열린 세션이면 turn_open 의 글."""
     if not alive:
         return t("세션 종료됨 (프로세스 없음)")
+    if turn:
+        return turn
     if s.waiter_live(now):
         return t("깨울 대기자가 있는데 안 가져감")
     if s.agent == "claude":
@@ -558,7 +586,7 @@ def _dispatcher(conn) -> str | None:
     return store.resolve_session(conn, role.session_id) if role else None
 
 
-def _ask_app_wake(conn, s: Session, msgs, now: float, wait_sec: float, disp: str) -> bool:
+def _ask_app_wake(conn, s: Session, msgs, now: float, wait_sec: float, disp: str, why: str) -> bool:
     """알리기 전에 dispatcher 에게 앱 세션 메시지로 깨워 달라고 함 (#285: stoner 는 세션이 Claude 데스크톱 앱 안에 있는지
     모르지만 dispatcher 는 앱 기능으로 깨울 수 있었음). 이번 대기에서 한 번만. True 면 아직 기다리는 중 → 알리지 않음.
     wait_sec 가 0 이면 False (지금처럼 바로 알림)."""
@@ -567,7 +595,7 @@ def _ask_app_wake(conn, s: Session, msgs, now: float, wait_sec: float, disp: str
     if prior := _watch(conn, APP_WAKE, s.session_id):
         return now - prior[0] < wait_sec
     text = t(APP_WAKE_ASK, name=s.name, n=len(msgs), ids=" ".join(f"#{m}" for m, _ in msgs[:5]),
-             ago=_ago(now - msgs[0][1]), sid=s.session_id, wait=_ago(wait_sec))
+             ago=_ago(now - msgs[0][1]), sid=s.session_id, wait=_ago(wait_sec), why=why)
     with conn:
         conn.execute("INSERT INTO watchdog (kind, ref, since, attempts) VALUES (?, ?, ?, 0) "
                      "ON CONFLICT(kind, ref) DO UPDATE SET since = excluded.since", (APP_WAKE, s.session_id, now))
@@ -690,7 +718,8 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             continue
         surf = locate(s) if not in_herdr and alive and (s.agent != "codex" or s.pid == live_pid) else None
         scr = screen(surf) if surf else (orca_screen(o) if not in_herdr and alive and (o := orca_term(s)) else None)
-        if alive and busy(s, now, busy_sec, scr):
+        turn = turn_open(conn, s, now) if alive and not (scr and scr.strip()) else None  # 화면을 읽었으면 화면을 따름
+        if alive and (busy(s, now, busy_sec, scr) or (turn and working(conn, s, now))):
             continue
         if w is None:
             with conn:
@@ -750,7 +779,8 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         # 데스크톱 앱 세션이면 dispatcher 가 앱 기능으로 깨울 수 있음 (#285). 받는 세션이 dispatcher 자신이면 해당 없음
         app_wake = alive and s.agent == "claude" and (disp := _dispatcher(conn)) is not None \
             and not mailbox._same_session(conn, sid, disp)
-        if app_wake and _ask_app_wake(conn, s, msgs, now, app_wake_sec, disp):
+        if app_wake and _ask_app_wake(conn, s, msgs, now, app_wake_sec, disp,
+                                      turn or t("쉬는 중이고 깨울 대기자 없음")):
             continue
         if app_wake and _watch(conn, APP_WAKE, sid):
             tried = ", ".join(x for x in (tried, t("dispatcher 에 앱 깨우기 요청")) if x)
@@ -764,7 +794,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             hint += t(" · dispatcher 에게 Claude 앱 세션 메시지로 깨워 달라고 하기")
         text = t("⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}",
                  name=s.name, n=len(msgs), ids=" ".join(f"#{m}" for m, _ in msgs[:5]), ago=_ago(now - oldest),
-                 reason=reason(s, alive, now), tried=tried or t("깨울 수단 없음"), hint=hint)
+                 reason=reason(s, alive, now, turn), tried=tried or t("깨울 수단 없음"), hint=hint)
         with conn:
             conn.execute("UPDATE watchdog SET alerted_at = ? WHERE kind = 'wake' AND ref = ?", (now, sid))
             _tell_senders(conn, [m for m, _ in msgs], sid, text, now)

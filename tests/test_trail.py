@@ -41,6 +41,17 @@ def test_delivered_and_acked_message_shows_adapter_lag_ack_and_reply(conn):
     assert f"답장  #{reply}" in out and f"넘김  #{passed}" in out
 
 
+def test_working_receiver_is_not_shown_as_missing_a_waiter(conn, monkeypatch):
+    """긴 도구가 도는 세션은 대기자가 없는 것이 정상. 언제 받는지를 알려 줌."""
+    monkeypatch.setattr(trail, "_alive", lambda *_: True)
+    mid = _send(conn, "session", WORK)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = ?, turn_ended_at = ?, last_seen_at = ?, waiter_token = NULL "
+                     "WHERE session_id = ?", (NOW - 400, NOW - 900, NOW - 300, WORK))
+    out = trail.message(conn, f"#{mid}", NOW)
+    assert "작업 중 — 지금 도는 도구나 턴이 끝나면 메시지를 받음" in out and "대기자 없음" not in out
+
+
 def test_legacy_missing_session_warns_only_when_no_delivery(conn):
     mid = _send(conn, "session", "unknown-session")
     assert "받는 이 0명" in trail.message(conn, mid, NOW)

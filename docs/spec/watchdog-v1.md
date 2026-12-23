@@ -22,9 +22,12 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 
 ## 판정
 
+세션의 cmux 탭은 프로세스 tty 로 찾고, 맞는 tty 가 없으면 tty 가 비어 있는 탭을 프로세스 환경의 `CMUX_SURFACE_ID` 로 찾는다. stoner 가 `cmux new-workspace --command` 로 띄운 탭은 cmux 목록에 tty 가 없다.
+
 | 상태 | 기준 | 처리 |
 |---|---|---|
-| 바쁨 | 대기자 표시 없음 + 최근 hook 활동(`watchdog_busy_sec`, 기본 60초) 또는 화면에 `esc to interrupt` | 판정 안 함. 다음 hook(도구 사용·턴 끝)에서 받음 |
+| 바쁨 | 대기자 표시 없음 + 최근 hook 활동(`watchdog_busy_sec`, 기본 60초) 또는 화면에 `esc to interrupt` | 판정 안 함. 다음 hook(도구 사용·턴 끝)에서 받음. **도는 도구 하나가 끝나기 전에는 넣을 방법이 없음** — 5분짜리 명령이면 최대 5분 늦음 |
+| 바쁨 (화면을 못 읽는 Claude) | 턴이 열려 있고(`last_prompt_at > turn_ended_at`) 최근 hook 활동이 `lane_stuck_sec`(기본 10분) 안 | 판정 안 함. 그 뒤에도 '쉬는 중' 이라고 하지 않고 `턴이 끝났다는 기록 없음` 으로 알림 (긴 작업인지 Esc 로 멈췄는지 구분 못 함) |
 | Codex 승인 대기 | `PermissionRequest` 에서 기록한 `session_wait` 가 열려 있고, 화면이 작업 중(`esc to interrupt`)이면서 확인 창 문구가 없는 경우가 아님 (화면을 못 읽으면 기록만 봄) | 자동 입력을 건너뛰고, 오래된 미전달 메시지 또는 미착수 handoff 에 `/pending` 안내 표시 |
 | Claude 확인 창 대기 | 대기자가 없고 `session_wait`(reason `permission`·`question`)가 열려 있으며 그 뒤 턴이 끝나지 않았고, 화면 맨 아래에 확인 창(`remote.dialog_shown`)이나 질문 창(`remote.question_shown`)이 보임 (화면을 못 읽으면 기록만 봄) | 깨우지 않고, 오래된 미전달 메시지에 `확인 창 대기 — 답하면 전달 (hook-inject)` 안내 표시. 창이 안 보이면 다른 상태로 판정 |
 | Codex 작업 중 (확인 창 없음) | 위 `session_wait` 는 열려 있지만 화면이 작업 중이고 확인 창 문구가 없음. 승인한 긴 명령이 도는 동안 `PostToolUse` 전까지 기록이 남는 경우 | 자동 입력을 건너뛰고, `작업 중 — 다음 도구 호출 때 배달 (hook-inject)` 안내 표시 |
@@ -71,7 +74,7 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 ```
 ⚠️ 세션 무응답: <제목> (<id 8자리>)
 메시지 N건 (#id …) <경과>째 안 가져감
-이유: 세션 종료됨 | 쉬는 중인데 깨울 대기자 없음 (마지막 활동 X 전, 대기자는 7일 뒤 끝남) | 깨울 대기자가 있는데 안 가져감 | 쉬는 중, 알림을 안 읽음
+이유: 세션 종료됨 | 턴이 끝났다는 기록 없음 — 긴 작업 중이거나 Esc 로 멈춤 | 쉬는 중인데 깨울 대기자 없음 (마지막 활동 X 전, 대기자는 7일 뒤 끝남) | 깨울 대기자가 있는데 안 가져감 | 쉬는 중, 알림을 안 읽음
 시도: cmux 탭 찾음, cmux 알림, …
 할 수 있는 것: …
 ```

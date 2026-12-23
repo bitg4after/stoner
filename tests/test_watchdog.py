@@ -82,6 +82,69 @@ def test_check_reuses_surface_lookups_only_within_one_round(monkeypatch):
     assert screen_calls == notices == ["s1", "s2", "s1", "s2"]
 
 
+@pytest.mark.parametrize("scr, notified", [
+    ("✻ Baking… (1h 3m 59s · ↓ 121k tokens)\n  esc to interrupt", []),
+    ("✻ Baked for 5s · done\n❯ ", ["SURF"]),
+])
+def test_tab_started_by_command_has_no_tty_but_is_still_read_and_woken(monkeypatch, scr, notified):
+    """stoner 가 띄운 탭은 cmux 목록에 tty 가 없음 (2026-12-24: 11개 세션 모두 못 찾아, 1분 넘게 도는 도구를 '쉬는 중' 으로
+    세 번 잘못 알리고 정말 쉬는 세션은 못 깨웠음)."""
+    notices = []
+    monkeypatch.setattr(watchdog, "cmux_surfaces", lambda: [{"tty": None, "id": "SURF"}, {"tty": "ttys009", "id": "SHELL"}])
+    monkeypatch.setattr(watchdog, "tty_of", lambda pid: "ttys001")
+    monkeypatch.setattr(adapters, "_process_env", lambda pid: {"CMUX_SURFACE_ID": "SURF"})
+    monkeypatch.setattr(watchdog, "screen", lambda surface: scr if surface == "SURF" else None)
+    monkeypatch.setattr(adapters, "cmux_message", lambda surface, _: notices.append(surface) or True)
+    monkeypatch.setattr(watchdog, "cmux_paste", lambda *_: True)
+    conn = store.connect()
+    with conn:
+        store.insert_session(conn, "s1", "claude", None, "cmux", "/tmp", 101, 10.0)
+    send(conn, "s1", 100.0)
+    watchdog.check(conn, 105.0, live=agents.LiveSessions({"s1": 101}, {"claude"}))
+    assert notices == notified
+
+
+@pytest.mark.parametrize("tabs, env, found", [
+    ([{"tty": "ttys001", "id": "MINE"}, {"tty": None, "id": "ENV"}], "ENV", "MINE"),       # tty 가 먼저
+    ([{"tty": "ttys009", "id": "ENV"}], "ENV", None),                                       # 물려받은 바깥 셸 탭
+    ([{"tty": "ttys001", "id": "A"}, {"tty": "ttys001", "id": "B"}, {"tty": None, "id": "ENV"}], "ENV", None),  # 못 고르면 모름
+    ([{"tty": None, "id": "OTHER"}], "ENV", None),                                          # 닫힌 탭
+])
+def test_tab_lookup_trusts_the_environment_only_without_a_tty_match(monkeypatch, tabs, env, found):
+    monkeypatch.setattr(watchdog, "tty_of", lambda pid: "ttys001")
+    monkeypatch.setattr(adapters, "_process_env", lambda pid: {"CMUX_SURFACE_ID": env})
+    s = watchdog.Session("s1", "claude", 101, None, "제목", 0.0, None, None, None, None)
+    assert watchdog.locate_surface(s, surfaces=lambda: tabs) == found
+
+
+def test_open_turn_with_an_unreadable_screen_is_working_until_the_stuck_limit(conn, calls):
+    """화면을 못 읽는 세션(데스크톱 앱 등)의 긴 도구: 10분까지 기다리고, 그 뒤에도 '쉬는 중' 이라고 단정하지 않음."""
+    session(conn, "disp")
+    session(conn, "s1")
+    ingress.assign(conn, "disp", 10.0)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = 90, turn_ended_at = 50, last_seen_at = 95 WHERE session_id = 's1'")
+    send(conn, "s1", 100.0)
+    for now in (200.0, 400.0, 690.0):
+        assert check(conn, now) == []
+    assert conn.execute("SELECT COUNT(*) FROM watchdog").fetchone()[0] == 0
+    texts = []
+    for now in (700.0, 706.0, 720.0, 1100.0):
+        texts += [a.text for a in check(conn, now)]
+    texts += [r[0] for r in conn.execute("SELECT body FROM message WHERE sender = 'stoner'")]
+    assert sum("턴이 끝났다는 기록 없음" in x for x in texts) >= 2  # dispatcher 에 깨워 달라는 글과 사용자 알림 모두
+    assert not any("쉬는 중" in x for x in texts)
+
+
+def test_ended_turn_with_an_unreadable_screen_is_still_idle(conn, calls):
+    session(conn, "s1")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = 50, turn_ended_at = 90, last_seen_at = 90 WHERE session_id = 's1'")
+    send(conn, "s1", 100.0)
+    check(conn, 200.0)
+    assert conn.execute("SELECT attempts FROM watchdog WHERE kind = 'wake' AND ref = 's1'").fetchone() == (1,)
+
+
 def test_waiter_clears_its_mark_when_time_runs_out(conn):
     session(conn, "s1")
     assert adapters.wait_and_wake("s1", timeout_sec=adapters.WAIT_MARGIN_SEC, poll=0.01) == 0

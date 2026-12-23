@@ -337,9 +337,13 @@ def cmux_surface_of(pid: int | None, surfaces=None) -> str | None:
     for surface in tabs:
         if surface.get("tty") == tty and surface.get("id"):
             return surface["id"]
-    # `cmux new-workspace --command` 로 띄운 탭(dispatcher 등)은 cmux tree 에 tty 가 없음.
-    # 그때만 프로세스 환경의 CMUX_SURFACE_ID 를 씀. tty 가 있는 탭이면 쓰지 않음 — herdr 안 세션은
-    # 바깥 탭(셸이라 tty 있음)의 값을 물려받기 때문
+    return cmux_surface_by_env(pid, tabs)
+
+
+def cmux_surface_by_env(pid: int, tabs: list[dict]) -> str | None:
+    """`cmux new-workspace --command` 로 띄운 탭(stoner 가 띄운 작업 세션·dispatcher)은 cmux tree 에 tty 가 없음.
+    그때만 프로세스 환경의 CMUX_SURFACE_ID 를 씀. tty 가 있는 탭이면 쓰지 않음 — herdr 안 세션은
+    바깥 탭(셸이라 tty 있음)의 값을 물려받기 때문."""
     env_surface = _process_env(pid).get("CMUX_SURFACE_ID")
     if env_surface and any(x.get("id") == env_surface and not x.get("tty") for x in tabs):
         return env_surface
