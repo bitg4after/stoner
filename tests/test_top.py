@@ -317,8 +317,17 @@ def test_empty_screens_say_what_belongs_there(monkeypatch, tmp_path):
     app = top.App("/r", 5)
     app.reload()
     said = "\n".join(item.text for section in app.sections for item in section.items)
-    for text in ("dispatcher 나 세션에", "claude 나 codex", "저장소에서", "세션끼리 보낸 메시지"):
+    for text in ("dispatcher 나 세션에", "claude 나 codex", "stoner doctor", "worktree 에서 일하면", "세션끼리 보낸 메시지"):
         assert text in said
+
+
+def test_an_empty_filter_names_the_key_that_changes_it(db):
+    conn, now = db[0], time.time()
+    assert "t 로 태그" in top.task_section(conn, now, None, "nope").items[0].text
+    both = top.task_section(conn, now, "review", "nope").items[0].text
+    assert "t 로 태그" in both and "f 로 상태" in both
+    assert "f 로 상태" in top.memo_section(conn, now, "/r/", 50, "done", "").items[-1].text
+    assert "Tab" in top.memo_section(conn, now, "/r/", 50, "open", "", "agent").items[-1].text
 
 
 def test_keys_that_do_nothing_say_so(db):
@@ -326,9 +335,14 @@ def test_keys_that_do_nothing_say_so(db):
     app.reload()
     app.handle(ord("/"), 40)
     assert "stoner search" in app.message
-    app.handle(ord("?"), 40)
-    assert "맨 아래 줄" in app.message
-    app.message = ""
+    for tabs in (False, True):
+        app.on_tabs, app.message = tabs, ""
+        app.handle(ord("?"), 40)
+        assert "안 쓰는 키" in app.message
+        scr = FakeScreen(20, 80)
+        app.draw(scr)
+        assert "이 화면에서 안 쓰는 키" in scr.line(19)
+    app.on_tabs, app.message = False, ""
     app.handle(ord("j"), 40)
     assert app.message == ""
 

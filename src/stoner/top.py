@@ -83,15 +83,22 @@ _EN = {
     "#{id}  {state}  ·  채널 {channel}": "#{id}  {state}  ·  channel {channel}",
     "만듦 {created}  ·  마지막 변경 {updated}  ·  끝남 {done}": "created {created}  ·  updated {updated}  ·  done {done}",
     "맡은 세션   {title} ({sid})  — Enter 상세 · g 이동": "Owner       {title} ({sid})  — Enter details · g focus",
-    "열린 할 일 없음 — dispatcher 나 세션에 일을 맡기면 여기에 보임": "No open tasks — give work to the dispatcher or a session and it appears here",
-    "켜진 세션 없음 — 새 탭에서 claude 나 codex 를 켜면 보임 · 안 보이면 stoner doctor":
-        "No sessions running — start claude or codex in a new tab · if it does not appear, run stoner doctor",
-    "기록된 작업 없음 — 세션이 저장소에서 일하면 보임": "No work yet — it appears when a session works in a repository",
+    "열린 할 일 없음\ndispatcher 나 세션에 일을 맡기면 여기에 보임": "No open tasks\nGive work to the dispatcher or a session and it appears here",
+    "켜진 세션 없음\n새 탭에서 claude 나 codex 를 켜면 보임\n켰는데 안 보이면 stoner doctor 로 설치 확인":
+        "No sessions are running\nStart claude or codex in a new tab and it appears here\nIf it does not, check the setup with stoner doctor",
+    "최근 7일 동안 따로 만든 worktree 에서 한 작업 없음\n세션이 worktree 에서 일하면 여기에 보임":
+        "No work in a separate worktree in the last 7 days\nWork appears here when a session uses a worktree",
     "메시지 없음 — 나와 세션, 세션끼리 보낸 메시지가 보임": "No messages yet — messages to, from and between sessions appear here",
     "메모 없음": "No memos",
     "이 대상의 메시지 없음 — Tab 으로 바꾸기": "No messages here — press Tab to change the group",
-    "찾기는 메모 탭에서만 됨 · 지난 대화는 stoner search <말>": "Search works in the Memos tab · for past conversations, run stoner search <words>",
-    "이 화면에서 안 쓰는 키 · 쓸 수 있는 키는 맨 아래 줄": "That key does nothing here · the keys you can use are on the bottom line",
+    "찾기는 메모 탭에서만 됨 · 지난 대화는 stoner search <말>": "Search is in the Memos tab · past conversations: stoner search <words>",
+    "이 화면에서 안 쓰는 키": "That key does nothing here",
+    "이 태그 할 일 없음 — t 로 태그 바꾸기": "No tasks with this tag — t to change tag",
+    "이 태그의 이 상태 할 일 없음 — t 로 태그, f 로 상태 바꾸기": "No tasks with this tag in this state — t to change tag, f state",
+    "이 상태 메모 없음 — f 로 상태 바꾸기": "No memos in this state — f to change state",
+    "이 대상의 메모 없음 — Tab 으로 바꾸기": "No memos for this audience — Tab to change it",
+    "아직 일어난 일 없음 — 세션 시작·끝, 메시지, PR 이 시간순으로 쌓임": "Nothing yet — session starts and ends, messages and PRs are listed here",
+    "이 종류의 이벤트 없음 — Tab·f 로 바꾸기": "No events of this kind — Tab or f to change it",
     "맡은 세션   없음": "Owner       none", "다음 할 일  {text}": "Next        {text}",
     "원 요청": "Original request", "마지막 회신": "Last reply",
     "원 메시지 #{source}  ·  handoff #{handoff}": "source #{source}  ·  handoff #{handoff}",
@@ -884,7 +891,11 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
             item.group = (f"{label} {len(rows)}", TASK_ROLE[state])
             items.append(item)
     if not items:
-        items = [Item(t("이 상태 할 일 없음 — f 로 거르기 바꾸기") if state_filter else t("열린 할 일 없음 — dispatcher 나 세션에 일을 맡기면 여기에 보임"))]
+        items = [Item(text) for text in t(
+            "이 태그의 이 상태 할 일 없음 — t 로 태그, f 로 상태 바꾸기" if tag_filter and state_filter else
+            "이 태그 할 일 없음 — t 로 태그 바꾸기" if tag_filter else
+            "이 상태 할 일 없음 — f 로 거르기 바꾸기" if state_filter else
+            "열린 할 일 없음\ndispatcher 나 세션에 일을 맡기면 여기에 보임").split("\n")]
     shown = tasks.t("최근 완료") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
     waiting = sum(r.shown_state == "waiting-user" for r in open_rows)
     return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else "")
@@ -1003,10 +1014,12 @@ def session_work_sections(conn, now: float, root: str, session_limit: int | None
         ], "unit", u, bold=live_mark))
 
     goal_count = " · " + t("목표 {n}", n=len(groups)) if groups else ""
-    session_section = Section(t("살아 있는 세션 {n}", n=len(live)) + goal_count, session_items or [Item(t("켜진 세션 없음 — 새 탭에서 claude 나 codex 를 켜면 보임 · 안 보이면 stoner doctor"))], tab=t("세션 {n}", n=len(live)),
+    session_section = Section(t("살아 있는 세션 {n}", n=len(live)) + goal_count, session_items or [
+        Item(text) for text in t("켜진 세션 없음\n새 탭에서 claude 나 codex 를 켜면 보임\n켰는데 안 보이면 stoner doctor 로 설치 확인").split("\n")], tab=t("세션 {n}", n=len(live)),
                               headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")],
                               meta={"sessions": True, "goals": groups})
-    work_section = Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or [Item(t("기록된 작업 없음 — 세션이 저장소에서 일하면 보임"))], tab=t("작업 {n}", n=len(active)),
+    work_section = Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or [
+        Item(text) for text in t("최근 7일 동안 따로 만든 worktree 에서 한 작업 없음\n세션이 worktree 에서 일하면 여기에 보임").split("\n")], tab=t("작업 {n}", n=len(active)),
                            headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"], meta={"work": True})
     return session_section, work_section, live, active, units, wts
 
@@ -1158,7 +1171,8 @@ def event_section(conn, root: str, limit: int, event_filter: str | None) -> Sect
     if event_filter in ("change", "system"):  # 사용자·에이전트는 위 가로 탭이 보여 줌
         title += " · " + t({"change": "변경만", "system": "시스템만"}[event_filter])
         tab = t({"change": "이벤트 · 변경", "system": "이벤트 · 시스템"}[event_filter])
-    return Section(title, items or [Item(t("없음"))], tab=tab, priority_columns=True,
+    none = "아직 일어난 일 없음 — 세션 시작·끝, 메시지, PR 이 시간순으로 쌓임" if event_filter in (None, "all") else "이 종류의 이벤트 없음 — Tab·f 로 바꾸기"
+    return Section(title, items or [Item(t(none))], tab=tab, priority_columns=True,
                    headers=[t("종류"), t("내용"), t("작업"), t("시각")], meta={"events": True})
 
 
@@ -1493,7 +1507,8 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
             (report.ago(m.created_at, now), "time"), (memo_source(m, titles), "muted"),
         ], "memo", str(m.id)))
     if not rows:
-        items.append(Item(t("검색 결과 없음" if query else "메모 없음")))
+        items.append(Item(t("검색 결과 없음" if query else "이 대상의 메모 없음 — Tab 으로 바꾸기" if audience != "all" and state != "approved" else
+                            "이 상태 메모 없음 — f 로 상태 바꾸기" if state != "all" else "메모 없음")))
     title = t("메모")
     if state != "open":
         title += " · " + t({"done": "완료만", "all": "모든 상태", "approved": "승인"}[state])
@@ -3132,6 +3147,8 @@ class App:
                 self.go()
             elif key == ord("c"):
                 self.copy_target()
+            else:
+                self.unused(key)
             return True
         if key == ord("q"):
             return False
@@ -3177,6 +3194,8 @@ class App:
                 self.active = 1
             elif key in (curses.KEY_RIGHT, ord("l"), 10, 13, curses.KEY_ENTER):
                 self.on_tabs = False
+            else:
+                self.unused(key)
         elif key in (curses.KEY_LEFT, ord("h"), 27) and self.settings_page \
                 and self.sections[self.active].tab == t("설정"):
             # 하위 화면에서는 ←·Esc 가 한 단계 위로 (주제 → Stoner 설정 → 설정)
@@ -3244,11 +3263,16 @@ class App:
             self.task_tag = names[(names.index(self.task_tag) + 1) % len(names)] if self.task_tag in names else None
             self.cursor[self.active] = 0
             self.reload()
-        elif key == ord("/"):
+        else:
+            self.unused(key)
+        return True
+
+    def unused(self, key: int) -> None:
+        """눌러도 아무 일이 없는 글자 키라고 알림."""
+        if key == ord("/"):
             self.message = t("찾기는 메모 탭에서만 됨 · 지난 대화는 stoner search <말>")
         elif 32 < key < 127:
-            self.message = t("이 화면에서 안 쓰는 키 · 쓸 수 있는 키는 맨 아래 줄")
-        return True
+            self.message = t("이 화면에서 안 쓰는 키")
 
     def lineage_target(self, line: Item | None) -> tuple[str, str] | None:
         """상세 화면에서 t: 메시지·이벤트·메모 상세면 그 계보, 아니면 선택 줄이 가리키는 메시지·이벤트·메모의 계보."""
@@ -3753,14 +3777,18 @@ class App:
         put(stdscr, y, 0, " " * (cols - 1), curses.A_NORMAL, cols - 1)
         x = 1
         is_memo_view = self.detail[2] == "memo" if self.detail else self.sections[self.active].meta.get("memos")
+        hints = self.keys_hint()
+        if not self.detail and not self.compose and not self.editing and self.typing is None:
+            hints.insert(1, t("R 리포트"))
+        if self.message and x + sum(width(h) + 2 for h in hints) + width(self.message) + 12 > cols:
+            # 같이 안 들어가면 방금 누른 결과가 먼저 (다음 키를 누르면 키 안내가 돌아옴)
+            put(stdscr, y, x, self.message, role_attr("warn"), cols - 1 - x)
+            return
         if self.message and is_memo_view:
             x = put(stdscr, y, x, self.message + "  ", role_attr("warn"), cols - 1 - x)
             message = ""
         else:
             message = self.message
-        hints = self.keys_hint()
-        if not self.detail and not self.compose and not self.editing and self.typing is None:
-            hints.insert(1, t("R 리포트"))
         for hint in hints:
             if self.detail and self.detail[2] == "report" and x + width(hint) >= cols:
                 break
