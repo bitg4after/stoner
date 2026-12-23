@@ -10,6 +10,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - The "Last" column of web tasks shows the last activity, not the last edit to the task. One row used to say both "quiet for 55 minutes" and "2 hours ago". The terminal task list and `stoner status` use the same time, and open tasks are sorted by it. Tasks waiting for another session no longer count as "Needs you", and the "Needs you" page says how many tasks you have to do yourself without a prompt to answer.
 - The web session list highlights goals past their due date with, for example, "2 days overdue". Task status reads "Idle" instead of `IDLE`, and memo times are relative like in other lists, with the exact time in the details. The sender and recipient column of messages is wider, and the "Dispatcher Q&A", "Saved replies" and "Expand all" buttons no longer look disabled.
+- In the terminal `stoner top`, Enter opens the work item of a memo, and the task, ticket, sender and recipient of a message, from their details. Events in work details open too, with their full text. They used to be plain text, so you had to look them up in the lists. Message details show short session IDs with names instead of full IDs.
+- The terminal `stoner top` keeps the chosen item when the task list, work list or details refresh. It only remembered the row number, so a new item above moved the selection to its neighbour.
 
 ## [0.2.21] - 2026-12-23
 

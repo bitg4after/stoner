@@ -2482,6 +2482,92 @@ def test_docs_tab_follows_language(db, tmp_path, monkeypatch):
         ("(intro)", "# stoner\nintro"), ("Install", "```\n## not a heading\n```")]
 
 
+def test_refresh_keeps_the_chosen_event_task_and_work(db):
+    conn, _ = db
+    now = time.time()
+
+    def event(text, at):
+        return conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source,work_unit_id) VALUES(?,'x',?,'{}','sync','DP-1')",
+                            (at, text)).lastrowid
+    with conn:
+        ids = [event(f"이벤트 {i}", now + i) for i in range(3)]
+        tids = [top.tasks.add(conn, f"할 일 {i}", now - i, state="waiting-user") for i in range(3)]
+    app = top.App("/r", 5)
+    app.reload()
+    board = next(i for i, sec in enumerate(app.sections) if sec.meta.get("board"))
+    app.cursor[board] = next(i for i, x in enumerate(app.sections[board].items) if x.ref == str(tids[1]))
+    app.open_detail("unit", "DP-1")
+    app.dcursor = next(i for i, x in enumerate(app.detail[1]) if getattr(x, "ref", None) == str(ids[1]))
+    app.scroll = 1
+    row = app.dcursor
+    with conn:
+        event("새 이벤트", now + 9)
+        top.tasks.add(conn, "새 할 일", now + 9, state="waiting-user")
+    app.reload()
+    assert app.detail[1][app.dcursor].ref == str(ids[1]) and (app.dcursor, app.scroll) == (row + 1, 2)
+    assert app.sections[board].items[app.cursor[board]].ref == str(tids[1])
+    app.handle(10, 40)
+    with conn:
+        event("또 새 이벤트", now + 10)
+    app.handle(27, 40)
+    assert app.detail[1][app.dcursor].ref == str(ids[1])  # 읽고 돌아와도 같은 이벤트
+
+
+def test_same_row_handles_repeats_and_missing_rows():
+    a, b = top.Item("a", "session", "1"), top.Item("b", "session", "2")
+    assert top.same_row(["x", a, b, a], 3, ["x", "y", a, b, a]) == 4  # 두 번째 a
+    assert top.same_row([a, b], 1, [a]) == 0 and top.same_row(["x", "y"], 1, ["x", "y", "z"]) == 1
+    assert top.same_row([], 0, []) == 0 and top.same_row([a], 0, []) == 0
+
+
+def test_details_open_linked_work_task_and_session(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES('boss-session','claude',?,?,?,?)",
+                     (os.getpid(), now, now, "아주 긴 제목의 담당 세션 " * 5))
+        mid = mailbox.send(conn, kind="handoff", sender="boss-session", to_type="session", to_value="sess-1", subject="묶음",
+                           body="본문", now=now)
+        tid = top.tasks.add(conn, "연결된 할 일", now, owner="sess-1")
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (mid, tid))
+        conn.execute("UPDATE message SET ticket_key='DP-1' WHERE id=?", (mid,))
+        noted = top.memo.add(conn, "연결된 메모", now=now, ticket="DP-1", notify=False)
+        loose = top.memo.add(conn, "혼자 있는 메모", now=now, notify=False)
+        gone = mailbox.send(conn, kind="event", sender="missing-session", to_type="session", to_value="sess-1", body="x", now=now)
+
+        conn.execute("UPDATE message SET ticket_key='NOPE-9' WHERE id=?", (gone,))
+
+    def links(kind, ref):
+        return [(line.kind, line.ref) for line in top.detail(conn, kind, str(ref), now, "/r")[1]
+                if isinstance(line, top.Item) and str(line.kind).startswith("open_")]
+
+    assert links("message", mid) == [("open_session", "boss-session"), ("open_session", "sess-1"),
+                                     ("open_task", str(tid)), ("open_unit", "DP-1")]
+    texts = [getattr(line, "text", line) for line in top.detail(conn, "message", mid, now, "/r")[1]]
+    assert texts[1].startswith("보낸 쪽     boss-ses  아주 긴 제목") and texts[2].startswith("받는 쪽     sess-1  ")
+    assert any("missing-session" in getattr(line, "text", line) or "missing-" in getattr(line, "text", line)
+               for line in top.detail(conn, "message", gone, now, "/r")[1][:3])
+    assert links("memo", noted) == [("open_unit", "DP-1")]
+    assert links("memo", loose) == []  # 연결된 작업이 없으면 이동하지 않음
+    assert ("open_unit", "NOPE-9") not in links("message", gone)  # 기록에 없는 티켓은 글자로만
+    with conn:
+        eid = conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source,work_unit_id) VALUES(?,'jira_status',?,'{}','sync','DP-1')",
+                           (now + 5, "아주 긴 이벤트 " * 12 + "끝")).lastrowid
+    event = next(line for line in top.detail(conn, "unit", "DP-1", now, "/r")[1] if getattr(line, "kind", None) == "event")
+    assert event.ref == str(eid)
+    assert "끝" in "".join(getattr(x, "text", x) for x in top.detail(conn, "event", event.ref, now, "/r", cols=40)[1])
+    assert links("event", eid) == [("open_unit", "DP-1")]
+    app = top.App("/r", 5)
+    app.reload()
+    app.open_detail("message", mid)
+    for kind, expected in (("open_task", "task"), ("open_unit", "unit"), ("open_session", "session")):
+        app.dcursor = here = next(i for i, line in enumerate(app.detail[1]) if getattr(line, "kind", None) == kind)
+        app.handle(10, 40)
+        assert app.detail[2] == expected
+        app.handle(27, 40)
+        assert app.detail[2:] == ("message", mid) and app.dcursor == here
+
+
 def test_docs_render_markdown_for_the_terminal():
     from stoner import top_docs
 
