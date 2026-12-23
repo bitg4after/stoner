@@ -15,6 +15,11 @@ PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
 PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 GH_PR_CREATE_RE =re.compile(r"(?:^|[\n;&|(])\s*(?:\w+=\S*\s+)*gh\s+pr\s+create\b")
+# 작업 신호 (did_work): 커밋·push·새 worktree·새 브랜치. 셸 편집(sed 등)은 hook 이 못 알아봐서 커밋으로 봄
+GIT_WORK_RE = re.compile(r"(?:^|[\n;&|(])\s*(?:\w+=\S*\s+)*git\s+(?:-[cC]\s+\S+\s+)*"
+                         r"(?:commit|push|worktree\s+add|checkout\s+-[bB]|switch\s+-[cC])(?:\s|$)")
+# 여기 쓴 파일은 작업으로 안 봄: 임시 파일(조회용 스크립트 등)과 Claude 가 스스로 남기는 기억·대화 기록 (~/.claude/projects)
+SCRATCH_DIRS = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
 # hookSpecificOutput.additionalContext 를 받는 이벤트 (각 에이전트 공식 문서 기준). Codex 는 Stop 미지원.
 # Claude Stop 도 주입하지 않음: Stop hook 은 async 라 출력이 대화에 안 들어감. 여기서 '전달됨' 으로 표시하면
 # 턴 끝 무렵 온 메시지를 깨우기 대기자(hook-wait)가 '이미 전달됨' 으로 보고 안 깨움 → 세션이 못 본 채 쉼
@@ -76,6 +81,13 @@ def work_paths(payload: dict) -> list[Path]:
     found: list[Path] = [cwd]
     if payload.get("new_cwd"):
         found.append(Path(os.path.expanduser(payload["new_cwd"])))
+    return [p if p.is_absolute() else cwd / p for p in found] + edited_files(payload)
+
+
+def edited_files(payload: dict) -> list[Path]:
+    """파일 수정 도구의 대상과 patch 대상."""
+    cwd = Path(payload.get("cwd") or os.getcwd())
+    found: list[Path] = []
     tool_input = payload.get("tool_input")
     if isinstance(tool_input, dict) and payload.get("tool_name") in WRITE_TOOLS:
         found += [Path(os.path.expanduser(tool_input[k])) for k in ("file_path", "notebook_path")
@@ -90,6 +102,21 @@ def work_paths(payload: dict) -> list[Path]:
         elif isinstance(value, str):
             found += [Path(os.path.expanduser(m.group(1).strip())) for m in PATCH_FILE_RE.finditer(value)]
     return [p if p.is_absolute() else cwd / p for p in found]
+
+
+def did_work(payload: dict) -> bool:
+    """이 도구 호출이 조회가 아닌 실제 작업인지 → agent_session.work_at (직접 연 세션의 할 일 줄, tasks.add_direct).
+    native/src/bin/hook.rs did_work 와 같음."""
+    if payload.get("hook_event_name") != "PostToolUse":
+        return False
+    scratch = (*SCRATCH_DIRS, f"{Path.home()}/.claude/projects/")
+    if any(not str(p).startswith(scratch) for p in edited_files(payload)):
+        return True
+    tool_input = payload.get("tool_input")
+    command = (tool_input.get("command") or tool_input.get("cmd")) if isinstance(tool_input, dict) else None
+    if isinstance(command, list):
+        command = "\n".join(map(str, command))
+    return isinstance(command, str) and GIT_WORK_RE.search(command) is not None
 
 
 def agent_pid(agent: str) -> int | None:
@@ -349,6 +376,8 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
                                 # top 의 cmux 이동에 씀 (알림은 adapters.cmux_surface_of)
                                 cmux_surface=cmux_surface)
             store.touch_worktrees(conn, session_id, roots, now, worked)
+            if did_work(payload):
+                conn.execute("UPDATE agent_session SET work_at = ? WHERE session_id = ? AND work_at IS NULL", (now, session_id))
         if legacy_lineage:
             _record_legacy_dispatcher_start(conn, session_id, *legacy_lineage)
         if event == "PostToolUse":  # M1c: renew the lease only when one active assignment can be inferred

@@ -28,6 +28,13 @@ const PATH_KEYS: [&str; 7] = [
     "old_cwd",
 ];
 const WRITE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+/// hook.SCRATCH_DIRS
+const SCRATCH_DIRS: [&str; 4] = [
+    "/tmp/",
+    "/private/tmp/",
+    "/var/folders/",
+    "/private/var/folders/",
+];
 const ABS_PREFIXES: [&str; 5] = ["~/", "/Users/", "/private/", "/tmp/", "/Volumes/"];
 const RETRY_PID_EVENTS: [&str; 2] = ["SessionStart", "UserPromptSubmit"];
 // waittab.CLEAR_EVENTS: 사용자 응답을 기다리던 세션(session_wait)이면 옮긴 탭 되돌리기는 Python 이 함
@@ -223,6 +230,14 @@ fn work_paths(payload: &Map<String, Value>, cwd: &PPath) -> Vec<PPath> {
             found.push(PPath::parse(&py::expanduser(s)));
         }
     }
+    let mut found: Vec<PPath> = found.into_iter().map(|p| absolute(p, cwd)).collect();
+    found.extend(edited_files(payload, cwd));
+    found
+}
+
+/// hook.edited_files
+fn edited_files(payload: &Map<String, Value>, cwd: &PPath) -> Vec<PPath> {
+    let mut found = vec![];
     let tool_input = payload.get("tool_input");
     if let (Some(Value::Object(ti)), Some(Value::String(tool))) =
         (tool_input, payload.get("tool_name"))
@@ -251,6 +266,42 @@ fn work_paths(payload: &Map<String, Value>, cwd: &PPath) -> Vec<PPath> {
         }
     }
     found.into_iter().map(|p| absolute(p, cwd)).collect()
+}
+
+/// GIT_WORK_RE 는 "git" 이 있는 명령에만 맞을 수 있음
+fn git_work(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    command.contains("git")
+        && lazy(&RE, r"(?:^|[\n;&|(])[\s\x1C-\x1F]*(?:\w+=[^\s\x1C-\x1F]*[\s\x1C-\x1F]+)*git[\s\x1C-\x1F]+(?:-[cC][\s\x1C-\x1F]+[^\s\x1C-\x1F]+[\s\x1C-\x1F]+)*(?:commit|push|worktree[\s\x1C-\x1F]+add|checkout[\s\x1C-\x1F]+-[bB]|switch[\s\x1C-\x1F]+-[cC])(?:[\s\x1C-\x1F]|$)")
+            .is_match(command)
+}
+
+/// hook.did_work: 파일 수정·커밋 등 실제 작업 → agent_session.work_at
+fn did_work(payload: &Map<String, Value>, event: &str, cwd: &PPath) -> bool {
+    if event != "PostToolUse" {
+        return false;
+    }
+    let memory = format!("{}/.claude/projects/", PPath::parse(&py::home()).to_s());
+    if edited_files(payload, cwd).iter().any(|p| {
+        let p = p.to_s();
+        !p.starts_with(&memory) && !SCRATCH_DIRS.iter().any(|d| p.starts_with(d))
+    }) {
+        return true;
+    }
+    let Some(Value::Object(ti)) = payload.get("tool_input") else {
+        return false;
+    };
+    let command = ["command", "cmd"]
+        .iter()
+        .find_map(|k| ti.get(*k).filter(|v| py::truthy(v)));
+    match command {
+        Some(Value::String(s)) => git_work(s),
+        Some(Value::Array(items)) => {
+            let parts: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            git_work(&parts.join("\n"))
+        }
+        _ => false,
+    }
 }
 
 /// hook.created_prs. Python 이 문자열이 아닌 값을 str()·join 으로 다루는 경우는 넘김
@@ -503,6 +554,12 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
                 worked.contains(p).then_some(now)
             ])?;
         }
+    }
+    if did_work(payload, event, &cwd) {
+        tx.execute(
+            "UPDATE agent_session SET work_at = ? WHERE session_id = ? AND work_at IS NULL",
+            params![now, session_id],
+        )?;
     }
     if event == "PostToolUse" {
         renew_only_assignment(&tx, session_id)?;

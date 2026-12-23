@@ -7,6 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 ### Added
 
+- A session you open yourself in a terminal now gets its own row on the request board once it starts real work (watchdog round, within 1-2 minutes). Real work means editing a file outside temp folders, committing, pushing, or creating a worktree or branch. Sessions that only look things up, the dispatcher and sessions that already have a task are left out. Needs `stoner install-watchdog`.
 - In the terminal and on the web, `stoner top` groups live sessions by open goal. See the lead, workers, completed key results and due date even when the lead is offline or unassigned. On the web, select **Goals** next to **Tasks** to open the list.
 
 ### Changed
