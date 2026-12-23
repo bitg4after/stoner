@@ -3874,6 +3874,39 @@ def test_goal_past_its_due_date_is_marked(browser_api, seeded, dispatcher_page):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_goal_opens_to_show_what_is_left(browser_api, seeded, dispatcher_page):
+    from stoner import goals
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    day = lambda n: time.strftime("%Y-%m-%d", time.localtime(now + n * 86400))  # noqa: E731
+    with conn:
+        goals.add(conn, "late", "Ship the page", day(-2), ["Phone check", "Screenshots", "token=abc_credential_that_must_be_masked"], now - 9 * 86400)
+        goals.add(conn, "ahead", "Later", day(9), ["First step"], now - 9 * 86400)
+        goals.check(conn, "late", 1, "PR #7", now)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.locator("#show-goals").click()
+    late, ahead = (page.locator(f'.goal-heading[data-goal="{name}"]') for name in ("late", "ahead"))
+    expect(late.locator(".goal-toggle")).to_have_attribute("aria-expanded", "true")  # overdue: what is left, without a click
+    expect(late.locator(".goal-plan p")).to_have_text("Ship the page")
+    expect(late.locator("li").first).to_have_text("LeftScreenshots")
+    expect(late.locator("li").last).to_have_text("DonePhone checkPR #7")
+    expect(late).not_to_contain_text("abc_credential")
+    expect(ahead.locator(".goal-plan")).to_have_count(0)
+    ahead.locator(".goal-toggle").click()
+    expect(ahead.locator(".goal-plan")).to_contain_text("LeftFirst step")
+    expect(ahead.locator(".goal-toggle")).to_be_focused()
+    late.locator(".goal-toggle").press("Enter")
+    expect(late.locator(".goal-plan")).to_have_count(0)
+    with conn:
+        goals.check(conn, "late", 2, "PR #8", now)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(late).to_contain_text("2/3")  # a refresh keeps the choice and the focus
+    expect(late.locator(".goal-plan")).to_have_count(0)
+    expect(late.locator(".goal-toggle")).to_be_focused()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_message_titles_keep_their_width_next_to_details(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
     page.set_viewport_size({"width": 1001, "height": 800})
