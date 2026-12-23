@@ -125,6 +125,8 @@ _EN = {
     "DB 잠김 → {sec}초 뒤 받은 {n}건 다시 적재: {err}": "database locked → storing the {n} received item(s) again in {sec}s: {err}",
     "회신 기록 실패(DB 잠김): {ext} {err}": "could not record the reply (database locked): {ext} {err}",
     "관리 스레드가 멈춤 → listen 종료 (launchd 가 다시 띄움)": "manage thread stopped → listen exits (launchd restarts it)",
+    "설치본이 바뀜 → 승인된 실행 {runs} 이 끝나면 listen 을 다시 시작함 (제한 시간까지만 기다림)":
+        "the install changed → listen restarts once the approved run {runs} ends (waits no longer than its time limit)",
     "설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)":
         "installed code changed ({old} → {new}) → listen exits (launchd restarts it on the new code)",
     "거부: {channel} user {uid} ({name}) {kind}": "rejected: {channel} user {uid} ({name}) {kind}",
@@ -2453,13 +2455,15 @@ def _launcher() -> str | None:
 def _upgrade_watch():
     """launchd(KeepAlive)로 도는 listen 이면 설치본이 바뀐 걸 알아채는 함수를 돌려줌, 아니면 None.
     손으로 띄운 listen 은 끝나면 다시 뜨지 않으므로 건드리지 않음."""
-    from stoner import install
+    from stoner import distribution, install
+    distribution.remember_python()  # 업그레이드가 이 설치본의 Python 을 지운 뒤에도 승인된 스크립트를 띄울 수 있게
     if os.environ.get("XPC_SERVICE_NAME") != install.LISTEN_LABEL:
         return None
     start = _launcher()
     if start is None:
         return None
     checked = [time.monotonic()]
+    waiting = set()  # 미룬다고 이미 적은 것
 
     def check() -> None:
         clock = time.monotonic()
@@ -2469,7 +2473,10 @@ def _upgrade_watch():
         now = _launcher()
         if now and now != start:
             from stoner import userrun
-            if userrun.busy():  # 도는 스크립트의 결과·출력을 잃지 않게, 승인한 차례를 버리지 않게 끝난 뒤에
+            if runs := userrun.busy():  # 도는 스크립트의 결과·출력을 잃지 않게, 승인한 차례를 버리지 않게 끝난 뒤에
+                if runs not in waiting:
+                    waiting.add(runs)
+                    _log(t("설치본이 바뀜 → 승인된 실행 {runs} 이 끝나면 listen 을 다시 시작함 (제한 시간까지만 기다림)", runs=runs))
                 return
             _log(t("설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)", old=start, new=now))
             raise SystemExit(0)
@@ -2652,8 +2659,6 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     decides = threading.Thread(target=hookdecide.serve, args=(stop, _log), daemon=True)  # 훅 ↔ 채널·웹 답
     backoff = 1
     heartbeat_at = None
-    from stoner import distribution
-    distribution.remember_python()  # 업그레이드가 이 설치본의 Python 을 지운 뒤에도 실행을 전달할 수 있게
     upgraded = _upgrade_watch()  # brew upgrade 뒤 옛 코드로 계속 돌지 않게 (받은 말은 커서와 함께 적재된 뒤라 잃지 않음)
     try:
         worker.start()
