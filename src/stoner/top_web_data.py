@@ -504,6 +504,20 @@ def _attach_ask(row, ask, writable, sid=None):
     row["reason"] = _text(" · ".join(filter(None, (row["reason"], said))))
 
 
+def unanswerable(data):
+    """운영자 키가 없는 브라우저에 보낼 사본: 확인창에 답할 수단과, 답하는 창에만 보이던 명령(비밀값이 있을 수 있음)을 뺌."""
+    if isinstance(data, list):
+        return [unanswerable(item) for item in data]
+    if not isinstance(data, dict):
+        return data
+    data = {key: unanswerable(value) for key, value in data.items()}
+    ask = data.get("ask")
+    if isinstance(ask, dict) and ask.keys() & {"token", "keys"}:
+        data["ask"] = {**{k: v for k, v in ask.items() if k not in ("token", "keys", "reissued", "listed")},
+                       "summary": ask.get("listed", ask["summary"]), "note": "connect"}
+    return data
+
+
 def _taskless_waits(conn, now, writable):
     """열린 할 일이 없는 살아 있는 세션의 확인창 (권한·보기 대기). 할 일 목록에서 빠지면 어디에도 '내 답 필요' 로
     안 보여서 따로 줄을 만듦. 웹 답은 /api/sessions/<id>/answer (ask.path)."""
