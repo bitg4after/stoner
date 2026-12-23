@@ -10,6 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - In the terminal `stoner top`, Enter opens the work item of a memo, and the task, ticket, sender and recipient of a message, from their details. Events in work details open too, with their full text. They used to be plain text, so you had to look them up in the lists. Message details show short session IDs with names instead of full IDs.
 - The terminal `stoner top` keeps the chosen item when the task list, work list or details refresh. It only remembered the row number, so a new item above moved the selection to its neighbour.
+- In the terminal `stoner top`, a question a worker asked in a reply shows next to the reply wait in the task and session lists, and Enter opens the full reply from session details. The message list shows the time at 48 and 80 columns too, and the month and day for messages from other days.
 
 ## [0.2.21] - 2026-12-23
 

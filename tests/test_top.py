@@ -2513,6 +2513,69 @@ def test_refresh_keeps_the_chosen_event_task_and_work(db):
     assert app.detail[1][app.dcursor].ref == str(ids[1])  # 읽고 돌아와도 같은 이벤트
 
 
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_reply_question_is_shown_only_on_its_own_task(db, cols):
+    from stoner import lanes
+    conn, _ = db
+    now = time.time()
+    with conn:
+        asked = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value="sess-1", subject="파티션", body="정하기", now=now - 60)
+        other = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value="sess-1", subject="다른 일", body="하기", now=now - 50)
+        for mid, title in ((asked, "파티션 수 정하기"), (other, "다른 일")):
+            tid = top.tasks.add(conn, title, now - 40, owner="sess-1")
+            conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (mid, tid))
+        body = "비교했습니다.\n\n24개로 할까요? token=abc_credential_that_must_be_masked 로 확인했습니다. 진행할까요?"
+        reply = mailbox.send(conn, kind="reply", sender="sess-1", to_type="session", to_value="boss", reply_to=asked, body=body, now=now - 30)
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,reply_id) VALUES('sess-1',?,?,?)",
+                     (now - 1200, lanes.REPLY_REASON, reply))
+    app = top.App("/r", 5)
+    app.reload()
+    screen = FakeScreen(40, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(40)]
+    mine = next(i for i, line in enumerate(lines) if "파티션 수" in line)
+    assert "24개로" in lines[mine] + lines[mine + 1]
+    assert sum("24개로" in line for line in lines) == 1  # 같은 세션의 다른 할 일에는 안 붙음
+    app.active = 2
+    app.draw(screen := FakeScreen(40, cols))
+    assert any("회신 질문 대기 20분 · 24개로" in screen.line(y) for y in range(40))
+    detail = top.detail(conn, "session", "sess-1", now, "/r", cols=60)[1]
+    texts = [getattr(x, "text", x) for x in detail]
+    asking = "".join(texts[next(i for i, x in enumerate(texts) if "회신 질문 대기" in x) + 1:][:3])
+    assert "24개로 할까요?" in asking and "abc_credential" not in asking and ("message", reply) in [(getattr(x, "kind", None), getattr(x, "ref", None)) for x in detail]
+    text = top.once("/r", 200)
+    assert "회신 질문 대기 20분" in text and "회신 질문 대기 20분 · 24개로" not in text
+
+
+@pytest.mark.parametrize("style", ["badge", "panel", "table"])
+@pytest.mark.parametrize("cols", [48, 60, 80, 100, 132])
+def test_message_list_always_has_the_time(db, cols, style, monkeypatch):
+    conn, _ = db
+    now = time.time()
+    noon = time.mktime((*time.localtime(now)[:3], 12, 34, 0, 0, 0, -1))
+    with conn:
+        store.set_setting(conn, "tui_style", style)
+        conn.execute("DELETE FROM message")
+        for subject, at in (("오늘 온 긴 제목의 메시지입니다", noon), ("그저께 메시지", noon - 2 * 86400)):
+            mailbox.send(conn, kind="event", sender="sess-1", to_type="session", to_value="sess-1", subject=subject, body="x", now=at)
+        local = mailbox.send(conn, kind="event", sender="sess-1", to_type="session", to_value="sess-1", body="로컬 저장", now=noon)
+        conn.execute("UPDATE message SET to_type='top' WHERE id=?", (local,))  # 가장 긴 상태 글 (Saved locally)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, sec in enumerate(app.sections) if sec.meta.get("messages"))
+    screen = FakeScreen(30, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(30)]
+    if style == "badge":  # 상태 글이 긴 영어 48열에서도
+        monkeypatch.setenv("STONER_LANG", "en")
+        app.reload()
+        app.draw(english := FakeScreen(30, cols))
+        assert any("12:34" in english.line(y) for y in range(30))
+    today, older = (next(line for line in lines if word in line) for word in ("오늘 온", "그저께"))
+    assert "12:34" in today and time.strftime("%m-%d", time.localtime(noon - 2 * 86400)) in older
+    assert today.rstrip(" │").endswith("12:34") or cols >= 80  # 좁은 폭에서는 마지막 열
+
+
 def test_same_row_handles_repeats_and_missing_rows():
     a, b = top.Item("a", "session", "1"), top.Item("b", "session", "2")
     assert top.same_row(["x", a, b, a], 3, ["x", "y", a, b, a]) == 4  # 두 번째 a
