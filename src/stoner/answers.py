@@ -12,7 +12,7 @@ from stoner import lanes, store
 LATE = 5 * 60      # 이만큼 안 읽으면 알림
 SHOWN = 15 * 60    # 마지막으로 달라진 뒤(읽음·회신·끝남·세션 종료) 이만큼만 보임
 KEPT = 86400       # 안 읽은 답은 하루까지만
-FOLLOW = 3600      # 보낸 뒤 이만큼까지 생긴 변화만 새 소식 (몇 시간 뒤의 회신·새 프롬프트로 옛 답이 다시 나오지 않게)
+FOLLOW = 3600      # 읽은 뒤 이만큼까지 생긴 변화만 새 소식 (몇 시간 뒤의 회신·새 프롬프트로 옛 답이 다시 나오지 않게)
 STOPPED_MIN = 60   # 이보다 짧게 기다린 것은 '멈춰 있던 일' 이 아님
 # 메시지 본문을 세션에 직접 보여 준 전달. 나머지(codex-queue·cmux·herdr)는 대기열·알림까지라 그 뒤 새 턴이 시작돼야 읽은 것
 SHOWS_BODY = ("hook-inject", "claude-rewake")
@@ -75,7 +75,7 @@ def recent(conn, now: float | None = None, task_id: int | None = None) -> list[A
         closed = task is not None and row[0] not in tasks.OPEN_STATES
         if closed and (read is None or finished and (row[3] or 0) < read):
             continue
-        if read is not None and now - sent > FOLLOW + SHOWN:
+        if read is not None and now - read > FOLLOW + SHOWN:
             continue
         if read is None:
             if gone and now - (ended or max(last_seen, sent)) > SHOWN:
@@ -89,8 +89,8 @@ def recent(conn, now: float | None = None, task_id: int | None = None) -> list[A
                 continue
             # 대기열에 있다가 늦게 시작할 수 있음: 전달 뒤 아직 끝난 턴이 없으면 마지막 프롬프트가 답을 읽은 턴의 시작
             started = prompted if adapter not in SHOWS_BODY and (turn_ended or 0) < delivered else None
-            changes = [at for at in (read, started, replied, row[3] if finished else None) if at and at <= sent + FOLLOW]
-            if not changes or now - max(changes) > SHOWN:
+            changes = [at for at in (started, replied, row[3] if finished else None) if at and at <= read + FOLLOW]
+            if now - max([read, *changes]) > SHOWN:
                 continue
             stage = "done" if finished else "replied" if replied else \
                 "working" if lanes.view_state(conn, sid, now) == lanes.RUNNING or woken(conn, sid, now) else "read"

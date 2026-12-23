@@ -2367,6 +2367,15 @@ def test_a_queued_answer_read_late_is_shown_from_then(answered):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_answer_read_hours_later_still_says_so(answered):
+    conn, _, mid, progress, _ = answered
+    _age_answer(conn, mid, 2 * 3600)
+    assert progress()[0]["stage"] == "late"
+    _deliver(conn, mid)
+    assert progress()[0]["stage"] == "read"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_news_hours_later_does_not_bring_an_old_answer_back(answered):
     """중단된 턴은 끝난 기록이 없어 다음 프롬프트가 답을 읽은 턴처럼 보임. 몇 시간 뒤의 회신도 새 소식이 아님."""
     conn, _, mid, progress, task_row = answered
