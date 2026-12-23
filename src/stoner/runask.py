@@ -408,7 +408,11 @@ def _apply(ch, ref: str | None, edits: list[list[str]], log) -> list[list[str]]:
     if not edit:
         return edits
     failed = []
+    from stoner import userrun
     for ext, text in edits:
+        if userrun.waiting_post(ext):  # 위치·글이 DB 값일 수 있음
+            log("risky ask edit: 승인 대기 중인 다른 요청의 글이라 고치지 않음")
+            continue
         try:
             edit(ref, ext, text)
         except Exception as e:

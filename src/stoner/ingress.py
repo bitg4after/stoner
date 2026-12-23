@@ -1075,11 +1075,11 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
     사용자가 [보내기] 를 누른 것(approved)만 relay 로 보냄 (peer.py). send_peer 가 있는 채널(Slack relay 모드)만.
     예외: 사용자가 승인한 요청을 받은 세션(guard)이 그 요청을 보낸 사람에게 하는 답장은 확인 없이 보냄.
     없는 채널이거나 확인받을 대화가 없으면 다시 해도 같으므로 바로 포기로 남김."""
-    from stoner import guard, peer
+    from stoner import guard, peer, userrun
     edit = getattr(ch, "edit_message", None)
 
     def edit_preview(thread_ref, preview, text):  # 내 DM 의 미리보기 글을 지금 상태로 (#258)
-        if edit and thread_ref and preview:
+        if edit and thread_ref and preview and not userrun.waiting_post(preview):
             try:
                 edit(thread_ref, preview, text)
             except ChannelError as e:
