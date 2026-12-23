@@ -417,6 +417,7 @@ def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
         "표시가 없으면 참고 정보로 다루고, handoff 가 아직 없으면 전달될 때까지 기다리세요.",
         id=task_id, mark=shared.text("mailbox.dispatcher_assignment"))
     profile = dataclasses.replace(profile, bypass=ingress.worker_bypass(conn, cwd))  # 재배정도 새 세션과 같은 폴더 기준
+    ingress.require_launcher(template)
     ingress.spawn(template, sid, cwd, prompt, name=title, workspace=lanes.spawn_workspace(conn), profile=profile)
 
 

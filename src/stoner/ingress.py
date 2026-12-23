@@ -179,6 +179,9 @@ _EN = {
         "with the rules above, the rules above win. The default sections \"Who the user is\", \"Never without approval\" "
         "and \"Security and stability\" cannot be weakened by that file (it can only make them stricter).",
     "dispatcher 띄움 경고: {warn}": "dispatcher spawn warning: {warn}",
+    "{tool} 실행 파일을 찾을 수 없음": "{tool} executable was not found",
+    "{tool} 가 꺼져 있거나 답하지 않음 ({said}) → {tool} 를 켜거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기":
+        "{tool} is not running or does not answer ({said}) → start {tool}, or switch with `stoner config set dispatcher_command preset:<tool>`",
     "새 작업 세션 띄우기 실패: {err}": "failed to spawn a working session: {err}",
     "새 작업 세션 기동 요청 ({sid})": "working session launch requested ({sid})",
     "작업": "Task",
@@ -1485,6 +1488,7 @@ def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
         if any(conn.execute("SELECT 1 FROM message_guard WHERE message_id = ?", (mid,)).fetchone() for mid in pending):
             raise OSError(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음"))
     options = {} if profile == DEFAULT_LAUNCH else {"profile": profile}
+    require_launcher(template)
     spawn(template, sid, cwd, prompt, **options)
     if profile.engine == "codex":
         # The caller holds a write transaction, so SessionStart can claim the ID after it commits.
@@ -1530,16 +1534,53 @@ def spawn_command(template: str, session_id: str, cwd: str, prompt: str | None =
                   lambda match: agent if match[0] == "{agent_argv}" else shlex.quote(values[match[0]]), template)
 
 
+def _launch_env() -> dict[str, str]:
+    from stoner import adapters
+    return adapters.fix_cmux_socket(
+        {k: v for k, v in os.environ.items()
+         if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE", "CODEX_")) and k not in ("STONER_NO_RECORD", LAUNCH_ID_ENV)})
+
+
+# 도구가 켜져 있는지 묻는 읽기 명령 (꺼져 있으면 0 이 아닌 값으로 끝남). None: 설치만 돼 있으면 스스로 켜짐
+LAUNCH_PROBES: dict[str, tuple[str, ...] | None] = {
+    "cmux": ("ping",), "herdr": ("workspace", "list"), "tmux": None, "orca": None}
+PROBE_SEC = 3.0
+
+
+def require_launcher(template: str) -> None:
+    """띄우는 명령은 끝을 기다리지 않아서, 도구가 꺼져 있으면 탭이 안 생겼는데도 띄운 것으로 기록됨 → 띄우기 전에 물어봄.
+    꺼져 있거나 없으면 OSError (부른 쪽이 기록을 되돌리고 알림). 답이 늦으면 모르는 것이므로 그냥 띄움."""
+    tool = next((k for k in LAUNCH_PROBES if template in (DISPATCHER_TEMPLATES[k], WORK_TEMPLATES[k])), None)
+    if tool is None:
+        return
+    env = _launch_env()
+    exe = shutil.which(tool, path=env.get("PATH"))
+    if not exe:
+        raise OSError(t("{tool} 실행 파일을 찾을 수 없음", tool=tool))
+    if (probe := LAUNCH_PROBES[tool]) is None:
+        return
+    try:
+        done = subprocess.run([exe, *probe], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors="replace", timeout=PROBE_SEC)
+    except subprocess.TimeoutExpired:
+        return
+    if done.returncode:
+        said = (done.stdout.strip().splitlines() or [f"exit {done.returncode}"])[-1]
+        try:
+            said = json.loads(said)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise OSError(t("{tool} 가 꺼져 있거나 답하지 않음 ({said}) → {tool} 를 켜거나 `stoner config set dispatcher_command "
+                        "preset:<도구>` 로 바꾸기", tool=tool, said=str(said)[:200]))
+
+
 def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
           profile: LaunchProfile = DEFAULT_LAUNCH, workspace: str = "stoner-running") -> None:
     """Start the terminal launcher using a Stoner-controlled command line."""
     if template not in (*DISPATCHER_TEMPLATES.values(), *WORK_TEMPLATES.values()):
         raise OSError(t("관리 세션은 기본 실행 틀이 필요함 (dispatcher_command = preset:<도구>)"))
     prompt = dispatcher_prompt() if prompt is None else prompt
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE", "CODEX_")) and k not in ("STONER_NO_RECORD", LAUNCH_ID_ENV)}
-    from stoner import adapters
-    env = adapters.fix_cmux_socket(env)
+    env = _launch_env()
     script = None
     # Keep the stock cmux string compatible with existing settings. The terminal receives a
     # short script path because cmux passes --command through the shell's input line limit.
@@ -1753,6 +1794,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     if lineage is None and (reassign or supersedes):
         lineage = mailbox._ancestors(os.getpid())
     try:
+        require_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
         with conn:
             if bypass and not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
