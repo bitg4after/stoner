@@ -1514,7 +1514,7 @@ def _party_line(conn, name: str, value: str | None, to_type: str | None = None):
         row = conn.execute("SELECT title, (SELECT role FROM session_role WHERE session_id = s.session_id ORDER BY role LIMIT 1) "
                            "FROM agent_session s WHERE session_id = ?", (value,)).fetchone()
         if row:
-            return Item(_field(name, f"{session_name(*row) or '-'} ({value[:8]})"), "open_session", value)
+            return Item(_field(name, f"{value[:8]}  {session_name(*row) or '-'}"), "open_session", value)  # 긴 제목이 ID 를 밀지 않게
     raw = to_type + (f":{value}" if value else "") if to_type else mailbox.display_sender(value)
     return _field(name, raw)
 
@@ -2227,6 +2227,24 @@ def once(root: str, cols: int) -> str:
         conn.close()
 
 
+def same_row(before: list, index: int, after: list) -> int:
+    """새로 읽은 목록에서 고르고 있던 줄의 자리. 가리키는 것(종류·ref)이 같은 줄, 없으면 같은 줄 번호.
+    같은 것을 가리키는 줄이 여러 개면 그중 몇 번째였는지까지 맞춤."""
+    index = max(0, min(index, len(before) - 1))
+    if not after:
+        return 0
+
+    def key(line):
+        return (line.kind, line.ref) if isinstance(line, Item) and line.kind and line.ref else None
+
+    if before and (wanted := key(before[index])):
+        nth = sum(key(line) == wanted for line in before[:index])
+        found = [i for i, line in enumerate(after) if key(line) == wanted]
+        if found:
+            return found[min(nth, len(found) - 1)]
+    return min(index, len(after) - 1)
+
+
 class App:
     """왼쪽 탭으로 구역을 고르고, 오른쪽에서 목록 ↔ 상세 화면을 오감. 상세에서 다른 상세로 들어가면 ← 로 되돌아옴."""
 
@@ -2357,23 +2375,21 @@ class App:
             self.sections[0].meta["today"] = self.today_line(conn)
             self.stream = stream_section(conn, self.root, self.audience)
             for index, before in enumerate(previous):
-                if not (before.priority_columns or before.meta.get("sessions") is True) or (reset_cursor and index == self.active):
+                keeps = before.priority_columns or any(before.meta.get(k) for k in ("sessions", "board", "work"))
+                if not keeps or not before.items or (reset_cursor and index == self.active):
                     continue
-                old_index = min(self.cursor[index], len(before.items) - 1)
-                selected = before.items[old_index]
-                items = self.sections[index].items
-                self.cursor[index] = next(
-                    (i for i, item in enumerate(items) if item.kind == selected.kind and item.ref == selected.ref),
-                    min(old_index, len(items) - 1),
-                )
+                self.cursor[index] = same_row(before.items, self.cursor[index], self.sections[index].items)
             self.pending = conn.execute(
                 "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
                 "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (time.time(),)).fetchone()[0]
             if self.detail and self.detail[2] != "report":
-                _, _, kind, ref = self.detail
+                _, before, kind, ref = self.detail
                 title, lines = detail(conn, kind, ref, time.time(), self.root, self.herdr, frozenset(self.expanded),
                                      self.cmux, self.detail_w, self.orca)
                 self.detail = (title, lines, kind, ref)
+                at = same_row(before, self.dcursor, lines)
+                self.scroll = max(0, self.scroll + at - self.dcursor)  # 위에 줄이 끼어도 보던 자리 그대로
+                self.dcursor = at
         finally:
             conn.close()
         self.last = time.time()
@@ -3559,7 +3575,7 @@ class App:
         conn = store.connect()
         try:
             title, lines = detail(conn, kind, ref, time.time(), self.root, self.herdr, frozenset(self.expanded),
-                                  self.cmux, self.detail_w)
+                                  self.cmux, self.detail_w, self.orca)
         finally:
             conn.close()
         self.detail = (title, lines, kind, ref)
