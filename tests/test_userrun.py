@@ -959,14 +959,14 @@ def rounds_until(env, done):
 
 def test_script_survives_a_listen_restart_and_is_reported(env, orphan):
     """배포 스크립트가 진행 상황을 찍는 순간 죽어 점검 화면만 켜진 채 남았고, 알림은 '아직 돌고 있을 수 있음' 이었음."""
-    go, run_id, _ = orphan(f"echo step 2\necho ran >> {env.mark}\n")
+    go, run_id, _ = orphan(f"echo step 2\nsleep 0.3\necho step 3\necho ran >> {env.mark}\n")
     userrun.flush(env.conn, env.ch, time.time(), log=quiet)
     assert row(env, run_id)["state"] == "running" and "계속 돌고 있음" in env.ch.sent[-1][1]
     assert userrun.busy()                                         # 다른 스크립트가 겹쳐 돌지 않음
     go.touch()
     rounds_until(env, lambda: row(env, run_id)["state"] != "running")
     assert ran(env) == 1                                          # 재시작 뒤의 출력(step 2)에서 죽지 않고 끝까지 감
-    assert Path(row(env, run_id)["output_path"]).read_text() == "step 1\nstep 2\n"
+    assert Path(row(env, run_id)["output_path"]).read_text() == "step 1\nstep 2\nstep 3\n"
     assert row(env, run_id)["state"] == "lost" and "끝났지만" in env.ch.sent[-1][1]
     assert "job.sh" in env.ch.sent[-1][1]                          # 잠금 화면에서도 무엇이 끝났는지 보이게
     assert "실제 상태를 먼저 확인" in told(env)[-1] and not userrun.busy()
