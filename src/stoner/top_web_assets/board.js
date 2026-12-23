@@ -76,7 +76,7 @@ const board = (() => {
   // kept in place, as tall as they were, until the pointer rests. rank: a card in "needs you" keeps its place while it is there.
   let auto = null, composing = false, moved = 0, drawn = [];
   const opened = new Set(), said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set(), log = [];
-  let open = null, shown = null, answeredIn = false, asking = 0;  // the chat next to the board
+  let open = null, shown = null, told = "", answeredIn = false, asking = 0;  // the chat next to the board; told: what became of the last answer
 
   // A command keeps its own scroll position, like a column.
   const code = (key, command) => make("code", {"data-scroll": "code:" + key}, command);
@@ -366,6 +366,7 @@ const board = (() => {
     said.set(card.id, {card, text: line});
     opened.delete(card.id);
     if (auto === card.id) auto = null;
+    if (open === card.id) told = line;
     moved = Date.now();
   }
   // The question closed before the answer arrived. Say so on the card and in the log; nothing is sent anywhere else.
@@ -418,6 +419,7 @@ const board = (() => {
     if (open !== id) {
       open = id;
       shown = null;
+      told = "";
       answeredIn = false;
       asks.replaceChildren();
       settlePane();
@@ -490,7 +492,8 @@ const board = (() => {
     const fresh = make("header", {}, view);
     if (fresh.innerHTML !== head.innerHTML) head.replaceChildren(...view);
 
-    const rows = now?.requests || (said.has(open) ? shown.requests : []) || [], was = [...asks.children];
+    // The line about the last answer stays until the chat closes; the question itself leaves with its answer.
+    const rows = now ? waiting(now) : [], was = [...asks.children];
     const blocks = rows.map(row => {
       const sign = JSON.stringify([language, answers.look(row), row.ask, row.question, row.message, row.binding]);
       const old = was.find(el => el.dataset.sign === sign);
@@ -500,9 +503,12 @@ const board = (() => {
       return make("section", {class: "request", "data-sign": sign}, make("p", {class: "ask", tabindex: "-1", "data-key": "ask:" + answers.key(row)}, full),
         row.decisions && make("ol", {}, row.decisions.map(item => make("li", {}, item))), command && make("code", {}, command),
         detail && make("p", {class: "now"}, detail),
-        answers.done(row) ? make("p", {class: "said", role: "status", tabindex: "-1", "data-key": "state:" + shown.id}, answers.said(row)) :
-          answers.controls(row, shown, {pane: true}));
+        answers.controls(row, shown, {pane: true}));
     });
+    if (told) {
+      blocks.unshift(was.find(el => el.dataset.sign === told) ||
+        make("p", {class: "said", role: "status", tabindex: "-1", "data-key": "state:" + shown.id, "data-sign": told}, told));
+    }
     if (blocks.length !== was.length || blocks.some((el, i) => el !== was[i])) {
       asks.replaceChildren(...blocks);
       settlePane();

@@ -113,7 +113,9 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 #board-pane .chore { font-weight: 600; }
 #board-pane .row:empty { display: none; }
 #board-pane .requests { order: 1; flex: none; max-height: 48%; overflow: auto; padding: .9rem 1.2rem 1rem; background: var(--tray); box-shadow: inset 0 2px var(--wait); }
-#board-pane .request + .request { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
+#board-pane .requests:not(:has(.request)) { background: none; box-shadow: inset 0 1px var(--line); }  /* nothing waits: only the last answer */
+#board-pane .requests .said { margin: 0; }
+#board-pane .request + .request, #board-pane .said + .request { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
 #board-pane .ask { display: block; font-size: 1.08rem; }
 #board-pane .request .ask { max-height: 40vh; overflow: auto; }
 /* The conversation, the request and the message box read from top to bottom as one chat. */

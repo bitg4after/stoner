@@ -176,7 +176,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {key, kind, done, controls, protect, reconcile, overdue, unsent, look, said: row => text().said(entry(row).said), saidText: state => text().said(state.said),
+  return {key, kind, done, controls, protect, reconcile, overdue, unsent, look, saidText: state => text().said(state.said),
     missed: state => text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();

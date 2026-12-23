@@ -77,10 +77,11 @@ def test_a_press_never_answers_the_question_that_took_its_place(dispatcher_page,
     assert delivered == []
     states = dict(conn.execute("SELECT token, state FROM remote_ask"))
     assert states["b-1"] == "sent" and states.get("a-2", "sent") == "sent"
+    pane = page.locator("#board-pane")
+    expect(pane).to_be_visible()  # the second press only opened the chat, where the button had been
     if replaced:
-        _button(card, "Answer").click()  # the new question waits until it is opened
-        page.wait_for_timeout(QUIET)
-        _button(card, "Allow").click()
+        expect(pane.locator(".ask")).to_be_focused()
+        _button(pane, "Allow").click()
         expect(card).to_contain_text("You answered: Allow")
         assert delivered == [("a-2", "y")]
 
@@ -177,6 +178,26 @@ def test_the_focus_never_lands_on_an_answer(dispatcher_page, seeded, delivered):
     assert delivered == [("b-1", "n")]
 
 
+def test_an_enter_held_since_before_never_presses_an_answer(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1")
+    _open(page)
+    card = _card(page, "session:a")
+    card.locator(".ask").focus()
+    page.wait_for_timeout(QUIET)  # long after the card settled, so only the repeat is refused
+    page.keyboard.down("Enter")
+    _button(card, "Allow").focus()
+    for _ in range(3):
+        page.keyboard.down("Enter")
+    page.keyboard.up("Enter")
+    page.wait_for_timeout(200)
+    assert delivered == []
+    page.keyboard.press("Enter")  # a new press is an answer
+    expect(card).to_contain_text("You answered: Allow")
+    assert delivered == [("a-1", "y")]
+
+
 def test_a_message_to_the_agent_is_never_its_answer(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
@@ -202,7 +223,12 @@ def test_a_message_to_the_agent_is_never_its_answer(dispatcher_page, seeded, del
     page.wait_for_timeout(QUIET)
     answer.fill("no")
     answer.press("Enter")
-    expect(pane.locator(".said")).to_have_text("You answered: no")
+    expect(pane.locator(".said")).to_have_text("You answered: no · Delivered")
+    expect(pane.locator(".said")).to_be_focused()
+    _refresh(page)
+    expect(_card(page, "session:web-sid", "work")).to_be_visible(timeout=9000)  # the board went on
+    expect(pane.locator(".said")).to_have_text("You answered: no · Delivered")  # the chat still says what was sent
+    expect(pane.locator(".request")).to_have_count(0)
     assert delivered == [("q-1", "no")]
 
 
