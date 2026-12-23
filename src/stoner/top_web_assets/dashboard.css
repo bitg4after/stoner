@@ -555,6 +555,11 @@ fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: v
   padding: .5rem 1rem; background: var(--sunken); border-bottom: 1px solid var(--line);
 }
 #weekly-progress p { margin: 0; }
+#server-notice pre { margin: .4rem 0 0; color: var(--fg); font: inherit; white-space: pre-wrap; user-select: all; }
+#server-notice {
+  margin: 0; padding: .55rem clamp(1rem, 4vw, 3.6rem); background: var(--sunken); color: var(--wait);
+  border-bottom: 1px solid var(--line); word-break: keep-all; overflow-wrap: anywhere;
+}
 #weekly-spinner {
   width: 1rem; height: 1rem; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent);
 }

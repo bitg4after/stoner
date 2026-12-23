@@ -515,8 +515,9 @@ def deliver_later(session: str | None = None) -> None:
     """`stoner deliver` 를 떼어 놓고 실행 (hook 을 기다리게 하지 않음). Codex 턴이 끝날 때(Stop) 쓰는 깨우기 대기자를
     hook 이 커밋한 뒤에 push 가 보게 하려고 따로 띄움. 실패는 무시 (watchdog·다음 send 가 다시 시도)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "CLAUDE_CODE_"))}
+    from stoner import distribution
     try:
-        command = [sys.executable, "-m", "stoner.entry", "deliver"]
+        command = [distribution.python(), "-m", "stoner.entry", "deliver"]
         if session:
             command.append(f"--session={session}")
         subprocess.Popen(command, stdin=subprocess.DEVNULL,

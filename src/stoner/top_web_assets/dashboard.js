@@ -15,6 +15,12 @@ const labels = {
     loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
     auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
+    replaced: "stoner가 업데이트되어 이 화면은 더 이상 갱신되지 않습니다. 새로 열린 창을 쓰세요.",
+    replacedDraft: "stoner가 업데이트됐습니다. 쓰던 글은 여기서 보낼 수 있습니다. 보낸 뒤에는 새로 열린 창을 쓰세요.",
+    lost: "연결 끊김",
+    gone: "stoner 웹에 연결할 수 없습니다. 터미널에서 stoner top을 실행하면 새 창이 열립니다.",
+    goneDraft: "여기서는 더 이상 보낼 수 없습니다. 쓰던 글을 복사해 두세요.",
+    reconnect: "다른 브라우저는 새 창의 더보기 → 다른 브라우저 연결에서 다시 연결합니다.",
     missing: "Stoner DB 없음. DB가 생기면 자동으로 다시 조회.",
     schema: "현재 Stoner와 DB 스키마가 맞지 않음.",
     unavailable: "갱신 실패. 이전 화면 표시 중.", noData: "조회 실패. 다시 연결 중.",
@@ -91,6 +97,12 @@ const labels = {
     loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
     auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
     offline: "Cannot reach the local server. If it was restarted, open the new URL.",
+    replaced: "stoner was updated, so this page no longer refreshes. Use the window that just opened.",
+    replacedDraft: "stoner was updated. You can still send what you were writing here, then use the window that just opened.",
+    lost: "Disconnected",
+    gone: "Cannot reach stoner on the web. Run stoner top in a terminal to open a new window.",
+    goneDraft: "This page can no longer send. Copy what you were writing.",
+    reconnect: "To use another browser, choose More → Connect browser in the new window.",
     missing: "Stoner database missing. Waiting for it to appear.",
     schema: "This dashboard and the database schema are incompatible.",
     unavailable: "Refresh failed. Showing the last result.", noData: "Could not load data. Reconnecting.",
@@ -172,7 +184,7 @@ const ui = Object.fromEntries(["views", "status", "updated", "heading", "control
   "report-now-label", "report-publish-label", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries", "receipt-controls", "receipt-title", "receipt-period-label", "receipt-recent", "receipt-recent-label",
   "receipt-custom", "receipt-custom-label", "receipt-dates", "receipt-from", "receipt-to", "receipt-summary", "receipt-summary-label",
   "receipt-short", "receipt-short-label", "receipt-publish", "receipt-status", "receipt-result", "receipt-history",
-  "receipt-history-title", "receipt-empty", "receipt-entries", "toggle-sections"].map(id => [id, element(id)]));
+  "receipt-history-title", "receipt-empty", "receipt-entries", "toggle-sections", "server-notice"].map(id => [id, element(id)]));
 const interval = Number(document.documentElement.dataset.interval);
 const writable = document.documentElement.dataset.writable === "true";
 const tokenKey = "stoner-top-token";
@@ -198,8 +210,42 @@ const operatorKey = "stoner-top-operator";
 const operator = (!pairing && credential) || (savedToken(tokenKey) === token && savedToken(operatorKey));
 const personal = Boolean(writable && operator);
 function apiHeaders(privateView = false) {
-  return {"X-Stoner-Token": token, ...(privateView && personal ? {"X-Stoner-Operator": operator} : {})};
+  return {"X-Stoner-Token": token, "X-Stoner-Page": pageState(),
+    ...(privateView && personal ? {"X-Stoner-Operator": operator} : {})};
 }
+// An upgrade retires the server behind this page. It waits for pages that say they hold unsent text.
+const pageId = crypto.randomUUID();
+let replaced = false, leaving = false, told = "";
+const stranded = () => personal ? dispatchInbox.stranded() : [];
+const unsent = () => conversation.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open ||
+  [...document.querySelectorAll("input.setting-input")].some(input => input.value !== input.defaultValue);
+// sendable: the server can still save what this page sends.
+function serverNotice(sendable) {
+  const draft = unsent();
+  const keys = sendable ? (replaced ? [draft ? "replacedDraft" : "replaced"] : []) : [...(draft ? ["goneDraft"] : []), replaced ? "replaced" : "gone"];
+  if (keys.length && personal) keys.push("reconnect");
+  const text = keys.map(key => words()[key]).join(" ");
+  const kept = sendable ? [] : stranded();
+  if (ui["server-notice"].textContent !== text + kept.join("")) {
+    ui["server-notice"].replaceChildren(text, ...kept.map(body => node("pre", body)));
+  }
+  ui["server-notice"].hidden = !text;
+}
+function pageState() {
+  told = unsent() ? "draft" : "";
+  return pageId + (told && ";" + told);
+}
+function tellServer(state = pageState()) {
+  return fetch("/api/dashboard-instance", {headers: {"X-Stoner-Token": token, "X-Stoner-Page": state}, keepalive: true}).catch(() => null);
+}
+// Chromium hides a closing page after pagehide. Its last word must stay "closed".
+addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });
+addEventListener("pageshow", () => { leaving = false; });
+// Do not wait for the next refresh to say that there is unsent text: the interval can be long.
+document.addEventListener("input", async () => {
+  if ((unsent() ? "draft" : "") !== told && !await tellServer()) poll();
+  if (replaced && !timer && !inFlight) poll();
+});
 if (personal) {
   document.documentElement.dataset.personal = "true";
   ui.stone.closest(".brand").after(ui.views);
@@ -472,6 +518,7 @@ function settingControl(row) {
     input.value = edit.options.find(([, label]) => label === row.cells[1])?.[0] || "";
   }
   const savedValue = input.value;
+  if (isText) input.defaultValue = savedValue;
   const notice = node("span");
   notice.className = "setting-feedback";
   notice.setAttribute("role", "status");
@@ -1401,6 +1448,7 @@ function render() {
 
 async function poll() {
   if (document.hidden || authFailed || inFlight) return;
+  clearTimeout(timer);  // A call outside the schedule replaces it instead of adding another.
   const view = active;
   const state = states[view];
   const request = new AbortController();
@@ -1412,6 +1460,7 @@ async function poll() {
       headers: apiHeaders(view === "tasks" || view === "responses"), cache: "no-store", signal: request.signal
     });
     reachedServer = true;
+    replaced = response.headers.has("X-Stoner-Retired");
     if (request.signal.aborted) return;
     if (response.status === 401) {
       authFailed = true;
@@ -1421,6 +1470,7 @@ async function poll() {
     if (!response.ok) {
       const {error} = await response.json().catch(() => ({}));
       if (!request.signal.aborted) {
+        serverNotice(!(replaced && error === "schema"));
         status(["missing", "schema"].includes(error) ? error : state.data ? "unavailable" : "noData", true);
       }
       return;
@@ -1462,16 +1512,21 @@ async function poll() {
       }
     }
     rememberToken();
+    serverNotice(true);
     status(state.selected && !chosen(state) ? "outside" : "live");
     const checked = new Date();
     ui.updated.dateTime = checked.toISOString();
     ui.updated.textContent = checked.toLocaleTimeString(language);
   } catch {
-    if (!request.signal.aborted) status(!reachedServer ? "offline" : state.data ? "unavailable" : "noData", true);
+    if (!request.signal.aborted) {
+      status(!reachedServer ? "lost" : state.data ? "unavailable" : "noData", true);
+      if (!reachedServer) serverNotice(false);
+    }
   } finally {
     if (inFlight === request) {
       inFlight = null;
-      if (!document.hidden && !authFailed) timer = setTimeout(poll, Math.min(interval * 1000, (dispatcher.catchingUp() || conversation.catchingUp()) ? 1500 : 2 ** 31 - 1));
+      timer = null;
+      if (!document.hidden && !authFailed && !(replaced && !unsent())) timer = setTimeout(poll, Math.min(interval * 1000, (dispatcher.catchingUp() || conversation.catchingUp()) ? 1500 : 2 ** 31 - 1));
     }
   }
 }
@@ -2908,6 +2963,7 @@ document.addEventListener("keydown", event => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopPolling();
+    if (!leaving && (told || unsent())) tellServer();
     clearTimeout(weeklyTimer);
     clearTimeout(receiptTimer);
   } else {

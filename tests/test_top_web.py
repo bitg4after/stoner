@@ -1,6 +1,8 @@
+import contextlib
 import http.client
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -2995,6 +2997,336 @@ def test_dispatcher_worker_progress_is_summarized_not_copied(browser_api, seeded
         conn.execute("INSERT INTO session_guard VALUES ('web-sid','other',?)", (now,))
     assert _personal(browser_api, "/api/sessions/web-sid/timeline")[0] == 403
     assert _personal(browser_api, "/api/tasks")[1]["previews"] == {}
+
+
+@pytest.fixture
+def upgraded(monkeypatch, tmp_path):
+    """Dashboards opened from different code folders, seen by a Homebrew install at version 2."""
+    from stoner import distribution, top_web_daemon
+    _no_agent_markers(monkeypatch)
+    monkeypatch.setattr(top_web, "open_browser", lambda url: True)
+    cellar = tmp_path.resolve() / "Cellar/stoner"
+    (cellar / "2").mkdir(parents=True)
+    (tmp_path / "opt").symlink_to(cellar / "2")
+    monkeypatch.setattr(distribution, "brew_prefix", lambda: tmp_path / "opt")
+    servers = []
+
+    def opened(code, writable=True):
+        """A dashboard in this process, with the record that _serve would write."""
+        server = top_web.Server(None, 5, writable=writable)
+        server.managed = True
+        servers.append(server)
+        monkeypatch.setattr(top_web_daemon, "_code", lambda: Path(code or "/unknown"))
+        with top_web_daemon._state(top_web_daemon._name(writable), create=True) as fd:
+            os.pwrite(fd, json.dumps({"port": server.server_port, "token": server.token, "root": None, "interval": 5,
+                                      **({"code": str(code)} if code else {})}).encode(), 0)
+
+        def serve():
+            with server:  # closes its database connection in the thread that opened it
+                while not server.finished():
+                    server.handle_request()
+
+        server.thread = threading.Thread(target=serve, daemon=True)
+        server.thread.start()
+        return server
+
+    yield cellar, opened, lambda: monkeypatch.setattr(top_web_daemon, "_code", lambda: cellar / "2/stoner")
+    for server in servers:
+        server.stopping = True
+        with contextlib.suppress(OSError), closing(socket.create_connection((top_web.LOOPBACK, server.server_port), timeout=1)):
+            pass
+        server.thread.join(5)
+
+
+def _retire(server, value="1"):
+    """As the new version asks: a request also wakes the server, which waits for one without a timeout."""
+    from stoner import top_web_daemon
+    method = "POST" if value == "1" else "GET"
+    assert top_web_daemon._request({"port": server.server_port, "token": server.token}, method, **{"X-Stoner-Retire": value})
+
+
+def test_upgrade_retires_only_older_versions_of_the_same_install(upgraded, tmp_path, capsys):
+    from stoner import top_web_daemon
+    cellar, opened, now_current = upgraded
+    old, worktree, unknown, reader = (opened(cellar / "1/stoner"), opened(tmp_path / "worktree/src/stoner"), opened(None),
+                                      opened(cellar / "1/stoner", writable=False))
+    current = opened(cellar / "2/stoner")
+    now_current()
+    assert top_web_daemon.retire_replaced(True) == (1, 1)
+    assert [s.retiring for s in (old, worktree, unknown, reader, current)] == [True, False, False, False, False]
+    top_web.run(None, 5, writable=True)
+    out = capsys.readouterr().out
+    assert "업데이트 전 대시보드 1개" in out and "알 수 없는 대시보드 1개" in out
+
+
+def test_source_checkout_never_retires_a_dashboard(upgraded, monkeypatch):
+    from stoner import distribution, top_web_daemon
+    cellar, opened, now_current = upgraded
+    old = opened(cellar / "1/stoner")
+    now_current()
+    monkeypatch.setattr(distribution, "brew_prefix", lambda: None)
+    assert top_web_daemon.retire_replaced(True) == (0, 0) and not old.retiring
+
+
+def test_reused_port_or_wrong_token_is_left_alone(upgraded):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from stoner import top_web_daemon
+    cellar, opened, now_current = upgraded
+    seen = []
+
+    class Other(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(self.path)
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    old = opened(cellar / "1/stoner")
+    record = store.data_dir() / "top-web" / top_web_daemon._name(True)
+    now_current()
+    with HTTPServer((top_web.LOOPBACK, 0), Other) as other:
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        state = json.loads(record.read_text())
+        record.write_text(json.dumps({**state, "port": other.server_port}))
+        assert top_web_daemon.retire_replaced(True) == (0, 0) and seen  # answered, but not as a stoner dashboard
+        other.shutdown()
+    record.write_text(json.dumps({**state, "port": other.server_port}))
+    assert top_web_daemon.retire_replaced(True) == (0, 0) and record.read_bytes() == b""  # nothing listens: forgotten
+    record.write_text(json.dumps({**state, "token": "x" * 43}))
+    assert top_web_daemon.retire_replaced(True) == (0, 0) and not old.retiring
+
+
+def test_dashboard_keeps_working_after_an_upgrade_deletes_its_code(tmp_path):
+    import shutil
+    code = tmp_path / "Cellar/stoner/1"
+    shutil.copytree(Path(top_web.__file__).parent, code / "stoner", ignore=shutil.ignore_patterns("__pycache__"))
+    script = ("import shutil, sys\nfrom stoner import top_web_daemon\ntop_web_daemon._preload()\nshutil.rmtree(sys.argv[1])\n"
+              "from stoner import answered, guard, incident, remote, tabscreen, top_dispatch, top_history\n"
+              "from stoner.channels import telegram\nprint(remote.__file__)")
+    env = {**os.environ, "PYTHONPATH": str(code), "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run([sys.executable, "-c", script, str(code)], capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert str(code) in done.stdout and not code.exists()
+
+
+@pytest.fixture
+def replaced_page(upgraded, seeded, monkeypatch):
+    playwright = pytest.importorskip("playwright.sync_api")
+    monkeypatch.setattr(top_web, "PAGE_KEEP", 2.0)
+    monkeypatch.setattr(top_web, "RETIRE_CHECK", 0.2)
+    _dispatcher(seeded[0])
+    cellar, opened, _ = upgraded
+    server = opened(cellar / "1/stoner")
+    server.page_keep = 2.0
+    with playwright.sync_playwright() as driver:
+        if not Path(driver.chromium.executable_path).exists():
+            pytest.skip("Install Playwright Chromium and set PLAYWRIGHT_BROWSERS_PATH")
+        browser = driver.chromium.launch()
+        page = browser.new_page()
+        page.set_default_timeout(8000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(f"{server.origin}/#{server.token}.{server.operator}")
+        page.locator("#desk-connection[data-online=true]").wait_for(state="attached")
+        yield server, page, playwright.expect
+        browser.close()
+        assert not errors
+
+
+def _hide(page, hidden=True):
+    page.evaluate("hidden => { Object.defineProperty(document, 'hidden', {value: hidden, configurable: true});"
+                  "document.dispatchEvent(new Event('visibilitychange')); }", hidden)
+
+
+def test_replaced_page_sends_the_unsent_question_then_lets_the_server_stop(replaced_page, seeded):
+    server, page, expect = replaced_page
+    notice = page.locator("#server-notice")
+    assert notice.is_hidden()
+    page.locator("#desk-input").fill("unsent question")
+    _hide(page)  # before the next refresh
+    page.wait_for_timeout(300)
+    _retire(server)
+    server.thread.join(4)
+    assert server.thread.is_alive()
+    _hide(page, False)
+    expect(notice).to_contain_text("You can still send")
+    page.locator("#desk-input").press("Enter")
+    expect(notice).to_contain_text("no longer refreshes")
+    assert seeded[0].execute("SELECT COUNT(*) FROM message WHERE body LIKE '%unsent question%'").fetchone()[0] == 1
+    server.thread.join(6)
+    assert not server.thread.is_alive()
+    page.locator("#desk-input").fill("late text")
+    expect(notice).to_contain_text("can no longer send")
+    assert page.locator("#desk-input").input_value() == "late text"
+
+
+def test_replaced_page_without_unsent_text_does_not_hold_the_server(replaced_page):
+    server, page, _ = replaced_page
+    page.locator("#desk-input").fill("typed")
+    page.locator("#desk-input").fill("")
+    _hide(page)
+    page.wait_for_timeout(300)
+    _retire(server)
+    server.thread.join(6)
+    assert not server.thread.is_alive()
+
+
+def test_reloading_a_replaced_page_keeps_its_unsent_text(replaced_page):
+    server, page, expect = replaced_page
+    page.locator("#desk-input").fill("keep me")
+    _retire(server)
+    server.thread.join(4)  # only the unsent text holds the server now
+    page.reload()
+    expect(page.locator("#desk-input")).to_have_value("keep me")
+    expect(page.locator("#server-notice")).to_contain_text("You can still send", timeout=8000)
+    assert server.thread.is_alive()
+
+
+def test_closing_a_visible_tab_with_unsent_text_releases_the_server(replaced_page):
+    server, page, _ = replaced_page
+    page.locator("#desk-input").fill("abandoned")
+    _retire(server)
+    page.wait_for_timeout(300)
+    page.goto("about:blank")
+    server.thread.join(6)
+    assert not server.thread.is_alive()
+
+
+def test_replaced_page_says_when_a_new_schema_refuses_its_text(replaced_page, seeded, monkeypatch):
+    server, page, expect = replaced_page
+    page.locator("#desk-input").fill("cannot be saved")
+    monkeypatch.setattr(top_web.store, "SCHEMA_VERSION", 1)
+    with seeded[0] as conn:  # a migration also writes to the database
+        store.set_setting(conn, "note", "migrated")
+    _retire(server)
+    expect(page.locator("#server-notice")).to_contain_text("can no longer send", timeout=8000)
+    page.reload()  # the editor cannot load it any more, so the notice shows it
+    expect(page.locator("#server-notice pre")).to_have_text("cannot be saved", timeout=8000)
+
+
+def test_typing_without_a_server_does_not_multiply_refreshes(replaced_page):
+    server, page, _ = replaced_page
+    server.stopping = True
+    server.thread.join(8)
+    requests = []
+    page.on("request", lambda request: requests.append(request.url))
+    for text in ("a", "", "b", "", "c", ""):
+        # The question field locks once the connection is lost; other fields still send input events.
+        page.locator("#desk-input").evaluate("(field, text) => { field.value = text; field.dispatchEvent(new Event('input', {bubbles: true})); }", text)
+        page.wait_for_timeout(150)
+    requests.clear()
+    page.wait_for_timeout(6000)  # one refresh every five seconds
+    assert 1 <= sum("/api/tasks" in url for url in requests) <= 2
+
+
+def test_reload_retries_until_the_unsent_text_is_back(replaced_page):
+    server, page, expect = replaced_page
+    page.locator("#desk-input").fill("still here")
+    _retire(server)
+    page.wait_for_timeout(300)
+    page.route("**/api/dispatcher?*", lambda route: route.fulfill(status=503, body="{}"), times=1)
+    page.reload()
+    expect(page.locator("#desk-input")).to_have_value("still here", timeout=8000)
+
+
+def test_hung_port_does_not_hold_up_opening(upgraded, monkeypatch):
+    from stoner import top_web_daemon
+    cellar, opened, now_current = upgraded
+    opened(cellar / "1/stoner")
+    record = store.data_dir() / "top-web" / top_web_daemon._name(True)
+    old = opened(cellar / "0/stoner")
+    now_current()
+    monkeypatch.setattr(top_web_daemon, "RETIRE_WAIT", 1)
+    with closing(socket.create_server((top_web.LOOPBACK, 0))) as silent:  # accepts, never answers
+        record.write_text(json.dumps({**json.loads(record.read_text()), "port": silent.getsockname()[1]}))
+        started = time.monotonic()
+        assert top_web_daemon.retire_replaced(True) == (1, 0) and old.retiring
+        assert time.monotonic() - started < 1.8  # not the two seconds that the silent port takes
+        deadline = time.monotonic() + 5
+        while any(t.name.endswith("(_retire)") for t in threading.enumerate()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+
+def test_reopened_version_keeps_its_dashboard(upgraded):
+    from stoner import top_web_daemon
+    cellar, opened, _ = upgraded
+    server = opened(cellar / "1/stoner")
+    _retire(server)
+    assert server.retiring
+    url, _ = top_web_daemon.start(None, 5, True)  # downgraded: the same code opens again
+    assert f":{server.server_port}/" in url and not server.retiring and server.timeout is None
+
+
+def test_served_dashboard_loads_its_modules_at_startup(monkeypatch, tmp_path):
+    from stoner import top_web_daemon
+    loaded = threading.Event()
+    monkeypatch.setattr(top_web_daemon, "_preload", loaded.set)
+    record = tmp_path / "record"
+    fd = os.open(record, os.O_RDWR | os.O_CREAT, 0o600)
+    thread = threading.Thread(target=top_web_daemon._serve, args=(fd, None, 5, False), daemon=True)
+    thread.start()
+    assert loaded.wait(5)
+    state = json.loads(record.read_text())
+    assert state["code"] == str(Path(top_web.__file__).resolve().parent)
+    assert top_web_daemon._request(state, "POST")
+    thread.join(5)
+    assert not thread.is_alive()
+
+
+def test_processes_started_after_an_upgrade_use_the_current_interpreter(monkeypatch, tmp_path):
+    from stoner import distribution
+    monkeypatch.setattr(distribution, "_after_upgrade", None)
+    monkeypatch.setattr(distribution, "brew_prefix", lambda: tmp_path / "opt")
+    assert distribution.python() == sys.executable
+    distribution.remember_python()
+    assert distribution.python() == sys.executable
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "Cellar/stoner/1/libexec/bin/python"))
+    assert distribution.python() == str(tmp_path / "opt/libexec/bin/python")
+
+
+def test_retired_dashboard_waits_for_open_pages_unsent_text_and_reports(upgraded, monkeypatch):
+    from concurrent.futures import Future
+    cellar, opened, _ = upgraded
+    clock = [1000.0]
+    monkeypatch.setattr(top_web.time, "monotonic", lambda: clock[0])
+    server = top_web.Server(None, 5, writable=True)
+    try:
+        server.seen("page;draft")
+        assert not server.finished()  # not asked to retire
+        server.retire()
+        clock[0] += top_web.PAGE_KEEP + 1
+        assert not server.finished()  # a hidden page still holds text
+        server.seen("page")
+        assert not server.finished()
+        clock[0] += top_web.PAGE_KEEP + 1
+        server.weekly_report.future = Future()
+        assert not server.finished()  # a report is being written
+        server.weekly_report.future.set_result({})
+        assert server.finished()
+        server.seen("page;draft")
+        server.seen("page;closed")
+        assert not server.finished()  # a reload closes the page first and needs the server to come back
+        clock[0] += top_web.PAGE_KEEP + 1
+        assert server.finished()
+        server.seen("other;draft")
+        clock[0] += top_web.DRAFT_KEEP + 1
+        assert server.finished()  # a tab that vanished cannot keep it forever
+        server.seen("bad page\n;draft")
+        assert not server.pages.keys() & {"bad page"}
+    finally:
+        server.server_close()
+    slow = top_web.Server(None, 300, writable=True)
+    try:
+        slow.seen("page")
+        slow.retire()
+        clock[0] += 301
+        assert not slow.finished()  # the page asks only every 300 seconds
+        clock[0] += top_web.PAGE_KEEP
+        assert slow.finished()
+    finally:
+        slow.server_close()
 
 
 def test_operator_access_not_in_control_file_or_plain_reopened_url(monkeypatch, seeded):

@@ -20,6 +20,10 @@ t = i18n.translator({
         "The write-mode web can't be opened from an agent session ({names}) — run it in your own terminal, or use --read-only",
     "웹 열기: {url}": "Open dashboard: {url}",
     "종료: stoner top --web-stop": "Stop with stoner top --web-stop",
+    "업데이트 전 대시보드 {n}개는 쓰던 글이 없으면 곧 스스로 꺼짐. 다른 브라우저는 새 창의 더보기 → 다른 브라우저 연결에서 다시 연결":
+        "{n} dashboard(s) from before the update will stop on their own once no page holds unsent text. To use another browser again, choose More → Connect browser in the new window",
+    "어느 코드로 열었는지 알 수 없는 대시보드 {n}개가 떠 있음. 필요 없으면 stoner top --web-stop 뒤 다시 열기 (이 DB 의 대시보드가 모두 꺼짐)":
+        "{n} running dashboard(s) did not record which code opened them. If you do not need them, run stoner top --web-stop and open again (stops every dashboard for this DB)",
     "웹 대시보드 종료": "Dashboard stopped",
     "실행 중인 웹 대시보드 없음": "No dashboard is running",
     "웹 대시보드에 연결할 수 없음": "Could not reach the dashboard",
@@ -68,6 +72,11 @@ INSTANCE = "/api/dashboard-instance"
 OPERATOR_POSTS = ("/api/operator/pair", "/api/operator/claim", "/api/operator/browsers", "/api/operator/revoke")
 PAIR_TTL = 60.0
 PAIR_MAX = 8  # 동시에 살아 있는 연결 코드 상한
+# 업데이트로 바뀐 대시보드의 마무리 (Server.retire): 열려 있는 화면이 끝날 때까지 기다렸다가 스스로 끝남
+PAGE = re.compile(r"([A-Za-z0-9-]{1,64})(?:;(draft|closed))?")
+PAGE_KEEP = 60.0  # 화면의 마지막 요청 뒤 기다리는 시간. 갱신 주기가 더 길면 그 주기보다 길게 (Server.page_keep)
+DRAFT_KEEP = 24 * 3600.0  # 보내지 않은 글이 있는 화면은 가려져 있어도 이만큼
+RETIRE_CHECK = 5.0
 
 
 def startup_language() -> str:
@@ -208,6 +217,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        if self.server.retiring:
+            self.send_header("X-Stoner-Retired", "1")
         # mermaid 가 그린 SVG 는 안에 <style> 을 넣어서 인라인 스타일만 허용 (img·font·connect 는 그대로 막혀
         # 스타일로 밖에 내보낼 길은 없음). 스크립트는 여전히 'self' 만
         # img-src data: 는 팔레트 색 돌 파비콘 (data: SVG) 용
@@ -234,7 +245,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _has_token(self):
         tokens = self.headers.get_all("X-Stoner-Token") or []
-        return len(tokens) == 1 and tokens[0].isascii() and secrets.compare_digest(tokens[0], self.server.token)
+        if len(tokens) != 1 or not tokens[0].isascii() or not secrets.compare_digest(tokens[0], self.server.token):
+            return False
+        self.server.seen(self.headers.get("X-Stoner-Page"))
+        return True
 
     def _operator_key(self) -> str | None:
         keys = self.headers.get_all("X-Stoner-Operator") or []
@@ -292,10 +306,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._send(401)
             return
-        if stop:
+        if stop and self.headers.get("X-Stoner-Retire") == "1":
+            server.retire()
+        elif stop:
             server.stopping = True
             # Close the listening socket before acknowledging stop; the accepted request stays open.
             server.socket.close()
+        elif self.headers.get("X-Stoner-Retire") == "0":
+            server.resume()
         self.send_response(204)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Stoner-Instance", "1")
@@ -639,12 +657,42 @@ class Server(HTTPServer):
         self.pairings: dict[str, float] = {}
         self.saved_writes = {}
         self.codex = None
-        self.managed = self.stopping = False
+        self.managed = self.stopping = self.retiring = False
+        self.pages: dict[str, float] = {}  # 화면 → 이때까지 기다림 (monotonic)
+        self.page_keep = max(PAGE_KEEP, interval + PAGE_KEEP / 2)
         self.weekly_report = top_web_report.WeeklyReport(store.data_dir() / "reports" / "web-weekly")
         self.receipt_report = top_web_report.ReceiptReport(store.data_dir() / "reports" / "web-receipt")
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"
+
+    def seen(self, page: str | None) -> None:
+        """요청을 보낸 화면. draft: 보내지 않은 글이 있음, closed: 닫히거나 새로 고치는 중 (다시 읽을 동안은 기다림)."""
+        if not (found := PAGE.fullmatch(page or "")):
+            return
+        name, state = found.groups()
+        self.pages[name] = time.monotonic() + (DRAFT_KEEP if state == "draft" else
+                                               PAGE_KEEP if state == "closed" else self.page_keep)
+        if len(self.pages) > 100:
+            del self.pages[min(self.pages, key=self.pages.get)]
+
+    def retire(self) -> None:
+        """새 버전이 떴음: 새 화면을 쓰라고 알리고, 쓰던 글과 만들던 리포트가 끝나면 스스로 끝남."""
+        if not self.retiring:
+            self.retiring, self.timeout = True, RETIRE_CHECK
+            self.retire_after = time.monotonic() + self.page_keep
+
+    def resume(self) -> None:
+        """같은 버전을 다시 열었음 (이전 버전으로 되돌린 경우): 계속 씀."""
+        self.retiring, self.timeout = False, None
+
+    def finished(self) -> bool:
+        if self.stopping or not self.retiring:
+            return self.stopping
+        now = time.monotonic()
+        working = self.pr_result.get("pending") or any(
+            job.future is not None and not job.future.done() for job in (self.weekly_report, self.receipt_report))
+        return not working and now >= self.retire_after and all(until <= now for until in self.pages.values())
 
     def snapshot(self, view, since):
         owner = self.codex
@@ -720,6 +768,13 @@ def run(root: str | None, interval: int, *, writable: bool = False, responses: b
         if url != public_url:
             print(t("웹 열기: {url}", url=url), flush=True)
         print(t("브라우저를 자동으로 열지 못했습니다. 위 주소를 열어 주세요"))
+    replaced, unknown = top_web_daemon.retire_replaced(writable)
+    if replaced:
+        print(t("업데이트 전 대시보드 {n}개는 쓰던 글이 없으면 곧 스스로 꺼짐. 다른 브라우저는 새 창의 더보기 → 다른 브라우저 연결에서 다시 연결",
+                n=replaced), flush=True)
+    if unknown:
+        print(t("어느 코드로 열었는지 알 수 없는 대시보드 {n}개가 떠 있음. 필요 없으면 stoner top --web-stop 뒤 다시 열기 (이 DB 의 대시보드가 모두 꺼짐)",
+                n=unknown), flush=True)
 
 
 def stop() -> None:

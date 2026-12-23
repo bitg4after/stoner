@@ -578,6 +578,7 @@ const dispatcher = (() => {
   get("later").onclick = () => dispatchHistory.open({filter:"later"});
   get("history").onclick = () => dispatchHistory.open({context:selection.focus || undefined});
   const catchingUp = () => current?.until > Date.now();
+  const unsent = () => [...drafts.values()].some(draft => draft.sending || draft.body.trim());
   return {bind, render, key, pull, catchingUp, follow, worker, statusText, refreshMarks, expanded, contextKey, leave, resume, show,
-    focus, taskActivity, ask};
+    focus, taskActivity, ask, unsent};
 })();
