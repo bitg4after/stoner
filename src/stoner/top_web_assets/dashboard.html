@@ -8,10 +8,12 @@
   <link rel="stylesheet" href="/dashboard.css">
   <link rel="stylesheet" href="/clean.css">
   <link rel="stylesheet" href="/dispatcher.css">
+  <link rel="stylesheet" href="/board.css">
   <script src="/dispatch-inbox.js" defer></script>
   <script src="/dispatcher.js" defer></script>
   <script src="/dispatch-history.js" defer></script>
   <script src="/conversation.js" defer></script>
+  <script src="/board.js" defer></script>
   <script src="/dashboard.js" defer></script>
   <script src="/clean.js" defer></script>
 </head>
@@ -38,6 +40,7 @@
     <main>
       <header class="section-head">
         <h1 id="heading">할 일</h1>
+        <div id="task-layout" role="group" hidden><button type="button" data-layout="tasks"></button><button type="button" data-layout="board"></button></div>
         <button id="show-goals" type="button" hidden></button>
         <div id="controls" class="controls">
           <input type="search" id="search" aria-label="검색" placeholder="검색">
@@ -147,6 +150,7 @@
           <div id="links"></div>
         </aside>
       </div>
+      <section id="board" hidden></section>
       <p id="report-now-label" class="report-group" hidden></p>
       <section id="report" aria-labelledby="heading" hidden></section>
       <section id="pr-panel" hidden aria-labelledby="pr-title">

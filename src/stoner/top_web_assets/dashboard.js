@@ -2,7 +2,7 @@
 
 const labels = {
   ko: {
-    views: ["할 일", "세션", "내 응답", "작업", "이벤트", "메시지", "메모", "설정", "문서", "리포트"],
+    views: ["할 일", "세션", "내 응답", "작업", "이벤트", "메시지", "메모", "설정", "문서", "리포트", "할 일"],
     navigation: "현황 화면", search: "현재 목록 검색", filter: "필터", all: "전체",
     taskStates: "할 일 상태", taskTag: "태그", allTags: "모든 태그",
     stateLabels: {"": "전체", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 조용", idle: "유휴", review: "리뷰",
@@ -85,7 +85,7 @@ const labels = {
     receiptFailed: "작업 영수증 생성에 실패함."
   },
   en: {
-    views: ["Tasks", "Sessions", "Needs you", "Work", "Events", "Messages", "Memos", "Settings", "Docs", "Report"],
+    views: ["Tasks", "Sessions", "Needs you", "Work", "Events", "Messages", "Memos", "Settings", "Docs", "Report", "Tasks"],
     navigation: "Dashboard views", search: "Search this list", filter: "Filter", all: "All",
     taskStates: "Task status", taskTag: "Tag", allTags: "All tags",
     stateLabels: {"": "All", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ Quiet", idle: "Idle", review: "Review",
@@ -169,7 +169,8 @@ const labels = {
     receiptFailed: "Could not generate the work receipt."
   }
 };
-const views = ["tasks", "sessions", "responses", "work", "events", "messages", "memos", "settings", "docs", "report"];
+// The board is another layout of the task page, not a page of its own in the navigation.
+const views = ["tasks", "sessions", "responses", "work", "events", "messages", "memos", "settings", "docs", "report", "board"];
 const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
 const taskStateGroups = {review: "working", "waiting-session": "working", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
@@ -1356,14 +1357,15 @@ function render() {
   renderSectionToggle();
   // 정리(AI) 는 할 일·작업·세션 화면의 도구 (버튼 하나·백그라운드 작업 하나를 같이 씀)
   const clean = element("clean-open");
-  if (clean) clean.hidden = !writable || !["tasks", "work", "sessions"].includes(active);
+  if (clean) clean.hidden = !writable || !["tasks", "board", "work", "sessions"].includes(active);
   const finished = element("finished-open");
-  if (finished) finished.hidden = !personal || !["tasks", "work", "sessions"].includes(active);
+  if (finished) finished.hidden = !personal || !["tasks", "board", "work", "sessions"].includes(active);
   ui.heading.textContent = words().views[views.indexOf(active)];
   const goals = element("show-goals");
-  goals.hidden = active !== "tasks" || !state.data?.goalCount;
+  const goalCount = active === "tasks" ? state.data?.goalCount : active === "board" ? state.data?.goals.length : 0;
+  goals.hidden = !goalCount;
   if (!goals.hidden) {
-    goals.textContent = words().goals + " " + state.data.goalCount + " ›";
+    goals.textContent = words().goals + " " + goalCount + " ›";
     goals.title = language === "ko" ? "목표 담당 세션과 워커 보기" : "View goal leads and workers";
   }
   if (active === "sessions" && state.data?.goals?.length) {
@@ -1392,7 +1394,7 @@ function render() {
     if (view === "responses" && responseCount) {
       button.append(node("small", String(responseCount)));
     }
-    button.setAttribute("aria-current", String(view === active));
+    button.setAttribute("aria-current", String(view === (active === "board" ? "tasks" : active)));
   }
   if (personal) labelTools();
 
@@ -1403,22 +1405,25 @@ function render() {
   archive.onclick = () => dispatchHistory.open({filter:active === "memos" ? "saved" : "all"});
   ui["new-item"].hidden = !writable || !["memos", "messages", "settings"].includes(active);
   ui["new-item"].textContent = active === "memos" ? words().newMemo : active === "settings" ? words().editJson : words().compose;
-  const isReport = active === "report";
+  const isReport = active === "report", isBoard = active === "board";
   renderWeekly();
   renderReceipt();
   ui.results.dataset.view = active;
-  ui.results.hidden = isReport;
+  ui.results.hidden = isReport || isBoard;
   ui.controls.hidden = isReport;
   ui.report.hidden = !isReport;
   document.body.dataset.page = active;
   dispatcher.render();
-  if (isReport) {
+  board.render(isBoard ? state.data : null);
+  ui.search.hidden = isBoard;
+  if (isReport || isBoard) {
     dispatcher.bind(null);
     document.body.classList.remove("worker-open", "task-open");
     ui.detail.hidden = true;
     conversation.render();
     placeDetail();
     if (isReport) renderReport(state.data?.periods || []);
+    else ui.audience.hidden = ui.filter.hidden = true;
     return;
   }
 
@@ -1459,7 +1464,7 @@ async function poll() {
   try {
     if (personal) dispatcher.pull();
     const response = await fetch(`/api/${view}?since=${state.data?.revision || ""}`, {
-      headers: apiHeaders(view === "tasks" || view === "responses"), cache: "no-store", signal: request.signal
+      headers: apiHeaders(["tasks", "responses", "board"].includes(view)), cache: "no-store", signal: request.signal
     });
     reachedServer = true;
     replaced = response.headers.has("X-Stoner-Retired");
@@ -1601,14 +1606,14 @@ function labelTools() {
   moreLabel.textContent = current?.textContent || (language === "ko" ? "더보기" : "More");
   moreLabel.classList.toggle("current", Boolean(current));
 }
-views.forEach(view => {
+views.filter(view => view !== "board").forEach(view => {
   const button = node("button");
   button.type = "button";
   button.dataset.view = view;
   if (view === "report") button.classList.add("report-nav");
   button.addEventListener("click", () => {
     moreViews.open = false;
-    openView(view);
+    openView(view === "tasks" ? board.home() : view);
     if (moreTools.contains(button)) moreLabel.focus({preventScroll:true});
   });
   const secondary = personal && !["tasks","responses","messages","memos"].includes(view);
@@ -3060,7 +3065,9 @@ const topNav = (() => {
     const params = new URLSearchParams(location.search);
     const get = key => params.get(key)?.slice(0, 1024) || "";
     const find = history.state?.find === get("find") ? searches.get(get("find")) : null;
-    active = views.includes(get("view")) ? get("view") : views[0];
+    // An address without a page keeps the layout it opened with, so that Back returns to it.
+    active = views.includes(get("view")) ? get("view") : history.state?.home || (get("id") ? "tasks" : board.home());
+    if (active !== get("view") && history.state?.home !== active) history.replaceState({...history.state, home:active}, "");
     const state = states[active];
     state.selected = get("id") || null;
     state.linked = state.linkedRef = null;

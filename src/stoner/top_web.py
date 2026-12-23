@@ -198,6 +198,8 @@ def _assets(interval: int, lang: str, writable: bool):
         "/dispatcher.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatcher.js").read_bytes()),
         "/dispatch-inbox.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-inbox.js").read_bytes()),
         "/dispatch-history.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-history.js").read_bytes()),
+        "/board.js": ("application/javascript; charset=utf-8", (ASSETS / "board.js").read_bytes()),
+        "/board.css": ("text/css; charset=utf-8", (ASSETS / "board.css").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
         "/dashboard.js": ("application/javascript; charset=utf-8", (ASSETS / "dashboard.js").read_bytes()),
         "/clean.js": ("application/javascript; charset=utf-8", (ASSETS / "clean.js").read_bytes()),
