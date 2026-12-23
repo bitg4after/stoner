@@ -330,6 +330,12 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
     return userrun.Hit(None, claim=claim, callback=t("✅ 묶음 {n}건 처리", n=done), edit=text)
 
 
+def _named(pin, text: str) -> str:
+    """결과 글이 이 글에 답장으로 달림 → 어느 스크립트인지 보이게."""
+    from stoner import userrun
+    return f"{text} · #{pin.id} `{userrun._plain(userrun._clean(pin.path.rsplit('/', 1)[-1], 60))}`"
+
+
 def _run(conn, m, cfg, card: Card, item: Item, approver: str, now: float):
     """실행 요청 하나: 자리가 비었으면 바로 시작 (Pin 을 돌려줌), 아니면 줄 세움. 못 하면 이유 글."""
     from stoner import userrun
@@ -342,14 +348,14 @@ def _run(conn, m, cfg, card: Card, item: Item, approver: str, now: float):
         if userrun._slot is not None:
             _queue.append((pin.id, approver, m.external_id, card.id))
             if pin.external_id:
-                _edits.append((pin.thread_ref, pin.external_id, t("📦 묶음 승인 — 차례를 기다림 (앞 실행이 끝나면 시작)")))
+                _edits.append((pin.thread_ref, pin.external_id, _named(pin, t("📦 묶음 승인 — 차례를 기다림 (앞 실행이 끝나면 시작)"))))
             pin.nonce = None  # 개별 버튼은 내림 (코드 입력은 그대로 받음)
             return t("⏳ 줄 섬 — 앞 실행이 끝나면 시작")
         if why := userrun.begin(conn, pin, m.channel, cfg.chat, approver, m.external_id, now, via="batch",
                                 batch=card.id):
             return f"⏭ {why}"
         if pin.external_id:
-            _edits.append((pin.thread_ref, pin.external_id, t("📦 묶음 승인으로 처리됨: {result}", result=t("▶️ 실행 시작"))))
+            _edits.append((pin.thread_ref, pin.external_id, _named(pin, t("📦 묶음 승인으로 처리됨: {result}", result=t("▶️ 실행 시작")))))
     return pin
 
 
@@ -375,7 +381,7 @@ def _advance(conn, ch, now: float, log) -> None:
         note = t("📦 묶음 승인 차례였지만 실행 안 함: {why}", why=why) if why else t("📦 묶음 승인 차례 → 실행 시작")
         try:
             if pin.external_id and getattr(ch, "edit_message", None):
-                ch.edit_message(pin.thread_ref, pin.external_id, note)
+                ch.edit_message(pin.thread_ref, pin.external_id, _named(pin, note))
         except ChannelError as e:
             log(f"batch run #{run_id}: {e}")
         log(f"batch {batch_id} run #{run_id}: {why or '시작'}")

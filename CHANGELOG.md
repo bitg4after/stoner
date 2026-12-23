@@ -17,8 +17,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - A run request approved in a batch that expired while an earlier run was still going is no longer reported as "the user did not enter the code". It says it was approved but expired before its turn, and it can be asked for again. The approval itself is not extended.
-- What happened to a run reaches both sides even when the network drops. A result that could not be sent is sent again later and `/run` lists recent runs. A request that could not be posted is tried for about ten minutes and can then be asked for again. The session that registered it is woken when you refuse, and every message says whether to register again. Pressing [Run] twice on a high-risk script says that nothing has run yet.
-- A forged database row can no longer make `stoner listen` overwrite the script content of a request that is waiting for approval.
+- What happened to a run reaches both sides even when the network drops. A result that could not be sent is sent again later and `/run` lists recent runs. A request that could not be posted is tried for about ten minutes and can then be asked for again. The session that registered it is woken when you refuse, and a message about a run that did not happen says whether to register again. Requests canceled by several wrong codes can be asked for again. Pressing [Run] twice on a high-risk script says that nothing has run yet.
+- Data that another process writes to the database can no longer make `stoner listen` overwrite the script content of a request that is waiting for approval.
 
 ## [0.2.22] - 2026-12-23
 
