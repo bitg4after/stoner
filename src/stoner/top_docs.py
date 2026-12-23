@@ -327,10 +327,13 @@ def terminal(text: str, cols: int = 0) -> list[tuple[list[tuple[str, str]], str 
                 widths[widths.index(max(widths))] -= 1
             if cols and 2 + sum(widths) + 3 * (n - 1) > cols:
                 # 열이 많아 다 줄여도 넘침: 행마다 첫 칸을 제목으로 두고 '머리글: 값' 을 한 줄씩
+                names = rows[0]
+                if len(rows) == 1:
+                    add([("  " + " · ".join(filter(None, names)), "strong")], "  ")
                 for row in raw[1:]:
                     blank()
-                    add([("  " + _plain(row[0]), "strong")], "  ")
-                    for name, cell in zip(rows[0][1:], row[1:]):
+                    add([("  " + (names[0] + ": " if names[0] else ""), "muted"), (_plain(row[0]), "strong")], "    ")
+                    for name, cell in zip(names[1:], row[1:]):
                         if cell:
                             add([("    " + (name + ": " if name else ""), "muted")] + _spans(cell), "      ")
                 blank()
@@ -396,7 +399,7 @@ def mermaid_page(source: str) -> Path:
     allowed = base64.b64encode(hashlib.sha256(start.encode()).digest()).decode()
     body = (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
-        # 내장 스크립트(file:)와 아래 시작 스크립트만. 밖으로 나가는 요청은 모두 막음
+        # 이 컴퓨터의 파일(내장 스크립트)과 아래 시작 스크립트만. 밖으로 나가는 요청은 모두 막음
         f'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src file: \'sha256-{allowed}\'; '
         'style-src \'unsafe-inline\'; img-src data:; base-uri \'none\'; form-action \'none\'"><title>mermaid</title>'
         "<style>body{font-family:-apple-system,sans-serif;margin:2rem}"
@@ -406,7 +409,7 @@ def mermaid_page(source: str) -> Path:
         f"<script>{start}</script></body></html>")
     draft = page.with_name(f"{page.stem}.{os.getpid()}.tmp")
     try:
-        draft.write_text(body)
+        draft.write_text(body, encoding="utf-8")
         draft.replace(page)  # 쓰다가 실패해도 전에 만든 그림은 남게
     except OSError:
         draft.unlink(missing_ok=True)
