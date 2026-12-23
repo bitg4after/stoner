@@ -2133,6 +2133,8 @@ function askPanel(row) {
   }
   const box = node("section");
   box.className = "task-ask";
+  box.tabIndex = -1;
+  box.setAttribute("aria-label", words().askKinds[ask.kind] || ask.kind);
   if (writable && ask.kind === "permission" && ask.note === "codex" && ask.screen) {
     box.classList.add("codex-request");
     box.append(approvalPanel(ask));
@@ -2177,6 +2179,8 @@ function askPanel(row) {
   async function send(answer, confirm) {
     if (!box.isConnected || box.getAttribute("aria-busy") === "true") return;
     box.setAttribute("aria-busy", "true");
+    const pressed = document.activeElement, keyboard = box.contains(pressed);
+    if (keyboard) box.focus({preventScroll:true});  // a disabled button drops the focus to the top of the page
     const enabled = [...controls()].filter(el => !el.disabled);
     enabled.forEach(el => { el.disabled = true; });
     status.textContent = words().saving;
@@ -2195,6 +2199,13 @@ function askPanel(row) {
     }
     box.removeAttribute("aria-busy");
     enabled.forEach(el => { el.disabled = false; });
+    if (!keyboard || touchPointer.matches) return;
+    if (box.isConnected) {
+      if (document.activeElement === box) pressed.focus({preventScroll:true});
+    } else if (document.activeElement === document.body && !conversation.focus()) {
+      ui.heading.tabIndex = -1;
+      ui.heading.focus({preventScroll:true});
+    }
   }
   if (ask.note) {
     // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)

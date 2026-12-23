@@ -1854,6 +1854,40 @@ def test_answer_panel_warns_about_a_closed_risky_prompt(closed_prompt, dispatche
     expect(page.locator(".task-ask")).to_contain_text("rm -rf build/ && make")
 
 
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("view", ["tasks", "responses"])
+def test_opening_a_choice_puts_the_cursor_on_the_question(closed_prompt, dispatcher_page, monkeypatch, view):
+    """새 눈은 커서가 간 답장 칸에 보기 번호를 쳤고, 답은 메시지로만 가서 질문은 그대로였음."""
+    from stoner import adapters, remote
+    conn, now, _ = closed_prompt
+    keys = []
+    monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "Which way?\n\n❯ 1. Left\n  2. Right\n")
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
+    with conn:
+        conn.execute("UPDATE session_wait SET reason = 'question'")
+        _closed_prompt(conn, now, kind="choice", tool_name="AskUserQuestion", summary="Which way?", options='["Left", "Right"]', danger=None,
+                       command=None, state="sent")
+    page, expect = dispatcher_page
+    page.goto(page.url.split("#")[0] + f"?view={view}")
+    title = page.locator("#rows tr[data-id]", has_text="Tab task").locator(".row-title")
+    title.focus()
+    page.keyboard.press("Enter")
+    ask = page.locator("#reply-requests .task-ask")
+    expect(ask).to_be_focused()
+    if view == "tasks":
+        expect(page.locator("#reply-help")).to_have_text("Text here goes as a message. Pick the answer above.")
+    page.keyboard.press("Enter")  # a held or repeated Enter must not answer
+    assert keys == []
+    page.keyboard.press("Tab")
+    page.keyboard.press("Tab")
+    expect(ask.get_by_role("button", name="2. Right")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(ask.get_by_role("button", name="2. Right")).to_have_count(0)
+    assert keys[0] == "2"
+    page.wait_for_function("document.activeElement !== document.body")
+
+
 def test_web_needs_you_explains_codex_prompts_and_plain_waits(browser_api, seeded):
     conn, task_id = seeded
     now = time.time()

@@ -7,7 +7,7 @@ const conversation = (() => {
       replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말",
       closedQuestion: "요청이 닫히거나 교체됐습니다.", changes: n => "요청 이후 최근 활동 " + n + "건",
       checkDelivery: "전달 여부를 알 수 없습니다. 다시 보내기 전에 세션을 확인하세요.",
-      answer: "질문에 글로 답장", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
+      answer: "질문에 글로 답장", choiceApart: "여기 쓴 글은 메시지로 갑니다. 답은 위 보기에서 고르세요.", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
       denied: "거부 전송", started: "시작됨", steered: "보완 전달", held: "보류", decided: "결정 전달", resolved: "요청 해소", declined: "거부", scoped: "범위 내 허용",
       completed: "명령 완료", failed: "명령 실패", turnDone: "작업 완료", turnStopped: "작업 중단",
       unverified: "발신 세션 미검증", replyStage: "응답", waiting: "Codex 응답 대기", historyLive: "임시 대화 · 서버를 종료하면 사라집니다.",
@@ -32,7 +32,7 @@ const conversation = (() => {
       replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it",
       closedQuestion: "The request was closed or replaced.", changes: n => "Recent activity since this request (" + n + ")",
       checkDelivery: "Delivery is uncertain. Check the session before sending again.",
-      answer: "Type an answer", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
+      answer: "Type an answer", choiceApart: "Text here goes as a message. Pick the answer above.", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
       denied: "Denial sent", started: "Started", steered: "Steer received", held: "Held", decided: "Decision sent", resolved: "Request resolved", declined: "Declined", scoped: "In scope",
       completed: "Command completed", failed: "Command failed", turnDone: "Turn completed", turnStopped: "Turn stopped",
       unverified: "Unverified sender", replyStage: "Response", waiting: "Waiting for Codex", historyLive: "Temporary conversation · cleared when the server exits",
@@ -66,6 +66,7 @@ const conversation = (() => {
   let current, loading, composing = false;
   const webQuestion = row => !row.managed && row.ask?.kind === "question" && row.ask.token && !row.ask.note && !row.ask.danger;
   const canAnswer = row => webQuestion(row) || (row.managed && row.ask?.other && (row.pending === 1 || page() === "responses"));
+  const picks = row => Boolean(row.ask?.token && !row.ask.note && ["choice", "permission"].includes(row.ask.kind));
   const answerKey = row => `answer:${page()}:${row.id}:${row.ask.token}`;
   function answeringQuestion(row) {
     if (!canAnswer(row)) return false;
@@ -150,7 +151,7 @@ const conversation = (() => {
       draft.mode === "queue" ? text().queue : note ? text().leave : text().send;
     move.hidden = answering || !stale || live?.closed || draft.sending || !row.message?.to || draft.address === identity(row);
     hint.textContent = draft.mode === "queue" ? text().queueHint :
-      row.ask?.kind === "permission" ? text().blocked : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
+      row.ask?.kind === "permission" ? text().blocked : !live && row.ask?.kind === "choice" && picks(row) ? text().choiceApart : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
         note ? text().noteHint : text().shortcuts;
     hint.dataset.shortcuts = String(hint.textContent === text().shortcuts);
     info.textContent = !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
@@ -537,7 +538,10 @@ const conversation = (() => {
   function focus() {
     if (!current || !writable) return false;
     if (taskList() && dispatcher.expanded()) return dispatcher.focus();
-    const target = (!move.hidden && move) || (!form.hidden && field);
+    // A choice is made with its buttons. In the reply box, the same words leave as a message and the question stays open.
+    // The cursor goes to the question and not to its first button, so a held Enter cannot answer it.
+    const asked = !canAnswer(current.row) && !current.draft.body && picks(current.row) && requests.querySelector(".task-ask");
+    const target = (!move.hidden && move) || asked || (!form.hidden && field);
     if (!target) return false;
     target.focus({preventScroll:true});
     if (current.row.ask?.note === "codex" && current.row.ask.kind !== "permission") {

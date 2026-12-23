@@ -17,6 +17,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- `stoner top` ends when its terminal is gone. Under a parent that ignores hangups (such as `nohup`), it used to keep running and take a whole CPU core.
+- Opening a choice in the web puts the cursor on the question. It used to go to the reply box, where a typed answer left as a message and the question stayed open. After an answer from the keyboard, the focus no longer drops to the top of the page.
 - The web keeps Allow, Deny and the choices for as long as the prompt is open. They used to go away without a word ten minutes after the request, and the open page went back to the list. The page also stays on the same request when the hook of a worker stops waiting and the normal prompt opens. Channel buttons still expire.
 - The web asks you to type `allow` for a command with hidden parts (`token=[hidden]`), as it does for a risky one, because the hidden part can hold another command.
 - During a remote approval session, a risky command whose text had to be partly hidden, such as `token=[hidden]`, still got an Allow button in the channel. The hidden part can hold another command. It now gets no button and says to check on the computer.
