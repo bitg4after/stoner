@@ -79,6 +79,15 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 할 수 있는 것: …
 ```
 
+## 시작하지 못한 작업 세션 (`unstarted.py`)
+
+Claude 가 시작 창(새 MCP 서버 고르기, 폴더 신뢰 등)에 멈추면 hook 이 아직 돌지 않아 세션 기록이 없다. 위 판정은 세션 기록이 있어야 하므로 이런 세션을 보지 못한다.
+
+- 대상: stoner 가 띄웠고(`spawned_work`, 24시간 안) 맡은 handoff 가 열려 있는데 첫 입력(`last_prompt_at`) 기록이 없는 세션. Codex 는 기동 예약(`launch_expires_at`)이 끝난 뒤부터
+- 프로세스는 명령 인자 `--session-id` 로 찾고, 그 탭의 화면 끝 8줄을 비밀값을 가려 알림에 붙인다. 창 문구로 찾지 않으므로 새 시작 창도 잡는다. 화면이 작업 중이면 알리지 않음
+- 세션마다 한 번 채널과 일을 넘긴 세션에 알린다. 키는 넣지 않는다: MCP 서버를 켤지·폴더를 믿을지는 사용자가 정한다
+- `stoner close --stale` 끝에도 `시작 못 함` 으로 보인다
+
 ## 받고 미착수 (stall)
 
 handoff 가 전달됐는데 `watchdog_stall_sec`(기본 1800초) 넘게 확인(`stoner ack`)·그 세션의 답(`reply_to`)·상태 변경이 없으면 메시지마다 한 번 알린다. 0 이면 끔.
@@ -95,6 +104,7 @@ handoff 가 전달됐는데 `watchdog_stall_sec`(기본 1800초) 넘게 확인(`
 | `watchdog_alert_sec` | 10 | 두 번 깨운 뒤 알리기까지 |
 | `watchdog_stall_sec` | 1800 | 받고 미착수 알림 (0 = 끔) |
 | `watchdog_busy_sec` | 60 | 최근 hook 활동을 바쁨으로 볼 범위 |
+| `watchdog_unstarted_sec` | 180 | 띄운 작업 세션이 첫 지시를 받지 못한 채 이만큼 지나면 알림 (0 이면 끔) |
 | `watchdog_app_wake_sec` | 300 | 살아 있는 Claude 세션: dispatcher 에게 앱으로 깨워 달라고 한 뒤 알리기까지 (0 = 부탁 없이 바로 알림) |
 | `wake_terminal` | 켜짐 | 입력창에 고정 문구 입력. 설정이 없거나 비었으면 켜짐, `off` 로 직접 끈 값은 유지 |
 

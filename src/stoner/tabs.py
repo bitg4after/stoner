@@ -345,7 +345,8 @@ def stale_lines(conn, now: float) -> list[str]:
         for x in kept:
             why = t("stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기") if x["ok"] else x["reason"]
             lines.append(f"  {x['name']} — {why}")
-    return lines
+    from stoner import unstarted
+    return lines + unstarted.listing(conn, now)
 
 
 def close_finished(conn, sid: str, now: float, live=None) -> tuple[bool, str]:
