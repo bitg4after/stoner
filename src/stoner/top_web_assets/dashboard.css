@@ -246,11 +246,11 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   align-self: center; margin-inline-end: auto; min-height: 2.15rem; border-radius: .4rem;
   padding: .3rem .6rem; border: 1px solid var(--line); background: var(--surface);
 }
-#own-actions {
+#own-actions, #list-reach {
   margin: .8rem; padding: .3rem .6rem; border: 1px solid var(--line); border-radius: .4rem;
   background: var(--surface); color: var(--accent-ink); font-size: .87rem; text-align: start;
 }
-#own-actions:hover { background: var(--sunken); border-color: var(--accent); }
+:is(#own-actions, #list-reach):hover { background: var(--sunken); border-color: var(--accent); }
 #show-goals:hover { background: var(--sunken); border-color: var(--accent); }
 #heading small { color: var(--muted); display: inline-block; margin-inline-start: .7rem; vertical-align: middle; }
 #rows .goal-heading > td {
@@ -440,6 +440,8 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 /* --wait is too weak for text in most light palettes (1.9:1 at worst), so a bar carries the colour. */
 .task-ask-danger { color: var(--fg); font-weight: 650; border-inline-start: 4px solid var(--wait); padding-inline-start: .5rem; }
 .task-ask [role="status"] { color: var(--muted); font-size: .85rem; }
+.task-ask [role="status"][data-missed="true"] { padding: .5rem .7rem; border-inline-start: 4px solid var(--wait); background: color-mix(in srgb, var(--wait) 10%, var(--surface)); color: var(--fg); font-size: 1rem; font-weight: 650; }
+.task-ask blockquote { margin: 0; padding-inline-start: .7rem; border-inline-start: 3px solid var(--line); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tab-screen { display: flex; flex-direction: column; gap: .4rem; }
 .tab-screen > button { align-self: flex-start; }
 .tab-screen pre { margin: 0; max-height: 24rem; overflow: auto; padding: .5rem; background: var(--sunken); font-size: .78rem; line-height: 1.25; white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -100,7 +100,8 @@ def _authorizer(action, table, column, _db, source):
     if action == sqlite3.SQLITE_READ:
         if (table, column) == ("inbound", "text"):
             return sqlite3.SQLITE_DENY
-        if (table, column) == ("message", "body") and source in (top_web_data.TOP_REPLIES_VIEW, top_web_data.TOP_OPERATOR_VIEW, top_web_data.WORKER_VIEW):
+        if (table, column) == ("message", "body") and source in (top_web_data.TOP_REPLIES_VIEW, top_web_data.TOP_OPERATOR_VIEW, top_web_data.WORKER_VIEW,
+                                                                  top_web_data.NOTICE_VIEW):
             return sqlite3.SQLITE_OK
         if (table, column) in {("message", "body"), ("terminal_prompt", "text")} and source != top_web_data.PROMPT_LINKS_VIEW:
             return sqlite3.SQLITE_DENY
@@ -632,7 +633,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Never mutate the cached rows shared with token-only clients.
                 from stoner import top_history
                 conn, rows = server.dashboard._connection(), snapshot["rows"]
-                snapshot = {**snapshot, "rows": top_history.with_questions(conn, view, rows)}
+                snapshot = {**snapshot, "rows": top_history.with_reasons(conn, top_history.with_questions(conn, view, rows))}
                 if snapshot.get("answered"):
                     snapshot["answered"] = top_history.with_said(conn, snapshot["answered"])
                 if view == "tasks":

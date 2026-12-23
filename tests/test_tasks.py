@@ -298,6 +298,19 @@ def test_a_stopped_task_says_why(conn):
     with conn:
         mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, body="다 했습니다", reply_to=request, now=NOW - 660)
     assert line(NOW - 900, NOW - 600, NOW - 600) == (tasks.IDLE, "턴을 끝내고 10분째 멈춤 · 11분 전에 회신함 · 완료 표시 없음")
+    with conn:
+        conn.execute("UPDATE task SET created_at = ? WHERE id = ?", (NOW - 9999, task_id))
+        conn.execute("INSERT INTO session_pr (session_id, url, created_at) VALUES (?, 'u18', ?)", (WORK, NOW - 700))
+        conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+                     "VALUES ('u18', 'o/r', 18, 'h', 'main', 'MERGED', 'w', ?, ?)", (NOW - 700, NOW - 620))
+    assert line(NOW - 900, NOW - 600, NOW - 600) == (tasks.IDLE, "턴을 끝내고 10분째 멈춤 · PR #18 머지됨 · 완료 표시 없음")
+    with conn:  # 다른 열린 일도 맡고 있으면 어느 일의 PR 인지 모름
+        other = tasks.add(conn, "다른 일", NOW - 650, owner=WORK)
+    assert "PR #18" not in line(NOW - 900, NOW - 600, NOW - 600)[1]
+    with conn:
+        conn.execute("UPDATE task SET state = 'done', done_at = ? WHERE id = ?", (NOW, other))
+        conn.execute("UPDATE pull_request SET state = 'OPEN'")
+    assert "11분 전에 회신함" in line(NOW - 900, NOW - 600, NOW - 600)[1]
     assert line(NOW - 7200, NOW - 9000, NOW - 7200) == (tasks.IDLE, "⚠ 턴을 안 끝낸 채 2시간째 소식 없음 (오래 도는 명령일 수 있음)")
     assert line(NOW - 60, NOW - 900, NOW - 30) == ("working", "")
 

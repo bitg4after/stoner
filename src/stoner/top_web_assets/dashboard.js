@@ -49,9 +49,9 @@ const labels = {
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
     askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
-    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, askMasked: "비밀값 같은 부분을 가렸습니다. 탭 화면에서 전체 명령을 확인한 뒤 '허용'을 입력하세요.", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 확인된 작업 배정과 그 회신만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
+    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", askMasked: "비밀값 같은 부분을 가렸습니다. 탭 화면에서 전체 명령을 확인한 뒤 '허용'을 입력하세요.", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 확인된 작업 배정과 그 회신만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
-    screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "연결된 탭을 찾지 못했습니다. 원래 세션에서 확인하거나 메모를 남기세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
+    screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "이 작업자의 탭을 찾지 못해 여기서는 답할 수 없습니다. 컴퓨터에서 그 탭을 열어 답하세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
@@ -148,9 +148,9 @@ const labels = {
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
     askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
-    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, askMasked: "A part that looks like a secret is hidden. Check the whole command on the tab screen, then type 'allow'.", messageHidden: "The text of this message is not available here. Only verified assignments and their replies are.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
+    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", askMasked: "A part that looks like a secret is hidden. Check the whole command on the tab screen, then type 'allow'.", messageHidden: "The text of this message is not available here. Only verified assignments and their replies are.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
     openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", focusSession: "⇥ Go to session tab", focusFailed: "Could not focus", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
-    screenChanged: "The screen changed — check the new screen and press again", noTerminal: "No terminal found. Check the original session or leave a note.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
+    screenChanged: "The screen changed — check the new screen and press again", noTerminal: "The tab of this worker was not found, so it cannot be answered here. Open that tab on the computer and answer there.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
     saving: "Saving…", stored: "Saved", sent: "Message queued",
     selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
@@ -1278,7 +1278,7 @@ function threadDetails(row) {
 const messageTexts = new Map();
 async function renderMessage(row) {
   const box = element("message-text");
-  const shown = active === "messages" && personal && !row.dispatchQuestion;
+  const shown = active === "messages" && personal;
   box.hidden = !shown;
   if (!shown) return;
   const draw = said => {
@@ -1543,6 +1543,11 @@ function render() {
   own.hidden = !ownCount;
   own.textContent = language === "ko" ? `답할 창 없이 직접 할 일 ${ownCount}건은 할 일에서 보기 ›` :
     `${ownCount} to do yourself, with no prompt to answer. View in Tasks ›`;
+  // A list that ends without a word reads as "there is nothing older".
+  const reach = element("list-reach");
+  reach.hidden = !personal || active !== "messages" || !state.data;
+  reach.textContent = language === "ko" ? "최근 메시지 50건까지 보입니다. 지난 질문과 답 찾기 ›" : "Shows the latest 50 messages. Search earlier questions and answers ›";
+  reach.onclick = () => dispatchHistory.open({filter:"all"});
   for (const button of ui.views.querySelectorAll("button[data-view]")) {
     const view = button.dataset.view;
     button.textContent = words().views[views.indexOf(view)];
@@ -2144,6 +2149,17 @@ function renderAnswered() {
     replied: () => tr("작업자가 회신했습니다", "The worker replied"),
     done: () => tr("일이 끝났습니다", "The task is finished")
   };
+  const decided = {
+    y: {sent: () => tr("허용을 보냈습니다. Codex 가 받았는지 확인하는 중입니다", "Allow was sent. Checking that Codex took it"),
+      read: () => tr("허용했습니다. 명령이 도는 중입니다", "Allowed. The command is running"),
+      working: () => tr("허용한 명령이 끝나고 계속 일하는 중입니다", "Allowed. The command ended and the work goes on"),
+      done: () => tr("허용한 명령이 끝났습니다", "Allowed. The command ended"), ended: () => tr("허용한 뒤 세션이 끝났습니다", "Allowed. The session ended after that")},
+    n: {sent: () => tr("거부를 보냈습니다. Codex 가 받았는지 확인하는 중입니다", "Deny was sent. Checking that Codex took it"),
+      read: () => tr("거부했습니다. 작업자는 멈춰서 다음 말을 기다립니다", "Denied. The worker stopped and waits for your next word"),
+      working: () => tr("거부했습니다. 작업자가 다른 방법으로 이어 갑니다", "Denied. The worker goes on another way"),
+      done: () => tr("거부했습니다", "Denied"), ended: () => tr("거부했고 세션이 끝났습니다", "Denied. The session ended")}
+  };
+  const line = item => (item.decision ? decided[item.decision] : says)[item.stage](item);
   const news = [];
   const rows = items.map(item => {
     let row = answeredRows.get(item.id);
@@ -2160,14 +2176,14 @@ function renderAnswered() {
     const [, title, said, when, answer] = row.children;
     const minutes = Math.floor((Date.now() / 1000 - item.sentAt) / 60);
     answer.hidden = !item.said;
-    for (const [part, text] of [[title, item.title], [said, says[item.stage](item)], [answer, item.said || ""],
+    for (const [part, text] of [[title, item.title], [said, line(item)], [answer, item.said || ""],
       [when, minutes < 1 ? tr("방금", "just now") : tr(`${minutes}분 전`, `${minutes}m ago`)]]) {
       if (part.textContent !== text) part.textContent = text;
     }
     // Read out a new stage only, not the time that changes every minute.
     // An answer that was already there when the page opened is not news.
     const told = answeredTold.get(item.id);
-    if (told ? told !== item.stage : justSent.includes(item)) news.push(item.title + ". " + says[item.stage](item));
+    if (told ? told !== item.stage : justSent.includes(item)) news.push(item.title + ". " + line(item));
     answeredTold.set(item.id, item.stage);
     // The page draws the earlier stage first, so the step to the next one is seen.
     requestAnimationFrame(() => { row.dataset.stage = item.stage; });
@@ -2193,9 +2209,10 @@ function dangerNote(text) {
 
 function askPanel(row) {
   const {ask} = row;
-  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, ask]);
+  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, row.says, row.folder, ask]);
   if (askPanels.has(key)) {
     const panel = askPanels.get(key);
+    if (!panel.isConnected) panel.withdraw?.();  // consent typed before the panel was closed
     const age = panel.querySelector(".request-heading small");
     if (age) age.textContent = row.cells[3];
     return panel;
@@ -2237,6 +2254,12 @@ function askPanel(row) {
     box.append(summary);
     if (question && ask.summary) box.append(background());
   }
+  if (row.says && ask.kind === "permission") {
+    const says = node("blockquote", row.says);
+    says.setAttribute("aria-label", words().saidBefore);
+    box.append(says);
+  }
+  if (row.folder && ask.kind === "permission") box.append(node("small", words().runsIn + " " + row.folder));
   if (ask.reissued) {
     const since = new Date(ask.reissued.since * 1000).toLocaleTimeString(language);
     box.append(node("p", words().askReissued(since, ask.reissued.tokens.join(", "))));
@@ -2257,17 +2280,22 @@ function askPanel(row) {
       const {ok, result} = await postWrite(ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer`,
         {token: ask.token, answer, ...(confirm ? {confirm} : {})},
         crypto.randomUUID());
-      status.textContent = ok ? result.result : words()[result.error] || words().saveFailed;
-      if (ok && focused && result.result) responseNotice(target + " · " + result.result);
+      const missed = !ok || result.answered === false;
+      const why = ok ? result.result : words()[result.error] || words().saveFailed;
+      status.textContent = missed ? (result.unsure ? words().answerUnsure : words().answerMissed) + " " + why : why;
+      status.dataset.missed = String(missed);
+      if (ok && !missed && focused && result.result) responseNotice(target + " · " + result.result);
       if (ok && box.isConnected) {
         stopPolling();
         await poll();
       }
     } catch {
-      status.textContent = words().offline;
+      status.textContent = words().answerUnsure + " " + words().offline;
+      status.dataset.missed = "true";
     }
     box.removeAttribute("aria-busy");
     enabled.forEach(el => { el.disabled = false; });
+    box.withdraw?.();
     if (!keyboard || touchPointer.matches) return;
     if (box.isConnected) {
       if (document.activeElement === box) pressed.focus({preventScroll:true});
@@ -2316,7 +2344,14 @@ function askPanel(row) {
       typed.placeholder = words().typeAllow;
       typed.setAttribute("aria-label", words().typeAllow);
       allow.disabled = true;
-      typed.addEventListener("input", () => { allow.disabled = !["허용", "allow"].includes(typed.value.trim()); });
+      // Consent is for now. It must not stay armed next to Deny, or for whoever picks up the phone later.
+      let armed;
+      box.withdraw = () => { clearTimeout(armed); typed.value = ""; allow.disabled = true; };
+      typed.addEventListener("input", () => {
+        allow.disabled = !["허용", "allow"].includes(typed.value.trim());
+        clearTimeout(armed);
+        if (typed.value) armed = setTimeout(box.withdraw, 60000);
+      });
       allow.addEventListener("click", () => send("y", typed.value.trim()));
       actions.append(typed);
     } else {

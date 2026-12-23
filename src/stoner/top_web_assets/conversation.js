@@ -16,7 +16,7 @@ const conversation = (() => {
       disconnected: "Codex 연결 종료 · 전송할 수 없습니다.", queueHint: "지금 작업이 성공하면 다음 턴을 시작합니다.",
       write: "바로 답장을 입력하세요", to: "받는 세션", message: "메시지", reply: "답장", send: "보내기",
       note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 닫기",
-      noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 권한을 바꾸지 않습니다. 위 확인창에서 결정하세요.",
+      noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 허락이나 거부가 되지 않습니다. 확인창에 따로 답하세요.",
       changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기",
       taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "저장됨 · 수신 미확인",
       history: "최근 대화 · 공개 제목, 이 탭에서 보낸 글과 Top에 온 회신", me: "나", quote: "인용 답장", unquote: "인용 해제",

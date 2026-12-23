@@ -8,18 +8,23 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
+- **Needs you** follows a permission you allowed or denied, also in a Codex prompt, the way it follows an answer: delivered, command running, working again. A request shows what the worker said just before it asked and the folder where the command runs.
 - **Needs you** shows what you answered next to how far the work got, in a connected browser.
 - **Messages** shows the message you open, and a line of each reply in the list. It used to open the chat of the recipient, where the reply could not be read. Only a connected browser gets the text, and only of verified assignments and their replies. Values that look like secrets stay hidden.
 - Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
 
 ### Changed
 
+- A stopped task whose pull requests are all closed and at least one merged says so ("PR #18 merged · not marked done").
+- **Messages** also shows what you sent, the replies to it, and what became of your answers to prompts. It says how far the list goes back and links to older questions.
 - A stopped task says why: its session finished its turn, you denied it, or its turn is still open with no news. For delegated work it also says whether a reply came and only the done mark is missing. The list, `stoner task` and `stoner top` now use the word of the board, "Stopped", for what they called "Idle".
 - Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
 - The web no longer allows a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `<U+202E>`.
 
 ### Fixed
 
+- A web answer to a permission that did not go in says so: "Not delivered. The worker is still waiting." It was a small grey line that looked the same for allow and deny, and the event list said that it was allowed. The typed `allow` is cleared after each press and after a minute.
+- The worker no longer gets a message that says "allowed" when that answer never reached its prompt. The dispatcher is told that nothing was allowed or denied.
 - "Last reply" of a task is the newest one, also when it answers what you wrote back. After your answer it still showed the old question. In `stoner top`, the reason a direct input was refused is no longer cut off at the edge of the screen.
 - When one of two identical `cd …` commands in different folders ends, another prompt that is still open keeps its "Needs you". The automatic denial of a dispatcher prompt no longer denies and reports the same request of an identical pair again.
 - Passwords given as command arguments are hidden in channels, the web and reports, and such commands count as risky: `mysql -p…`, `curl -u name:…`, `docker login -p …`, `PGPASSWORD=…`, `scheme://name:…@host` and others. They went to the channel as they were. These commands no longer get an Allow button in a channel.

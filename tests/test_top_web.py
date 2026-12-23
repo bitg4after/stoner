@@ -1855,6 +1855,47 @@ def test_answer_panel_warns_about_a_closed_risky_prompt(closed_prompt, dispatche
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_an_answer_that_did_not_arrive_says_so(browser_api, closed_prompt, dispatcher_page, monkeypatch):
+    """새 눈 둘 다 작은 회색 '세션 터미널을 모름' 을 보고 거부한 줄 알았음. 켜진 허용이 거부 옆에 남아 한 번 더 누르면 허용됐음."""
+    from stoner import adapters, remote, top_history
+    conn, now, _ = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, state="sent", created_at=now - 20, cwd=str(Path.home() / "shop"))
+        conn.execute("UPDATE session_wait SET since = ?", (now - 20,))
+    monkeypatch.setattr(remote, "_surface", lambda *a: None)
+    monkeypatch.setattr(top_history, "_before_asking", lambda *a: "The old build is in the way.")
+    page, expect = dispatcher_page
+    page.goto(page.url.split("#")[0] + "?view=responses")
+    page.locator("#rows tr[data-id]", has_text="Tab task").locator(".row-title").click()
+    ask = page.locator(".task-ask")
+    expect(ask.locator("blockquote")).to_have_text("The old build is in the way.")
+    expect(ask).to_contain_text("Runs in ~/shop")
+    allow = ask.get_by_role("button", name="Allow")
+    ask.locator("input").fill("allow")
+    expect(allow).to_be_enabled()
+    ask.get_by_role("button", name="Deny").click()
+    said = ask.locator('[role="status"][data-missed="true"]')
+    expect(said).to_contain_text("Not delivered. The worker is still waiting.")
+    expect(ask.locator("input")).to_have_value("")
+    expect(allow).to_be_disabled()
+    assert page.locator("#response-notice div").count() == 0 and page.locator("#answered").is_hidden()
+    events = browser_api("/api/events")[2].decode()
+    assert "⚠ Permission denied on the web · not delivered" in events and "Runs in" not in events
+    assert "The old build is in the way." not in browser_api("/api/responses", operator=False)[2].decode()
+
+    keys = []
+    monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: (
+        "╭────╮\n│ Bash command │\n│   rm -rf build/ && make │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯"))
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
+    ask.get_by_role("button", name="Deny").click()
+    row = page.locator("#answered button")
+    expect(row).to_contain_text("Denied. The worker stopped and waits for your next word")
+    expect(row.locator("q")).to_have_text("rm -rf build/ && make")
+    assert keys == ["escape"] and "rm -rf" not in json.dumps(json.loads(browser_api("/api/responses", operator=False)[2])["answered"])
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 @pytest.mark.parametrize("view", ["tasks", "responses"])
 def test_opening_a_choice_puts_the_cursor_on_the_question(closed_prompt, dispatcher_page, monkeypatch, view):
     """새 눈은 커서가 간 답장 칸에 보기 번호를 쳤고, 답은 메시지로만 가서 질문은 그대로였음."""
@@ -2150,8 +2191,15 @@ def test_answer_result_is_announced_to_the_session_and_dispatcher(monkeypatch):
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
                      "VALUES ('a2', 'worker', 'permission', 'Bash', 'make lint', 'sent', ?)", (now - 10_000,))
         row = remote._rows(conn, "token = 'a2'")[0]
-        remote._answer(conn, row, "n", now, source="dispatcher")  # 만료로 닫혀도 결과를 알림
-    assert [r[0] for r in conn.execute("SELECT to_value FROM message WHERE sender = 'stoner'")] == ["worker"]
+        remote._answer(conn, row, "n", now, source="dispatcher")  # 만료: 답이 안 들어감
+    assert conn.execute("SELECT 1 FROM message WHERE sender = 'stoner'").fetchone() is None
+    # 들어가지 않은 '허용' 은 작업 세션이 허락으로 읽을 수 있어 그 세션에는 안 보냄. dispatcher 에는 허락이 아니라고 적음
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: None)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'sent', created_at = ?, answered_at = NULL, answer = NULL WHERE token = 'a2'", (now,))
+        remote._answer(conn, remote._rows(conn, "token = 'a2'")[0], "y", now, source="web")
+    (to, subject, body), = conn.execute("SELECT to_value, subject, body FROM message WHERE sender = 'stoner'").fetchall()
+    assert to == "disp" and subject == "확인창 답 실패" and "허락이나 거부가 아님" in body and "make lint" in body
     conn.close()
 
 
@@ -3457,6 +3505,23 @@ def test_a_workers_reply_can_be_read_where_it_is_listed(browser_api, seeded, dis
     for hidden in (doubtful, aside):
         assert json.loads(browser_api(f"/api/messages/{hidden}")[2]) == {"id": hidden, "text": None}
     assert browser_api("/api/messages/missing")[0] == 404
+    # 내가 보낸 말, 그 회신, 확인창에 답한 결과도 여기서 읽음. 발신을 확인하지 못한 회신은 빼고
+    from stoner import answered, top_message
+    with conn:
+        asked, _ = top_message.send(conn, "web-sid", "MY_QUESTION", now - 30)
+        mailbox.mark_delivered(conn, [asked], "web-sid", "hook-inject", now - 29)
+        told, faked = (mailbox.send(conn, kind="reply", sender="web-sid", to_type="top", to_value=asked, reply_to=asked, body=body,
+                                    sender_verified=sure, now=now - 20) for body, sure in (("MY_ANSWER", True), ("FAKED_ANSWER", False)))
+        notice, *_ = answered.announce(conn, "web-sid", "web", "허용", "허용함", now - 10, "make test")
+        lone = mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value="web-sid", subject="Other", body="OTHER_NOTICE", now=now - 9)
+    for mid, text in ((asked, "MY_QUESTION"), (told, "MY_ANSWER"), (notice, "make test")):
+        assert text in json.loads(browser_api(f"/api/messages/{mid}")[2])["text"]
+    for hidden in (faked, lone):
+        assert json.loads(browser_api(f"/api/messages/{hidden}")[2])["text"] is None
+    previews = {row["id"]: row.get("preview") for row in json.loads(browser_api("/api/messages")[2])["rows"]}
+    assert previews[told] == "MY_ANSWER" and "make test" in previews[notice] and not previews[faked]
+    public = browser_api("/api/messages", operator=False)[2]
+    assert not any(text in public for text in (b"MY_QUESTION", b"MY_ANSWER", b"make test"))
     # The token alone is readable by every session of this account.
     assert b"Should it be 5?" not in browser_api("/api/messages", operator=False)[2]
     assert browser_api(f"/api/messages/{reply}", operator=False)[0] == 403
@@ -5419,7 +5484,11 @@ def test_dispatcher_history_memo_is_explicit_normal_note_and_never_a_permission(
     for key, item in (("messages", a), ("memos", str(mid))):
         raw = browser_api("/api/" + key)[2]
         row = next(r for r in json.loads(raw)["rows"] if r["id"] == item)
-        assert row["dispatchQuestion"] == q and "review this" not in raw.decode() and "review done" not in raw.decode()
+        assert row["dispatchQuestion"] == q
+        # 글은 운영자 키가 있는 메시지 목록에만. 메모 목록에는 가리키는 번호만
+        public = browser_api("/api/" + key, operator=False)[2]
+        assert not any(text in public for text in (b"review this", b"review done"))
+        assert (b"review this" in raw) == (key == "messages")
     with conn:
         for n in range(52):
             memo.add(conn, f"newer {n}", now=time.time() + n)
@@ -5515,6 +5584,37 @@ def test_web_codex_prompt_keeps_full_wrapped_prefix_only_for_current_permission(
     with conn:
         conn.execute("UPDATE session_wait SET cleared_at=?", (stamp+1,))
     assert "approval" not in get() and "waitSince" not in get()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("key,decision,label", [("1", "y", "Allow"), ("2", "y", "Allow"), ("3", "n", "Deny"), ("down", None, None)])
+def test_a_codex_answer_is_followed_like_any_other(browser_api, seeded, monkeypatch, key, decision, label):
+    """Codex 확인창은 답하면 말없이 사라져 답이 들어갔는지 알 수 없었음. 받은 것을 확인하기 전에는 '보냄' 까지만 말함."""
+    from stoner import adapters, tabscreen
+
+    conn, _ = seeded
+    stamp = time.time() - 30
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (stamp,))
+    monkeypatch.setattr(tabscreen, "_capture", lambda *_: (adapters.Term("cmux", "sandbox"), _wrapped_prompt()))
+    monkeypatch.setattr(tabscreen, "_deliver", lambda *_: True)
+    path = "/api/sessions/web-sid/screen"
+    view = json.loads(browser_api(path)[2])
+    status, _, raw = browser_api("/api/sessions/web-sid/keys", method="POST", same_origin=True, payload={"hash": view["hash"], "key": key, "waitSince": stamp})
+    assert status == 200 and json.loads(raw)["sent"]
+    def followed():
+        return json.loads(browser_api("/api/responses")[2]).get("answered") or []
+    if not decision:
+        assert followed() == [] and conn.execute("SELECT 1 FROM message WHERE sender='stoner'").fetchone() is None
+        return
+    item, = followed()
+    assert (item["stage"], item["decision"], item["session"]) == ("sent", decision, "web-sid") and "said" not in item
+    assert conn.execute("SELECT body FROM message WHERE sender='stoner'").fetchone()[0].startswith(label + " → ")
+    assert "STONER_HOME" not in "".join(p for p, in conn.execute("SELECT payload FROM event_log WHERE kind='web_screen_key'"))
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at=?", (time.time(),))
+    assert followed()[0]["stage"] in ("working", "done")
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

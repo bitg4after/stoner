@@ -315,7 +315,7 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     기록(event_log)·알림만 짧은 트랜잭션으로 남김.
     쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
     dispatcher·보호 중인 세션 탭에는 넣지 않음."""
-    from stoner import answered, guard, tabscreen
+    from stoner import answered, guard, remote, tabscreen
     if payload.keys() - {"waitSince"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in ("hash", "key")):
         raise ValueError
     if "waitSince" in payload and type(payload["waitSince"]) not in (float, int):
@@ -347,9 +347,12 @@ def _screen_keys(sid: str, payload: dict) -> dict:
             conn.execute(
                 "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "
                 "VALUES (?, NULL, 'web_screen_key', ?, ?, 'web')",
-                (now, f"웹 탭 화면에서 키: {label}", json.dumps({"session": sid, "key": label}, ensure_ascii=False)))
+                (now, f"웹 탭 화면에서 키: {label}", json.dumps({
+                    "session": sid, "key": label, **({"decision": result["decision"], "wait": payload.get("waitSince")} if "decision" in result else {}),
+                }, ensure_ascii=False)))
             if key not in ("up", "down"):  # Keep an audit row for navigation without waking anyone.
-                answered.announce(conn, sid, "screen", label, result["result"], now)
+                said = remote._answer_label({"kind": "permission"}, result["decision"]) if "decision" in result else label
+                answered.announce(conn, sid, "screen", said, result["result"], now)
     return result
 
 

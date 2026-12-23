@@ -73,6 +73,7 @@ _EN = {
     "그 세션이 이미 다음으로 넘어감": "That session has already moved on",
     "화면에 확인 창이 없음": "No dialog on screen",
     "세션 터미널을 모름": "Session terminal unknown",
+    "그 세션의 터미널을 찾지 못함 — 컴퓨터의 탭에서 답해 주세요": "The terminal of that session was not found — answer in its tab on the computer",
     "키 입력 실패": "Key input failed",
     "키 입력 결과를 모름 — 컴퓨터에서 확인": "Key input result unknown — check on the computer",
     "입력함 → {name}": "Typed into {name}",
@@ -2108,7 +2109,8 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
         _ledger(conn, now, token)
         from stoner import answered
         answered.announce(conn, row["session_id"], source, _answer_label(row, choice), text, now,
-                          what=" ".join(filter(None, (row.get("tool_name"), row.get("command") or row.get("summary")))))
+                          what=" ".join(filter(None, (row.get("tool_name"), row.get("command") or row.get("summary")))),
+                          entered=state == "done")
         return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
     if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 만료 전후 모두 답을 남기지 않음
@@ -2150,7 +2152,7 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
     # 화면으로 못 고르면 첫 후보로 아래 화면 확인을 거쳐 이유(창 없음·명령 다름)를 알림
     surface = _surface(conn, row["session_id"], row) or _surface(conn, row["session_id"])
     if not surface:
-        return _unanswered(conn, row, choice, source, t("세션 터미널을 모름"), now), None
+        return _unanswered(conn, row, choice, source, t("그 세션의 터미널을 찾지 못함 — 컴퓨터의 탭에서 답해 주세요"), now), None
     if row.get("screen_hash"):  # dispatcher 가 올린 Codex 확인창: 같은 탭·같은 본문 해시일 때만 키 (escalate)
         return _answer_escalated(conn, row, choice, surface, close)
     if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
@@ -2199,7 +2201,8 @@ def _unanswered(conn, row: dict, choice: str, source: str, text: str, now: float
     from stoner import answered
     with conn:
         answered.announce(conn, row["session_id"], source, _answer_label(row, choice), text, now,
-                          what=" ".join(filter(None, (row.get("tool_name"), row.get("command") or row.get("summary")))))
+                          what=" ".join(filter(None, (row.get("tool_name"), row.get("command") or row.get("summary")))),
+                          entered=False)
     return text
 
 
