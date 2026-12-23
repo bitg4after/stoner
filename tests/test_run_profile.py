@@ -57,32 +57,32 @@ def sha(path: Path) -> str:
 
 
 def swap(path: Path, data: str, mode: int = 0o755) -> None:
-    """Replace a file by a new inode. The Python copy is hard-linked to the real install: never write in place."""
+    """Replace a file by a new inode. A running or already hashed file is never changed in place."""
     path.unlink()
     path.write_text(data)
     path.chmod(mode)
 
 
+def copy_into(folder: Path, sources: list[Path]) -> None:
+    """Copy with new inodes: an APFS clone where cp has one, else a plain copy. Modification times stay, so .pyc match."""
+    folder.mkdir(parents=True, exist_ok=True)
+    clone = ["-c"] if sys.platform == "darwin" else []  # macOS cp copies normally when the volume cannot clone
+    subprocess.run(["cp", *clone, "-pPR", *map(str, sources), str(folder)], check=True, capture_output=True)
+
+
 @pytest.fixture
 def pyhome(tmp_path):
-    """A private, hard-linked copy of this test interpreter's Python 3.12 installation (bin + standard library).
-    Tests may add or replace files in the copy without touching the real install."""
+    """A private copy of this test interpreter's Python 3.12 installation (bin + standard library).
+    Tests may add or replace files in the copy without touching the real install. Never hard-link it: macOS can then
+    report the copy's path for any process running the real Python, which breaks once the copy is deleted."""
     if sys.version_info[:2] != (3, 12):
         pytest.skip("M7 profiles support direct Python 3.12 only")
     base, prefix = Path(sys.base_prefix), tmp_path / "py312"
     lib = Path("lib") / VER
-    try:
-        (prefix / "bin").mkdir(parents=True)
-        os.link(base / "bin" / VER, prefix / "bin" / VER)
-        for root, dirs, files in os.walk(base / "lib"):
-            rel = Path(root).relative_to(base)
-            if rel == lib:
-                dirs[:] = [d for d in dirs if d not in ("test", "site-packages", "idlelib", "tkinter", "turtledemo")]
-            (prefix / rel).mkdir(parents=True, exist_ok=True)
-            for name in files:
-                os.link(Path(root) / name, prefix / rel / name)
-    except OSError as e:
-        pytest.skip(f"cannot hard-link the Python installation: {e}")
+    skipped = {"test", "site-packages", "idlelib", "tkinter", "turtledemo"}
+    copy_into(prefix / "bin", [base / "bin" / VER])
+    copy_into(prefix / "lib", [p for p in (base / "lib").iterdir() if p.name != VER])
+    copy_into(prefix / lib, [p for p in (base / lib).iterdir() if p.name not in skipped])
     python = prefix / "bin" / VER
     probe = subprocess.run([python, "-I", "-S", "-c", "import sys; print(sys.prefix)"], capture_output=True, text=True)
     if probe.returncode or Path(probe.stdout.strip()).resolve() != prefix.resolve():
@@ -184,6 +184,14 @@ def test_legacy_shebang_cannot_find_writable_interpreters(env, brew, monkeypatch
     p.chmod(0o700)
     with pytest.raises(ValueError, match="m7python"):
         register(env, p)
+
+
+def test_python_copy_shares_no_file_with_the_real_install(pyhome):
+    base = Path(sys.base_prefix)
+    copies = [p for p in pyhome.prefix.rglob("*") if p.is_file() and not p.is_symlink()]
+    assert pyhome.python in copies and pyhome.stdlib / "os.py" in copies
+    assert [p for p in copies if p.stat().st_nlink != 1] == []
+    assert [p for p in copies if p.samefile(base / p.relative_to(pyhome.prefix))] == []
 
 
 # ---------- profile: save, validation, preview ----------
@@ -601,7 +609,7 @@ def test_python_installation_outside_the_stdlib_is_pinned(env, pyhome, brew, pri
     if change == "libpython":
         target = libpython[0]
         data = target.read_bytes()
-        target.unlink()  # new inode: the copy is hard-linked to the real install
+        target.unlink()  # new inode
         target.write_bytes(data + b"m7")
         name = target.name
     elif change == "added":
