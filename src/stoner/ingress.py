@@ -2415,6 +2415,9 @@ def _upgrade_watch():
         checked[0] = clock
         now = _launcher()
         if now and now != start:
+            from stoner import userrun
+            if userrun.busy():  # 도는 스크립트의 결과·출력을 잃지 않게, 승인한 차례를 버리지 않게 끝난 뒤에
+                return
             _log(t("설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)", old=start, new=now))
             raise SystemExit(0)
     return check
@@ -2596,6 +2599,8 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     decides = threading.Thread(target=hookdecide.serve, args=(stop, _log), daemon=True)  # 훅 ↔ 채널·웹 답
     backoff = 1
     heartbeat_at = None
+    from stoner import distribution
+    distribution.remember_python()  # 업그레이드가 이 설치본의 Python 을 지운 뒤에도 실행을 전달할 수 있게
     upgraded = _upgrade_watch()  # brew upgrade 뒤 옛 코드로 계속 돌지 않게 (받은 말은 커서와 함께 적재된 뒤라 잃지 않음)
     try:
         worker.start()

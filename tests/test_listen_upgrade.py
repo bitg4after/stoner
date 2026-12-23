@@ -40,6 +40,21 @@ def test_launchd_listen_exits_after_upgrade(launcher, monkeypatch):
     assert e.value.code == 0
 
 
+def test_upgrade_waits_for_a_running_script(launcher, monkeypatch):
+    from stoner import userrun
+    link, new, clock = launcher
+    monkeypatch.setenv("XPC_SERVICE_NAME", install.LISTEN_LABEL)
+    check = ingress._upgrade_watch()
+    _relink(link, new)
+    clock[0] += ingress.UPGRADE_CHECK_SEC
+    monkeypatch.setattr(userrun, "busy", lambda: True)
+    check()  # 스크립트가 도는 동안은 그대로
+    monkeypatch.setattr(userrun, "busy", lambda: False)
+    clock[0] += ingress.UPGRADE_CHECK_SEC
+    with pytest.raises(SystemExit):
+        check()
+
+
 def test_missing_link_during_upgrade_is_not_a_change(launcher, monkeypatch):
     link, _, clock = launcher
     monkeypatch.setenv("XPC_SERVICE_NAME", install.LISTEN_LABEL)

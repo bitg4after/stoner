@@ -1,8 +1,11 @@
 """사용자 승인 원격 실행 (docs/spec/user-run-v1.md): 등록 → 승인 전용 대화 알림 → 사용자 코드 입력 → listen 이 실행.
 위협별 확인: 에이전트가 스스로 실행 못 함, 등록 뒤 바꿔치기, 재사용, 채널 위장, DB 조작."""
+import contextlib
 import hashlib
 import os
 import re
+import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -912,7 +915,263 @@ def test_run_interrupted_by_restart_is_marked_lost_not_rerun(env):
     userrun.flush(env.conn, env.ch, T0 + 60, log=quiet)
     assert row(env, run_id)["state"] == "lost" and "결과를 확인하지 못함" in env.ch.sent[-1][1]
     userrun.flush(env.conn, env.ch, T0 + 61, log=quiet)
-    assert ran(env) == 0 and any("확인하지 못함" in b for b in told(env))
+    assert ran(env) == 0 and any("아직 돌고 있을 수 있음 → 다시 등록하지 말고" in b for b in told(env))
+
+
+@pytest.fixture
+def orphan(env):
+    """listen 이 스크립트를 띄우고 죽은 상태: 실제 자식 프로세스가 execute 를 돌리다 SIGKILL 됨. (스크립트가 만들 파일, 요청 ID, pid)."""
+    import signal
+    pids = []
+
+    def start(body):
+        flag, go = env.mark.with_name("half"), env.mark.with_name("go")
+        run_id = register(env, script(env, body=f"echo step 1\ntouch {flag}\nwhile [ ! -f {go} ]; do sleep 0.05; done\n{body}"))
+        m, r = type_code(env, announce(env))
+        listen = os.fork()
+        if listen == 0:
+            try:
+                userrun.execute(store.connect(), env.ch, r.run, m.external_id, log=quiet)
+            finally:
+                os._exit(0)
+        end = time.time() + 20
+        while time.time() < end and not (flag.exists() and row(env, run_id)["pid"]):
+            time.sleep(0.05)
+        os.kill(listen, signal.SIGKILL)
+        os.waitpid(listen, 0)
+        pids.append(row(env, run_id)["pid"])
+        userrun.reset()
+        return go, run_id, pids[-1]
+
+    yield start
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def rounds_until(env, done):
+    end = time.time() + 20
+    while time.time() < end and not done():
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+        time.sleep(0.05)
+    assert done()
+
+
+def test_script_survives_a_listen_restart_and_is_reported(env, orphan):
+    """배포 스크립트가 진행 상황을 찍는 순간 죽어 점검 화면만 켜진 채 남았고, 알림은 '아직 돌고 있을 수 있음' 이었음."""
+    go, run_id, _ = orphan(f"echo step 2\nsleep 0.3\necho step 3\necho ran >> {env.mark}\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "running" and "계속 돌고 있음" in env.ch.sent[-1][1]
+    assert userrun.busy()                                         # 다른 스크립트가 겹쳐 돌지 않음
+    go.touch()
+    rounds_until(env, lambda: row(env, run_id)["state"] != "running")
+    assert ran(env) == 1                                          # 재시작 뒤의 출력(step 2)에서 죽지 않고 끝까지 감
+    assert Path(row(env, run_id)["output_path"]).read_text() == "step 1\nstep 2\nstep 3\n"
+    assert row(env, run_id)["state"] == "lost" and "끝났지만" in env.ch.sent[-1][1]
+    assert "job.sh" in env.ch.sent[-1][1]                          # 잠금 화면에서도 무엇이 끝났는지 보이게
+    assert "실제 상태를 먼저 확인" in told(env)[-1] and not userrun.busy()
+
+
+def test_script_from_before_a_restart_can_be_stopped(env, orphan):
+    _, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert "중단 신호 보냄" in userrun.stop()
+    rounds_until(env, lambda: row(env, run_id)["state"] != "running")
+    assert row(env, run_id)["state"] == "stopped" and "중단함" in env.ch.sent[-1][1]
+
+
+def test_time_limit_still_applies_after_a_restart(env, orphan):
+    _, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    store.set_setting(env.conn, userrun.ENABLED, "off")           # 도는 사이 /run off 를 해도 제한 시간은 그대로
+    env.conn.commit()
+    userrun.flush(env.conn, env.ch, time.time() + userrun.TIMEOUT_MAX + 1, log=quiet)
+    rounds_until(env, lambda: row(env, run_id)["state"] != "running")
+    assert row(env, run_id)["state"] == "timeout"
+
+
+def test_slow_first_round_does_not_call_a_live_script_ended(env, orphan):
+    """앞 단계가 1분 넘게 걸리면 (채널 시간 초과) 회차 시각이 낡아, 산 스크립트를 끝났다고 알리고 다른 스크립트를 띄울 수 있었음."""
+    _, run_id, _ = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time() - 90, log=quiet)
+    assert row(env, run_id)["state"] == "running" and userrun.busy() and "계속 돌고 있음" in env.ch.sent[-1][1]
+
+
+def test_unreadable_process_list_is_not_an_ending(env, orphan, monkeypatch):
+    _, run_id, _ = orphan("true\n")
+    other = register(env, script(env, "other.sh"), now=time.time())
+    real = userrun.subprocess.run
+    monkeypatch.setattr(userrun.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("ps", 5)))
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "running" and not userrun.busy()
+    assert row(env, other)["state"] == "requested"                # 앞 실행이 도는지 모르는 동안 새로 승인받아 겹치지 않게
+    monkeypatch.setattr(userrun.subprocess, "run", real)
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert userrun.busy()
+
+
+def test_ending_is_told_even_if_the_database_was_locked_then(env, orphan, monkeypatch):
+    go, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    go.touch()
+    end = time.time() + 20
+    while time.time() < end and userrun._slot.proc.poll() is None:
+        time.sleep(0.05)
+    lose = userrun._lose
+    monkeypatch.setattr(userrun, "_lose", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    monkeypatch.setattr(userrun, "_lose", lose)
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "lost" and "끝났지만" in env.ch.sent[-1][1] and not userrun.busy()
+
+
+def test_still_running_notice_is_sent_after_a_locked_round(env, orphan, monkeypatch):
+    _, run_id, _ = orphan("true\n")
+    real = userrun._tell
+    monkeypatch.setattr(userrun, "_tell", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert userrun.busy()
+    monkeypatch.setattr(userrun, "_tell", real)
+    for _ in range(2):
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert sum("계속 돌고 있음" in t for _, t, _ in env.ch.sent) == 1 and "계속 돌고 있음" in told(env)[-1]
+
+
+def test_overdue_script_gets_a_chance_to_clean_up(env, orphan, monkeypatch):
+    orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    sent = []
+    monkeypatch.setattr(userrun, "_kill", lambda proc, sig: sent.append(sig.name))
+    userrun.flush(env.conn, env.ch, time.time() + userrun.TIMEOUT_MAX * 9, log=quiet)  # 한참 늦게 봐도 SIGTERM 부터
+    assert sent == ["SIGTERM"]
+
+
+def relay_with(env, content):
+    fd = os.open(env.tmp / f"log{time.time_ns()}", os.O_RDWR | os.O_CREAT)
+    try:
+        return userrun._Relay(content, fd)
+    finally:
+        os.close(fd)
+
+
+def test_content_cut_off_by_a_dying_listen_is_not_run():
+    """listen 이 내용을 넘기다 죽으면 `rm -rf /srv/data/…` 가 `rm -rf /srv/d` 로 잘려 실행될 수 있었음."""
+    data = b"echo x\n" * 20000
+    r, w = os.pipe()
+    relay = subprocess.Popen([sys.executable, "-I", "-S", "-c", userrun.RELAY, str(len(data)), str(w), "0", "2"], pass_fds=(w,),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    os.close(w)
+    assert relay.communicate(data[:-3])[0] == b""  # 준비됐다고 알리지 않음
+    with os.fdopen(r, "rb") as f:
+        assert f.read() == b""
+
+
+@pytest.mark.parametrize("size", [0, 8192, 65536, 65537, 250_000])
+def test_relay_passes_the_whole_content(env, size):
+    data = os.urandom(size)
+    relay = relay_with(env, data)
+    os.close(relay.out)
+    with os.fdopen(relay.script, "rb") as f:
+        assert f.read() == data
+    assert relay.tail(5) == b"" and not relay.broken()
+
+
+def test_long_script_that_closes_its_output_early_runs_to_the_end(env):
+    path = script(env, body="exec >/dev/null 2>&1\nsleep 0.3\n" + ": pad pad pad\n" * 15000 + f"echo ran >> {env.mark}\n")
+    register(env, path)
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "done" and ran(env) == 1
+
+
+def test_relay_that_cannot_start_is_not_a_success(env, monkeypatch):
+    """전달 프로세스가 뜨지 못하면 스크립트는 빈 채로 끝나 '✅ 종료 코드 0' 으로 보였음."""
+    from stoner import distribution
+    monkeypatch.setattr(distribution, "python", lambda: "/usr/bin/false")
+    register(env, script(env))
+    m, r = type_code(env, announce(env))
+    fds = len(os.listdir("/dev/fd"))
+    assert execute(env, m, r) == "error" and ran(env) == 0
+    assert "실행 못 함" in env.ch.sent[-1][1] and len(os.listdir("/dev/fd")) == fds
+
+
+def test_relay_that_hangs_at_the_start_does_not_hold_the_slot(env, monkeypatch, tmp_path):
+    from stoner import distribution
+    stuck = tmp_path / "python"
+    stuck.write_text("#!/bin/sh\nexec /bin/sleep 60\n")
+    stuck.chmod(0o755)
+    monkeypatch.setattr(distribution, "python", lambda: str(stuck))
+    monkeypatch.setattr(userrun, "RELAY_START", 0.5)
+    register(env, script(env, body=": pad pad pad\n" * 15000))    # 파이프에 다 안 들어가는 크기
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "error" and not userrun.busy()
+
+
+def test_run_whose_relay_died_is_not_a_success(env):
+    """전달 프로세스가 죽으면 뒷부분이 안 넘어가도 앞부분만 돌고 0 으로 끝날 수 있음."""
+    go = env.mark.with_name("go")
+    path = script(env, body=f"while [ ! -f {go} ]; do sleep 0.05; done\n" + ": pad pad pad\n" * 15000 + f"echo ran >> {env.mark}\n")
+    run_id = register(env, path)
+    m, r = type_code(env, announce(env))
+    made = []
+    real = userrun._Relay.__init__
+
+    def spy(self, *a):
+        real(self, *a)
+        made.append(self)
+    userrun._Relay.__init__ = spy
+    try:
+        t = threading.Thread(target=lambda: userrun.execute(store.connect(), env.ch, r.run, m.external_id, log=quiet))
+        t.start()
+        end = time.time() + 20
+        while time.time() < end and not (made and row(env, run_id)["pid"]):
+            time.sleep(0.05)
+        made[0].proc.kill()
+        go.touch()
+        t.join(20)
+    finally:
+        userrun._Relay.__init__ = real
+    assert ran(env) == 0 and row(env, run_id)["state"] == "lost" and row(env, run_id)["exit_code"] is None
+    assert "결과를 모름" in env.ch.sent[-1][1] and "종료 코드 0" not in env.ch.sent[-1][1]
+
+
+def test_output_never_has_a_name_another_process_could_open(env):
+    """출력을 이름 있는 파일로 받으면 같은 사용자의 다른 프로세스가 미리 열어 둔 뒤 꾸민 출력을 결과 글에 넣을 수 있었음."""
+    run_id = register(env, script(env, body="ls \"$(dirname \"$1\")\" >/dev/null 2>&1; echo fine\n"))
+    m, r = type_code(env, announce(env))
+    seen = []
+    real = userrun._new_file
+    userrun._new_file = lambda folder, name: seen.append(name) or real(folder, name)
+    try:
+        assert execute(env, m, r) == "done"
+    finally:
+        userrun._new_file = real
+    assert seen == ["output.log"]
+    out = Path(row(env, run_id)["output_path"])
+    assert out.read_text() == "fine\n" and [p.name for p in out.parent.iterdir() if "output" in p.name or "spool" in p.name] == [out.name]
+
+
+def test_script_goes_on_when_the_log_cannot_be_written(env):
+    fd = os.open(os.devnull, os.O_RDONLY)  # 쓰기가 늘 실패함 (디스크가 찬 것처럼)
+    relay = userrun._Relay(b"", fd)
+    os.close(fd)
+    os.write(relay.out, b"still here\n")
+    relay.close()
+    assert relay.tail(5) == b"still here\n" and not relay.broken()
+
+
+def test_another_process_with_the_same_number_is_not_adopted(env):
+    """재부팅 뒤 번호를 물려받은 남의 프로세스를 실행 중으로 보거나 멈추지 않게."""
+    p = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+    try:
+        now = time.time()
+        assert userrun._still_running({"pid": p.pid, "started_at": now})
+        assert not userrun._still_running({"pid": p.pid, "started_at": now - 3600})
+        assert not userrun._still_running({"pid": os.getpid() if os.getpgrp() != os.getpid() else None, "started_at": now})
+    finally:
+        p.kill()
+        p.wait()
 
 
 def test_claim_that_never_reached_the_runner_is_closed_not_run(env):

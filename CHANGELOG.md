@@ -16,6 +16,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - When several tools are called together, the button you get is for the prompt that is open now. Requests in the middle can be answered too.
 - In away mode, if the prompt of a risky action could not be closed, you are told so instead of "denied".
 - Typing in the approval group no longer starts a remote approval session, which sends risky permission prompts as plain buttons for 8 hours. Only a message in the one-to-one chat starts it, as documented. `/revoke` now also works in the approval group.
+- A running script keeps going when `stoner listen` restarts. It used to die at its next line of output, which could leave a deploy half done, while the message said it might still be running. The new listen now watches it and tells you when it ends; `/run stop` and the time limit still apply, and no other script starts meanwhile. The exit code is not known; output after the restart goes to the output file. An automatic upgrade waits for the run to end before restarting listen.
 
 ## [0.2.22] - 2026-12-23
 
