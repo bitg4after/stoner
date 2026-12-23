@@ -834,9 +834,9 @@ def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply:
     return row
 
 
-def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *,
-          include_reply: bool = True) -> tuple[list[Row], list[Row]]:
-    """Return open and recently finished requests. tag: 이 태그가 붙은 할 일만."""
+def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *, include_reply: bool = True,
+          recent: int | None = RECENT_DONE_MAX) -> tuple[list[Row], list[Row]]:
+    """Return open and recently finished requests. tag: 이 태그가 붙은 할 일만. recent: 최근 완료를 몇 건까지 (None 이면 하루 치 모두)."""
     from stoner import tags as tag_mod
     name = tag_mod.clean(tag) if tag else None
     task_tags = tag_mod.by_task(conn)
@@ -859,7 +859,7 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *,
     open_rows.sort(key=lambda x: (VIEW_STATES.index(x.shown_state), -(x.active_at or x.task.updated_at),
                                   -x.task.updated_at, -x.task.id))  # 같은 세션이 맡은 일은 활동 시각이 같음
     done_rows.sort(key=lambda x: (-(x.done_by if x.done_by is not None else x.task.updated_at), -x.task.id))
-    return open_rows, done_rows[:RECENT_DONE_MAX]
+    return open_rows, done_rows[:recent]
 
 
 def _dur(sec: float) -> str:

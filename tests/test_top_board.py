@@ -1,0 +1,410 @@
+import json
+import time
+
+import pytest
+
+from stoner import goals, lanes, mailbox, tags, tasks, top_board, waittab
+from stoner.top_board import BACKLOG, DONE, MINE, REVIEW, WORK, Facts, place
+from tests.test_top_web import _claude_session, _open_wait, _rows, browser_api, seeded  # noqa: F401  (fixtures)
+
+
+@pytest.mark.parametrize("facts,expected", [
+    (Facts(), None),
+    (Facts(lane=lanes.RUNNING), None),  # talks, but holds no work
+    (Facts(states=("working",), lane=lanes.RUNNING), (WORK, "running")),
+    (Facts(states=("working",), lane=lanes.IDLE), (WORK, "stopped")),
+    (Facts(states=("working",)), (WORK, "starting")),
+    (Facts(states=("working",), lane=lanes.IDLE, prs=1), (REVIEW, "review")),
+    (Facts(states=("working",), lane=lanes.RUNNING, prs=1), (WORK, "running")),
+    (Facts(lane=lanes.DONE, prs=1), (REVIEW, "review")),  # its task is done, its pull request is not
+    (Facts(states=("review",), lane=lanes.IDLE), (REVIEW, "review")),
+    (Facts(states=("working", "waiting-session"), lane=lanes.IDLE, prs=1), (WORK, "waiting")),
+    (Facts(states=("working",), lane=lanes.IDLE, crew=2, lead=True), (WORK, "crew")),
+    (Facts(lane=lanes.IDLE, lead=True), (WORK, "stopped")),
+    (Facts(chores=True, states=("waiting-user", "working"), lane=lanes.RUNNING), (MINE, "chore")),
+    (Facts(asks=True, chores=True, states=("working",), lane=lanes.RUNNING, prs=1), (MINE, "ask")),
+    (Facts(asks=True), (MINE, "ask")),  # a session without work can still ask
+    (Facts(member=True, lane=lanes.RUNNING), (WORK, "running")),  # its lead asked it directly, without a task
+    (Facts(gone=True, states=("working",), lane=lanes.RUNNING, prs=1), (REVIEW, "review")),  # its last turn never ended
+    (Facts(gone=True, states=("waiting-session",), lead=True), None),
+    (Facts(gone=True, asks=True), (MINE, "ask")),  # a run approval outlives the session that asked
+])
+def test_the_first_matching_rule_places_an_agent(facts, expected):
+    assert place(facts) == expected
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("[goal #agent-board] Lead the board", "Lead the board"), ("[목표 #a] 보드", "보드"),
+    ("[goal #a]", "[goal #a]"), ("[WIP] Board", "[WIP] Board"),
+])
+def test_title_drops_only_the_goal_prefix(text, expected):
+    assert top_board.title(text) == expected
+
+
+def _board(browser_api, **headers):
+    status, _, raw = browser_api("/api/board", **headers)
+    assert status == 200, raw
+    data = json.loads(raw)
+    keys = [card["id"] for card in data["cards"]]
+    assert len(keys) == len(set(keys))
+    return data, {card["id"]: card for card in data["cards"]}
+
+
+def _turn(conn, sid, started, ended=None):
+    conn.execute("UPDATE agent_session SET last_prompt_at=?, turn_ended_at=?, last_seen_at=? WHERE session_id=?",
+                 (started, ended, ended or time.time(), sid))
+
+
+def _pr(conn, sid, number, at, state="OPEN"):
+    url = f"https://github.com/o/shop/pull/{number}"
+    conn.execute("INSERT INTO session_pr VALUES(?,?,?)", (sid, url, at))
+    conn.execute("INSERT INTO pull_request(url,repo,number,head,base,state,work_unit_id,first_seen_at,updated_at) "
+                 "VALUES(?,'shop',?,'b','main',?,'WEB-1',?,?)", (url, number, state, at, at))
+
+
+def test_a_card_moves_with_what_the_ledger_records(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+
+    def where():
+        return _board(browser_api)[1]["session:web-sid"]
+
+    with conn:
+        _turn(conn, "web-sid", now - 60)
+    card = where()
+    assert (card["column"], card["status"], card["title"], card["task"]) == (WORK, "running", "Visible task", tid)
+    assert card["agent"] == "codex" and card["repo"] == "r" and card["since"] == pytest.approx(now - 60)
+    with conn:
+        _turn(conn, "web-sid", now - 600, now - 300)
+    assert (where()["column"], where()["status"]) == (WORK, "stopped")
+    with conn:
+        _pr(conn, "web-sid", 7, now - 200)
+    card = where()
+    assert card["column"] == REVIEW and card["prs"] == [["PR #7", "https://github.com/o/shop/pull/7"]]
+    with conn:
+        _open_wait(conn, "web-sid", now - 30)
+    card = where()
+    assert card["column"] == MINE and len(card["requests"]) == 1
+    with conn:  # answered and finished, but the pull request is still open
+        conn.execute("UPDATE session_wait SET cleared_at=?", (now,))
+        tasks.update(conn, tid, now, state="done")
+    data, cards = _board(browser_api)
+    assert cards["session:web-sid"]["column"] == REVIEW and cards["session:web-sid"]["title"] == "Visible task"
+    assert f"task:{tid}" not in cards  # one card, not a finished copy next to it
+    with conn:
+        conn.execute("UPDATE pull_request SET state='MERGED'")
+    data, cards = _board(browser_api)
+    assert "session:web-sid" not in cards and data["resting"] == 1
+    assert (cards[f"task:{tid}"]["column"], cards[f"task:{tid}"]["status"]) == (DONE, "done")
+
+
+@pytest.mark.parametrize("browser_api", [False, True], indirect=True)
+def test_questions_match_the_response_list(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "asks-twice", now, "Two questions")
+        first = tasks.add(conn, "First job", now - 20, owner="asks-twice")
+        tasks.add(conn, "Second job", now - 10, owner="asks-twice")
+        for token, ago in (("t-1", 90), ("t-2", 40)):
+            conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
+                         "VALUES(?,'asks-twice','permission','Bash',?,'sent',?)", (token, "step " + token, now - ago))
+        _claude_session(conn, "talks", now, "No task")
+        _open_wait(conn, "talks", now - 70, reason="question")
+        conn.execute("UPDATE task SET state='waiting-user', manual_state_at=? WHERE id=?", (now - 500, tid))
+    listed = _rows(browser_api, "responses")
+    data, cards = _board(browser_api)
+    mine = [card for card in data["cards"] if card["column"] == MINE]
+    assert sorted(row["id"] for card in mine for row in card.get("requests", ())) == sorted(row["id"] for row in listed)
+    assert data["responseCount"] == len(listed) == sum(len(card.get("requests", ())) for card in mine) == 3
+    # The oldest question first. A chore has nothing to answer, so it is counted apart, as on the response page.
+    assert [card["id"] for card in mine] == ["session:web-sid", "session:asks-twice", "session:talks"]
+    assert data["ownActions"] == json.loads(browser_api("/api/responses")[2])["ownActions"] == 1
+    assert cards["session:web-sid"]["chores"] == [
+        {"task": tid, "title": "Visible task", "text": "PRIVATE_NEXT", "since": pytest.approx(now - 500)}]
+    assert {cards["session:asks-twice"]["task"], cards["session:asks-twice"]["more"][0]["task"]} == {first, first + 1}
+    assert cards["session:talks"]["title"] == "No task" and "task" not in cards["session:talks"]
+    raw = browser_api("/api/board")[2]
+    assert (b'"token"' in raw) is browser_api.server.dashboard.writable
+
+
+def test_run_approvals_wait_on_both_pages_but_never_show_their_text(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        for rid, who, state, expires in (("run1", "web-sid", "announced", now + 600), ("run2", "gone", "announced", now + 600),
+                                         ("run3", "web-sid", "announced", now - 1), ("run4", "web-sid", "requested", now + 600)):
+            conn.execute("INSERT INTO user_run(id,path,sha256,size,summary,requester,state,created_at,expires_at,announced_at) "
+                         "VALUES(?,'/PRIVATE_PATH','PRIVATE_SHA',1,'PRIVATE_SUMMARY',?,?,?,?,?)",
+                         (rid, who, state, now - 50, expires, now - 40))
+        conn.execute("INSERT INTO operation_request(id,kind,requester,canonical_subject,destination,payload_digest,created_at,"
+                     "expires_at,state) VALUES('op1','attachment','web-sid','/PRIVATE_FILE','x','d',?,?,'presented')",
+                     (now - 30, now + 600))
+    rows = _rows(browser_api, "responses")
+    assert [row["id"] for row in rows] == ["run:run1", "run:run2", "operation:op1"]
+    assert rows[0]["ask"] == {"kind": "run", "tool": "", "summary": "Approval request #run1", "options": [], "note": "run",
+                              "until": pytest.approx(now + 600)}
+    assert rows[0]["cells"][1] == "Visible task" and rows[0]["taskNumber"] == tid
+    data, cards = _board(browser_api)
+    assert data["responseCount"] == 3
+    assert [row["id"] for row in cards["session:web-sid"]["requests"]] == ["run:run1", "operation:op1"]
+    assert cards["request:run:run2"]["column"] == MINE and cards["request:run:run2"]["session"] is None
+    for view in ("board", "responses"):
+        assert b"PRIVATE_" not in browser_api(f"/api/{view}")[2]
+
+
+def test_backlog_holds_only_work_without_an_agent(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "disp", now, "Dispatcher")
+        conn.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES('dispatcher','disp',?)", (now,))
+        free = tasks.add(conn, "Nobody has this", now)
+        queued = tasks.add(conn, "Still with the dispatcher", now, owner="disp")
+        chore = tasks.add(conn, "Log in once", now, state="waiting-user", next_step="Save the key")
+        goals.add(conn, "alone", "PRIVATE_OBJECTIVE", "2099-06-09", ["PRIVATE_RESULT"], now)
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (now,))
+    data, cards = _board(browser_api)
+    assert {key: card["status"] for key, card in cards.items() if card["column"] == BACKLOG} == {
+        f"task:{tid}": "ended", f"task:{free}": "unassigned", f"task:{queued}": "dispatcher", "goal:alone": "goal"}
+    assert cards["goal:alone"]["due"] == "2099-06-09" and cards["goal:alone"]["results"] == [0, 1]
+    assert cards[f"task:{chore}"]["column"] == MINE and cards[f"task:{chore}"]["chores"][0]["text"] == "Save the key"
+    assert "session:disp" not in cards and "session:web-sid" not in cards
+    assert b"PRIVATE_" not in browser_api("/api/board")[2]  # the next step of the ended worker stays out as well
+    with conn:
+        _open_wait(conn, "disp", now)
+    card = _board(browser_api)[1]["session:disp"]
+    assert card["column"] == MINE and card["dispatcher"] is True
+
+
+def test_a_goal_lead_sums_up_its_agents(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "lead", now, "Lead")
+        _turn(conn, "lead", now - 900, now - 800)
+        lead = tasks.add(conn, "[goal #ship] Lead the launch", now, owner="lead")
+        goals.add(conn, "ship", "Ship it", "2099-06-09", ["Ready"], now)
+        goals.register_orchestrator(conn, "ship", "lead", now)
+        for task in (tid, lead):
+            tags.add_task(conn, task, ["ship"], now, "manual")
+        _open_wait(conn, "web-sid", now)
+    data, cards = _board(browser_api)
+    card = cards["session:lead"]
+    assert (card["column"], card["status"], card["title"]) == (WORK, "crew", "Lead the launch")
+    assert card["lead"] == "ship" and card["crew"] == {"total": 1, "asking": 1}
+    assert cards["session:web-sid"]["goals"] == ["ship"] and "goal:ship" not in cards and data["goals"] == ["ship"]
+    with conn:  # its worker finishes: the lead has stopped with its own work still open
+        conn.execute("UPDATE session_wait SET cleared_at=?", (now,))
+        tasks.update(conn, tid, now, state="done")
+    card = _board(browser_api)[1]["session:lead"]
+    assert card["status"] == "stopped" and "crew" not in card
+    with conn:  # the lead ends: its own work can be handed out again, and says so once
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='lead'", (now,))
+    cards = _board(browser_api)[1]
+    assert cards[f"task:{lead}"]["column"] == BACKLOG and "goal:ship" not in cards
+
+
+def test_open_pull_requests_of_a_closed_session_stay_until_their_state_is_stale(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        early = tasks.add(conn, "Work that opened the pull request", now - 9000, owner="web-sid", state="done")
+        tasks.update(conn, tid, now, state="done")
+        conn.execute("UPDATE task SET created_at=? WHERE id=?", (now - 100, tid))
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (now,))
+        _pr(conn, "web-sid", 8, now - 5000)
+        _claude_session(conn, "old", now, "Old")
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='old'", (now,))
+        _pr(conn, "old", 9, now - 20 * 86400)
+        goals.add(conn, "ship", "Ship it", "2099-06-09", ["Ready"], now)
+        tags.add_task(conn, early, ["ship"], now, "manual")
+    cards = _board(browser_api)[1]
+    assert cards["session:web-sid"]["column"] == REVIEW and cards["session:web-sid"]["task"] == early
+    assert cards["session:web-sid"]["goals"] == ["ship"]
+    assert cards[f"task:{tid}"]["column"] == DONE and "session:old" not in cards
+
+
+def test_done_keeps_a_whole_day(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        ids = [tasks.add(conn, f"Job {n}", now - n, state="failed" if n == 3 else "done") for n in range(9)]
+        old = tasks.add(conn, "Yesterday", now - 90000, state="done")
+    data, cards = _board(browser_api)
+    done = [card for card in data["cards"] if card["column"] == DONE]
+    assert [card["id"] for card in done] == [f"task:{n}" for n in ids] and f"task:{old}" not in cards
+    assert done[3]["status"] == "failed"
+    assert len(tasks.board(conn, now)[1]) == tasks.RECENT_DONE_MAX
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_question_text_reaches_only_the_operator_browser(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        handoff = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid", body="Do it", now=now - 20)
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (handoff, tid))
+        conn.execute("INSERT INTO assignment(task_id,epoch,session_id,handoff_id,assigned_at,verified_dispatcher_handoff_id) "
+                     "VALUES(?,1,'web-sid',?,?,?) ON CONFLICT DO UPDATE SET handoff_id=excluded.handoff_id, "
+                     "verified_dispatcher_handoff_id=excluded.verified_dispatcher_handoff_id", (tid, handoff, now - 20, handoff))
+        reply = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp", reply_to=handoff,
+                             body="SECRET_QUESTION shall I continue?", now=now - 10)
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now, move=False, reply_id=reply)
+    key = {"X-Stoner-Operator": browser_api.server.operator}
+    personal = _board(browser_api, **key)[1]["session:web-sid"]["requests"][0]
+    assert personal["question"] == "SECRET_QUESTION shall I continue?" and personal["reason"].startswith("SECRET_QUESTION")
+    for _ in range(2):  # the shared cache never keeps the personal copy
+        assert b"SECRET_QUESTION" not in browser_api("/api/board")[2]
+
+
+def test_board_needs_the_token_and_changes_nothing(browser_api, seeded):
+    conn, _ = seeded
+    assert browser_api("/api/board", token=False)[0] == 401
+    assert browser_api("/api/board", method="POST", same_origin=True, payload={})[0] == 405
+    before = conn.total_changes, conn.execute("PRAGMA data_version").fetchone()
+    data, _ = _board(browser_api)
+    assert browser_api(f"/api/board?since={data['revision']}")[0] == 204
+    assert (conn.total_changes, conn.execute("PRAGMA data_version").fetchone()) == before
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_temporary_codex_thread_has_one_card(browser_api, seeded):
+    from stoner.top_codex import Thread
+    owner = browser_api.server.codex = Thread("/r/web", lambda frame: None)
+    owner.thread = "thread-1"
+    assert _board(browser_api)[1]["codex:thread-1"]["column"] == WORK
+    owner.pending["a"] = {"id": "a", "kind": "permission", "tool": "", "summary": "Command: ls", "options": []}
+    owner.revision += 1
+    data, cards = _board(browser_api)
+    assert cards["codex:thread-1"]["column"] == MINE and len(cards["codex:thread-1"]["requests"]) == 1
+    assert data["responseCount"] == json.loads(browser_api("/api/responses")[2])["responseCount"] == 1
+
+
+def _end(conn, sid, now):
+    conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id=?", (now, sid))
+
+
+def _run(conn, rid, sid, now):
+    conn.execute("INSERT INTO user_run(id,path,sha256,size,summary,requester,state,created_at,expires_at,announced_at) "
+                 "VALUES(?,'/p','x',1,'s',?,'announced',?,?,?)", (rid, sid, now - 50, now + 600, now - 40))
+
+
+def test_work_of_a_closed_session_has_one_card(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _turn(conn, "web-sid", now - 300)  # closed in the middle of a turn
+        _pr(conn, "web-sid", 7, now - 200)
+        later = tasks.add(conn, "Taken after the pull request", now - 100, owner="web-sid")
+        _end(conn, "web-sid", now)
+        conn.execute("UPDATE task SET created_at=? WHERE id=?", (now - 900, tid))
+        _claude_session(conn, "asked", now, "Asked")
+        run = tasks.add(conn, "Deploy the site", now, owner="asked")
+        _run(conn, "run1", "asked", now)
+        _end(conn, "asked", now)
+    cards = _board(browser_api)[1]
+    card = cards["session:web-sid"]
+    assert (card["column"], card["task"], card["title"], card["agent"]) == (REVIEW, tid, "Visible task", "codex")
+    assert "more" not in card and f"task:{tid}" not in cards
+    assert (cards[f"task:{later}"]["column"], cards[f"task:{later}"]["status"]) == (BACKLOG, "ended")
+    assert (cards["session:asked"]["column"], cards["session:asked"]["title"]) == (MINE, "Deploy the site")
+    assert f"task:{run}" not in cards
+
+
+def test_a_lead_can_hand_out_work_without_a_task(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        for sid in ("lead", "helper"):
+            _claude_session(conn, sid, now, sid)
+        _turn(conn, "lead", now - 900, now - 800)
+        _turn(conn, "helper", now - 60)
+        goals.add(conn, "ship", "Ship it", "2099-06-09", ["Ready"], now)
+        goals.register_orchestrator(conn, "ship", "lead", now)
+        handoff = mailbox.send(conn, kind="handoff", sender="lead", to_type="session", to_value="helper", body="Part 1", now=now, tags=["ship"])
+        conn.execute("UPDATE message SET state='working' WHERE id=?", (handoff,))
+    data, cards = _board(browser_api)
+    assert (cards["session:helper"]["column"], cards["session:helper"]["status"]) == (WORK, "running")
+    assert cards["session:helper"]["goals"] == ["ship"] and cards["session:lead"]["status"] == "crew" and data["resting"] == 0
+
+
+def test_a_starting_lead_is_shown_once_until_its_launch_fails(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        goals.add(conn, "ship", "Ship it", "2099-06-09", ["Ready"], now)
+        goals.register_orchestrator(conn, "ship", "new-lead", now)
+        lead = tasks.add(conn, "Lead the launch", now, owner="new-lead")
+        tags.add_task(conn, lead, ["ship"], now, "manual")
+        conn.execute("INSERT INTO spawned_work(session_id,spawned_at,launch_expires_at) VALUES('new-lead',?,?)", (now, now + 60))
+    cards = _board(browser_api)[1]
+    assert (cards["session:new-lead"]["column"], cards["session:new-lead"]["status"]) == (WORK, "starting")
+    assert "goal:ship" not in cards
+    with conn:
+        conn.execute("UPDATE spawned_work SET launch_expires_at=?", (now - 1,))
+    cards = _board(browser_api)[1]
+    assert (cards[f"task:{lead}"]["column"], cards[f"task:{lead}"]["status"]) == (BACKLOG, "ended")
+    assert "session:new-lead" not in cards and "goal:ship" not in cards
+
+
+@pytest.mark.parametrize("browser_api", [False, True], indirect=True)
+def test_a_waiting_note_is_shown_only_where_the_task_list_shows_it(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "disp", now, "Dispatcher")
+        conn.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES('dispatcher','disp',?)", (now,))
+        for owner in ("web-sid", "disp"):
+            for state in ("waiting-session", "waiting-user"):
+                tasks.add(conn, "Job", now, owner=owner, state=state, next_step=f"NOTE_{owner}_{state}")
+        _end(conn, "web-sid", now)
+    for waiting in (False, True):
+        if waiting:
+            with conn:
+                _open_wait(conn, "disp", now)
+        listed, board = (browser_api(f"/api/{view}")[2].decode() for view in ("tasks", "board"))
+        for owner in ("web-sid", "disp"):
+            for state in ("waiting-session", "waiting-user"):
+                note = f"NOTE_{owner}_{state}"
+                assert note in listed or note not in board, (note, waiting)
+
+
+def test_a_pull_request_is_shown_once_while_its_state_is_known(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _pr(conn, "web-sid", 7, now - 500)
+        _claude_session(conn, "closed", now, "Closed")
+        conn.execute("INSERT INTO session_pr VALUES('closed','https://github.com/o/shop/pull/7',?)", (now - 100,))
+        _end(conn, "closed", now)
+        _claude_session(conn, "long", now, "Opened weeks ago")
+        _pr(conn, "long", 9, now - 20 * 86400)
+    cards = _board(browser_api)[1]
+    assert cards["session:web-sid"]["prs"] and "session:closed" not in cards and "session:long" not in cards
+    with conn:
+        conn.execute("UPDATE pull_request SET updated_at=? WHERE number=9", (now,))
+    assert _board(browser_api)[1]["session:long"]["column"] == REVIEW
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_temporary_codex_thread_registered_by_its_hooks_keeps_its_work(browser_api, seeded):
+    from stoner.top_codex import Thread
+    conn, tid = seeded
+    owner = browser_api.server.codex = Thread("/r/web", lambda frame: None)
+    owner.thread = "web-sid"
+    with conn:
+        _open_wait(conn, "web-sid", time.time())
+    data, cards = _board(browser_api)
+    assert "session:web-sid" not in cards and cards[owner.overlay("sessions", "en")[0]["id"]]["task"] == tid
+    assert sum(len(card.get("requests", ())) for card in cards.values()) == data["responseCount"] == 1
+
+
+def test_one_line_status_has_no_empty_fields(browser_api, seeded, monkeypatch, capsys):
+    from stoner import top_web
+    with seeded[0] as conn:
+        _run(conn, "run1", "unknown", time.time())
+    dashboard = browser_api.server.dashboard
+    monkeypatch.setattr(top_web, "Dashboard", lambda root, interval: dashboard)
+    top_web.responses_once(None, 120)
+    assert capsys.readouterr().out.splitlines()[-1] == "Run approval · just now"

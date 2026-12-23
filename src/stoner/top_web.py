@@ -600,7 +600,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             snapshot = server.snapshot(view, since)
-            if view in ("tasks", "responses") and snapshot is not None and self._operator_key():
+            if view == "board" and snapshot is not None and self._operator_key():
+                from stoner import top_history
+                snapshot = {**snapshot, "cards": top_history.with_board_questions(server.dashboard._connection(), snapshot["cards"])}
+            elif view in ("tasks", "responses") and snapshot is not None and self._operator_key():
                 # Never mutate the cached rows shared with token-only clients.
                 from stoner import top_history
                 conn, rows = server.dashboard._connection(), snapshot["rows"]
@@ -696,12 +699,21 @@ class Server(HTTPServer):
 
     def snapshot(self, view, since):
         owner = self.codex
-        if not (owner and self.dashboard.writable and view in ("tasks", "sessions", "responses")):
+        if not (owner and self.dashboard.writable and view in ("tasks", "sessions", "responses", "board")):
             return self.dashboard.get(view, since)
         data = self.dashboard.get(view, "")
         revision = f"{data['revision']}.{owner.revision}"
         if revision == since:
             return None
+        if view == "board":
+            from stoner import top_board
+            threads = [thread for thread in owner.overlay("sessions", data["lang"]) if owner.pending or not owner.closed]
+            same = f"session:{owner.thread}"
+            known = next((card for card in data["cards"] if threads and card["id"] == same), None)
+            cards = [top_board.managed(owner.overlay("responses", data["lang"]) if owner.pending else [], thread, known)
+                     for thread in threads]
+            return {**data, "revision": revision, "cards": cards + [card for card in data["cards"] if card is not known],
+                    "responseCount": data["responseCount"] + len(owner.pending)}
         rows = [row for row in data["rows"] if view != "sessions" or row["id"] != owner.thread]
         return {**data, "revision": revision, "rows": owner.overlay(view, data["lang"]) + rows,
                 "responseCount": data.get("responseCount", 0) + len(owner.pending)}
@@ -740,7 +752,7 @@ def responses_once(root: str | None, cols: int) -> None:
         fields = [kind, name or row["sessionIdShort"], age]
         if not row.get("titleFromQuestion"):
             fields.append(title)
-        text = " · ".join(dict.fromkeys(fields))
+        text = " · ".join(dict.fromkeys(filter(None, fields)))
         print(top.fit("".join(c if c.isprintable() else " " for c in text), cols))
 
 
