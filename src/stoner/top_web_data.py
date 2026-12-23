@@ -50,6 +50,12 @@ def _text(value: str | None) -> str:
     return incident.scrub_credentials(value or "")[:4000]
 
 
+def _question_text(value: str | None) -> str:
+    """Workers ask at the end of a report. Keep both ends of a long one, and mark the gap."""
+    text = incident.scrub_credentials(value or "").strip()
+    return text if len(text) < 4000 else text[:2300] + "\n\n[…]\n\n" + text[-1600:]
+
+
 def _row(ref, cells, *, tone="", filters=(), facts=(), links=()):
     return {"id": _text(str(ref)), "cells": [_text(v) for v in cells], "tone": tone,
             "filters": [_text(v) for v in filters], "facts": [[k, _text(v)] for k, v in facts],
@@ -102,6 +108,7 @@ WORKER_VIEW = "_top_web_worker_messages"
 def install_reply_projection(conn):
     """Keep each class of visible text behind a dedicated, redacted projection."""
     conn.create_function("top_web_reply_text", 1, _text, deterministic=True)
+    conn.create_function("top_web_question_text", 1, _question_text, deterministic=True)
     conn.execute(f"""
         CREATE TEMP VIEW {TOP_REPLIES_VIEW} AS
         SELECT r.id, top_web_reply_text(r.body) AS text, r.reply_to,
@@ -133,7 +140,7 @@ def install_reply_projection(conn):
     # Public views, the general conversation route and dispatcher summaries never use these bodies.
     conn.execute(f"""
         CREATE TEMP VIEW {WORKER_VIEW} AS
-        SELECT m.id, h.to_value AS sid, top_web_reply_text(m.body) AS text
+        SELECT m.id, h.to_value AS sid, top_web_reply_text(m.body) AS text, top_web_question_text(m.body) AS question
           FROM message m JOIN message h ON h.id=CASE WHEN m.kind='reply' THEN m.reply_to ELSE m.id END
          WHERE h.kind='handoff' AND h.to_type='session' AND m.to_type='session'
            AND (m.kind='handoff' OR (m.kind='reply' AND m.sender=h.to_value AND m.to_value=h.sender
