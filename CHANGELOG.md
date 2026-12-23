@@ -6,6 +6,22 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
+
+### Changed
+
+- Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
+- The web no longer allows a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `<U+202E>`.
+
+### Fixed
+
+- A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
+- A question that an agent asked in plain text takes one answer. A second window could answer it again.
+- A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. Closing or reloading the page now asks first.
+- When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
+
 ## [0.2.23] - 2026-12-24
 
 ### Added
@@ -13,17 +29,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A session that stoner started but that never began, for example because it is stuck choosing whether to use a new MCP server, is reported after 3 minutes with what its screen shows (a Codex session after about an hour, without its screen). `stoner log --msg` says so instead of "zero recipients". `stoner close --stale` lists it too. Until now nothing said so and the work handed to it just waited. Turn it off with `stoner config set watchdog_unstarted_sec 0`.
 - Run requests that expired while you were away can be asked for again in one go. The approval chat keeps one notice listing what expired, or lost its code to a listen restart, in the last 24 hours with a button, and `/run again` does the same. It approves nothing: each file is read again and posted as a new request with its full content and a new code, and a file that has changed since is not posted.
 - The web "Needs you" page lists requests that wait for approval in the run approval conversation (`stoner run` and one-time approvals). It shows the request number and when it expires. You still approve or deny them only in that conversation.
-- The web **Tasks** page has a **Board** layout next to the list. It shows one card per agent in the column its recorded state puts it in: backlog, working, needs you, review or merge, finished. Cards move by themselves when that state changes. Columns that do not fit fold to their name and count, and phones show one column at a time. The browser remembers the last layout; the list is the default ([spec, in Korean](docs/spec/agent-board.md)).
-- Answer permissions, choices and questions on a board card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press.
-
-### Changed
-
-- Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
-
-### Fixed
-
-- A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
-- When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
+- The web **Tasks** page has a **Board** layout next to the list. It shows one card per agent in the column its recorded state puts it in: backlog, working, needs you, review or merge, finished. Cards move by themselves when that state changes. Opening a card goes to the page that has the question, task or goal. Columns that do not fit fold to their name and count, and phones show one column at a time. The browser remembers the last layout; the list is the default. The board only reads for now ([spec, in Korean](docs/spec/agent-board.md)).
 
 ### Changed
 
