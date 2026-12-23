@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- **Needs you** in the `stoner top` web view now shows the question a worker asked in its reply above the answer box (personal browser only). It used to say only "Waiting for your reply", so you had to open the chat to read the question. Rows are titled with the task being decided instead of the session name, and the waiting reason in **Tasks** ends with the question.
+
 ## [0.2.20] - 2026-12-23
 
 **When upgrading:** once `stoner listen` restarts on 0.2.20 it checks local work every 5 minutes and, without any setting, also reads GitHub, Jira and Slack through integrations already in use on this machine. Changes go to the dispatcher inbox. Set `STONER_WATCH=local` in the listen environment to keep the checks local, or `STONER_WATCH=off` to turn them off.

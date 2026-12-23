@@ -577,7 +577,11 @@ fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: v
 }
 [data-view="responses"] tr:not(.inline-detail) > :first-child { width: 5.5rem; color: var(--wait); font-weight: 650; }
 [data-view="responses"] tr:not(.inline-detail) > :last-child { width: 6rem; }
-.response-session-id { display: block; color: var(--muted); font: .78rem ui-monospace, monospace; }
+.response-session-id {
+  display: block; color: var(--muted); font: .78rem ui-monospace, monospace;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+[data-view="responses"]:not(:has(> #detail:not([hidden]))) .response-session-id span { display: none; }
 #conversation, #reply-requests {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; min-width: 0;
 }
@@ -636,6 +640,7 @@ fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: v
   [data-view="responses"]:has(> #detail:not([hidden])) tr > :nth-child(3) { display: none; }
 }
 @media (max-width: 1200px) {
+  [data-view="responses"]:not(:has(> #detail:not([hidden]))) .response-session-id span { display: inline; }
   [data-view="responses"] tr:not(.inline-detail) > :nth-child(3),
   [data-view="sessions"]:has(> #detail:not([hidden])) tr > :is(:nth-child(1), :nth-child(2)),
   [data-view="tasks"]:has(> #detail:not([hidden])) tr > :nth-child(2) { display: none; }
