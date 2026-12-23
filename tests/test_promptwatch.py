@@ -1,4 +1,5 @@
 """확인 창에 오래 멈춘 세션 알림 (promptwatch.py) · 화면 확인 창 감지 (remote.dialog_shown)."""
+import json
 import os
 
 import pytest
@@ -408,3 +409,81 @@ def test_card_deny_removes_stray_d_when_ctrl_x_missed(monkeypatch):
     d = _Deny(monkeypatch, [REAL_AUTO_CARD])  # 입력창이 그대로면 지우지 않음
     assert not remote._deny_on_screen(None, ROW)
     assert len(d.calls) == 2
+
+
+class Cmux:
+    """Fake cmux and ps: every cmux call takes `cost` seconds on a fake clock."""
+
+    def __init__(self, monkeypatch, sids, cost):
+        self.now, self.cost, self.trees, self.reads, self.text = 100.0, cost, 0, [], {}
+        ttys = {50_000 + i: f"tty{i}" for i in range(len(sids))}
+        tabs = [{"id": sid, "tty": f"tty{i}"} for i, sid in enumerate(sids)]
+
+        def run(args, **_):
+            if args[0] == "ps":
+                return ttys[int(args[-1])]
+            self.now += self.cost
+            if "tree" in args:
+                self.trees += 1
+                return json.dumps({"windows": [{"workspaces": [{"panes": [{"surfaces": tabs}]}]}]})
+            sid = args[args.index("--surface") + 1]
+            self.reads.append(sid)
+            return self.text.get(sid, "idle")
+
+        monkeypatch.setattr(adapters, "run", run)
+        monkeypatch.setattr(remote, "run", run)
+        monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+        monkeypatch.setattr(promptwatch.time, "monotonic", lambda: self.now)
+
+
+def quiet_sessions(conn, count):
+    sids = [f"w{i:02}" for i in range(count)]
+    for i, sid in enumerate(sids):
+        session(conn, sid)
+        with conn:
+            conn.execute("UPDATE agent_session SET pid = ? WHERE session_id = ?", (50_000 + i, sid))
+    return sids
+
+
+def rounds(conn, cmux, sids, start, count):
+    """`count` rounds 3 s apart. Returns the longest round and every alert."""
+    longest, alerts = 0.0, []
+    for n in range(count):
+        before = cmux.now
+        alerts += promptwatch.check(conn, start + 3 * n, live(*sids))
+        longest = max(longest, cmux.now - before)
+    return longest, alerts
+
+
+def test_many_quiet_sessions_are_read_over_several_rounds(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    cmux = Cmux(monkeypatch, sids, 0.14)
+    longest, _ = rounds(conn, cmux, sids, T0 + 2 * MIN, 1)
+    assert longest < 1 and cmux.trees == 1  # one tab list for the whole round
+    longest, _ = rounds(conn, cmux, sids, T0 + 2 * MIN + 3, 18)
+    assert longest < 1 and sorted(cmux.reads) == sids  # each session once within the minute
+
+
+def test_slow_cmux_still_reaches_every_session(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    cmux = Cmux(monkeypatch, sids, 5.0)
+    longest, _ = rounds(conn, cmux, sids, T0 + 2 * MIN, 30)
+    assert longest == 10 and sorted(cmux.reads) == sids  # one per round, longest unread first
+
+
+def test_prompt_in_a_postponed_session_alerts_once(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    cmux = Cmux(monkeypatch, sids, 0.14)
+    cmux.text = {sid: f"Bash(gh api x)\n{FOOTER}" for sid in sids[-3:]}
+    _, alerts = rounds(conn, cmux, sids, T0 + 6 * MIN, 100)  # 5 minutes: every screen is read about five times
+    assert len(alerts) == 3 and len(cmux.reads) > 100
+    assert conn.execute("SELECT count(*) FROM watchdog WHERE kind = ?", (promptwatch.KIND,)).fetchone() == (3,)
+
+
+def test_postponed_hook_wait_keeps_its_alert_record(conn, monkeypatch):
+    sids = quiet_sessions(conn, 30)
+    for sid in sids:
+        wait(conn, sid, T0 + MIN)
+    cmux = Cmux(monkeypatch, sids, 0.14)
+    _, alerts = rounds(conn, cmux, sids, T0 + 7 * MIN, 100)
+    assert len(alerts) == 30

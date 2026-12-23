@@ -189,14 +189,7 @@ def tty_of(pid: int | None) -> str | None:
 
 
 def cmux_surfaces() -> list[dict]:
-    exe = adapters.cmux_cli()
-    out = run([exe, "--json", "--id-format", "both", "tree", "--all"], timeout=5, env=adapters._cmux_env()) if exe else None
-    try:
-        data = json.loads(out) if out else {}
-    except ValueError:
-        return []
-    return [s for w in data.get("windows") or [] for ws in w.get("workspaces") or []
-            for p in ws.get("panes") or [] for s in p.get("surfaces") or []]
+    return adapters.cmux_surfaces()
 
 
 def locate_surface(s: Session, *, surfaces=None) -> str | None:
