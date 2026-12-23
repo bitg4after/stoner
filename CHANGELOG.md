@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- With many quiet sessions open, `stoner listen` no longer pauses for several seconds about once a minute. It read every quiet session's screen in one go to look for open prompts, and channel replies, permission buttons and run approval cards waited behind it. The reads are now spread over several rounds. With 27 sessions the longest pause fell from 8.5 s to 0.6 s in a test with simulated cmux calls.
+- With many quiet sessions open, `stoner listen` no longer pauses for several seconds about once a minute. It read every quiet session's screen in one go to look for open prompts, and channel replies, permission buttons and run approval cards waited behind it. The reads are now spread over several rounds, starting with sessions known to be waiting and those that just stopped. With 27 sessions the longest pause fell from 8.5 s to 0.6 s in a test with simulated cmux calls.
 
 ## [0.2.21] - 2026-12-23
 

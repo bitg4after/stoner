@@ -14,9 +14,8 @@ hook 길(remote.py: PermissionRequest·Notification → 채널 버튼)은 여러
   (채널 요청이 다 밀리므로 늘 알림) — 단 stoner watchdog(failover)이 그 창을 이미 알렸으면 안 보냄
 - 알림은 dispatcher 를 거치지 않고 채널로 바로 (ingress.notify): dispatcher 가 바로 그 창에 멈췄을 수 있음
 - 화면은 조용한 세션(턴이 열린 채 hook 활동이 SCREEN_QUIET 넘게 없음)만, 세션마다 SCREEN_EVERY 초에 한 번 읽음
-- 한 회차에 화면 읽기는 READ_BUDGET 초까지만 시작하고 남은 세션은 다음 회차로 넘김 (_Reads). 이 감시는 채널 회신·승인 버튼을
+- 한 회차에 화면 읽기는 READ_BUDGET 초까지만 시작하고 남은 세션은 다음 회차로 넘김 (_Reads, 순서는 _read_order). 이 감시는 채널 회신·승인 버튼을
   보내는 스레드에서 돌아서, 세션이 많을 때 한꺼번에 읽으면 그만큼 회신이 밀림 (2026-12-23: 세션 27개에 약 8초)"""
-import functools
 import sqlite3
 import time
 
@@ -40,6 +39,8 @@ SETTING = "watchdog_prompt_sec"
 SCREEN_QUIET = 60.0      # 턴이 열린 채 hook 활동이 이만큼 없을 때만 화면을 읽음 (작업 중인 세션은 안 읽음)
 SCREEN_EVERY = 60.0      # 같은 세션 화면은 이 간격으로만 다시 읽음 (cmux·herdr·Orca 호출을 아낌)
 READ_BUDGET = 0.5        # 한 회차에 화면 읽기를 새로 시작할 수 있는 시간 (초). 적어도 하나는 읽음
+WAITING_FIRST = 600.0    # 읽는 순서: 디스패처·확인 창이 떠 있다고 아는 세션은 이만큼 더 미뤄진 것처럼 앞에 둠
+MOVED_FIRST = 300.0      # 마지막으로 읽은 뒤 움직인(또는 한 번도 안 읽은) 세션
 WAIT_LEAD = 15.0         # 대기 시작보다 이만큼 먼저 만든 채널 글까지 그 대기의 글로 봄 (PermissionRequest 기록 → 대기 순서 차이)
 WAIT_REASONS = ("permission", "question")
 
@@ -47,6 +48,7 @@ SCREEN_MISSES = 3         # 화면으로만 본 대기는 새로 읽은 화면�
 FAILOVER_MARGIN = 180.0  # stoner watchdog(failover)이 디스패처 창을 먼저 알릴 여유 (감시기는 1분마다)
 
 _screens: dict[str, tuple[float, float, str]] = {}  # 세션 → (읽은 시각, 그때 last_seen_at, 화면 상태)
+_postponed: dict[str, float] = {}  # 세션 → 읽을 차례인데 처음 넘긴 시각 (읽으면 지움)
 
 
 class _Later(Exception):
@@ -56,19 +58,41 @@ class _Later(Exception):
 class _Reads:
     """한 회차의 화면 읽기: cmux 탭 목록은 한 번만 읽어 나눠 쓰고, READ_BUDGET 이 지나면 더 읽지 않음."""
 
-    def __init__(self):
-        self.started = None
-        self.surfaces = functools.cache(adapters.cmux_surfaces)
+    def __init__(self, budget: float | None = READ_BUDGET):
+        self.budget, self.started, self.tabs = budget, None, []
+
+    def surfaces(self) -> list[dict]:
+        self.tabs = self.tabs or adapters.cmux_surfaces()  # 못 읽었으면(빈 목록) 다음 세션 때 다시 읽음
+        return self.tabs
 
     def read(self, conn: sqlite3.Connection, sid: str) -> str:
         from stoner import remote
         if self.started is None:
             self.started = time.monotonic()
-        elif time.monotonic() - self.started >= READ_BUDGET:
+        elif self.budget is not None and time.monotonic() - self.started >= self.budget:
             raise _Later
         row = conn.execute("SELECT pid FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
         term = adapters.terminal_of(row[0] if row else None, sid, surfaces=self.surfaces)
         return remote._screen(term) if term else ""
+
+
+def _read_order(conn: sqlite3.Connection, ids, disp: set[str], now: float) -> list[str]:
+    """화면을 읽을 순서: 미뤄진 시간 + 우선 가산이 큰 순. 가산이 정해져 있어 우선이 아닌 세션도 오래 미뤄지면 앞으로 옴."""
+    seen = dict(conn.execute("SELECT session_id, last_seen_at FROM agent_session WHERE ended_at IS NULL"))
+    waits = {sid for (sid,) in conn.execute(
+        f"SELECT session_id FROM session_wait WHERE cleared_at IS NULL AND reason IN ({','.join('?' * len(WAIT_REASONS))})",
+        WAIT_REASONS)}
+
+    def key(sid: str) -> tuple[float, float]:
+        cached = _screens.get(sid)
+        first = 0.0
+        if sid in disp or sid in waits or (cached and cached[2] in DIALOG_STATES):
+            first = WAITING_FIRST
+        elif not cached or cached[1] != seen.get(sid):
+            first = MOVED_FIRST
+        return -(now - _postponed.get(sid, now) + first), cached[0] if cached else 0.0
+
+    return sorted(ids, key=key)
 
 
 def _watched(conn: sqlite3.Connection, sid: str) -> bool:
@@ -107,6 +131,7 @@ def _screen(conn: sqlite3.Connection, sid: str, seen: float, now: float, screen=
         screen = (reads or _Reads()).read(conn, sid)
     state = screen_state(screen)
     _screens[sid] = (now, seen, state)
+    _postponed.pop(sid, None)
     return state
 
 
@@ -193,8 +218,10 @@ def _forget(conn: sqlite3.Connection, prior: dict, gone: list[str], ids: dict) -
             conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(KIND, ref) for ref in drop])
 
 
-def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, screens: dict | None = None) -> list[str]:
-    """한 회차. 채널로 보낼 알림 글 목록. screens: 세션 → 화면 글 (테스트용, 주면 터미널을 읽지 않음)."""
+def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, screens: dict | None = None,
+          budget: float | None = READ_BUDGET) -> list[str]:
+    """한 회차. 채널로 보낼 알림 글 목록. screens: 세션 → 화면 글 (테스트용, 주면 터미널을 읽지 않음).
+    budget: 화면 읽기를 새로 시작할 수 있는 시간 (None 이면 끝까지 읽음: 한 회차만 도는 listen --once)."""
     from stoner import account, ingress, watchdog
     wait_sec = watchdog.setting(conn, SETTING)
     if wait_sec <= 0:
@@ -210,8 +237,8 @@ def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, 
              in conn.execute("SELECT ref, since, alerted_at, tried, attempts, attempt_at FROM watchdog WHERE kind = ?", (KIND,))}
     waits: set[str] = set()
     out: list[str] = []
-    reads = _Reads()
-    for sid in sorted(ids, key=lambda sid: _screens.get(sid, (0.0,))[0]):  # 읽은 지 오래된 순: 넘긴 세션이 계속 밀리지 않게
+    reads = _Reads(budget)
+    for sid in _read_order(conn, ids, disp, now):
         s = watchdog.load_session(conn, sid)
         if not s or s.continued_in or (blocked and s.agent == "claude"):
             continue
@@ -221,6 +248,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, 
         try:
             found = waiting(conn, sid, now, wait_sec, None if screens is None else screens.get(sid, ""), reads)
         except _Later:
+            _postponed.setdefault(sid, now)
             waits.add(sid)  # 아직 모름: 이미 알린 기록을 지우지 않고 다음 회차에 다시 봄
             continue
         if not found or now - found[0] > watchdog.WINDOW:
@@ -258,6 +286,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, 
                          name=s.name, ago=ago, what=what))
     if gone := [ref for ref in prior if ref not in waits]:
         _forget(conn, prior, gone, ids)
-    for sid in [k for k in _screens if k not in ids]:
-        _screens.pop(sid, None)
+    for known in (_screens, _postponed):
+        for sid in [k for k in known if k not in ids]:
+            known.pop(sid, None)
     return out
