@@ -15,7 +15,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import i18n
+from stoner import i18n, store
 from stoner.channels import ChannelError
 
 _EN = {
@@ -33,8 +33,8 @@ _EN = {
     "{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션은 끝나서 dispatcher 에게 다시 등록해 달라고 알림":
         "{name} — not posted: the file changed or is gone, and the session that registered it has ended. "
         "The dispatcher was asked to register it again",
-    "{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션이 끝나 알릴 곳이 없음":
-        "{name} — not posted: the file changed or is gone, the session that registered it has ended, and there is no dispatcher to tell",
+    "{name} — 파일이 바뀌거나 없어져 안 올림. 알릴 세션이 없음 → 필요하면 다시 등록해 달라고 부탁하기":
+        "{name} — not posted: the file changed or is gone, and there is no session to tell → ask for it to be registered again if still needed",
     "{name} — 지금은 못 올림: {why}": "{name} — cannot be posted now: {why}",
     "⏳ 열린 요청 {n}건을 먼저 처리한 뒤 다시 받기 (한 번에 {max}건까지)":
         "⏳ handle the {n} open requests first, then get these again (at most {max} at a time)",
@@ -263,7 +263,7 @@ def _skip_note(conn, ref: str, told: str) -> str | None:
     if told == "dispatcher":
         return t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션은 끝나서 dispatcher 에게 다시 등록해 달라고 알림", name=_name(rows[0]))
     if told == "nobody":
-        return t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션이 끝나 알릴 곳이 없음", name=_name(rows[0]))
+        return t("{name} — 파일이 바뀌거나 없어져 안 올림. 알릴 세션이 없음 → 필요하면 다시 등록해 달라고 부탁하기", name=_name(rows[0]))
     return t("{name} — 파일이 바뀌거나 없어져 안 올림. 등록한 세션에 다시 등록하라고 알림", name=_name(rows[0]))
 
 
@@ -276,8 +276,9 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
         same = False
     target = userrun.reader(conn, row["requester"])
     if not same:
-        ended = conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NOT NULL", (target,)).fetchone()
-        note = "nobody" if ended else "session" if target == row["requester"] else "dispatcher"
+        live = conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL",
+                            (store.resolve_session(conn, target),)).fetchone()  # 이어진 세션이 받음. 세션이 아닌 등록자(user)는 못 받음
+        note = "nobody" if not live else "session" if target == row["requester"] else "dispatcher"
         with conn:
             _mark(conn, SKIP_KIND, [row["id"]], now, note)
             userrun._tell(conn, target, row["id"], t("사용자가 다시 받으려 했지만 파일이 바뀌거나 없어져 안 올림 → 필요하면 다시 등록: {path}",
@@ -316,8 +317,7 @@ def flush(conn, ch, now: float, log) -> None:
     ids = tuple(r["id"] for r in rows)
     with _lock():
         card, fresh = _card, _repost
-        _repost = False
-        if card and card.ids == ids and not fresh or now < _held_until <= now + RETRY_SEC and not fresh:
+        if card and card.ids == ids and not fresh or now < _held_until <= now + RETRY_SEC:
             return
         _held_until = now + RETRY_SEC  # 아래에서 끝까지 가면 풀림
     # 글 위치는 메모리에만 둠: DB 에 두면 다른 프로세스가 그 값을 바꿔 승인 글의 스크립트 내용을 이 안내로 덮게 할 수 있음.
@@ -328,6 +328,7 @@ def flush(conn, ch, now: float, log) -> None:
         if old and edit:
             _try(lambda: edit(cfg.chat, old, t("⌛ 다시 받을 만료된 요청 없음")), log)
         _save(None)
+        _repost = False
         _held_until = 0.0
         return
     if userrun.crowd(ch, cfg.chat):  # 다른 사람이 있는 대화에는 파일 이름을 올리지 않음
@@ -344,11 +345,16 @@ def flush(conn, ch, now: float, log) -> None:
     else:
         ext = None
     if ext is None:
+        try:  # 새 글이 올라간 뒤에 옛 글의 버튼을 내림 (못 올리면 옛 안내가 그대로 쓸 수 있게 남음)
+            ext = userrun.post_code(ch, cfg.chat, text, buttons)
+        except ChannelError as e:
+            log(f"run again: {e}")
+            return
         if old and edit:
             _try(lambda: edit(cfg.chat, old, t("⌛ 실행되지 않고 끝난 요청 {n}건", n=len(rows)) + " ↓"), log)
-        ext = userrun.post_code(ch, cfg.chat, text, buttons)
     if ext:
         _save(Card(card_id, nonce, cfg.chat, ext, ids, userrun.markup_of(buttons)))
+        _repost = False  # 올라간 뒤에만 (실패했으면 잠시 뒤 다시)
         _held_until = 0.0
         log(f"run again: {len(rows)}건 안내")
 

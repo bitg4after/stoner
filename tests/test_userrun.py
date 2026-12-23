@@ -2312,6 +2312,38 @@ def test_run_again_last_words_in_the_chat_say_how_to_get_it_back(benv, env, done
     assert (RUN_CHAT, warned, f"⌛ #{run_id} 만료됨 — 만료된 요청 모두 다시 받기: `/run again`") in env.ch.edits
 
 
+def test_run_again_notice_survives_a_failed_repost(benv, env):
+    let_expire(env, script(env))
+    ext, _ = again_card(env)
+    ingest(env, group(1, "/run"), now=LATE + 5)                   # 목록을 보면 안내를 맨 아래로 다시 올림
+    env.ch.fail = True
+    rerun_round(env, LATE + 6)
+    assert env.ch.markups[ext]                                    # 못 올렸으면 옛 안내의 버튼이 남음
+    env.ch.fail = False
+    for n in range(3):
+        rerun_round(env, LATE + 9 + rerun.RETRY_SEC + 3 * n)
+    new, _ = again_card(env)
+    assert new != ext
+
+
+@pytest.mark.parametrize("who, note", [("continued", "등록한 세션에 다시 등록하라고"), ("user", "알릴 세션이 없음")])
+def test_run_again_note_names_who_was_really_told(benv, env, who, note):
+    p = script(env)
+    register(env, p, requester="user" if who == "user" else "agent-1")
+    rerun_round(env, T0)
+    rerun_round(env, LATE)
+    script(env, body="echo other\n")
+    if who == "continued":
+        with env.conn:
+            store.insert_session(env.conn, "next-1", "claude", None, "cmux", "/tmp", 1, LATE)
+            env.conn.execute("UPDATE agent_session SET ended_at = ?, continued_in = 'next-1' WHERE session_id = 'agent-1'", (LATE,))
+    ingest(env, group(1, "/run again"), now=LATE + 5)
+    post_all(env, LATE + 6)
+    assert note in env.ch.sent[-1][1]
+    if who == "continued":
+        assert any("필요하면 다시 등록" in x for x in told(env, "next-1") + told(env))
+
+
 def test_run_again_database_cannot_move_or_forge_the_notice(benv, env):
     """DB 에 쓸 수 있는 다른 프로세스가 안내로 승인 글의 스크립트 내용을 덮거나, 가짜 결과를 봇 이름으로 올리지 못함."""
     rerun_round(env, T0)
