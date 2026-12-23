@@ -8,9 +8,38 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- **Needs you** in the `stoner top` web view now shows the question a worker asked in its reply above the answer box (personal browser only). It used to say only "Waiting for your reply", so you had to open the chat to read the question. Rows are titled with the task being decided instead of the session name, and the waiting reason in **Tasks** ends with the question.
 - The "Last" column of web tasks shows the last activity, not the last edit to the task. One row used to say both "quiet for 55 minutes" and "2 hours ago". The terminal task list and `stoner status` use the same time, and open tasks are sorted by it. Tasks waiting for another session no longer count as "Needs you", and the "Needs you" page says how many tasks you have to do yourself without a prompt to answer.
 - The web session list highlights goals past their due date with, for example, "2 days overdue". Task status reads "Idle" instead of `IDLE`, and memo times are relative like in other lists, with the exact time in the details. The sender and recipient column of messages is wider, and the "Dispatcher Q&A", "Saved replies" and "Expand all" buttons no longer look disabled.
+
+## [0.2.21] - 2026-12-23
+
+### Added
+
+- `stoner usage tokens` shows tokens per model from Claude transcripts, past sessions included: input, output, cache read and cache write, as totals and as averages per response and per user prompt, with sample counts. Subagents are listed separately. Split with `--by session|day`; filter with `--model`, `--session` and `--since`. It reads only the numbers and stores nothing. Codex is not covered.
+- `send --to new --effort low|medium|high|xhigh` (MCP `effort`) sets the reasoning effort of a new worker. `xhigh` is used only when you ask for it; the usage policy still stops at `high`. A level the engine does not support is refused before launch. The launch report and the one-time approval card show the level.
+- `--model` accepts the full IDs `claude-opus-5-6` and `claude-sonnet-5-6`. stoner treats `claude-opus-5-6` as the default model, so it needs no `model: <ID>` line in the original request.
+
+### Changed
+
+- The board row added for a session you opened yourself is now open only while that session is running and has no other open task. It closes when the session ends and comes back when you resume it. Rows whose title, state, owner or next step was edited are left alone. The local watch no longer reports these rows as "owner session ended".
+- When a watched source (GitHub, Jira, Slack or local work) fails three times in a row, `stoner listen` tells the dispatcher once, and once more when it works again. A failing source is retried less often, so after a long outage its changes can arrive up to an hour late. Before, failures only went to the log every 5 minutes.
+- The Jira watch reads only open tickets assigned to you, instead of every ticket you ever finished. A ticket that leaves the list is reported with its final status.
+- When Reminders sync gets no response, stoner now says to look for the macOS prompt asking whether stoner may control Reminders. macOS asks again after each Homebrew upgrade, and sync waits until you allow it. The same error is recorded once per clock hour instead of every 5 minutes.
+
+### Fixed
+
+- A worker approved from the one-time card for a folder outside the work root keeps the effort chosen by the usage policy. Before, it always started at `medium`.
+- **Needs you** in the `stoner top` web view now shows the question a worker asked in its reply above the answer box (personal browser only). It used to say only "Waiting for your reply", so you had to open the chat to read the question. Rows are titled with the task being decided instead of the session name, and the waiting reason in **Tasks** ends with the question.
+- The terminal `stoner top` task list keeps the waiting reason on narrow screens (less than 104 columns of content). Group names and reasons get their own lines, so `permission wait 47m` is no longer cut off at 48 or 80 columns, and the command or question in the prompt follows it when it was recorded. Task details show the same. `--once` prints the reason only. Below 72 columns the left tabs shrink to icons.
+- A dispatcher handoff to a session you opened yourself no longer leaves two open rows. The automatic row folds away and returns when the handoff is finished, if the session is still running.
+- One unreadable transcript no longer keeps other sessions from getting their board rows.
+- A session that used to be the dispatcher no longer gets a row of its own, even after its launch record is cleaned up. This applies to role changes made after the update.
+- Secrets in Korean sentences, such as "비번은 hunter2" or "비밀번호: hunter2", are masked in the titles of automatic board rows, quoted dispatcher prompts and danger notices. A command that contains one can no longer be approved remotely.
+- A pull request that can no longer be looked up does not hold back other changes in the same repository.
+- In the documents tab of the terminal `stoner top`, a table with too many columns for the screen is shown as `header: value` lines per row. Its right-hand columns used to be cut off at 60 and 90 columns. A literal `\|` inside a cell no longer splits it, in the terminal and on the web.
+- If the documents tab cannot write a mermaid diagram file, for example on a full disk, `stoner top` says why instead of exiting. Diagram pages load no scripts or images from the network, and pages older than a week are removed when a new one is drawn.
+- The documents tab no longer hangs on a very long run of spaces below a table header.
+- The terminal `stoner top` session list says what a waiting session needs, under its row. It never did, at any width. On narrow screens it shows the title, agent and last activity first, and the worktree if there is room. The ID, version and environment are in the details. Session details show the whole request.
 
 ## [0.2.20] - 2026-12-23
 

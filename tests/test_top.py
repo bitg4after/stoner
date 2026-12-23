@@ -844,6 +844,200 @@ def test_open_goals_group_live_sessions_without_guessing_from_titles(db):
     assert all("워커" not in i.text for i in sessions().items)
 
 
+def _board_app(conn, now):
+    from stoner import tasks
+    with conn:
+        conn.execute("UPDATE agent_session SET title='Release worker', pid=? WHERE session_id='sess-1'", (os.getpid(),))
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,tool_use_id) VALUES('sess-1',?,'permission','use-1')",
+                     (now - 2820,))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at,wait_key) "
+                     "VALUES('t','sess-1','permission','Bash','git push origin feature/a','expired',?,'use-1')", (now - 2820,))
+        waiting = tasks.add(conn, "배포 전에 재시도 상한을 설정으로 빼기", now, owner="sess-1")
+        for i in range(12):
+            tasks.add(conn, f"Plain {i}", now - i, next_step="Write tests" if i % 2 else None)
+    app = top.App("/r", 5)
+    app.reload()
+    app.cursor[1] = 0
+    return app, waiting
+
+
+@pytest.mark.parametrize("cols", [48, 80, 132, 170])
+def test_task_list_keeps_the_wait_reason_at_every_width(db, cols):
+    conn, _ = db
+    app, waiting = _board_app(conn, time.time())
+    screen = FakeScreen(40, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(40)]
+    row = next(i for i, line in enumerate(lines) if f"#{waiting} " in line)
+    shown = "".join(lines[row:row + 2])
+    assert "배포 전에 재시도" in lines[row] and "권한 확인 대기 47분" in shown
+    if cols >= 80:
+        assert "Bash · git push" in shown
+    if cols < app.ICON_TABS_W:
+        assert "메모 0" not in "".join(lines) and any("✎" in line for line in lines)
+
+
+@pytest.mark.parametrize("cols", [48, 80, 132, 170])
+def test_session_list_shows_what_each_session_waits_for(db, cols):
+    from stoner import goals, tags
+    conn, _ = db
+    now = time.time()
+    app, waiting = _board_app(conn, now)
+    with conn:
+        for sid, title in (("lead", "릴리스 담당"), ("plain", None)):
+            conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES(?,'claude',?,?,?,?)",
+                         (sid, os.getpid(), now, now, title))
+        for name, due in (("launch", "2099-01-01"), ("later", "2099-02-01")):
+            goals.add(conn, name, "Ship", due, ["Ready"], now)
+            tags.add_task(conn, waiting, [name], now, "manual")
+        goals.register_orchestrator(conn, "launch", "lead", now)
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('lead',?,'question')", (now - 600,))
+    app.reload()
+    app.active = 2
+    screen = FakeScreen(40, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(40)]
+    lead = next(i for i, line in enumerate(lines) if "릴리스 담당" in line)
+    assert "#launch" in lines[lead] and "질문 대기 10분 · 핵심 결과 0/1" in lines[lead + 1]
+    worker = next(i for i, line in enumerate(lines) if "Release worker" in line)
+    assert worker > lead and "↳" in lines[worker] and "권한 확인 대기 47분" in lines[worker + 1]
+    if cols >= 80:
+        assert "Bash · git push" in lines[worker + 1] and "claude" in lines[worker]
+        assert ("↳ 워커 #launch #later · Release worker" if cols == 132 else "↳ #later · Release worker") in lines[worker]
+        assert ("sess-1" in lines[worker]) == (cols == 132)  # 넓은 본문에서는 ID 까지
+    assert any("plain" in line for line in lines)  # 제목 없는 세션은 ID 로
+    text = top.once("/r", 200)
+    assert "권한 확인 대기 47분" in text and "git push" not in text
+
+
+@pytest.mark.parametrize("cols", [48, 80, 200])
+def test_waiting_goal_lead_keeps_progress_before_a_long_request(db, cols):
+    from stoner import goals
+    conn, _ = db
+    now = time.time()
+    app, _ = _board_app(conn, now)
+    command = "git push origin " + "very-long-branch-" * 8
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES('lead','claude',?,?,?,'담당')",
+                     (os.getpid(), now, now))
+        goals.add(conn, "launch", "Ship", "2099-01-01", ["Ready"], now)
+        goals.register_orchestrator(conn, "launch", "lead", now)
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('lead',?,'permission')", (now - 600,))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,command,state,created_at) "
+                     "VALUES('tok-lead','lead','permission','Bash',?,?,'sent',?)", (command, command, now - 600))
+    app.reload()
+    app.active = 2
+    screen = FakeScreen(40, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(40)]
+    line = lines[next(i for i, text in enumerate(lines) if "담당" in text and "#launch" in text) + 1]
+    assert "권한 확인 대기 10분 · 핵심 결과 0/1" in line
+    if cols >= 80:
+        assert "2099-01-01" in line
+    # 목록에서 잘린 명령은 상세에 끝까지 (할 일이 없는 세션도)
+    _, detail = top.detail(conn, "session", "lead", now, "/r", cols=60)
+    texts = [getattr(x, "text", x) for x in detail]
+    assert "권한 확인 대기 10분" in " ".join(texts) and command.replace(" ", "") in "".join(texts).replace(" ", "")
+    app.open_detail("session", "lead")
+    app.draw(screen)
+    assert screen.getmaxyx()[1] == cols
+    body = "".join(screen.line(y).split("│")[-1] for y in range(40)).replace(" ", "")
+    assert command.replace(" ", "") in body  # 처음 열 때도 화면 폭에 맞게 접힘
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at=? WHERE session_id='lead'", (now,))
+    _, detail = top.detail(conn, "session", "lead", now, "/r", cols=60)
+    assert "권한 확인 대기" not in " ".join(getattr(x, "text", x) for x in detail)
+
+
+def test_compact_sessions_keep_the_worktree_when_it_fits():
+    item = top.Item("", "session", "a", cells=[("id", ""), ("claude", ""), ("제목", ""), ("1", ""), ("cmux", ""), ("방금", ""), ("repo-x", "")])
+    item.brief = "제목"
+    for w, headers in ((40, ["제목"]), (60, ["제목", "에이전트", "마지막"]), (80, ["제목", "에이전트", "마지막", "worktree"])):
+        rows, shown = top.narrow_sessions([item], w)
+        assert shown == headers and len(rows[0].cells) == len(headers)
+    item.cells[6] = ("-", "")
+    assert len(top.narrow_sessions([item], 80)[1]) == 3
+
+
+@pytest.mark.parametrize("style", ["badge", "panel", "table"])
+def test_narrow_task_list_never_shows_a_row_under_another_group(db, style):
+    from stoner import tasks
+    conn, _ = db
+    now = time.time()
+    with conn:
+        for state in ("review", "waiting-session", "done"):
+            for i in range(3):
+                tasks.add(conn, f"{state} {i}", now - i, state=state)
+    app, _ = _board_app(conn, now)
+    app.style = style
+    items = {item.ref: item.group[0] for item in app.sections[1].items}
+    for rows in range(12, 45):
+        for cursor in (0, 8, len(items) - 1):
+            app.cursor[1] = cursor
+            screen = FakeScreen(rows, 80)
+            app.draw(screen)
+            group = None
+            for y in range(4, rows - 1):
+                line = screen.line(y)
+                group = next((g for g in items.values() if g in line), group)
+                ref = next((ref for ref in items if f"#{ref} " in line), None)
+                assert ref is None or items[ref] == group, (rows, cursor, line)
+
+
+def test_old_requests_do_not_stand_in_for_the_open_prompt(db, capsys):
+    conn, _ = db
+    now = time.time()
+    _board_app(conn, now)
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
+                     "VALUES('q','sess-1','question','Which region?','sent',?)", (now - 5,))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at,wait_key) "
+                     "VALUES('old','sess-1','permission','Bash','ls','sent',?,'use-0')", (now - 3000,))
+    assert top.waiting_for(conn, "sess-1", now) == "Bash · git push origin feature/a"
+    # The request text stays on the interactive screen. Plain output is readable by any session.
+    assert "git push" not in top.once("/r", 200) and "권한 확인 대기 47분" in top.once("/r", 200)
+    with conn:
+        conn.execute("UPDATE session_wait SET tool_use_id='use-2'")
+    assert top.waiting_for(conn, "sess-1", now) == ""
+
+
+@pytest.mark.parametrize("rows", [9, 12, 16])
+def test_narrow_task_list_always_shows_the_selected_row_and_its_group(db, rows):
+    conn, _ = db
+    app, _ = _board_app(conn, time.time())
+    items = app.sections[1].items
+    for cursor in range(len(items)):
+        app.cursor[1] = cursor
+        screen = FakeScreen(rows, 80)
+        app.draw(screen)
+        body = [screen.line(y).split("│", 1)[-1] for y in range(rows)]
+        at = next(i for i, line in enumerate(body) if "▎" in line and f"#{items[cursor].ref} " in line)
+        if items[cursor].sub or items[cursor].ask:
+            assert "└" in body[at + 1]
+        assert rows == 9 or any(items[cursor].group[0] in line for line in body[:at])
+
+
+def test_task_detail_says_what_the_session_waits_for(db):
+    conn, _ = db
+    now = time.time()
+    _, waiting = _board_app(conn, now)
+    _, lines = top.detail(conn, "task", str(waiting), now, "/r")
+    text = [line.text if isinstance(line, top.Item) else line for line in lines]
+    at = text.index(next(line for line in text if "권한 확인 대기 47분" in line))
+    assert text[at + 1].strip() == "Bash · git push origin feature/a"
+    assert at < next(i for i, line in enumerate(text) if "원 요청" in line)
+    with conn:
+        conn.execute("UPDATE remote_ask SET danger='rm -rf', command='rm -rf build', summary='hidden'")
+    assert top.waiting_for(conn, "sess-1", now) == "⚠ 위험 확인 (rm -rf) · Bash · rm -rf build"
+    with conn:
+        conn.execute("UPDATE remote_ask SET danger='비밀값', command='mysql --password hunter2'")
+    assert "hunter2" not in top.waiting_for(conn, "sess-1", now)
+    with conn:
+        conn.execute("DELETE FROM remote_ask")
+    _, lines = top.detail(conn, "task", str(waiting), now, "/r")
+    assert "  그 세션 탭에서 확인" in lines
+
+
 def test_goal_worker_needs_an_open_tagged_task_or_current_verified_delegation(db):
     from stoner import goals, tags, tasks
     conn, _ = db
@@ -2311,6 +2505,125 @@ def test_docs_render_markdown_for_the_terminal():
     # 넓은 표는 화면 폭에 맞춰 칸 안에서 접음
     wide = top_docs.terminal("| a | b |\n|-|-|\n| " + "긴 글 " * 20 + "| x |\n", 40)
     assert all(top.width(" │ ".join(c for c, _ in cells)) <= 40 for cells, _, _ in wide) and len(wide) > 3
+
+
+@pytest.mark.parametrize("cols", [24, 44, 60, 80, 112])
+def test_docs_table_with_many_columns_becomes_labelled_rows(cols):
+    from stoner import top_docs
+
+    head = [f"열{i}" for i in range(11)]
+    text = "| " + " | ".join(head) + " |\n|" + "---|" * 11 + "\n" + "".join(
+        f"| `행{r}` | " + " | ".join(f"내용 {r}-{i} 조금 긴 글" for i in range(1, 11)) + " |\n" for r in range(2))
+    rows = top_docs.terminal(text, cols)
+    lines = [sep.join(c for c, _ in cells) for cells, _, sep in rows]
+    assert all(top.width(line) <= cols for line in lines)
+    joined = "".join(lines).replace(" ", "")
+    assert all(f"내용{r}-{i}조금긴글" in joined for r in range(2) for i in range(1, 11))  # 잘린 칸 없음
+    assert lines[0] == "  열0: 행0" and lines[1].startswith("    열1: ")
+    alone = [sep.join(c for c, _ in cells) for cells, _, sep in top_docs.terminal(text.split("| `행0`")[0], cols)]
+    assert all(name in "".join(alone) for name in head)  # 머리글만 있어도 보임
+    small = top_docs.terminal("| a | b |\n|---|---|\n| 1 | 2 |\n", cols)
+    assert " │ ".join(c for c, _ in small[0][0]) == "  a │ b"  # 들어가는 표는 그대로
+
+
+def test_docs_table_keeps_escaped_pipes_in_their_cell():
+    from stoner import top_docs
+
+    text = "| a | b |\n|---|---|\n| `x \\| y` | 1 \\| 2 |\n"
+    assert [c for c, _ in top_docs.terminal(text)[2][0]] == ["  x | y", "1 | 2"]
+    assert "<td><code>x | y</code></td><td>1 | 2</td>" in top_docs.render(text, "README")
+    assert top_docs._cells("| a | |") == ["a", ""] and top_docs._cells("a | b") == ["a", "b"]
+
+
+def test_docs_table_rule_is_linear_and_needs_a_dash():
+    from stoner import top_docs
+
+    start = time.monotonic()
+    for text in ("| a |\n" + " " * 200_000 + "x", "| a |\n" + ":" * 200_000 + "x"):
+        top_docs.terminal(text, 80)
+        top_docs.render(text, "README")
+    assert time.monotonic() - start < 5
+    assert all(top_docs._is_rule(line) for line in ("|---|", " :-- | --: ", "|-|-|", "\t---\t"))
+    assert not any(top_docs._is_rule(line) for line in ("", "| |", "| a |", "|---|x"))
+
+
+def test_mermaid_page_failure_keeps_top_running(db, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from stoner import distribution, top_docs
+
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "home"))
+    (tmp_path / "README.md").write_text("```mermaid\nflowchart LR\n  a --> b\n```\n")
+    monkeypatch.setattr(distribution, "source_tree", lambda: tmp_path)
+    app = top.App("/r", 5)
+    app.reload()
+    app.open_detail("doc", "README")
+    app.dcursor = next(i for i, line in enumerate(app.detail[1]) if line.kind == "mermaid")
+    page = top_docs.mermaid_page("flowchart LR\n  a --> b")
+    before = page.read_text()
+
+    def full(self, *_a, **_k):
+        self.write_bytes(b"part")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(top, "open_url", lambda url: pytest.fail("opened a page that was not written"))
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", full)
+        assert app.handle(10, 40)
+    assert app.message == "그림 파일을 만들지 못함: No space left on device"
+    assert page.read_text() == before and [p.name for p in page.parent.iterdir()] == [page.name]
+
+
+def test_open_url_without_an_opener_reports_instead_of_raising(monkeypatch):
+    def missing(*_a, **_k):
+        raise FileNotFoundError(2, "No such file or directory")
+    monkeypatch.setattr(top.subprocess, "run", missing)
+    assert top.open_url("x") == "열기 실패: No such file or directory"
+
+
+def test_mermaid_pages_allow_only_bundled_scripts_and_old_ones_go(tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    import re
+
+    from stoner import top_docs
+
+    monkeypatch.setenv("STONER_HOME", str(tmp_path))
+    old = top_docs.mermaid_page("old")
+    keep = top_docs.mermaid_page("recent")
+    notes = old.parent / "notes.html"
+    notes.write_text("mine")
+    for path in (old, notes):
+        os.utime(path, (time.time() - 8 * 86400,) * 2)
+    body = top_docs.mermaid_page("new").read_text()
+    assert not old.exists() and keep.exists() and notes.exists()
+    policy = re.search(r'Content-Security-Policy" content="([^"]+)"', body)[1]
+    script = body.rsplit("<script>", 1)[1].split("</script>")[0]
+    digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    assert "default-src 'none'" in policy and f"script-src file: 'sha256-{digest}'" in policy
+    assert "unsafe-inline" not in policy.split("script-src")[1].split(";")[0]
+
+
+def test_shipped_docs_tables_have_no_stray_cells():
+    from pathlib import Path
+
+    from stoner import top_docs
+
+    root = Path(top_docs.__file__).parents[2]
+    bad = []
+    for path in [*root.glob("README*.md"), *root.glob("docs/**/*.md")]:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        fence, width = False, 0
+        for i, line in enumerate(lines, 1):
+            fence ^= line.lstrip().startswith("```")
+            if fence or not line.strip().startswith("|"):
+                width = 0
+                continue
+            cells = len(top_docs._cells(line))
+            width = width or cells
+            if cells > width:
+                bad.append(f"{path.relative_to(root)}:{i}")
+    assert not bad  # 코드 안의 | 는 \\| 로 적어야 칸이 나뉘지 않음
 
 
 def test_docs_mermaid_block_opens_in_browser(db, tmp_path, monkeypatch):

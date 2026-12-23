@@ -364,8 +364,9 @@ _EN = {
     "Claude·Codex 사용 한도 사용률 (5시간·주간, 읽기만)": "Claude and Codex usage-limit levels (5-hour and weekly, read only)",
     "statusline 뒤 -- <명령>: 이미 쓰던 statusLine 명령을 같은 입력으로 돌려 그 출력을 보여 줌":
         "after statusline, -- <command>: run your existing statusLine command on the same input and show its output",
-    "statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장)":
-        "statusline: register as the Claude Code statusLine command (caches only the usage levels)",
+    "statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장) · tokens: 모델별 토큰 사용량 (옵션은 tokens --help)":
+        "statusline: register as the Claude Code statusLine command (caches only the usage levels) · "
+        "tokens: token usage per model (options: tokens --help)",
     "handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)":
         "handoff, approval, run and wake health for one local calendar week (reads the DB only)",
     "지난주": "previous week",
@@ -909,8 +910,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                     raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
-                                                  priority=args.priority, engine=args.engine, model=args.model, light=args.light,
-                                                  bypass=args.bypass, tags=args.tag, tag_new=args.tag_new,
+                                                  priority=args.priority, engine=args.engine, model=args.model,
+                                                  effort=args.effort, light=args.light, bypass=args.bypass, tags=args.tag, tag_new=args.tag_new,
                                                   sender_verified=verified, reassign=args.reassign, supersedes=args.supersedes, lineage=lineage,
                                                   scope=args.scope, goal_orchestrator=args.goal_orchestrator)
             except ValueError as e:
@@ -927,7 +928,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                     note = oprequest.refusal_note(oprequest.request_launch(
                         conn, sender, str(e.path), args.body, time.time(), subject=args.subject, ticket_key=args.ticket,
                         refs=tuple(args.ref or ()), priority=args.priority, engine=e.profile.engine, model=e.profile.model,
-                        profile_in_card=True, tags=tuple(args.tag or ()), sender_verified=verified))
+                        effort=e.profile.effort, profile_in_card=True, tags=tuple(args.tag or ()), sender_verified=verified))
                 raise failed(str(e) + note)
             print(msg_id)
             print(report)
@@ -939,6 +940,8 @@ def cmd_send(args: argparse.Namespace) -> None:
             to_value = str(root) if root else to_value
     if args.engine or args.model:
         raise failed("--engine, --model require --to new")
+    if args.effort:
+        raise failed("--effort requires --to new")
     if args.light:
         raise failed("--light requires --to new")
     if args.explain:
@@ -1915,8 +1918,9 @@ def _main() -> None:
     rqc.add_argument("request_id", help=t("요청 ID (거부 문구 끝의 '일회 승인 요청 #<ID>')"))
     rqc.add_argument("--session", help=t("요청한 세션 ID (기본: 지금 세션)"))
     us = sub.add_parser("usage", help=t("Claude·Codex 사용 한도 사용률 (5시간·주간, 읽기만)"))
-    us.add_argument("action", nargs="?", choices=["show", "statusline"], default="show",
-                    help=t("statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장)"))
+    us.add_argument("action", nargs="?", choices=["show", "statusline", "tokens"], default="show",
+                    help=t("statusline: Claude Code statusLine 명령으로 등록 (사용률만 캐시에 저장) · "
+                           "tokens: 모델별 토큰 사용량 (옵션은 tokens --help)"))
     us.add_argument("--json", action="store_true")
     us.add_argument("then", nargs=argparse.REMAINDER,
                     help=t("statusline 뒤 -- <명령>: 이미 쓰던 statusLine 명령을 같은 입력으로 돌려 그 출력을 보여 줌"))
@@ -1968,6 +1972,8 @@ def _main() -> None:
                              "dispatcher 세션에서 session:<id> 하나에만. 없으면 dispatcher handoff 는 새 할 일"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new (overrides worker settings)")
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
+    send.add_argument("--effort", choices=["low", "medium", "high", "xhigh"],
+                      help="reasoning effort for --to new (default medium, or the usage policy's choice; xhigh only when given here)")
     send.add_argument("--bypass", action="store_true",
                       help=t("승인된 폴더에서 이 작업 세션의 권한 확인을 생략 (--to new)"))
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
@@ -2300,6 +2306,9 @@ def _main() -> None:
         if args.action == "statusline":
             then = args.then[1:] if args.then[:1] == ["--"] else args.then
             usage.statusline(sys.stdin, sys.stdout, usage.cache_path(), now, then=then or None)
+        elif args.action == "tokens":
+            from stoner import token_usage
+            token_usage.main(args.then, as_json=args.json)
         else:
             snap = usage.read_all(now)
             if args.json:

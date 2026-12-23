@@ -1840,6 +1840,73 @@ def test_worker_model_precedence(conn, disp, monkeypatch, capsys, surface):
     assert "Codex / gpt-6.3-astra / medium" in launch(light=True, model="gpt-6.3-astra")
 
 
+def _launch_new(surface, monkeypatch, capsys, **options) -> tuple[bool, str]:
+    """`--to new` handoff 를 CLI·MCP 로 보냄 → (거절됐는지, 출력)."""
+    if surface == "cli":
+        argv = ["조사", "--kind", "handoff", "--to", "new", *(x for k, v in options.items() for x in (f"--{k}", v))]
+        monkeypatch.setattr(sys, "argv", ["stoner", "send", *argv])
+        try:
+            cli.main()
+        except SystemExit as e:
+            return True, str(e) + capsys.readouterr().err
+        return False, capsys.readouterr().out
+    result = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send", "arguments": {
+        "to": "new", "kind": "handoff", "body": "조사", "session": "disp", **options}}})["result"]
+    return result["isError"], result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+@pytest.mark.parametrize("engine, flag", [("claude", ["--effort", "xhigh"]), ("codex", ["-c", 'model_reasoning_effort="xhigh"'])])
+def test_worker_effort_is_applied_and_reported(conn, disp, monkeypatch, capsys, surface, engine, flag):
+    profiles = []
+    spawn = ingress.spawn
+    monkeypatch.setattr(ingress, "spawn", lambda *a, **kw: (profiles.append(kw["profile"]), spawn(*a, **kw)))
+    refused, out = _launch_new(surface, monkeypatch, capsys, engine=engine, effort="xhigh")
+    assert not refused and "/ xhigh" in out
+    argv = profiles[0].argv("sid", "prompt", None, worker=True)
+    assert argv[argv.index(flag[0]):][:2] == flag
+
+
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+@pytest.mark.parametrize("effort", ["max", "persistent", ""])
+def test_unsupported_worker_effort_is_refused_before_launch(conn, disp, monkeypatch, capsys, surface, effort):
+    refused, out = _launch_new(surface, monkeypatch, capsys, effort=effort)
+    assert refused and "xhigh" in out  # 가능한 값을 알려 줌
+    assert disp[1] == [] and conn.execute("SELECT COUNT(*) FROM message WHERE sender = 'disp'").fetchone()[0] == 0
+
+
+def test_worker_effort_is_checked_per_engine(conn, disp, monkeypatch, capsys):
+    monkeypatch.setitem(ingress.LAUNCH_EFFORTS, "codex", ("low", "medium", "high"))
+    refused, out = _launch_new("cli", monkeypatch, capsys, engine="codex", effort="xhigh")
+    assert refused and "codex" in out and "xhigh" in out and disp[1] == []
+    assert not _launch_new("cli", monkeypatch, capsys, engine="claude", effort="xhigh")[0]
+
+
+def test_worker_effort_requires_a_new_session(conn, disp, monkeypatch, capsys):
+    start_session("other")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "disp")
+    assert "--effort requires --to new" in send_cli_fails(monkeypatch, capsys, "x", "--to", "session:other", "--effort", "high")
+    result = mcp_server.handle({"id": 1, "method": "tools/call", "params": {"name": "send", "arguments": {
+        "session": "disp", "body": "x", "to": "session:other", "effort": "high"}}})["result"]
+    assert result["isError"] and "effort requires to=new" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+def test_full_id_of_the_default_claude_model_needs_no_original_request(conn, disp, monkeypatch, capsys, surface):
+    refused, out = _launch_new(surface, monkeypatch, capsys, model="claude-opus-5-6", effort="xhigh")
+    assert not refused and "Claude / claude-opus-5-6 / xhigh" in out and "미등록" not in out
+    for model in ("claude-opus-5-5", "claude-sonnet-5-6"):  # 다른 모델은 전처럼 원본 요청이 있어야 함
+        refused, out = _launch_new(surface, monkeypatch, capsys, model=model)
+        assert refused and "모델: <ID>" in out
+    assert len(disp[1]) == 1
+
+
+def test_effort_choices_match_between_cli_mcp_and_engines():
+    listed = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    schema = next(tool for tool in listed if tool["name"] == "send")["inputSchema"]["properties"]["effort"]["enum"]
+    assert schema == list(dict.fromkeys(e for efforts in ingress.LAUNCH_EFFORTS.values() for e in efforts))
+
+
 @pytest.mark.parametrize("light", [False, True])
 def test_unconfigured_codex_worker_inherits_codex_model(conn, tmp_path, light):
     with conn:

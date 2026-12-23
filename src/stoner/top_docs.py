@@ -1,10 +1,13 @@
 """문서 탭: 설치된 소스(git checkout·Homebrew share)의 README·docs 를 언어 설정에 맞춰 읽음.
 웹은 markdown 을 여기서 HTML 로 바꿔 보여 줌 (stoner 는 의존성이 없어서 표준 라이브러리로 필요한 문법만: 머리글·문단·목록·
 인용·표·코드·링크·강조). 모든 글은 escape 하고, 링크는 http(s)·문서 안 링크·같은 문서의 머리글만 살림."""
+import base64
 import hashlib
 import html
+import os
 import posixpath
 import re
+import time
 import unicodedata
 from pathlib import Path
 
@@ -126,7 +129,13 @@ def _inline(text: str, base: str) -> str:
 
 
 def _cells(line: str) -> list[str]:
-    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+    """표 한 줄의 칸들. 글자로 쓴 \\| 는 칸을 나누지 않음."""
+    return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", re.sub(r"^\||(?<!\\)\|$", "", line.strip()))]
+
+
+def _is_rule(line: str) -> bool:
+    """표 머리글 아래 구분선인지. 정규식은 공백이 긴 줄에서 길이의 세제곱으로 느려져 글자만 봄."""
+    return "-" in line and not line.strip(" \t:|-")
 
 
 def render(text: str, base: str) -> str:
@@ -162,7 +171,7 @@ def render(text: str, base: str) -> str:
             flush()
             level, title = len(match.group(1)), match.group(2).strip()
             out.append(f'<h{level} id="{html.escape(slug(title))}">{_inline(title, base)}</h{level}>')
-        elif line.strip().startswith("|") and i + 1 < len(lines) and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1]):
+        elif line.strip().startswith("|") and i + 1 < len(lines) and _is_rule(lines[i + 1]):
             flush()
             head = "".join(f"<th>{_inline(cell, base)}</th>" for cell in _cells(line))
             body = []
@@ -303,18 +312,32 @@ def terminal(text: str, cols: int = 0) -> list[tuple[list[tuple[str, str]], str 
             flush()
             blank()
             add([(_plain(match.group(2).strip()), "brand" if len(match.group(1)) == 1 else "accent")])
-        elif line.strip().startswith("|") and i + 1 < len(lines) and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1]):
+        elif line.strip().startswith("|") and i + 1 < len(lines) and _is_rule(lines[i + 1]):
             flush()
-            rows = [[_plain(cell) for cell in _cells(line)]]
+            raw = [_cells(line)]
             i += 2
             while i < len(lines) and lines[i].strip().startswith("|"):
-                rows.append([_plain(cell) for cell in _cells(lines[i])])
+                raw.append(_cells(lines[i]))
                 i += 1
-            n = max(map(len, rows))
-            rows = [row + [""] * (n - len(row)) for row in rows]
+            n = max(map(len, raw))
+            raw = [row + [""] * (n - len(row)) for row in raw]
+            rows = [[_plain(cell) for cell in row] for row in raw]
             widths = [max(_width(row[c]) for row in rows) for c in range(n)]
             while cols and 2 + sum(widths) + 3 * (n - 1) > cols and max(widths) > 8:  # 화면보다 넓으면 넓은 열부터 줄임
                 widths[widths.index(max(widths))] -= 1
+            if cols and 2 + sum(widths) + 3 * (n - 1) > cols:
+                # 열이 많아 다 줄여도 넘침: 행마다 첫 칸을 제목으로 두고 '머리글: 값' 을 한 줄씩
+                names = rows[0]
+                if len(rows) == 1:
+                    add([("  " + " · ".join(filter(None, names)), "strong")], "  ")
+                for row in raw[1:]:
+                    blank()
+                    add([("  " + (names[0] + ": " if names[0] else ""), "muted"), (_plain(row[0]), "strong")], "    ")
+                    for name, cell in zip(names[1:], row[1:]):
+                        if cell:
+                            add([("    " + (name + ": " if name else ""), "muted")] + _spans(cell), "      ")
+                blank()
+                continue
 
             def cells(row, role):  # 칸 안에서 접고, 가장 긴 칸만큼 줄을 씀
                 parts = [["".join(x for x, _ in spans) for spans in _wrap([(cell, "")], w, "")] for cell, w in zip(row, widths)]
@@ -364,18 +387,48 @@ def terminal(text: str, cols: int = 0) -> list[tuple[list[tuple[str, str]], str 
 
 
 def mermaid_page(source: str) -> Path:
-    """mermaid 원문을 그리는 HTML 파일 (stoner 에 들어 있는 mermaid.min.js 를 씀, 밖에서 받지 않음). 같은 원문은 같은 파일."""
+    """mermaid 원문을 그리는 HTML 파일 (stoner 에 들어 있는 mermaid.min.js 를 씀, 밖에서 받지 않음). 같은 원문은 같은 파일.
+    쓰지 못하면 OSError. 이 폴더에서 일주일 넘게 안 연 파일은 지움."""
     from stoner import store
     folder = store.stoner_home() / "mermaid"
     folder.mkdir(parents=True, exist_ok=True)
     page = folder / f"{hashlib.sha256(source.encode()).hexdigest()[:16]}.html"
     script = (Path(__file__).with_name("top_web_assets") / "vendor/mermaid.min.js").as_uri()
-    page.write_text(
-        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>mermaid</title>'
+    start = ("mermaid.initialize({startOnLoad:true,securityLevel:'strict',"
+             "theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'neutral'})")
+    allowed = base64.b64encode(hashlib.sha256(start.encode()).digest()).decode()
+    body = (
+        '<!DOCTYPE html><html><head><meta charset="utf-8">'
+        # 이 컴퓨터의 파일(내장 스크립트)과 아래 시작 스크립트만. 밖으로 나가는 요청은 모두 막음
+        f'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src file: \'sha256-{allowed}\'; '
+        'style-src \'unsafe-inline\'; img-src data:; base-uri \'none\'; form-action \'none\'"><title>mermaid</title>'
         "<style>body{font-family:-apple-system,sans-serif;margin:2rem}"
         "@media(prefers-color-scheme:dark){body{background:#1e1e2e;color:#cdd6f4}}</style>"
         f'<script src="{html.escape(script)}"></script></head><body>'
         f'<pre class="mermaid">{html.escape(source)}</pre>'
-        "<script>mermaid.initialize({startOnLoad:true,securityLevel:'strict',"
-        "theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'neutral'})</script></body></html>")
+        f"<script>{start}</script></body></html>")
+    draft = page.with_name(f"{page.stem}.{os.getpid()}.tmp")
+    try:
+        draft.write_text(body, encoding="utf-8")
+        draft.replace(page)  # 쓰다가 실패해도 전에 만든 그림은 남게
+    except OSError:
+        draft.unlink(missing_ok=True)
+        raise
+    _drop_old_pages(folder, time.time() - PAGE_KEEP_SEC)
     return page
+
+
+PAGE_KEEP_SEC = 7 * 86400
+
+
+def _drop_old_pages(folder: Path, before: float) -> None:
+    try:
+        pages = list(folder.iterdir())
+    except OSError:
+        return  # 정리는 못 해도 그림은 이미 만들어짐
+    for old in pages:
+        try:
+            if re.fullmatch(r"[0-9a-f]{16}(\.html|\.[0-9]+\.tmp)", old.name) and old.lstat().st_mtime < before:
+                old.unlink()
+        except OSError:
+            continue

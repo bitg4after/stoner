@@ -19,6 +19,7 @@ STARTED = PREFIX + "collection_started"
 FIRST_ACCEPTANCE = PREFIX + "first_acceptance"
 WAKE_ATTEMPT = PREFIX + "wake_attempt"
 OWNER_TRANSITION = PREFIX + "owner_transition"
+DISPATCHER_LEFT = PREFIX + "dispatcher_left"  # a session that gave up the dispatcher role (ingress.former_dispatchers)
 GUARD_PROMPT = PREFIX + "guard_prompt"
 GUARD_LABEL = PREFIX + "guard_label"
 STALE_WRITE = PREFIX + "stale_write"  # M1c: a refused write of a superseded or expired assignment (assignment.py)

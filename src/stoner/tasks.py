@@ -5,7 +5,8 @@
   - 생김: dispatcher 가 채널 요청을 handoff 로 넘길 때 (`send --kind handoff --ref '#<id>'`, mailbox.verified_channel_request 로
     확인한 사용자 요청만) · dispatcher 가 받은 채널 요청을 accepted·working 으로 ack 할 때 ·
     dispatcher 가 refs 없이 넘긴 handoff (터미널 등 채널 밖에서 받은 요청, 넘긴 dispatcher 를 근거로 함)
-  - 생김 (직접 연 세션): 사용자가 터미널에서 직접 연 세션이 실제 작업을 시작했는데 맡은 줄이 없을 때 (add_direct, 감시기 회차)
+  - 생김 (직접 연 세션): 사용자가 터미널에서 직접 연 세션이 실제 작업을 시작했는데 맡은 줄이 없을 때 (add_direct, 감시기 회차).
+    이 줄은 세션이 살아 있고 그 세션에 다른 열린 줄이 없는 동안만 열려 있음 (settle_direct). 사람이 고친 줄은 그대로 둠
   - 바뀜: 넘겨받은 세션의 ack (accepted·working → working, completed → done, failed, declined) · 그 handoff 에 대한 답장(note) ·
     `stoner task set` (MCP task) 으로 상태·다음 할 일 직접 지정
   - 선택 대기: 주인 세션에 권한 확인·질문 창이 떠 있거나 질문으로 끝난 글·회신이면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임.
@@ -73,6 +74,8 @@ _EN = {
     "제목 필요": "title required",
     "이미 할 일 #{id} 가 그 원 메시지({source})를 맡고 있음": "task #{id} already tracks that source message ({source})",
     "할 일 #{id} 는 맡은 세션·dispatcher·터미널에서만 고칠 수 있음": "task #{id} can only be changed by its owner session, the dispatcher, or the terminal",
+    "세션이 끝나 자동으로 닫음": "closed automatically: session ended",
+    "이 세션의 다른 할 일로 합침": "folded into this session's other task",
     "할 일표에서 아무 변화 없이 이 분 동안 조용하면 표시 (기본 30)":
         "mark a task when it and its session have been quiet this many minutes (default 30)",
 }
@@ -233,6 +236,8 @@ def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str |
     if owner is not None:
         sets.append("owner = ?")
         vals.append(owner or None)
+        if title is None and owner != task.owner and not (task.source_id or task.handoff_id):
+            sets.append("title_origin = 'manual'")  # 다른 세션에 맡긴 줄은 더는 자동 줄이 아님 (DIRECT_ROW)
     if title is not None and _one_line(title, TITLE_MAX):
         sets.extend(["title = ?", "title_origin = 'manual'"])
         vals.append(_one_line(title, TITLE_MAX))
@@ -504,6 +509,51 @@ def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: st
         add(conn, _request_title(req[2]), now, owner=me, source_id=message_id, channel=req[0], title_origin="auto")
 
 
+# add_direct 가 만든 뒤 사람이나 dispatcher 가 손대지 않은 줄 (t = task). 제목·상태·담당·다음 할 일을 고치면 빠짐
+DIRECT_ROW = ("t.source_id IS NULL AND t.handoff_id IS NULL AND t.title_origin IS 'auto' AND t.manual_state_at IS NULL "
+              "AND t.next_step IS NULL AND NOT EXISTS (SELECT 1 FROM assignment a WHERE a.task_id = t.id)")
+
+
+def _direct_changes(conn, owner: str | None = None) -> list[tuple[int, str | None]]:
+    """상태를 바꿀 자동 줄 (번호, 닫는 이유 또는 다시 열면 None). 세션이 살아 있고 그 세션에 다른 열린 줄이 없을 때만 열림."""
+    marks = ",".join("?" * len(OPEN_STATES))
+    rows = conn.execute(
+        f"SELECT t.id, t.done_at, s.agent, s.pid, s.ended_at, EXISTS (SELECT 1 FROM task o WHERE o.owner = t.owner "
+        f"AND o.id != t.id AND o.state IN ({marks}) AND (o.id > t.id OR NOT (o.source_id IS NULL AND o.handoff_id IS NULL "
+        "AND o.title_origin IS 'auto'))) FROM task t JOIN agent_session s ON s.session_id = t.owner "
+        f"WHERE {DIRECT_ROW} AND s.continued_in IS NULL AND (t.done_at IS NULL OR s.ended_at IS NULL) "
+        "AND (? IS NULL OR t.owner = ?) ORDER BY t.id DESC", (*OPEN_STATES, owner, owner)).fetchall()
+    out = []
+    for tid, done_at, agent, pid, ended_at, other in rows:
+        # Codex 는 데몬 pid 를 같이 써서 종료 기록만 봄 (_view_row 와 같음)
+        ended = ended_at is not None or (agent != "codex" and bool(pid) and not store._alive(pid))
+        why = t("세션이 끝나 자동으로 닫음") if ended else t("이 세션의 다른 할 일로 합침") if other else None
+        if (why is None) == (done_at is not None):
+            out.append((tid, why))
+    return out
+
+
+def settle_direct(conn: sqlite3.Connection, now: float, owner: str | None = None) -> int:
+    """자동 줄을 규칙에 맞게 닫거나 다시 엶 (부른 쪽 트랜잭션). 바꾼 수.
+    handoff 가 없어 ack 로 닫힐 수 없는 줄이라 그대로 두면 '세션 끝남' 으로 쌓이고, handoff 를 받으면 한 세션에 두 줄이 됨."""
+    owner = store.resolve_session(conn, owner) if owner else None
+    changes = _direct_changes(conn, owner)
+    for tid, why in changes:
+        conn.execute("UPDATE task SET state = ?, done_at = ?, note = ?, updated_at = ? WHERE id = ?",
+                     ("done" if why else "working", now if why else None, why, now, tid))
+    return len(changes)
+
+
+def settle_direct_round(conn: sqlite3.Connection, now: float) -> int:
+    """감시기 회차. 바꿀 줄이 있을 때만 쓰기 잠금을 잡고 다시 봄."""
+    from stoner import assignment
+    if not _direct_changes(conn):
+        return 0
+    with conn:
+        assignment.begin(conn)
+        return settle_direct(conn, now)
+
+
 def _direct_candidates(conn) -> list[tuple[str, str]]:
     """할 일 줄을 새로 만들 직접 연 세션 (ID, 에이전트)."""
     rows = conn.execute(
@@ -517,16 +567,30 @@ def _direct_candidates(conn) -> list[tuple[str, str]]:
     # 끝난 줄·다른 세션에 넘긴 줄도 셈: 닫은 일이 다시 올라오지 않게
     held = {store.resolve_session(conn, sid) for (sid,) in conn.execute(
         "SELECT owner FROM task WHERE owner IS NOT NULL UNION SELECT session_id FROM assignment")}
-    return [(sid, agent) for sid, agent in rows if sid not in held and not _is_dispatcher(conn, sid)]
+    rows = [(sid, agent) for sid, agent in rows if sid not in held and not _is_dispatcher(conn, sid)]
+    if not rows:
+        return []
+    from stoner import ingress
+    former = ingress.former_dispatchers(conn)
+    return [(sid, agent) for sid, agent in rows if sid not in former]
+
+
+def _direct_title(sid: str, agent: str) -> str | None:
+    """대화 기록에서 읽은 줄 제목 (비밀값 가림). 아직 없거나 못 읽으면 None → 다음 회차에 다시 봄."""
+    from stoner import runask, titles
+    try:
+        title = titles.meta_for(sid, agent)[0] or titles.first_prompt(sid, agent)
+        return runask.mask(title) if title and title.strip() else None
+    except Exception:  # 읽을 수 없거나 깨진 기록 하나가 다른 세션의 줄까지 막지 않게
+        return None
 
 
 def add_direct(conn: sqlite3.Connection, now: float) -> int:
     """사용자가 직접 연 세션이 실제 작업(hook.did_work)을 시작하면 할 일 한 줄 (감시기 회차). 만든 수.
     한 세션에 한 번만: 상태와 상관없이 그 세션의 줄이 있으면 안 만듦. 제목을 아직 모르면 다음 회차에."""
-    from stoner import assignment, runask, titles
-    found = [(sid, titles.meta_for(sid, agent)[0] or titles.first_prompt(sid, agent))
-             for sid, agent in _direct_candidates(conn)]  # 대화 기록은 쓰기 잠금 밖에서 읽음
-    found = [(sid, runask.mask(title)) for sid, title in found if title and title.strip()]
+    from stoner import assignment
+    found = [(sid, _direct_title(sid, agent)) for sid, agent in _direct_candidates(conn)]  # 대화 기록은 쓰기 잠금 밖에서 읽음
+    found = [(sid, title) for sid, title in found if title]
     if not found:
         return 0
     with conn:

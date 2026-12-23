@@ -14,7 +14,7 @@ Slack 은 두 모드가 있음. 기본은 relay — Slack 에서 `/stoner-link` 
 | 받는 방식 | 이 PC 가 Slack 에 직접 연결 (Socket Mode) | relay 가 받고, 이 PC 는 자기 대기열만 롱폴링 |
 | 이 PC 의 비밀값 | 봇·앱 토큰 (macOS 키체인) | 기기 토큰 하나 (키체인, Slack 토큰 없음) |
 | 설치 | `stoner channel setup slack --mode app` (토큰은 화면에 안 보이게 입력) → `stoner config set slack_allowed_users <내 user_id>` | Slack 에서 `/stoner-link` → 답장에 보이는 `stoner channel link slack <코드> [--server <주소>]` 를 그대로 실행 |
-| 사람 간 메시지 | — | `stoner send "…" --to user:<Slack ID|이메일|이름>` (표시 이름은 바꿀 수 있어 ID·이메일 권장, 미리보기에 실제 ID 표시). 기본 전체 허용, 받는 쪽이 blacklist·whitelist 로 고를 수 있음 (`stoner top` 설정 또는 `stoner channel peers slack`). 보낼 때·받을 때 Slack DM 버튼으로 확인 |
+| 사람 간 메시지 | — | `stoner send "…" --to user:<Slack ID\|이메일\|이름>` (표시 이름은 바꿀 수 있어 ID·이메일 권장, 미리보기에 실제 ID 표시). 기본 전체 허용, 받는 쪽이 blacklist·whitelist 로 고를 수 있음 (`stoner top` 설정 또는 `stoner channel peers slack`). 보낼 때·받을 때 Slack DM 버튼으로 확인 |
 
 봇 DM 과 채널 @멘션을 받고, 요청 하나가 Slack 스레드 하나가 되며 처리 상태는 반응으로 보임 (👀 → ✍ → 👍). relay 는 link 가 listen 상시 실행까지 등록함 (끄기 `stoner install-listen --uninstall`). app 모드는 `stoner listen --channel slack` (상시 실행은 `stoner install-listen --channel slack`). 받은 일은 dispatcher 세션이 나눠 주는데, 띄우는 명령(`dispatcher_command`)은 relay link 가 지금 쓰는 터미널 도구(cmux·herdr·tmux·Orca·Ghostty·Terminal.app, 겹치면 가장 안쪽)를 감지해 자동 저장하거나 `stoner setup` 이 설치된 도구 목록에서 고르게 함 ([ingress v1](spec/ingress-v1.md#dispatcher-기동)). 새 작업은 dispatcher 가 같은 도구로 새 작업 세션을 띄워 넘기고(`--to new`, 직접 쓴 명령이면 안 됨), 받는 세션에는 dispatcher 요약 옆에 사용자 원문이 함께 보임 ([사용자 요청 표시](spec/ingress-v1.md#사용자-요청-표시)). relay 띄우기: [src/stoner/relay/README.md](../src/stoner/relay/README.md) · 규격 [relay v1](spec/relay-v1.md)
 
@@ -56,11 +56,11 @@ token 같은 낱말 때문에만 가려지던 확인은 그 세션 자신의 wor
 
 개별 handoff에서 CLI `--engine`과 `--model` 또는 MCP `engine`과 `model`을 명시하면 우선 적용합니다. 경량 엔진이 비어 있으면 일반 엔진을, 경량 모델이 비어 있고 엔진이 같으면 일반 모델을 사용합니다. 모델을 따로 정하지 않으면 Claude 작업 세션은 `opus`를 사용하고 Codex 작업 세션은 Codex 자체 설정을 따릅니다. 기동 보고에 **기본 설정 사용**이 표시되면 Codex가 실행 시 모델을 고릅니다. 설정은 `stoner config unset <키>`로 지웁니다.
 
-Codex가 모델을 고를 때도 Stoner는 추론 강도를 `medium`으로 지정해 작업 세션을 시작합니다. 지속 모드(Persistent)가 필요하면 해당 Codex 세션에서 직접 켜세요.
+작업 세션은 두 엔진 모두 기본 추론 강도 `medium`으로 시작하며, Codex가 모델을 고를 때도 같습니다. 개별 handoff에서 `--effort low|medium|high|xhigh`(MCP `effort`)로 다른 강도를 고를 수 있고, `worker_model_policy`가 고른 강도보다 우선합니다. 엔진이 지원하지 않는 강도는 기동 전에 거부하고, 기동 보고에 적용한 강도가 표시됩니다. 자동 재배정으로 다시 띄운 세션은 기본 모델과 강도로 돌아갑니다. 예: `stoner send --kind handoff --to new --model claude-opus-5-6 --effort xhigh "…"`. 지속 모드(Persistent)가 필요하면 해당 Codex 세션에서 직접 켜세요.
 
-`stoner config set worker_model_policy auto` 이면 `--model` 을 명시하지 않은 새 작업 세션은 남은 사용량(`stoner usage`)에 따라 모델과 추론 강도를 고릅니다. 남은 양이 적고 초기화가 멀면 낮추고, 넉넉하고 초기화가 가까우면 올리며, `--light` 작업은 가벼운 단계를 씁니다. 기동 보고에 이유가 표시됩니다. `suggest` 는 추천만 보여 줍니다. 규칙은 터미널 전용 키 `usage_down_rules`·`usage_up_rules`·`usage_down_on_pace`·`usage_light_left_pct` 입니다.
+`stoner config set worker_model_policy auto` 이면 `--model` 을 명시하지 않은 새 작업 세션은 남은 사용량(`stoner usage`)에 따라 모델과 추론 강도를 고릅니다. 남은 양이 적고 초기화가 멀면 낮추고, 넉넉하고 초기화가 가까우면 올리며, `--light` 작업은 가벼운 단계를 씁니다. 기동 보고에 이유가 표시됩니다. 정책은 `xhigh` 를 고르지 않습니다. `suggest` 는 추천만 보여 줍니다. 규칙은 터미널 전용 키 `usage_down_rules`·`usage_up_rules`·`usage_down_on_pace`·`usage_light_left_pct` 입니다.
 
-Codex 작업 세션에 `gpt-6.3-astra`를 지정할 수 있습니다. 새 모델이 Stoner 목록에 없으면 해당 엔진을 먼저 `codex`로 설정하세요. 올바른 형식의 미등록 모델 ID에는 경고가 표시되며 실제 사용 가능 여부는 제공자와 계정에 따릅니다. 모델 형식 오류와 알려진 다른 엔진의 모델은 기동 전에 거부합니다. 기존 허용 모델이나 설정에 없는 모델을 개별 요청에서 지정하려면 원본 채널 요청 첫 줄에 `모델: <ID>` 또는 `model: <ID>`가 있어야 합니다.
+Codex 작업 세션에 `gpt-6.3-astra`를 지정할 수 있습니다. 새 모델이 Stoner 목록에 없으면 해당 엔진을 먼저 `codex`로 설정하세요. 올바른 형식의 미등록 모델 ID에는 경고가 표시되며 실제 사용 가능 여부는 제공자와 계정에 따릅니다. 모델 형식 오류와 알려진 다른 엔진의 모델은 기동 전에 거부합니다. 기존 허용 모델이나 설정에 없는 모델을 개별 요청에서 지정하려면 원본 채널 요청 첫 줄에 `모델: <ID>` 또는 `model: <ID>`가 있어야 합니다. 기본 Claude 모델의 전체 ID(`claude-opus-5-6`)는 `opus`와 같게 보아 이 줄이 없어도 됩니다.
 
 ### 폴더별 권한 확인 생략 (`worker_permission_bypass_dirs`)
 
