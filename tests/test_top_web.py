@@ -1615,21 +1615,23 @@ def test_risky_command_stays_visible_after_its_channel_button_expires(closed_pro
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
-@pytest.mark.parametrize("newer", ["skipped", "stale", "queued", "failed"])
-@pytest.mark.parametrize("kind", ["permission", "choice"])
-def test_closed_prompt_never_shows_the_command_of_another_prompt(closed_prompt, newer, kind):
+@pytest.mark.parametrize("newer", ["skipped", "stale", "queued", "failed", "done"])
+@pytest.mark.parametrize(("kind", "older"), [("permission", "expired"), ("choice", "expired"), ("permission", "recorded")])
+def test_closed_prompt_never_shows_the_command_of_another_prompt(closed_prompt, newer, kind, older):
     conn, now, row = closed_prompt
     with conn:
-        _closed_prompt(conn, now, kind=kind, state="expired")
+        _closed_prompt(conn, now, kind=kind, state=older)
         _closed_prompt(conn, now, token="new1", danger=None, command=None, summary="mv dist /tmp/old", state=newer,
                        created_at=now - 640, wait_key="key-2")
         conn.execute("UPDATE session_wait SET tool_use_id = 'key-2'")
     assert row()["ask"]["summary"] == "mv dist /tmp/old" and "danger" not in row()["ask"]
+    assert row()["ask"]["note"] == "tabMany" and "token" not in row()["ask"]  # 화면에는 앞의 창이 있을 수도
     with conn:  # 지금 창의 기록이 없음
         conn.execute("UPDATE session_wait SET tool_use_id = 'key-3'")
     assert row()["ask"]["summary"] == "" and row()["ask"]["note"] == "tab"
     with conn:  # 어느 창의 대기인지 모르고 기록이 둘
         conn.execute("UPDATE session_wait SET tool_use_id = NULL")
+        conn.execute("UPDATE remote_ask SET state = 'expired'")
     assert row()["ask"]["summary"] == ""
 
 
@@ -1669,7 +1671,7 @@ def test_commands_with_secrets_reach_only_the_prompt_that_can_answer_them(browse
         conn.execute("UPDATE session_wait SET since = ?", (now - 60,))
         conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - 60,))
     live = row()
-    assert "hunter2" not in live["reason"] and "Risky" in live["reason"]
+    assert "hunter2" not in live["reason"] and "may contain a secret" in live["reason"]
     assert ("hunter2" in json.dumps(live)) == writable == ("token" in live["ask"])
     for state, age in (("done", 700), ("expired", 700), ("recorded", 700)):
         with conn:
@@ -1687,6 +1689,25 @@ def test_an_old_text_question_does_not_hide_the_open_prompt(closed_prompt):
                      "VALUES('ask1', 'tab-sid', 'question', 'Shall I go on?', 'sent', ?)", (now - 1500,))
         _closed_prompt(conn, now)
     assert row()["ask"]["summary"] == "rm -rf build/ && make" and row()["pending"] == 2
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_question_that_opened_the_wait_is_still_answerable(closed_prompt):
+    """MCP 입력 요청: 대기와 질문 기록이 함께 생김. 그 질문이 곧 지금 창."""
+    conn, now, row = closed_prompt
+    with conn:
+        conn.execute("UPDATE session_wait SET reason = 'question', since = ?, tool_use_id = NULL", (now - 60,))
+        conn.execute("INSERT INTO remote_ask(token, session_id, kind, summary, state, created_at) "
+                     "VALUES('ask1', 'tab-sid', 'question', 'Which environment?', 'sent', ?)", (now - 60,))
+    assert row()["ask"]["token"] == "ask1" and row()["pending"] == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_secret_word_in_the_description_does_not_hide_the_command(closed_prompt):
+    conn, now, row = closed_prompt
+    with conn:
+        _closed_prompt(conn, now, summary="Clean build; no token or password is touched")
+    assert row()["ask"]["summary"] == "rm -rf build/ && make"
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

@@ -28,7 +28,7 @@ const labels = {
     reviewScope: "반복 허용 범위 보기", grantScope: "같은 조회만 허용",
     scopeHint: "이 작업에서 위 폴더와 명령이 같을 때만 이번을 포함해 최대 3회, 15분 동안 허용합니다. 언제든 철회할 수 있습니다.",
     recommend: "추천", expiresAt: "응답 기한", allowOnce: "한 번 허용", cancelTurn: "거부하고 작업 중단",
-    askNotes: {tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "답변을 기다리고 있습니다.",
+    askNotes: {tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", tabMany: "이 탭에 확인창이 더 있을 수 있음 — 아래 '탭 화면 보기' 로 지금 뜬 명령을 확인하고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "답변을 기다리고 있습니다.",
       replyMissing: "원래 질문을 찾을 수 없습니다. 대화 열기에서 확인하세요.",
       action: "답할 질문은 없음 — 위 일을 하고 나면 메시지로 알려 주세요", actionMissing: "답할 질문도, 적어 둔 할 일도 없음 — 맡은 세션에 메시지로 무엇이 필요한지 물어보세요"},
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
@@ -111,7 +111,7 @@ const labels = {
     reviewScope: "Review repeat approval", grantScope: "Allow identical checks",
     scopeHint: "This turn, directory and command only. Up to 3 uses including this one, for 15 minutes. Revoke at any time.",
     recommend: "Recommended", expiresAt: "Respond by", allowOnce: "Allow once", cancelTurn: "Deny and stop turn",
-    askNotes: {tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply.",
+    askNotes: {tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", tabMany: "This tab may have more than one prompt — open 'Show tab screen' below and check the command before you answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply.",
       replyMissing: "The original question is unavailable. Open the chat to check.",
       action: "No question to answer — do the above, then tell the session with a message", actionMissing: "No question and no recorded action — message the session to ask what it needs"},
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
@@ -2005,7 +2005,7 @@ function askPanel(row) {
   if (ask.note) {
     // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)
     if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
-    const elsewhere = ask.note === "tab" && !ask.screen;  // read-only: there is no tab screen to open here
+    const elsewhere = ["tab", "tabMany"].includes(ask.note) && !ask.screen;  // read-only: there is no tab screen to open here
     if (ask.note !== "reply" || !said) box.append(node("p", elsewhere ? words().askElsewhere : words().askNotes[ask.note] || ask.note));
     const reply = ask.note === "reply" && writable && row.message?.to ? row.message : null;
     ask.options.forEach((label, index) => {

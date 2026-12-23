@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- The web keeps showing the command and its risk label for a permission request that is still open after its channel button expires (10 minutes by default). Before, the command and the `rm -rf` warning disappeared and only "Answer in the tab" was left, so you could answer without knowing what you allowed. They are shown only when the record is known to be the open prompt. Commands with secrets appear only in a prompt that you can answer there, and not in lists, the read-only view or an expired prompt. An old question no longer hides the prompt that is open now. The Tasks and Needs you lists also show "⚠ Risky", as the terminal does.
+- The web keeps showing the command and its risk label for a permission request that is still open after its channel button expires (10 minutes by default). Before, the command and the `rm -rf` warning disappeared and only "Answer in the tab" was left, so you could answer without knowing what you allowed. They are shown only when the record is known to be the open prompt. Commands that look like they contain a secret appear only in a prompt that you can answer there, and not in lists, the read-only view or an expired prompt. An old question no longer hides the prompt that is open now. The Tasks and Needs you lists also show "⚠ Risky", as the terminal does.
 
 ## [0.2.22] - 2026-12-23
 

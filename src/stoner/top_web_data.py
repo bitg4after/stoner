@@ -27,6 +27,7 @@ t = i18n.translator({
     "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
     "작업 경로": "Worktrees", "티켓": "Ticket",
     "Codex 화면에서 확인": "Review the Codex screen", "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
+    "비밀값이 있을 수 있어 명령을 가림": "Command hidden: it may contain a secret",
     "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
     "내 액션 필요": "Needs your action", "내 액션": "your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
@@ -271,7 +272,7 @@ def _ask_fields(kind, tool, summary, options, danger, command):
     if danger:
         from stoner import remote
         ask["danger"] = _text(remote.t(danger) if danger != "?" else remote.t("내용 모름"))
-        ask["secret"] = danger == remote.SECRET or remote.SECRET in remote.dangers(summary or "", command)
+        ask["secret"] = danger == remote.SECRET or remote.SECRET in remote.dangers(command or summary or "")  # 보이는 글만
     return ask
 
 
@@ -301,9 +302,10 @@ def _open_asks(conn, sid, now):
         ref, = conn.execute("SELECT rowid FROM remote_ask WHERE token=?", (row["token"],)).fetchone()
         found.append((f"request:{ref}", ask, row["created_at"]))
     # 글 질문은 답이 와도 한동안 남음. 그것만 있으면 지금 떠 있는 확인창을 가리지 않게 앞에 둠
-    if all(ask["kind"] == "question" for _, ask, _ in found) and (ask := _tab_ask(conn, sid, now)):
-        since, = conn.execute("SELECT since FROM session_wait WHERE session_id=?", (sid,)).fetchone()
-        found.insert(0, (f"tab:{sid}:{since}", ask, since))
+    wait = conn.execute("SELECT since FROM session_wait WHERE session_id=? AND cleared_at IS NULL", (sid,)).fetchone()
+    if wait and all(ask["kind"] == "question" and at < wait[0] - remote.STALE_SLACK for _, ask, at in found) \
+            and (ask := _tab_ask(conn, sid, now)):
+        found.insert(0, (f"tab:{sid}:{wait[0]}", ask, wait[0]))
     return found
 
 
@@ -320,14 +322,19 @@ def _closed_request(conn, session_id, reason, since, key) -> list[dict]:
     """채널 버튼으로는 더 답할 수 없지만 아직 열려 있는 창의 기록 (없거나 어느 것인지 모르면 빈 목록). 내용만 보임.
     다른 창의 명령을 보이면 안 됨: 대기에 키(도구·입력)가 있으면 그 키의 최근 기록만, 없으면 그 대기의 기록이 상태와 관계없이 하나일 때만."""
     from stoner import remote
-    kind = "permission" if reason == "permission" else "choice"
-    where, value = ("wait_key = ?", key) if key else ("created_at >= ?", (since or 0) - remote.STALE_SLACK)
-    rows = remote._rows(conn, f"session_id = ? AND state <> 'reissued' AND kind IN ('permission', 'choice') AND {where} "
-                        "ORDER BY created_at DESC, rowid DESC LIMIT 2", (session_id, value))
-    if not rows or not key and len(rows) > 1:
+    base, start = "session_id = ? AND state <> 'reissued' AND kind IN ('permission', 'choice') AND ", (since or 0) - remote.STALE_SLACK
+    here = remote._rows(conn, base + "created_at >= ?", (session_id, start))
+    rows = remote._rows(conn, base + "wait_key = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", (session_id, key)) if key else here
+    if len(rows) != 1:
         return []
     row = rows[0]
-    return [row] if row["kind"] == kind and row["mode"] in (None, "hook") and row["answered_at"] is None else []
+    if row["mode"] not in (None, "hook") or row["answered_at"] is not None:
+        return []
+    if not key and row["kind"] != ("permission" if reason == "permission" else "choice"):
+        return []
+    # 병렬 도구가 창을 여럿 띄우면 화면에는 앞의 창이 있을 수 있음 (답이 기록되지 않은 앞 창과 구분할 수 없음)
+    row["others"] = any(other["wait_key"] != key and other["answered_at"] is None for other in here) if key else False
+    return [row]
 
 
 def _tab_ask(conn, session_id, now):
@@ -350,8 +357,8 @@ def _tab_ask(conn, session_id, now):
         return {**blank, "tool": "Codex", "note": "codex"}
     rows = remote._rows(
         conn, "session_id = ? AND state = 'recorded' AND mode IS NULL AND kind IN ('permission', 'choice') "
-        "AND (created_at >= ? OR wait_key = ?) ORDER BY created_at DESC, rowid DESC LIMIT 2",
-        (session_id, (since or 0) - remote.STALE_SLACK, tool_key))
+        "AND (wait_key = ? OR (created_at >= ? AND (wait_key IS NULL OR ? IS NULL))) ORDER BY created_at DESC, rowid DESC LIMIT 2",
+        (session_id, tool_key, (since or 0) - remote.STALE_SLACK, tool_key))  # 키가 다르면 다른 창의 기록
     closed = not rows
     if closed:
         rows = _closed_request(conn, session_id, reason, since, tool_key)
@@ -361,7 +368,7 @@ def _tab_ask(conn, session_id, now):
     row = rows[0]
     ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
     if closed:
-        return {**ask, "note": "tab"}
+        return {**ask, "note": "tabMany" if row.pop("others") else "tab"}
     # 화면 확인(remote._shows)이 그 창을 가려낼 수 있을 때만 웹 답: 같은 대기에 기록된 창이 하나이고 Bash 명령·파일 이름이
     # 있는 도구. 그 밖의 도구(MCP·WebFetch 등)는 확인 창 문구만 보므로 다른 창에 y 가 들어갈 수 있음 → 탭에서
     screenable = row["tool_name"] in ("Bash", *remote.SAFE_EDIT_TOOLS, "Read") and (row["summary"] or "").strip()
@@ -445,7 +452,7 @@ def _task_row(conn, r, now, jira_base, writable):
     return row
 
 
-ASK_NOTES = {"tab": "탭에서 답해야 함", "codex": "Codex 탭에서 답해야 함", "reply": "사용자 답 대기",
+ASK_NOTES = {"tab": "탭에서 답해야 함", "tabMany": "탭에서 답해야 함", "codex": "Codex 탭에서 답해야 함", "reply": "사용자 답 대기",
              "actionMissing": "해야 할 일 미기록"}
 
 
@@ -461,10 +468,11 @@ def _attach_ask(row, ask, writable, sid=None):
         ask.pop("reissued", None)
     # 가림 규칙이 못 잡는 비밀값 모양이 있어, 그 명령은 답하는 창에만 보이고 목록과 답할 수 없는 화면에는 넣지 않음
     secret = ask.pop("secret", False)
+    masked = t("비밀값이 있을 수 있어 명령을 가림")
     if secret and not ask.get("token"):
-        ask["summary"] = ""
-    said = "" if secret else ask["summary"][:100]
-    note = ask.get("note") or ("tab" if secret else None)
+        ask["summary"] = masked
+    said = masked if secret else ask["summary"][:100]
+    note = ask.get("note")
     # 회신 대기는 이유 줄에 이미 대기·질문이 있으면 그대로 (없을 때만 '사용자 답 대기')
     if not said and note in ASK_NOTES and (note != "reply" or not row["reason"]):
         said = t("Codex 화면에서 확인") if writable and note == "codex" else t(ASK_NOTES[note])
