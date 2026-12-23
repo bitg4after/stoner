@@ -163,13 +163,15 @@ def _finish(conn, session_id: str, now: float, keys: list[str]) -> bool:
         ended = conn.execute(
             "UPDATE remote_ask SET closed_at = ? WHERE token = (SELECT r.token FROM remote_ask r JOIN agent_session s USING (session_id) "
             "WHERE r.session_id = ? AND r.wait_key IN (?, ?) AND r.closed_at IS NULL AND r.answer IS NOT 'n' "
+            "AND r.state NOT IN ('reissued', 'skipped') "
             "AND r.created_at >= COALESCE(s.last_prompt_at, 0) - 1 "
             "ORDER BY r.answered_at IS NULL, r.created_at LIMIT 1) RETURNING COALESCE(origin_at, created_at)",
             (now, session_id, *keys)).fetchone()
         return ended is not None and conn.execute(
             "UPDATE session_wait SET tool_use_id = r.wait_key FROM (SELECT wait_key FROM remote_ask WHERE session_id = ?1 "
             "AND kind = 'permission' AND (mode IS NULL OR mode = 'away-key') AND wait_key NOT IN (?2, ?3) AND answered_at IS NULL "
-            "AND closed_at IS NULL AND state <> 'reissued' AND ABS(created_at - ?4) < ?5 ORDER BY created_at LIMIT 1) r "
+            "AND closed_at IS NULL AND state <> 'reissued' AND ABS(COALESCE(origin_at, created_at) - ?4) < ?5 "
+            "ORDER BY COALESCE(origin_at, created_at) LIMIT 1) r "
             "WHERE session_id = ?1 AND cleared_at IS NULL AND tool_use_id IN (?2, ?3)",
             (session_id, *keys, ended[0], TOGETHER_SEC)).rowcount > 0
 

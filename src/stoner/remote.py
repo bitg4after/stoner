@@ -1814,15 +1814,17 @@ def _is_open(conn, row: dict, screen: str, deny: bool = False) -> bool:
 
 def _rivals(conn, row: dict, screen: str) -> bool:
     """떠 있는 창의 것일 수도 있는 다른 열린 요청이 있는지 (같은 파일을 고치는 요청 둘, 빈칸만 다른 명령 등).
-    마지막 프롬프트 뒤에 기록한 것을 모두 봄: 대기(session_wait)는 Stop 이나 새 창으로 바뀌어도 앞 창이 떠 있을 수 있음."""
+    마지막 프롬프트 뒤에 기록한 것을 모두 봄: 대기(session_wait)는 Stop 이나 새 창으로 바뀌어도 앞 창이 떠 있을 수 있음.
+    하위 에이전트의 창(머리글 ' · from the … agent')은 프롬프트를 넘겨서도 떠 있을 수 있어 더 옛것까지 봄."""
     from stoner import claude_dialog
     if conn is None:
         return False
     dialog = claude_dialog.read(screen)
-    others = _rows(conn, "session_id = ?1 AND token <> ?2 AND kind = 'permission' AND wait_key IS NOT ?3 AND answered_at IS NULL "
-                   "AND closed_at IS NULL AND state <> 'reissued' AND created_at >= COALESCE("
-                   "(SELECT last_prompt_at FROM agent_session WHERE session_id = ?1), 0) - ?4",
-                   (row["session_id"], row["token"], row.get("wait_key"), STALE_SLACK))
+    older = dialog is not None and " · from the " in dialog.title
+    others = _rows(conn, "session_id = ?1 AND token <> ?2 AND kind = 'permission' AND (wait_key IS NOT ?3 OR cwd IS NOT ?4) "
+                   "AND answered_at IS NULL AND closed_at IS NULL AND state NOT IN ('reissued', 'skipped') AND (?5 OR created_at >= "
+                   "COALESCE((SELECT last_prompt_at FROM agent_session WHERE session_id = ?1), 0) - ?6)",
+                   (row["session_id"], row["token"], row.get("wait_key"), row.get("cwd"), older, STALE_SLACK))
     return any(dialog is None or claude_dialog.could_be(other, dialog) for other in others)
 
 
@@ -1868,7 +1870,12 @@ def _deny_first(conn, row: dict, now: float) -> bool:
 def _open_on_screen(conn, row: dict) -> bool:
     """기록한 그 창이 아직 그 세션 화면에 떠 있고 그 뒤 활동이 없음. 터미널을 모르면 False."""
     surface = None if _passed(conn, row) else _surface(conn, row["session_id"], row)
-    return bool(surface) and _on_screen(row, _dialog_screen(surface))
+    if not surface:
+        return False
+    screen = _dialog_screen(surface)
+    if row["kind"] == "permission" and not _allowable(row):  # 창 모양을 모르는 도구: 거부 버튼만 다시 줌
+        return not card_shown(screen) and _is_open(conn, row, screen, deny=True)
+    return _on_screen(row, screen)
 
 
 class Closed(ValueError):
@@ -2129,7 +2136,7 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
                 text = t("그 창일 수 있는 다른 요청이 열려 있어 보내지 않음 — 탭에서 확인하세요")
             else:
                 text = t("화면의 확인 창이 이 요청인지 확인하지 못해 보내지 않음 — 탭에서 확인하세요")
-                if source == "channel" and _allowable(row):
+                if source == "channel" and _allowable(row) and not card_shown(screen):
                     text += t(" (/pending 으로 지금 열린 창의 버튼을 받을 수 있음)")
             return _unanswered(conn, row, choice, source, text, now), None
     if durable_choice:

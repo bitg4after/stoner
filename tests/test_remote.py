@@ -1604,6 +1604,54 @@ def test_away_says_the_dialog_is_already_closed(env, closed):
     assert "이미 닫혀" in text and "거부함" not in text and state(conn, token) == "done"
 
 
+def test_a_reissued_button_does_not_block_the_next_edit(env):
+    conn, calls = env
+    calls["screen"] = EDIT
+    one = {"file_path": "/lab/proj/a.py", "old_string": "x", "new_string": "y"}
+    first = _request(100.0, "Edit", one)
+    with conn:
+        remote.reissue(conn, _row(conn, first), 110.0)
+    _finish(120.0, "Edit", one)
+    token = _request(130.0, "Edit", {"file_path": "/lab/proj/a.py", "old_string": "z", "new_string": "w"})
+    assert remote._is_open(conn, _row(conn, token), EDIT)
+
+
+def test_a_long_command_waiting_behind_does_not_block_the_open_one(env):
+    conn, calls = env
+    token = _request(100.0, "Bash", {"command": "touch one.txt"})
+    _request(100.1, "Bash", {"command": "\n".join(f"touch file-{i}.txt" for i in range(200))})
+    assert remote._is_open(conn, _row(conn, token), SCREENS["parallel"])
+
+
+def test_the_same_command_in_another_folder_is_another_request(env):
+    conn, calls = env
+    token = _request(100.0, "Bash", {"command": "touch one.txt"})
+    with conn:
+        conn.execute("UPDATE remote_ask SET cwd = '/lab/other', wait_key = 'same'")
+    second = _request(100.1, "Bash", {"command": "touch one.txt"})
+    with conn:
+        conn.execute("UPDATE remote_ask SET wait_key = 'same'")
+    assert not remote._is_open(conn, _row(conn, token), SCREENS["parallel"])
+    assert not remote._is_open(conn, _row(conn, second), SCREENS["parallel"])
+
+
+def test_a_subagent_dialog_may_be_older_than_the_last_prompt(env):
+    conn, calls = env
+    agent = EDIT.replace(" Edit file", " Edit file · from the general-purpose agent")
+    _request(100.0, "Edit", {"file_path": "/lab/proj/a.py", "old_string": "x", "new_string": "y"})
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = 110 WHERE session_id = 's1'")
+    token = _request(120.0, "Edit", {"file_path": "/lab/proj/a.py", "old_string": "z", "new_string": "w"})
+    assert remote._is_open(conn, _row(conn, token), EDIT) and not remote._is_open(conn, _row(conn, token), agent)
+
+
+def test_pending_renews_the_deny_button_of_an_unknown_dialog(env):
+    conn, calls = env
+    calls["screen"] = SCREENS["parallel"].replace(" Bash command", " Use skill")
+    token = _request(100.0, "Skill", {"skill": "x"})
+    assert "Skill" in command(conn, 1, "/pending", 120.0) and state(conn, token) == "reissued"
+
+
 def test_away_does_not_say_denied_when_the_dialog_stays_open(env):
     conn, calls = env
     ch = ButtonChannel()

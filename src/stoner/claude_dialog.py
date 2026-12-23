@@ -100,7 +100,7 @@ def _same(recorded: str, shown: list[str], width: int) -> bool:
     있을 때만 (접힌 것). 'a⏎rm b' 와 'a rm b' 는 다른 명령."""
     recorded = "".join(f"<U+{ord(ch):04X}>" if unicodedata.category(ch) == "Cf" else ch for ch in recorded)  # 안 보이는 글자의 표시
     left = [x.expandtabs(8).rstrip() for x in recorded.strip("\n").split("\n")]
-    shown = [x.rstrip() for x in shown]
+    shown = "\n".join(x.rstrip() for x in shown).strip("\n").split("\n")
     if not any(left) or not any(shown):
         return False
     for line in left:
@@ -231,7 +231,7 @@ def matches(row: dict, dialog: Dialog, same=_same) -> bool | None:
     """그 창이 기록한 요청의 창인지. 이 도구의 창 모양을 모르거나 기록이 잘려 말할 수 없으면 None."""
     from stoner import remote
     tool, summary = row.get("tool_name") or "", (row.get("full_summary") or row.get("summary") or "").strip()
-    unsure = None if row.get("truncated") else False
+    unsure = None if row.get("truncated") and not row.get("full_summary") else False
     title, head, question = dialog.title, dialog.head, dialog.question
     if dialog.card:
         return _card(tool, row, summary, dialog.body)
@@ -241,7 +241,7 @@ def matches(row: dict, dialog: Dialog, same=_same) -> bool | None:
         if not title.startswith("Bash command") or not plain:
             return False
         return (same(command, dialog.body, dialog.width) if dialog.framed else
-                _loose(f"{command} {desc}", head) or _loose(command, head)) or unsure
+                _loose(f"{command} {desc}", head) or _loose(command, head)) or (not row.get("command") and unsure)
     if tool == "Read":
         shown = "".join(x.strip() for x in dialog.body if x.strip())
         return title.startswith("Read file") and plain and _path(_LINES.sub("", shown.removeprefix("Read(").removesuffix(")")), row)
