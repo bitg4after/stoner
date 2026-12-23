@@ -877,6 +877,37 @@ def test_task_list_keeps_the_wait_reason_at_every_width(db, cols):
         assert "메모 0" not in "".join(lines) and any("✎" in line for line in lines)
 
 
+@pytest.mark.parametrize("cols", [48, 80, 132, 170])
+def test_session_list_shows_what_each_session_waits_for(db, cols):
+    from stoner import goals, tags
+    conn, _ = db
+    now = time.time()
+    app, waiting = _board_app(conn, now)
+    with conn:
+        for sid, title in (("lead", "릴리스 담당"), ("plain", None)):
+            conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES(?,'claude',?,?,?,?)",
+                         (sid, os.getpid(), now, now, title))
+        for name, due in (("launch", "2099-01-01"), ("later", "2099-02-01")):
+            goals.add(conn, name, "Ship", due, ["Ready"], now)
+            tags.add_task(conn, waiting, [name], now, "manual")
+        goals.register_orchestrator(conn, "launch", "lead", now)
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('lead',?,'question')", (now - 600,))
+    app.reload()
+    app.active = 2
+    screen = FakeScreen(40, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(40)]
+    lead = next(i for i, line in enumerate(lines) if "릴리스 담당" in line)
+    assert "#launch" in lines[lead] and "질문 대기 10분 · 핵심 결과 0/1" in lines[lead + 1]
+    worker = next(i for i, line in enumerate(lines) if "Release worker" in line)
+    assert worker > lead and "↳" in lines[worker] and "권한 확인 대기 47분" in lines[worker + 1]
+    if cols >= 80:
+        assert "Bash · git push" in lines[worker + 1] and "#later" in lines[worker] and "claude" in lines[worker]
+    assert any("plain" in line for line in lines)  # 제목 없는 세션은 ID 로
+    text = top.once("/r", 200)
+    assert "권한 확인 대기 47분" in text and "git push" not in text
+
+
 @pytest.mark.parametrize("style", ["badge", "panel", "table"])
 def test_narrow_task_list_never_shows_a_row_under_another_group(db, style):
     from stoner import tasks
