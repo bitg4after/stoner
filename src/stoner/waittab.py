@@ -161,6 +161,13 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
     권한 확인한 도구가 기록돼 있으면 PostToolUse 는 그 도구 것만 풂 (병렬 도구 호출 중 다른 도구가 먼저 끝나도 그대로).
     그 도구는 tool_use_id 또는 (Claude 처럼 확인 창 입력에 ID 가 없으면) 도구 이름·입력 키(input_key)로 맞춤."""
     now = time.time() if now is None else now
+    if event in ("PostToolUse", "PostToolUseFailure") and (done := [k for k in (tool_use_id, input_key) if k]):
+        # 함께 부른 도구 가운데 끝난 것의 확인 창에 표시 → 남은 창과 헷갈리지 않게 (remote._is_open·_moved_on)
+        with conn:
+            conn.execute("UPDATE remote_ask SET closed_at = ?1 WHERE token = (SELECT token FROM remote_ask WHERE session_id = ?2 "
+                         "AND wait_key IN (?3, ?4) AND closed_at IS NULL AND created_at >= COALESCE((SELECT since FROM session_wait "
+                         "WHERE session_id = ?2), 0) - 1 ORDER BY answered_at IS NULL, created_at DESC LIMIT 1)",
+                         (now, session_id, *(done + done)[:2]))
     # Read the restore record under the same lock as the asynchronous move.
     result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key),
                      wait=0.3 if event else 5.0)

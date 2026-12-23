@@ -8,7 +8,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- Allow and Deny from the web, Telegram and Slack no longer go to a different prompt that is on screen. When Claude calls several tools together, it shows one prompt at a time, and allowing the later command could approve the command shown first. Keys are now sent only when the command inside the open prompt is the requested one. Otherwise you are told that nothing was sent. Commands too long to fit on screen must be answered in the tab.
+- Allow and Deny from the web, Telegram and Slack no longer go to a different prompt that is on screen. When Claude calls several tools together, it shows one prompt at a time, and allowing the later command could approve the command shown first. Keys are now sent only when the command inside the open prompt is the requested one. Otherwise you are told that nothing was sent. Tools whose prompt stoner does not recognize, such as `Skill`, must be answered in the tab.
+- When several tools are called together, the button you get is for the prompt that is open now. Requests in the middle can be answered too.
+- In away mode, if the prompt of a risky action could not be closed, you are told that the session is still waiting instead of "denied".
 
 ## [0.2.22] - 2026-12-23
 

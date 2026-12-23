@@ -4,38 +4,45 @@
 둘째 요청의 '허용' 이 첫 명령을 승인함 → 창의 명령 칸과 기록이 글자까지 같을 때만 같은 창으로 봄.
 잘렸거나 모르는 모양이면 같다고 하지 않음 (키를 넣지 않고 탭에서 확인하게 함).
 
-    ────────────────                 창 위 가로줄 (대화 글과의 경계)
-     Bash command                    머리글 (하위 에이전트면 ' · from the … agent')
-     Create one.txt file             에이전트 설명 (명령이 아님)
-    ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-     touch one.txt                   명령 칸 (여러 줄·접힌 줄은 앞에 │)
-    ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-     Do you want to proceed?
-     ❯ 1. Yes
+────────────────                 창 위 가로줄. 진짜 테두리는 첫 칸에서 시작하고 창 안의 글은 모두 들여 씀
+ Bash command                    머리글 (하위 에이전트면 ' · from the … agent')
+ Create one.txt file             에이전트 설명 (명령이 아님)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch one.txt                   명령 칸. 여러 줄이거나 접히면 줄마다 앞에 │ (접힌 줄은 끊긴 자리의 빈칸이 남음)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
 """
 import json
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 
-_RULE = re.compile(r"^(?:[─━]{10,}|╭[─━]{4,}╮?)")  # 새 형식의 가로줄 · 예전 상자의 윗줄 (명령 속 가로줄은 │ 뒤라 안 걸림)
+_RULE = re.compile(r"^(?:[─━]{10,}|╭[─━]{4,})")  # 새 형식의 가로줄 · 예전 상자의 윗줄
 _DASHES = re.compile(r"^╌{10,}$")
 _CARD = re.compile(r"^╭\s*Run anyway\?", re.I)
 _CARD_END = re.compile(r"^(?:╰\s*)?ctrl\+x\s+y\b", re.I)
+_OPTION = re.compile(r"^[\s│┃]*(?:[❯›>]\s*)?1[.)]\s")
 _FILE_TITLE = re.compile(r"^(?:create|edit|overwrite|write|update)\s+(?:file|notebook)\b", re.I)
+_NOTEBOOK_ACTION = re.compile(r"^(?:Replace|Insert|Delete)\b")
+_KNOWN_TITLE = re.compile(r"^(?:Bash command|Read file|Fetch|Ready to code)\b")
+_NAME = re.compile(r"^[A-Za-z_$][\w$]*$")
+WRAP_SLACK = 8  # 창 너비에서 여백을 뺀 만큼 차 있어야 접힌 줄로 봄
 
 
 @dataclass
 class Dialog:
     title: str
-    head: list[str]     # 머리글과 명령 칸 사이 (설명·파일 이름)
-    body: list[str]     # 명령 칸. 칸이 없는 예전 상자면 머리글 아래 전부
-    framed: bool        # 명령 칸이 따로 있음
-    card: bool = False  # 새 단축키 줄 창 (auto mode 거부 카드)
+    head: list[str]      # 머리글과 명령 칸 사이 (설명·파일 이름). 칸이 없으면 머리글 아래 전부
+    body: list[str]      # 명령 칸 (줄 앞의 빈칸 그대로)
+    question: str = ""
+    framed: bool = False
+    width: int = 0
+    card: bool = False   # 새 단축키 줄 창 (auto mode 거부 카드)
 
 
 def _inner(line: str) -> str:
-    """창 안쪽 글: 앞의 │(여러 줄 명령·상자)와 상자 오른쪽 │ 를 뺌."""
     line = line.strip()
     if line[:1] in ("│", "┃"):
         line = line[1:]
@@ -53,14 +60,19 @@ def read(screen: str) -> Dialog | None:
     from stoner import remote
     if not remote.dialog_shown(screen):
         return None
-    lines = [line.strip() for line in screen.splitlines()]
+    lines = [line.rstrip() for line in screen.splitlines()]
     if remote.card_shown(screen):
         end = next(i for i in range(len(lines) - 1, -1, -1) if _CARD_END.match(lines[i].strip("│┃ ")))
         top = next((i for i in range(end - 1, -1, -1) if _CARD.match(lines[i])), None)
-        return Dialog("", [], _text(lines[(-1 if top is None else top) + 1:end]), False, card=True)
+        body = _text(lines[top + 1:end]) if top is not None else _text(lines[:end])[-1:]
+        return Dialog("", [], body, card=True)
     ask = max((i for i, line in enumerate(lines) if any(m in line for m in remote.DIALOG_MARKS)), default=None)
     if ask is None:
         return None
+    option = next((i for i in range(ask + 1, len(lines)) if _OPTION.match(lines[i])), None)
+    if option is None:
+        return None
+    question = " ".join(_text(lines[ask:option]))
     tops = [i for i in range(ask) if _RULE.match(lines[i])]
     while tops and not _text(lines[tops[-1] + 1:ask]):  # 계획 승인 창은 질문 바로 위에도 가로줄이 있음
         ask = tops.pop()
@@ -71,28 +83,53 @@ def read(screen: str) -> Dialog | None:
     if marks and len(marks) != 2:
         return None
     title, *head = _text(block[:marks[0]] if marks else block)
-    return Dialog(title, head if marks else [], _text(block[marks[0] + 1:marks[1]]) if marks else head, bool(marks))
+    if not marks:
+        return Dialog(title, head, [], question)
+    body = [line[3:] if line.startswith(" │ ") else "" if line == " │" else line[1:] for line in block[marks[0] + 1:marks[1]]]
+    return Dialog(title, head, body, question, True, _width(block[marks[0]]))
 
 
-def _same(recorded: str, shown: list[str]) -> bool:
-    """화면은 긴 줄을 접음 → 줄이 바뀌는 곳의 빈칸만 있어도 없어도 되고, 나머지 글자와 띄어쓰기는 모두 같아야 함."""
-    left = " ".join(recorded.split())
+def _width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def _same(recorded: str, shown: list[str], width: int) -> bool:
+    """명령 칸 전체가 기록과 같은지. 줄바꿈과 빈칸을 구분함: 기록에 줄바꿈이 없는 곳에서 화면 줄이 바뀌면 그 줄이 꽉 차
+    있을 때만 (접힌 것). 'a⏎rm b' 와 'a rm b' 는 다른 명령."""
+    left = [line for line in (x.expandtabs(8).rstrip() for x in recorded.split("\n")) if line.strip()]
+    shown = [line for line in (x.rstrip() for x in shown) if line.strip()]
     if not left or not shown:
         return False
-    for line in shown:
-        line = " ".join(line.split())
-        if not left.startswith(line):
+    for line in left:
+        if not shown or not line.startswith(shown[0]):
             return False
-        left = left[len(line):].lstrip(" ")
-    return not left
+        last = shown.pop(0)
+        line = line[len(last):]
+        while line.strip():
+            if not shown:
+                return False
+            piece = shown.pop(0)
+            if not line.startswith(piece):
+                line, piece = line.lstrip(" "), piece.lstrip(" ")
+            if not piece or not line.startswith(piece):
+                return False
+            if _width(last) + _width(re.match(r"\s*\S*", piece)[0]) < width - WRAP_SLACK:
+                return False
+            last, line = piece, line[len(piece):]
+    return not shown
 
 
-def _path(shown: list[str], row: dict) -> bool:
+def _loose(recorded: str, shown: list[str]) -> bool:
+    """명령 칸이 없는 예전 상자·카드: 줄이 바뀐 까닭을 알 수 없어 빈칸은 있고 없음만 봄."""
+    return bool(shown) and "".join(recorded.split()) == "".join("".join(shown).split())
+
+
+def _path(shown: str, row: dict) -> bool:
     """창의 파일 이름은 작업 폴더 기준이라 그 폴더로 풀어 견줌. 이름만 같은 다른 폴더의 파일은 같은 창이 아님."""
-    cwd, name = row.get("cwd") or "", os.path.expanduser("".join(shown))
+    cwd, name = row.get("cwd") or "", os.path.expanduser(shown)
     if not name or not (cwd or os.path.isabs(name)):
         return False
-    here = [os.path.realpath(os.path.join(cwd, x)) for x in (name, os.path.expanduser(row["summary"].strip()))]
+    here = [os.path.realpath(os.path.join(cwd, x)) for x in (name, os.path.expanduser((row.get("summary") or "").strip()))]
     return here[0] == here[1]
 
 
@@ -105,42 +142,94 @@ def _command(row: dict) -> tuple[str, str]:
     from stoner import remote
     summary = row.get("summary") or ""
     command = row.get("command")
-    for mark in {remote._EN["에이전트 설명: {desc}"], "에이전트 설명: {desc}"}:
+    for mark in (remote._EN["에이전트 설명: {desc}"], "에이전트 설명: {desc}"):
         lead, found, desc = summary.rpartition("\n\n" + mark.removesuffix("{desc}"))
         if found:
             return command or lead, desc
     return command or summary, ""
 
 
-def matches(row: dict, dialog: Dialog) -> bool:
-    """그 창이 기록한 요청의 창인지."""
+def _value(value) -> str:
+    """MCP 창에 보이는 값 모양 (12-24 실측: ["a", "b c"] · { x: 1, y: { z: "한글" } })."""
+    if isinstance(value, dict):
+        inner = ", ".join(f"{k if _NAME.match(k) else json.dumps(k, ensure_ascii=False)}: {_value(v)}" for k, v in value.items())
+        return "{ " + inner + " }" if inner else "{}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_value, value)) + "]"
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _mcp(tool: str, summary: str, dialog: Dialog) -> bool:
+    try:
+        given = json.loads(summary or "{}")
+    except ValueError:
+        return False  # 잘린 기록
+    name = _letters(tool.removeprefix("mcp__"))  # 창에는 'lab — Note It Tool: (MCP)' 처럼 보임
+    label = " ".join(dialog.head) if dialog.framed else next(iter(dialog.head), "")
+    if not isinstance(given, dict) or not dialog.title.startswith("Tool use") or _letters(label) not in (name + "toolmcp", name + "mcp"):
+        return False
+    if not given:
+        return not dialog.framed
+    body, keys = [line for line in dialog.body if line.strip()], list(given)
+    for key, following in zip(keys, [*keys[1:], None]):
+        if not body:
+            return False
+        if body[0] == f"{key}:" and isinstance(given[key], str):  # 길거나 여러 줄인 글은 다음 줄부터 '  │ ' 뒤에
+            end = next((i for i, line in enumerate(body[1:], 1) if not line.startswith("  │")), len(body))
+            if not _same(given[key], [line[4:] for line in body[1:end]], dialog.width - 4):
+                return False
+        else:
+            end = len(body) if following is None else next(
+                (i for i, line in enumerate(body[1:], 1) if line == f"{following}:" or line.startswith(f"{following}: ")), len(body))
+            if not _same(f"{key}: {_value(given[key])}", body[:end], dialog.width):
+                return False
+        body = body[end:]
+    return not body
+
+
+def _card(tool: str, row: dict, summary: str, body: list[str]) -> bool:
+    """카드: 'Claude says: <설명>' 한 줄(없을 수도, 접힐 수도) 아래 명령. 그 밖의 줄이 위에 있으면 명령의 앞부분일 수 있음."""
+    command, desc = _command(row) if tool == "Bash" else (summary, "")
+    for i in range(len(body)):
+        before = body[:i]
+        if any(_loose(text, body[i:]) for text in (command, f"{tool}({command})")) and (
+                not before or before[0].startswith("Claude says:") and (i == 1 or bool(desc) and _loose("Claude says: " + desc, before))):
+            return True
+    return False
+
+
+def matches(row: dict, dialog: Dialog) -> bool | None:
+    """그 창이 기록한 요청의 창인지. 이 도구의 창 모양을 몰라 말할 수 없으면 None."""
     from stoner import remote
     tool, summary = row.get("tool_name") or "", (row.get("summary") or "").strip()
-    body = dialog.body
-    if dialog.card:  # 명령은 단축키 줄 바로 위. 앞의 설명은 어디까지인지 몰라 끝에서부터 견줌
-        command = _command(row)[0] if tool == "Bash" else summary
-        return any(_same(text, body[i:]) for i in range(len(body)) for text in (command, f"{tool}({command})"))
+    title, head, question = dialog.title, dialog.head, dialog.question
+    if dialog.card:
+        return _card(tool, row, summary, dialog.body)
+    plain = question.startswith("Do you want to proceed?")
     if tool == "Bash":
         command, desc = _command(row)
-        return dialog.title.startswith("Bash command") and (
-            _same(command, body) or not dialog.framed and bool(desc) and _same(f"{command} {desc}", body))
+        if not title.startswith("Bash command") or not plain:
+            return False
+        return _same(command, dialog.body, dialog.width) if dialog.framed else _loose(f"{command} {desc}", head) or _loose(command, head)
     if tool == "Read":
-        shown = "".join(body)
-        return dialog.title.startswith("Read file") and _path([shown.removeprefix("Read(").removesuffix(")")], row)
+        shown = "".join(x.strip() for x in dialog.body if x.strip())
+        return title.startswith("Read file") and plain and _path(shown.removeprefix("Read(").removesuffix(")"), row)
     if tool in remote.SAFE_EDIT_TOOLS:
-        return bool(_FILE_TITLE.match(dialog.title)) and _path(dialog.head if dialog.framed else body[:1], row)
+        end = next((i for i, line in enumerate(head) if _NOTEBOOK_ACTION.match(line)), len(head)) if tool == "NotebookEdit" else len(head)
+        shown = "".join(head[:end]) if dialog.framed else next(iter(head), "")
+        name = "".join(os.path.basename(summary).split())
+        return bool(_FILE_TITLE.match(title)) and _path(shown, row) and name in "".join(question.split())
     if tool in ("계획 승인", remote._EN["계획 승인"]):
-        return dialog.title.startswith("Ready to code")  # 계획 창은 한 번에 하나
+        return title.startswith("Ready to code") and question.startswith("Would you like to proceed?")  # 계획 창은 한 번에 하나
     if tool == "WebFetch":
-        end = next((i for i, line in enumerate(body) if line.startswith("prompt:")), len(body))
-        return dialog.title.startswith("Fetch") and _same("url: " + summary, body[:end])
+        end = next((i for i, line in enumerate(dialog.body) if line.startswith("prompt:")), len(dialog.body))
+        return title.startswith("Fetch") and "to fetch this content" in question and _same("url: " + summary, dialog.body[:end], dialog.width)
+    if tool == "WebSearch":
+        return title.startswith("Tool use") and plain and _same(f"Web Search({_value(summary)})", dialog.body, dialog.width)
     if tool.startswith("mcp__"):
-        try:
-            given = json.loads(summary)
-        except ValueError:
-            return False
-        name = _letters(tool.removeprefix("mcp__"))  # 창에는 'lab — Note It Tool: (MCP)' 처럼 보임
-        if not isinstance(given, dict) or _letters(" ".join(dialog.head)) not in (name + "toolmcp", name + "mcp"):
-            return False
-        return _same("\n".join(f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in given.items()), body) if given else not body
-    return False
+        return plain and _mcp(tool, summary, dialog)
+    if _KNOWN_TITLE.match(title) or _FILE_TITLE.match(title) or "(MCP)" in " ".join(head):
+        return False  # 다른 도구의 창
+    return None

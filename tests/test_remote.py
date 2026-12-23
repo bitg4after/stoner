@@ -7,6 +7,8 @@ import pytest
 from stoner import adapters, agents, hook, ingress, mailbox, remote, store, watchdog
 from stoner.channels import Inbound
 from stoner.channels.telegram import bot as telegram
+from tests.test_claude_dialog import LONG as WRAPPED
+from tests.test_claude_dialog import SCREENS
 
 FROM_CHANNEL = remote.from_channel  # 아래 autouse 픽스처가 바꾸기 전 원래 함수
 
@@ -1410,50 +1412,121 @@ def test_no_key_when_screen_shows_a_different_command(env):
 @pytest.mark.parametrize("choice", ["y", "n"])
 def test_button_for_the_second_parallel_command_leaves_the_first_dialog_alone(env, choice):
     """12-24 실측: 명령 둘을 함께 부르면 대화에는 둘 다 보이고 창은 첫 명령만."""
-    from tests.test_claude_dialog import SCREENS
+    conn, calls = env
+    ch = ButtonChannel()
+    first, second = perm(conn, 100.0, data={"command": "touch one.txt"}), perm(conn, 100.1, data={"command": "touch two.txt"})
+    notify(106.0)  # 화면을 못 읽으면 마지막 요청의 버튼
+    remote.flush(conn, ch, 107.0, CHAT)
+    assert state(conn, second) == "sent" and state(conn, first) == "recorded"
+    calls["screen"] = SCREENS["parallel"]
+    press(conn, ch, f"ra:{second}:{choice}", ch_ext(ch), 110.0)
+    assert calls["keys"] == [] and state(conn, second) == "sent"
+    calls["screen"] = SCREENS["parallel-second"]
+    press(conn, ch, f"ra:{second}:{choice}", ch_ext(ch), 111.0)
+    assert calls["keys"][-1][-1] == {"y": "1", "n": "escape"}[choice] and state(conn, second) == "done"
+
+
+def test_button_goes_to_the_parallel_command_on_screen(env):
+    conn, calls = env
+    calls["screen"] = SCREENS["parallel"]
+    first, second = perm(conn, 100.0, data={"command": "touch one.txt"}), perm(conn, 100.1, data={"command": "touch two.txt"})
+    notify(106.0)
+    assert state(conn, first) == "queued" and state(conn, second) == "recorded"
+
+
+def _finish(at, tool, data):
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": tool, "tool_input": data,
+                           "tool_response": {}, "tool_use_id": "t", "cwd": "/tmp"}, at)
+
+
+def _request(at, tool, data):
+    before = _queued_or_recorded()
+    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": tool,
+                                  "tool_input": data, "cwd": "/lab/proj"}, at)
+    return _new_token(before)
+
+
+def test_the_middle_of_three_parallel_commands_can_be_answered(env):
+    """앞 도구가 끝난 활동을 이 창에 답한 것으로 보지 않음. 이미 끝난 요청의 버튼은 닫음."""
     conn, calls = env
     ch = ButtonChannel()
     calls["screen"] = SCREENS["parallel"]
-    perm(conn, 100.0, data={"command": "touch one.txt"})
-    token = perm(conn, 100.1, data={"command": "touch two.txt"})
+    names = ("one", "two", "three")
+    first, second, third = [_request(100.0 + i / 10, "Bash", {"command": f"touch {x}.txt"}) for i, x in enumerate(names)]
     notify(106.0)
     remote.flush(conn, ch, 107.0, CHAT)
-    press(conn, ch, f"ra:{token}:{choice}", ch_ext(ch), 110.0)
-    assert calls["keys"] == [] and state(conn, token) == "sent"
-    calls["screen"] = SCREENS["parallel-second"]
-    press(conn, ch, f"ra:{token}:{choice}", ch_ext(ch), 111.0)
-    assert calls["keys"][-1][-1] == {"y": "1", "n": "escape"}[choice] and state(conn, token) == "done"
+    calls["screen"] = SCREENS["parallel-second"]  # 첫 창은 컴퓨터에서 답함
+    _finish(120.0, "Bash", {"command": "touch one.txt"})
+    remote.flush(conn, ch, 121.0, CHAT)
+    assert state(conn, first) == "stale"
+    row = remote._rows(conn, "token = ?", (second,))[0]
+    text, _ = remote._answer(conn, row, "y", 122.0)
+    assert "허용함" in text and calls["keys"][-1][-1] == "1"
 
 
-def test_no_key_when_the_dialog_changes_while_it_is_checked(env, monkeypatch):
+EDIT = "─" * 40 + "\n Edit file\n a.py\n" + "╌" * 40 + "\n 1 -x\n" + "╌" * 40 + "\n Do you want to make this edit to a.py?\n ❯ 1. Yes\n   2. No"
+
+
+@pytest.mark.parametrize("path", ["/lab/proj/a.py", "/lab/proj/./a.py"])
+def test_two_open_edits_of_one_file_are_answered_in_the_tab(env, path):
+    """창에는 파일 이름만 견줄 수 있어 같은 파일을 고치는 요청 둘은 가리지 못함. 하나가 끝나면 남은 것은 답할 수 있음."""
     conn, calls = env
-    ch = ButtonChannel()
-    token = perm(conn, 100.0)
-    notify(106.0)
-    remote.flush(conn, ch, 107.0, CHAT)
-    screens = [dialog("uv run pytest -q"), dialog("rm -rf ~/work")]
-    monkeypatch.setattr(remote, "_screen", lambda s: screens.pop(0) if len(screens) > 1 else screens[0])
-    press(conn, ch, f"ra:{token}:y", ch_ext(ch), 110.0)
-    assert calls["keys"] == [] and state(conn, token) == "sent"
-
-
-def test_two_open_edits_of_one_file_are_answered_in_the_tab(env):
-    """창에는 파일 이름만 견줄 수 있어 같은 파일을 고치는 요청 둘은 가리지 못함."""
-    conn, calls = env
-    ch = ButtonChannel()
-    calls["screen"] = "─" * 40 + "\n Edit file\n a.py\n" + "╌" * 40 + "\n 1 -x\n" + "╌" * 40 + "\n Do you want to make this edit to a.py?\n ❯ 1. Yes\n   2. No"
-    first = perm(conn, 100.0, "Edit", {"file_path": "/tmp/a.py", "old_string": "x", "new_string": "y"})
-    with conn:
-        conn.execute("UPDATE remote_ask SET cwd = '/tmp'")
+    calls["screen"] = EDIT
+    one = {"file_path": "/lab/proj/a.py", "old_string": "x", "new_string": "y"}
+    first = _request(100.0, "Edit", one)
     row = remote._rows(conn, "token = ?", (first,))[0]
-    assert remote._shows(row, calls["screen"]) and not remote._same_target(conn, row)
-    token = perm(conn, 100.1, "Edit", {"file_path": "/tmp/a.py", "old_string": "z", "new_string": "w"})
+    assert remote._is_open(conn, row, EDIT)
+    second = _request(100.1, "Edit", {"file_path": path, "old_string": "z", "new_string": "w"})
+    for token in (first, second):
+        text, _ = remote._answer(conn, remote._rows(conn, "token = ?", (token,))[0], "y", 110.0)
+        assert "보내지 않음" in text and calls["keys"] == []
+    _finish(120.0, "Edit", one)
+    text, _ = remote._answer(conn, remote._rows(conn, "token = ?", (second,))[0], "y", 122.0)
+    assert "허용함" in text and calls["keys"][-1][-1] == "1"
+
+
+def test_commands_that_wrap_to_the_same_screen_are_answered_in_the_tab(env):
+    """꽉 찬 줄 뒤의 '줄바꿈+빈칸' 은 접힌 줄과 똑같이 보임 → 둘 다 열려 있으면 보내지 않음."""
+    conn, calls = env
+    calls["screen"] = SCREENS["wrapped"]
+    first = _request(100.0, "Bash", {"command": WRAPPED})
+    row = remote._rows(conn, "token = ?", (first,))[0]
+    assert remote._is_open(conn, row, SCREENS["wrapped"])
+    _request(100.1, "Bash", {"command": WRAPPED.replace(" third", "\n third")})
+    assert not remote._is_open(conn, row, SCREENS["wrapped"])
+
+
+def test_long_dialog_is_read_again_from_its_top(env, monkeypatch):
+    conn, calls = env
+    screen = EDIT.replace(" 1 -x\n", "".join(f" {i} -x\n" for i in range(60)))
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: "\n".join(screen.splitlines()[-lines:]))
+    token = _request(100.0, "Edit", {"file_path": "/lab/proj/a.py", "old_string": "x", "new_string": "y"})
+    text, _ = remote._answer(conn, remote._rows(conn, "token = ?", (token,))[0], "y", 110.0)
+    assert "허용함" in text
+
+
+def test_unknown_dialog_is_denied_only_when_it_is_the_only_request(env):
+    conn, calls = env
+    screen = SCREENS["parallel"].replace(" Bash command", " Use skill")
+    token = _request(100.0, "Skill", {"skill": "x"})
+    row = remote._rows(conn, "token = ?", (token,))[0]
+    assert not remote._is_open(conn, row, screen) and remote._is_open(conn, row, screen, deny=True)
+    _request(100.1, "Skill", {"skill": "y"})
+    assert not remote._is_open(conn, row, screen, deny=True)
+
+
+def test_away_does_not_say_denied_when_the_dialog_stays_open(env):
+    conn, calls = env
+    ch = ButtonChannel()
+    calls["screen"] = SCREENS["parallel"]  # 다른 명령의 창
     with conn:
-        conn.execute("UPDATE remote_ask SET cwd = '/tmp'")
-    notify(106.0)
-    remote.flush(conn, ch, 107.0, CHAT)
-    press(conn, ch, f"ra:{token}:y", ch_ext(ch), 110.0)
-    assert calls["keys"] == [] and state(conn, token) == "sent"
+        store.set_setting(conn, remote.AWAY, "on")
+    token = _request(100.0, "Bash", {"command": "rm -rf build"})
+    remote.flush(conn, ch, 101.0, CHAT)
+    assert ch.sent == [] and calls["keys"] == [] and state(conn, token) == "queued"
+    remote.flush(conn, ch, 100.0 + remote.DENY_WAIT + 1, CHAT)
+    text = str(ch.sent[-1])
+    assert "닫지 못해" in text and "거부함" not in text and calls["keys"] == []
 
 
 def test_away_escape_is_not_sent_to_a_different_dialog(away_on):

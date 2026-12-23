@@ -100,6 +100,10 @@ _EN = {
     "긴 명령": "long command", "허용 목록 밖": "not on the allow list",
     "화면의 확인 창이 이 요청인지 확인하지 못해 보내지 않음 — 탭에서 확인하세요":
         "Not sent: could not confirm that the dialog on screen is for this request — check it in the tab",
+    " (/pending 으로 지금 열린 창의 버튼을 받을 수 있음)": " (/pending gives you a button for the dialog that is open now)",
+    "⚠️ 위험 작업({kind}) — 원격으로 허용하지 않음. 창을 거부로 닫지 못해 세션이 기다리는 중 — 컴퓨터에서 답해 주세요":
+        "⚠️ Risky action ({kind}) — not allowed remotely. The dialog could not be denied, so the session is still waiting. "
+        "Answer it on the computer",
     "삭제": "delete", "push·merge": "push·merge", "강제": "force", "권한·시스템": "privilege·system",
     "비밀값": "secret", "원격 실행": "remote exec", "종료": "kill",
     "권한 확인": "permission", "질문": "question", "입력 대기": "input wait",
@@ -215,6 +219,7 @@ DIALOG_TYPES = ("permission_prompt", "elicitation_dialog")  # 창이 떠 있다�
 #    입력창(─ 줄 · ❯ · ─ 줄)과 상태줄 1~2줄
 _DIALOG_FOOTER = re.compile(r"ctrl\+x y (?:this session|always) · ctrl\+x o once · ?ctrl\+x d deny(?: · learn more)?", re.I)
 DIALOG_BOTTOM_LINES = 15
+DIALOG_LINES = 200  # 바뀌는 줄이 많은 파일 고치기 창은 한 화면보다 긺
 _BOX = "│┃|╭╰╮╯"
 # 예전 Claude·Codex 창 문구. 'Press enter to confirm' 은 Codex 창에만 나오는 줄이라 그것만으로 창
 _DIALOG_QUESTION_MARKS = DIALOG_MARKS
@@ -722,11 +727,15 @@ def on_notification(conn, sid: str, payload: dict, now: float) -> str | None:
                     (sid, HOOK, now - ttl(conn) - AWAY_MARGIN)).fetchone():
         return None
     if ntype == "permission_prompt" or (not ntype and "permission" in message.lower()):
-        row = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND state = 'recorded' AND kind != 'question' "
-                           "AND created_at > ? ORDER BY created_at DESC LIMIT 1", (sid, now - ttl(conn))).fetchone()
-        if row:
-            conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (row[0],))
-            return row[0]
+        rows = _rows(conn, "session_id = ? AND state = 'recorded' AND kind != 'question' AND created_at > ? "
+                     "ORDER BY created_at DESC", (sid, now - ttl(conn)))
+        if rows:
+            row = rows[0]
+            if len(rows) > 1 and (term := _surface(conn, sid)):  # 함께 부른 도구: 창은 하나씩 뜸 → 지금 떠 있는 것
+                screen = _dialog_screen(term)
+                row = next((x for x in rows if _shows(x, screen)), row)
+            conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (row["token"],))
+            return row["token"]
         token = secrets.token_hex(8)  # PermissionRequest 기록이 없으면 무슨 일인지 몰라 버튼 없이 알리기만
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, state, created_at) "
                      "VALUES (?, ?, 'permission', NULL, ?, '?', 'queued', ?)", (token, sid, _clip(message), now))
@@ -1010,7 +1019,9 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
     is_away = row.get("mode") in ("away", "away-key")
     if row["danger"]:
         kind = t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]
-        lines += ["", t("⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요", kind=kind) if is_away
+        lines += ["", t("⚠️ 위험 작업({kind}) — 원격으로 허용하지 않음. 창을 거부로 닫지 못해 세션이 기다리는 중 — 컴퓨터에서 답해 주세요", kind=kind)
+                  if row.get("denied") is False else
+                  t("⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요", kind=kind) if is_away
                   else t("⚠️ 위험 작업({kind}) — 원격으로는 답할 수 없음 (내용 가림·버튼 없음). 컴퓨터에서 직접 확인해 주세요",
                          kind=kind)]
         if not is_away and runask.offered(token):
@@ -1077,6 +1088,8 @@ def _moved_on(conn, row: dict) -> bool:
     (waittab)가 아직 안 풀렸으면 넘어가지 않은 것. 대기는 그 도구 실행(같은 키의 PostToolUse)·프롬프트·Stop·세션 끝에만 풀림.
     예외는 그 대기가 바로 이 창의 것(키 wait_key 가 같고 창보다 먼저 열림)이고 세션이 살아 있을 때만:
     풀리지 않고 남은 앞 창의 대기나 끝난 세션은 근거가 되지 않음."""
+    if row.get("closed_at"):
+        return True  # 그 도구가 이미 끝남
     origin = row.get("origin_at") or row["created_at"]
     r = conn.execute("SELECT last_seen_at, ended_at, continued_in, last_prompt_at FROM agent_session WHERE session_id = ?",
                      (row["session_id"],)).fetchone()
@@ -1250,6 +1263,10 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
                 ).rowcount
             if not claimed:
                 return
+    if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):  # 자리 비움 중 위험·잘린 작업 → 화면 확인 창을 거부
+        row["denied"] = _deny_on_screen(conn, row)
+        if not row["denied"] and now - row["created_at"] < DENY_WAIT:
+            return  # 창이 아직 안 떴거나 다른 창이 앞에 있음 → 다음 회차에 다시. 거부했다고 먼저 알리지 않음
     # hook(작업 세션이 listen 서명 답을 기다림)도 평소처럼 전문을 먼저 올리고 버튼을 담. 자리 비움은 그대로 (잘리면 거부)
     full = bool(row.get("truncated") and row.get("full_summary") and not row["danger"] and row.get("mode") in (None, HOOK)
                 and getattr(ch, "send_buttons", None) and _post_full(conn, ch, row, thread_ref, log))
@@ -1279,9 +1296,6 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
         conn.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ?, sent_channel = ? "
                      "WHERE token = ?", (state, now, thread_ref, ext, text, ch.name, row["token"]))
         _ledger(conn, now, row["token"])
-    if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):  # 자리 비움 중 위험·잘린 작업 → 화면 확인 창을 거부
-        row.update(external_id=ext, thread_ref=thread_ref, sent_text=text)
-        _deny_on_screen(conn, row)
 
 
 def _post_worker_notice(conn, ch, row: dict, now: float, thread_ref: str | None, log) -> None:
@@ -1537,7 +1551,8 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             renotify = bool(row.get("sent_at")) and _renotify(conn, row)  # 사용자가 버튼을 본 것만
             if renotify:
                 suffix = t("⌛ 만료 — 창은 아직 열려 있음. /pending 으로 새 버튼")
-        elif row["kind"] != "question" and not is_away and _moved_on(conn, row):
+        elif row["kind"] != "question" and not is_away and _moved_on(conn, row) and not (
+                _behind_another(conn, row) and (term := _surface(conn, row["session_id"])) and dialog_shown(_screen(term))):
             new, suffix = "stale", t("✅ 컴퓨터에서 처리됨")
         else:
             continue
@@ -1705,6 +1720,7 @@ def type_in(term: adapters.Term, text: str) -> bool:
     return _cmux("paste", "--surface", term.id, "--submit", "--", text)
 
 
+DENY_WAIT = 20.0   # 자리 비움 중 거부할 창을 못 찾으면 이만큼 다시 시도한 뒤 못 닫았다고 알림
 DENY_SETTLE = 1.0  # 단축키 거부 뒤 화면이 바뀔 때까지 기다리는 초
 
 
@@ -1729,8 +1745,8 @@ def _deny_on_screen(conn, row: dict) -> bool:
     surface = _surface(conn, row["session_id"], row)
     if not surface or _moved_on(conn, row):
         return False
-    screen = _screen(surface)
-    if not _shows(row, screen, any_format=True) or _same_target(conn, row) or not _shows(row, _screen(surface), any_format=True):
+    screen = _confirmed(conn, row, surface, deny=True)
+    if not screen:
         return False
     if not card_shown(screen):
         return press(surface, "permission", "n")
@@ -1754,21 +1770,58 @@ def _norm_screen(text: str) -> str:
 
 def _shows(row: dict, screen: str, any_format: bool = False) -> bool:
     """지금 떠 있는 확인 창이 기록한 그 요청의 창인지 (창 안의 명령·파일이 기록과 같을 때만, claude_dialog).
-    any_format: 새 단축키 줄 창(card_shown)도 봄 — 거부만 쓰고 허용은 안 씀."""
+    any_format: 새 단축키 줄 창(card_shown)도 봄. 키를 넣기 전에는 다른 요청까지 보는 _is_open 을 쓸 것."""
     from stoner import claude_dialog
     dialog = claude_dialog.read(screen)
-    return dialog is not None and (any_format or not dialog.card) and claude_dialog.matches(row, dialog)
+    return dialog is not None and (any_format or not dialog.card) and claude_dialog.matches(row, dialog) is True
 
 
-def _same_target(conn, row: dict) -> bool:
-    """같은 파일을 고치는 다른 요청이 같은 대기에 남아 있는지. 창에는 파일 이름과 바뀌는 줄만 보여 어느 요청인지 가릴 수 없음."""
-    if row["tool_name"] not in SAFE_EDIT_TOOLS:
+def _dialog_screen(term: adapters.Term) -> str:
+    """확인 창이 떠 있는 화면. 창이 길어 위쪽이 잘렸으면 더 길게 다시 읽음."""
+    from stoner import claude_dialog
+    screen = _screen(term)
+    return _screen(term, DIALOG_LINES) if dialog_shown(screen) and claude_dialog.read(screen) is None else screen
+
+
+def _is_open(conn, row: dict, screen: str, deny: bool = False) -> bool:
+    """이 화면에 키를 넣어도 이 요청에 답하는 것인지. 창이 기록과 같고, 같은 대기의 다른 요청 가운데 그 창일 수 있는 것이 없을 때만.
+    (같은 파일을 고치는 요청 둘, 빈칸만 다른 명령처럼 화면만으로 가릴 수 없는 것은 보내지 않음)
+    deny: 창 모양을 모르는 도구나 잘린 창도, 열린 요청이 이것 하나면 거부는 함 — 허용은 안 함."""
+    from stoner import claude_dialog
+    dialog = claude_dialog.read(screen)
+    if dialog is None:
+        same = None if deny and dialog_shown(screen) else False
+    else:
+        same = claude_dialog.matches(row, dialog) if deny or not dialog.card else False
+    if same is False or same is None and not deny:
         return False
-    return conn.execute(
-        "SELECT 1 FROM remote_ask WHERE session_id = ?1 AND token <> ?2 AND kind = 'permission' AND summary = ?3 "
-        "AND wait_key IS NOT ?4 AND answered_at IS NULL AND state NOT IN ('reissued', 'stale') AND created_at >= COALESCE("
-        "(SELECT since FROM session_wait WHERE session_id = ?1 AND cleared_at IS NULL), ?5) - ?6 LIMIT 1",
-        (row["session_id"], row["token"], row["summary"], row.get("wait_key"), row["created_at"], STALE_SLACK)).fetchone() is not None
+    if conn is None:
+        return True
+    others = _rows(conn, "session_id = ?1 AND token <> ?2 AND kind = 'permission' AND wait_key IS NOT ?3 AND answered_at IS NULL "
+                   "AND closed_at IS NULL "
+                   "AND state NOT IN ('reissued', 'stale') AND created_at >= COALESCE("
+                   "(SELECT since FROM session_wait WHERE session_id = ?1 AND cleared_at IS NULL), ?4) - ?5",
+                   (row["session_id"], row["token"], row.get("wait_key"), row["created_at"], STALE_SLACK))
+    return not any(dialog is None or claude_dialog.matches(other, dialog) is not False for other in others)
+
+
+def _confirmed(conn, row: dict, term: adapters.Term, deny: bool = False) -> str:
+    """이 요청의 창이 떠 있는 화면. 아니면 빈 글. 누르기 직전에 한 번 더 읽음: 확인하는 사이 컴퓨터에서 답해 다음 창으로
+    바뀌었을 수 있음."""
+    screen = ""
+    for _ in range(2):
+        screen = _dialog_screen(term)
+        if not _is_open(conn, row, screen, deny):
+            return ""
+    return screen
+
+
+def _behind_another(conn, row: dict) -> bool:
+    """대기가 아직 열려 있음: 함께 부른 다른 도구가 끝나 활동이 생겼을 뿐, 이 창은 뒤에서 차례를 기다릴 수 있음."""
+    return row["kind"] == "permission" and not row.get("closed_at") and conn.execute(
+        "SELECT 1 FROM session_wait w JOIN agent_session s USING (session_id) WHERE session_id = ? AND w.cleared_at IS NULL "
+        "AND w.reason = 'permission' AND w.since <= ? AND s.ended_at IS NULL AND s.continued_in IS NULL",
+        (row["session_id"], row["created_at"] + STALE_SLACK)).fetchone() is not None
 
 
 def _open_on_screen(conn, row: dict) -> bool:
@@ -2013,7 +2066,8 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
         if choice not in ("y", "n"):
             return t("이미 처리됐거나 만료됨"), None
         return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
-    if _moved_on(conn, row):
+    moved = _moved_on(conn, row)
+    if moved and not _behind_another(conn, row):
         return close("stale", t("그 세션이 이미 다음으로 넘어감"))
     # 화면으로 못 고르면 첫 후보로 아래 화면 확인을 거쳐 이유(창 없음·명령 다름)를 알림
     surface = _surface(conn, row["session_id"], row) or _surface(conn, row["session_id"])
@@ -2028,10 +2082,12 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
     if not visible:
         text = "화면에서 같은 질문과 보기를 확인할 수 없음 — 컴퓨터에서 답해 주세요" if row["kind"] == "choice" else "화면에 확인 창이 없음"
         return close("stale", t(text))
-    # 누르기 직전에 한 번 더 읽음: 확인하는 사이 컴퓨터에서 답해 다음 창으로 바뀌었을 수 있음.
     # 요청은 닫지 않음 — 앞 창이 먼저 떠 있을 뿐이면 그 창이 끝난 뒤 다시 답할 수 있음
-    if row["kind"] == "permission" and (not _shows(row, screen) or _same_target(conn, row) or not _shows(row, _screen(surface))):
-        return _unanswered(conn, row, choice, source, t("화면의 확인 창이 이 요청인지 확인하지 못해 보내지 않음 — 탭에서 확인하세요"), now), None
+    if row["kind"] == "permission" and not _confirmed(conn, row, surface):
+        text = t("화면의 확인 창이 이 요청인지 확인하지 못해 보내지 않음 — 탭에서 확인하세요")
+        if source == "channel":
+            text += t(" (/pending 으로 지금 열린 창의 버튼을 받을 수 있음)")
+        return _unanswered(conn, row, choice, source, text, now), None
     if durable_choice:
         # Recheck turn ownership after reading the terminal and before claiming the keypress.
         if not conn.in_transaction:

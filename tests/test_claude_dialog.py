@@ -12,6 +12,11 @@ SCREENS = dict(re.findall(r"^=== (\S+)\n(.*?)(?=\n=== |\Z)", Path(__file__).with
 LONG = ("touch first-long-file-name-number-one.txt second-long-file-name-number-two.txt "
         "third-long-file-name-number-three.txt fourth.txt")
 
+MEMO = ("이 메모는 화면 너비를 넘겨서 여러 줄로 접히는 긴 글입니다 so that we can see how a long value wraps in the dialog, "
+        "with several more words.")
+KOREAN = ("if true; then\n    echo '한글  두칸 이어지는 아주 긴 문장입니다 그래서 화면 너비를 넘어가서 다음 줄로 접히게 됩니다 확인용 문장' > k1.txt\n"
+          "\ttouch k2.txt\nfi")
+
 
 def bash(command, desc=None):
     return {"tool_name": "Bash", "summary": remote.summarize("Bash", {"command": command, "description": desc}), "command": command}
@@ -36,6 +41,14 @@ SAME = [
     ("mcp", mcp(text="first note", count=1)),
     ("fetch", {"tool_name": "WebFetch", "summary": "https://example.com/page?a=1"}),
     ("plan", {"tool_name": remote.t("계획 승인"), "summary": "# Plan"}),
+    ("mcp-nested", mcp("mcp__lab__batch_it", tags=["a", "b c"], opts={"x": 1, "y": {"z": "한글"}}, flag=True, text="line one\nline two")),
+    ("mcp-empty", mcp("mcp__lab__ping")),
+    ("search", {"tool_name": "WebSearch", "summary": "weather in Seoul"}),
+    ("notebook", file("NotebookEdit", "/lab/proj/nb.ipynb")),
+    ("borders", file("Write", "/lab/proj/rule.txt")),
+    ("korean", bash(KOREAN + "\n")),
+    ("mcp-long", mcp("mcp__lab__note_it", count=3, text=MEMO)),
+    ("long-word", bash("echo " + "a" * 108 + " > long.txt")),
 ]
 OTHER = [
     ("parallel", bash("touch two.txt")),  # 대화에는 보이지만 창은 앞의 명령
@@ -47,6 +60,21 @@ OTHER = [
     ("parallel", file("Write", "/lab/proj/one.txt")),
     ("wrapped", bash(LONG.removesuffix(" fourth.txt"))),
     ("lines", bash("touch m1.txt")),
+    ("lines", bash("touch m1.txt touch m2.txt")),  # 줄바꿈과 빈칸은 다름: 뒤 줄이 따로 도는 명령
+    ("lines", bash("touch m1.txt\n touch m2.txt")),
+    ("wrapped", bash(LONG.replace(" third", "\nthird"))),  # 접힌 줄이 아니라 진짜 줄바꿈이면 다른 명령
+    ("korean", bash(KOREAN.replace("한글  두칸", "한글 두칸"))),
+    ("korean", bash(KOREAN.replace("\n    echo", "\necho"))),
+    ("borders", bash("touch one.txt")),  # 파일 내용에 창 테두리와 명령을 그려 넣음
+    ("borders", file("Write", "/lab/proj/one.txt")),
+    ("mcp-nested", mcp("mcp__lab__batch_it", tags=["a", "b", "c"], opts={"x": 1, "y": {"z": "한글"}}, flag=True, text="line one\nline two")),
+    ("mcp-empty", mcp("mcp__lab__ping", text="x")),
+    ("mcp", mcp("mcp__lab__ping")),
+    ("mcp-long", mcp("mcp__lab__note_it", count=3, text=MEMO.replace(" 화면", "\n화면"))),
+    ("mcp-long", mcp("mcp__lab__note_it", count=3, text=MEMO + " more")),
+    ("mcp-long", mcp("mcp__lab__note_it", count=3)),
+    ("search", {"tool_name": "WebSearch", "summary": "weather"}),
+    ("notebook", file("NotebookEdit", "/lab/proj/sub/nb.ipynb")),
     ("write", file("Write", "/lab/proj/w2.txt")),
     ("write", file("Write", "/lab/proj/sub/w1.txt")),
     ("write", file("Write", "/lab/proj/w1.txt", cwd=None)),
@@ -72,13 +100,13 @@ def test_the_open_dialog_never_matches_another_request(screen, row):
 
 
 def test_every_captured_screen_is_read_as_a_dialog():
-    assert len(SCREENS) == 10 and all(claude_dialog.read(screen) for screen in SCREENS.values())
+    assert len(SCREENS) == 18 and all(claude_dialog.read(screen) for screen in SCREENS.values())
 
 
 @pytest.mark.parametrize("change", [
     lambda s: s[s.index(" Bash command"):],  # 창 위쪽이 화면 밖
     lambda s: s.replace(" touch one.txt\n╌", " touch one.txt\n … +3 lines\n╌"),  # 접힌 명령
-    lambda s: s.replace("╌" * 40, "╌" * 40 + "\n" + "╌" * 40, 1),  # 모르는 모양
+    lambda s: s.replace("\n╌", "\n" + "╌" * 110 + "\n╌", 1),  # 모르는 모양
     lambda s: s + "\n✻ Working… (3s · esc to interrupt)",  # 이미 답한 창
     lambda s: s + "\n" + "─" * 40 + "\n❯\n" + "─" * 40 + "\n  ? for shortcuts",
 ])
@@ -90,7 +118,7 @@ def test_command_that_draws_a_dialog_cannot_pass_for_another():
     """명령 안에 창 모양 글을 넣어도 명령 칸 전체가 같아야 함 (여러 줄 명령은 줄마다 앞에 │ 가 붙음)."""
     fake = "rm -rf x\n" + "╌" * 40 + "\nDo you want to proceed?\n❯ 1. Yes\n" + "─" * 40 + "\nBash command\n" + "╌" * 40 + "\ntouch one.txt\n" + "╌" * 40
     shown = "\n".join(" │ " + line for line in fake.splitlines())
-    screen = SCREENS["parallel"].replace("\n touch one.txt\n", "\n" + shown + "\n")
+    screen = SCREENS["parallel"].replace("\n touch one.txt\n╌", "\n" + shown + "\n╌")
     assert not remote._shows(bash("touch one.txt"), screen)
     assert remote._shows(bash(fake), screen)
 
@@ -129,7 +157,17 @@ CARD = """✻ Crunched for 13s · done 오후 3:43
 
 
 def test_auto_mode_card_is_only_read_for_denial():
-    row = bash("git push --force origin main")
+    row = bash("git push --force origin main", "Run the requested force push test")
     assert remote._shows(row, CARD, any_format=True) and not remote._shows(row, CARD)
     for other in ("git push", "origin main", "git push --force origin main --tags"):
         assert not remote._shows(bash(other), CARD, any_format=True)
+    two = CARD.replace("│ git push", "│ rm -rf build\n│ git push")  # 앞 줄도 명령
+    assert not remote._shows(row, two, any_format=True)
+    assert not remote._shows(bash("git push --force origin main"), two, any_format=True)
+
+
+def test_tools_without_a_known_dialog_say_so():
+    row = {"tool_name": "Skill", "summary": "{}"}
+    skill = SCREENS["parallel"].replace(" Bash command", " Use skill")
+    assert claude_dialog.matches(row, claude_dialog.read(skill)) is None and not remote._shows(row, skill)
+    assert claude_dialog.matches(row, claude_dialog.read(SCREENS["parallel"])) is False
