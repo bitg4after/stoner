@@ -129,7 +129,7 @@ const boardAnswers = (() => {
     if (cut && ["choice", "question"].includes(what)) return add(box, button("open:" + id, t.openToSee, open, {class: "opens"}));
     if (what === "permission" && !cut && !ask.masked) return add(box, make("div", {class: "row"}, act("allow", t.allow, "y", "main"), act("deny", t.deny, "n")));
     if (what === "danger" || what === "permission") {
-      if (!pane) return add(box, make("div", {class: "row"}, act("deny", t.deny, "n"), button("open:" + id, cut && !ask.danger ? t.openWhole : t.openToAllow, open, {class: "opens"})));
+      if (!pane) return add(box, make("div", {class: "row"}, button("open:" + id, cut && !ask.danger ? t.openWhole : t.openToAllow, open, {class: "opens"}), act("deny", t.deny, "n")));
       const allow = button("allow:" + id, t.allow, () => send(row, card, t.allow, "y", {confirm: typed.value.trim()}));
       const typed = make("input", {placeholder: words().typeAllow, "aria-label": words().typeAllow, "data-key": "confirm:" + id, autocomplete: "off", autocapitalize: "none",
         oninput: () => {
@@ -142,7 +142,7 @@ const boardAnswers = (() => {
         }});
       typed.value = state.confirm;
       allow.disabled = !["허용", "allow"].includes(typed.value.trim());
-      return add(box, ask.danger && make("p", {class: "risk"}, words().askDanger(ask.danger)), ask.masked && make("p", {class: "risk"}, t.masked), make("div", {class: "row"}, act("deny", t.deny, "n"), typed, allow));
+      return add(box, ask.danger && make("p", {class: "risk"}, words().askDanger(ask.danger)), ask.masked && make("p", {class: "risk"}, t.masked), make("div", {class: "row"}, typed, allow, act("deny", t.deny, "n")));
     }
     if (what === "choice") {
       return add(box, ask.options.map((label, i) => add(act("pick" + i, label, String(i + 1), "option"),
@@ -249,6 +249,11 @@ const boardAnswers = (() => {
     return late.length > 0;
   }
 
+  // What was typed survives a reload in this tab. "allow" is typed again.
+  const store = () => [...entries.values()].filter(state => state.body.trim() && !state.sending && !state.done)
+    .map(({key, body, title, error, unsure, signature, request, said, card}) => ({key, body, title, error, unsure, signature, request, said, card, confirm: ""}));
+  const restore = kept => { for (const state of kept) if (!entries.has(state.key)) entries.set(state.key, state); };
+
   const done = row => Boolean(entries.get(key(row))?.done), sending = row => Boolean(entries.get(key(row))?.sending);
   // Permission for a risky command is typed again each time the chat opens.
   const forget = () => { for (const state of entries.values()) state.confirm = ""; };
@@ -257,7 +262,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {key, kind, unconnected, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), sendingText: state => text().sending(state.said),
+  return {key, kind, unconnected, store, restore, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
     missed: state => state.unsure ? text().unsure(state.unsure) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();

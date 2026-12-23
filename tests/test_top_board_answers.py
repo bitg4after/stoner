@@ -1,6 +1,7 @@
 """Answering on the board. The rules are in docs/spec/agent-board.md, "답하는 동안 지킬 것"."""
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -2119,3 +2120,88 @@ def test_a_key_that_was_taken_back_closes_no_question(browser_api, dispatcher_pa
     _ask(conn, "c", "q-3", kind="question", summary="One more?")
     _refresh(page)
     expect(card.locator("textarea")).to_have_value("the short one")
+
+
+def test_a_reload_loses_neither_the_answers_nor_what_was_being_written(browser_api, dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "c-1", 90, "choice", "Which way?", ["Quick", "Clean"])
+    _ask(conn, "b", "p-1", 80, summary="npm run test")
+    _ask(conn, "c", "q-1", 70, "question", "Which name?")
+    _ask(conn, "d", "q-2", 60, "question", "How many?")
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Clean").click()
+    expect(_card(page, "session:a")).to_contain_text("You answered: Clean")
+    _button(_card(page, "session:b"), "Deny").click()
+    expect(_card(page, "session:b")).to_contain_text("You answered: Deny")
+    _card(page, "session:c").locator("textarea").fill("the short one, because")
+    _card(page, "session:d").locator("textarea").fill("closes before it is sent")
+    _card(page, "session:c", "mine").locator(".open").click()
+    page.locator("#reply-body").fill("By the way")
+    _close(conn, "q-2")
+    page.on("dialog", lambda dialog: dialog.accept())
+    page.reload()
+    history = page.locator("#board-log")
+    history.locator("summary").click()
+    expect(history).to_contain_text('Work of a: "Which way?" You answered: Clean')
+    expect(history).to_contain_text('Work of b: "npm run test" You answered: Deny')
+    expect(history).to_contain_text("closes before it is sent")
+    assert history.locator("li", has_text="You answered: Clean").count() == 1
+    expect(_card(page, "session:c").locator("textarea")).to_have_value("the short one, because")
+    history.get_by_role("button", name="You answered: Clean").click()  # each line leads to its agent
+    expect(page.locator("#board-pane-title")).to_have_text("Work of a")
+    page.locator("#board-pane").get_by_role("button", name="Write to change the answer").click()
+    expect(page.locator("#reply-body")).to_have_value(re.compile('I answered "Clean" to "Which way\\?"'))
+    page.locator("#board-pane .x").click()
+    page.wait_for_timeout(QUIET)  # the cards have just moved
+    _card(page, "session:c", "mine").locator(".open").click()
+    expect(page.locator("#reply-body")).to_have_value("By the way")
+    status, _, raw = browser_api("/api/board", operator=False)
+    assert status == 200 and "given" not in json.loads(raw) and b"Which way" not in raw  # only for the connected browser
+
+
+def test_the_field_for_other_words_says_so_and_stays_out_of_the_question(dispatcher_page, seeded):
+    from tests.test_top_web import _waiting_reply
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    handoff, question = _waiting_reply(conn, tid, time.time() - 120)
+    _open(page)
+    _card(page, "session:web-sid", "mine").locator(".open").click()
+    beside = page.locator("#reply-quote")
+    expect(beside).to_have_text("This does not answer the question above.")
+    page.locator("#reply-body").fill("Something else")
+    expect(beside).to_have_text("This does not answer the question above.")  # the hint in the field is gone by now
+    with page.expect_response("**/api/messages") as sent:
+        page.locator("#reply-send").click()
+    assert sent.value.status == 200
+    parent, refs = conn.execute("SELECT reply_to, refs FROM message WHERE body = 'Something else'").fetchone()
+    assert parent == handoff and question not in (refs or "")
+    assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id='web-sid'").fetchone() == (None,)
+
+
+def test_nothing_is_wider_than_a_phone_with_large_text(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", summary="rm -rf assets/2023-old/and/a/longer/name", danger="rm -rf")
+    _open(page, 195, 422)
+    _card(page, "session:a").locator(".open").click()
+    expect(page.locator("#board-pane .request code")).to_be_visible()
+    assert page.evaluate("() => document.scrollingElement.scrollWidth") <= 195
+    for part in ("code", "input", "button"):
+        for box in page.locator(f"#board-pane .request {part}").all():
+            assert box.bounding_box()["x"] + box.bounding_box()["width"] <= 195
+
+
+def test_who_is_stuck_longest_comes_first(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        for n, ago in enumerate((600, 7200, 3600)):
+            _claude_session(conn, f"s{n}", now, f"s{n}")
+            tasks.add(conn, f"Stuck for {ago}", now, owner=f"s{n}")
+            _turn(conn, f"s{n}", now - ago - 60, now - ago)
+    _open(page)
+    names = page.locator('[data-column="work"] .card .open').all_inner_texts()
+    assert [name for name in names if name.startswith("Stuck")] == ["Stuck for 7200", "Stuck for 3600", "Stuck for 600"]

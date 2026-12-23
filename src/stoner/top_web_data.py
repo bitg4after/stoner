@@ -502,6 +502,9 @@ def _task_row(conn, r, now, jira_base, writable):
         row["cells"][0] = t("내 액션 필요")
         ask = {"kind": "action", "tool": "", "summary": _text(task.next_step), "options": [],
                "note": "action" if task.next_step else "actionMissing"}
+    elif not ask and r.wait_reason == tasks.RUN_WAIT:
+        rid = next((request[1] for request in _run_requests(conn, now) if request[2] == task.owner), "")
+        ask = {"kind": "run", "tool": "", "summary": t("승인 요청 #{id}", id=rid), "options": [], "note": "run"}
     elif not ask and r.shown_state == "waiting-user":
         # 확인창이 아니라 회신 질문: 회신 보기가 있으면 버튼(그 보기로 맡은 세션에 회신), 없으면 '사용자 답 대기'
         choices = r.choices or {}
@@ -1081,7 +1084,7 @@ _REQUEST_STATES = {
 }
 _EVENT_KINDS = {
     "operation_request": "작업 요청", "user_run": "실행 요청", "approval_batch": "묶음 승인", "guard_exception": "가드 예외 사용",
-    "web_approval": "웹 권한 답", "memo_done": "메모 완료", "memo_reopen": "메모 완료 해제",
+    "web_approval": "웹 권한 답", "web_answer": "웹 질문 답", "memo_done": "메모 완료", "memo_reopen": "메모 완료 해제",
     "jira_status_changed": "Jira 상태 바뀜", "pr_opened": "PR 새로 열림", "pr_merged": "PR 머지됨", "pr_closed": "PR 닫힘",
     "pr_state_changed": "PR 상태 바뀜", "worktree_removed": "worktree 정리", "worktree_gc": "worktree 정리",
 }

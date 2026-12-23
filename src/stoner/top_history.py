@@ -341,6 +341,37 @@ def with_board_questions(conn, cards):
             for card in cards]
 
 
+def given(conn, now):
+    """What the user answered on the web in the last day, newest first. The page shows it again after a reload."""
+    from stoner import remote, top_board
+    found = []
+    events = conn.execute(
+        "SELECT e.ts, json_extract(e.payload, '$.token'), json_extract(e.payload, '$.id'), m.to_value FROM event_log e "
+        "LEFT JOIN message m ON e.kind = 'top_message' AND m.id = json_extract(e.payload, '$.id') "
+        "WHERE e.ts > ? AND (e.kind IN ('web_approval', 'web_answer') OR e.kind = 'top_message' AND json_extract(e.payload, '$.answered.since') IS NOT NULL) "
+        "ORDER BY e.ts DESC LIMIT 60", (now - 86400,)).fetchall()
+    for at, token, mid, sid in events:
+        asked = kind = ""
+        if token:
+            row = next(iter(remote._rows(conn, "token = ? AND state = 'done' AND answered_at IS NOT NULL", (token,))), None)
+            if not row:
+                continue
+            ask, sid, kind, said = web._request(row), row["session_id"], row["kind"], row["answer"] or ""
+            asked = web.t("비밀값이 있을 수 있어 명령을 가림") if ask.get("secret") else ask["summary"]
+            if kind == "choice" and said.isdigit() and 0 < int(said) <= len(ask["options"]):
+                said = ask["options"][int(said) - 1]
+        else:
+            row = conn.execute(f"SELECT text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE sid = ? AND id = ?", (sid, mid)).fetchone()
+            if not row:
+                continue
+            said = row[0]
+        name = conn.execute("SELECT COALESCE((SELECT title FROM task WHERE owner = ?1 ORDER BY updated_at DESC LIMIT 1), "
+                            "(SELECT title FROM agent_session WHERE session_id = ?1))", (sid,)).fetchone()[0]
+        found.append({"card": "session:" + sid, "at": at, "title": top_board.title(name), "kind": kind,
+                      "asked": web._text(asked)[:300], "said": web._text(said)[:200]})
+    return found
+
+
 def timeline(conn, sid, now, *, task=None):
     session = conn.execute("SELECT agent FROM agent_session WHERE session_id=?", (sid,)).fetchone()
     if not session:

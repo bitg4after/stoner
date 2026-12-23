@@ -1,10 +1,10 @@
 "use strict";
 
-// One editor for the selected task, session, response or quoted message. Drafts never leave this tab.
+// One editor for the selected task, session, response or quoted message. Drafts never leave this tab, which keeps them over a reload.
 const conversation = (() => {
   const labels = {
     ko: {
-      replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말",
+      replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말", notAnswer: "위 질문의 답으로 가지 않습니다.",
       closedQuestion: "요청이 닫히거나 교체됐습니다.", changes: n => "요청 이후 최근 활동 " + n + "건",
       checkDelivery: "전달 여부를 알 수 없습니다. 다시 보내기 전에 세션을 확인하세요.",
       answer: "질문에 글로 답장", choiceApart: "여기 쓴 글은 메시지로 갑니다. 답은 위 보기에서 고르세요.", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
@@ -29,7 +29,7 @@ const conversation = (() => {
       preview: "세션 화면", question: "질문", protected: "이 대화의 내용은 원래 세션에서 확인하세요."
     },
     en: {
-      replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it",
+      replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it", notAnswer: "This does not answer the question above.",
       closedQuestion: "The request was closed or replaced.", changes: n => "Recent activity since this request (" + n + ")",
       checkDelivery: "Delivery is uncertain. Check the session before sending again.",
       answer: "Type an answer", choiceApart: "Text here goes as a message. Pick the answer above.", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
@@ -115,10 +115,11 @@ const conversation = (() => {
   }
   function showQuote() {
     const {row, draft} = current;
-    const label = draft.mode === "answer" || draft.response ? "" : draft.quote?.label || (row.message?.quote && row.cells[1]) ||
+    const label = draft.mode === "answer" || draft.response ? "" : row.apart ? draft.quote?.label : draft.quote?.label || (row.message?.quote && row.cells[1]) ||
       (row.binding?.question && (row.questionLine || row.question || row.ask?.summary || `${text().question} #${row.binding.question}`));
-    quote.hidden = !label;
+    quote.hidden = !label && !row.aside;
     quote.replaceChildren();
+    if (row.aside && !label) quote.append(node("small", text().notAnswer));
     if (!label) return;
     quote.append(node("span", "↩ " + label));
     if (draft.quote) {
@@ -652,5 +653,7 @@ const conversation = (() => {
   });
   const catchingUp = () => current?.draft.until > Date.now();
   const unsent = () => [...drafts.values()].some(draft => draft.sending || draft.body.trim());
-  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft, unsent};
+  const keep = () => [...drafts].filter(([key, draft]) => draft.body.trim() && !draft.sending && !draft.answered && !key.startsWith("codex:"));
+  const restore = kept => { for (const [key, draft] of kept) if (!drafts.has(key)) drafts.set(key, draft); };
+  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft, unsent, keep, restore};
 })();

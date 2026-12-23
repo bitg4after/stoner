@@ -515,3 +515,21 @@ def test_a_prompt_that_is_over_does_not_count_as_another_open_one(browser_api, s
     with conn:
         conn.execute("UPDATE remote_ask SET closed_at = ? WHERE token = 'A'", (now,))
     assert note() != "tabMany"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_list_says_like_the_board_that_an_approval_waits(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _turn(conn, "web-sid", now - 900, now - 600)
+        _run(conn, "run1", "web-sid", now)
+    card = _board(browser_api)[1]["session:web-sid"]
+    assert card["column"] == MINE and card["requests"][0]["ask"]["kind"] == "run"
+    row = next(row for row in _rows(browser_api) if row["id"] == str(tid))
+    assert row["state"] == "waiting-user" and row["ask"]["note"] == "run" and "run1" in row["ask"]["summary"]
+    assert "token" not in row["ask"] and "Run approval" in row["reason"] or "run approval" in row["reason"]
+    assert tasks.board(conn, now)[0][0].wait_reason == tasks.RUN_WAIT
+    with conn:
+        conn.execute("UPDATE user_run SET expires_at=? WHERE id='run1'", (now - 1,))
+    assert tasks.board(conn, now)[0][0].shown_state == tasks.IDLE

@@ -25,7 +25,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Reading a tab screen in the web dashboard needs a connected browser. The access token alone could show commands that the lists hide because they may hold secrets.
 - A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
 - A question that an agent asked in plain text takes one answer. A second window could answer it again.
-- A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. Closing or reloading the page now asks first.
+- A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. It also survives a reload in the same tab, and closing the page asks first.
+- A task whose agent waits for a run approval is shown as "needs you" in the task list, `stoner task` and the terminal `stoner top`. It was shown as idle.
 - When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
 
 ## [0.2.23] - 2026-12-24
