@@ -17,7 +17,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - A run request approved in a batch that expired while an earlier run was still going is no longer reported as "the user did not enter the code". It says it was approved but expired before its turn, and it can be asked for again. The approval itself is not extended.
-- A running script keeps going when `stoner listen` restarts. It used to die at its next line of output, which could leave a deploy half done, while the message said it might still be running. The new listen now watches it and tells you when it ends; `/run stop` and the time limit still apply, and no other script starts meanwhile. The exit code and the output after the restart are not known. An automatic upgrade waits for the run to end before restarting listen.
+- A running script keeps going when `stoner listen` restarts. It used to die at its next line of output, which could leave a deploy half done, while the message said it might still be running. The new listen now watches it and tells you when it ends; `/run stop` and the time limit still apply, and no other script starts meanwhile. The exit code is not known; output after the restart goes to the output file. An automatic upgrade waits for the run to end before restarting listen.
 
 ## [0.2.22] - 2026-12-23
 
