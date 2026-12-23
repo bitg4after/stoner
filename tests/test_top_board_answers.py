@@ -45,12 +45,12 @@ def _ask(conn, sid, token, ago=60, kind="permission", summary="ls", options=None
 
 
 def _transcript(sid, rows):
-    top_history._known_path.cache_clear()
+    top_history._paths.clear()
     folder = Path(os.environ["HOME"]) / ".claude/projects/unit"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{sid}.jsonl").write_text("".join(json.dumps({
-        "sessionId": sid, "timestamp": f"2026-12-10T05:03:{n:02}Z", "type": role, "message": {"role": role, "content": text}}) + "\n"
-        for n, (role, text) in enumerate(rows)))
+        "sessionId": sid, "timestamp": f"2026-12-10T05:03:{n:02}Z", "type": role, "message": {"role": role, "content": text}, **(more[0] if more else {})}) + "\n"
+        for n, (role, text, *more) in enumerate(rows)))
 
 
 def _close(conn, token, state="stale"):
@@ -906,13 +906,13 @@ def test_a_card_shows_what_the_question_depends_on(dispatcher_page, seeded, deli
     expect(_card(page, "session:b").locator(".says")).to_have_text("Three of the four are set: sprout, stem, fruit.")
 
 
-@pytest.mark.parametrize("start", ["[stoner #12] New handoff: publish the release", "<task-notification>done</task-notification>", "<command-name>/deploy</command-name>"])
+@pytest.mark.parametrize("start", ["[stoner #12] New handoff: publish the release", "<task-notification>done</task-notification>", "<command-name>/deploy</command-name>", None])
 def test_a_card_never_quotes_an_earlier_turn(browser_api, seeded, start):
     """"It is safe to delete" was about something else when the question belongs to a turn that began with an assignment."""
     from tests.test_top_board import _board
     conn, _ = seeded
     _ask(conn, "a", "a-1", summary="git push")
-    before = [("user", "Clean the test data"), ("assistant", "It is safe to delete."), ("user", start)]
+    before = [("user", "Clean the test data"), ("assistant", "It is safe to delete."), ("user", start or "Continue", {"isMeta": True} if start is None else {})]
     key = {"X-Stoner-Operator": browser_api.server.operator}
     _transcript("a", before)
     assert "says" not in _board(browser_api, **key)[1]["session:a"]["requests"][0]
@@ -920,6 +920,15 @@ def test_a_card_never_quotes_an_earlier_turn(browser_api, seeded, start):
     with conn:
         conn.execute("UPDATE agent_session SET title='Release'")  # another revision: the page reads it again
     assert _board(browser_api, **key)[1]["session:a"]["requests"][0]["says"] == "The release needs a push."
+
+
+def test_the_end_of_a_long_text_is_its_real_end(browser_api, seeded):
+    from tests.test_top_board import _board
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", summary="make clean")
+    _transcript("a", [("assistant", "It went well. " * 600 + "WARNING: this deletes the production table.")])
+    says = _board(browser_api, **{"X-Stoner-Operator": browser_api.server.operator})[1]["session:a"]["requests"][0]["says"]
+    assert says.endswith("WARNING: this deletes the production table.") and len(says) <= 142
 
 
 def test_an_answer_in_words_stays_until_the_agent_has_read_it(dispatcher_page, seeded):
@@ -1155,20 +1164,11 @@ def test_a_refusal_does_not_deny_an_earlier_answer(browser_api, dispatcher_page,
     assert delivered == [("a-1", "y")]
 
 
-def _real_terminal(monkeypatch, screen, pressed, lost=0):
-    """A tab whose prompt goes away when it gets a key, except for the first keys, which get lost on the way."""
+def _real_terminal(monkeypatch, screen, pressed):
     from stoner import adapters
-    keys = []
-
-    def press(*key):
-        taken = pressed(*key)
-        if taken:
-            keys.append(key)
-        return taken
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "surface:9"))
-    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen if len(keys) <= lost else "Running\n")
-    monkeypatch.setattr(remote, "press", press)
-    return keys
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen)
+    monkeypatch.setattr(remote, "press", pressed)
 
 
 def test_a_key_that_may_have_arrived_is_not_called_undelivered(dispatcher_page, seeded, monkeypatch):
@@ -1186,54 +1186,40 @@ def test_a_key_that_may_have_arrived_is_not_called_undelivered(dispatcher_page, 
     expect(page.locator("#board-log")).to_contain_text("It is unknown whether this arrived: Allow")
 
 
-def test_a_lost_key_brings_the_question_back(dispatcher_page, seeded, monkeypatch):
-    """The terminal reports the key as taken, but the prompt never saw it. Its answer is recorded, so nothing else would show it."""
-    page, expect = dispatcher_page
+def test_silence_after_an_answer_is_said_without_another_button(browser_api, seeded):
+    """The terminal may have lost the key. To offer the answer again is not safe: the prompt that is on the screen by then can be
+    another one, and the second "Allow" would allow that."""
+    from tests.test_top_board import _board
     conn, _ = seeded
-    _ask(conn, "a", "a-1", summary="pytest -q")
-    with conn:
-        _turn(conn, "a", time.time() - 600)
-    keys = _real_terminal(monkeypatch, DIALOG, lambda *_: True, lost=1)
-    _open(page)
-    card = _card(page, "session:a", "mine")
-    page.wait_for_timeout(QUIET)
-    _button(card, "Allow").click()
-    expect(card).to_contain_text("You answered: Allow")
-    page.wait_for_timeout(2300)
-    _refresh(page)
-    expect(card.locator(".refused")).to_have_text("Your answer was sent, but the prompt is still there. Answer again.")
-    page.wait_for_timeout(QUIET)
-    _button(card, "Allow").click()
-    expect(card).to_contain_text("You answered: Allow")
-    assert len(keys) == 2  # a new request: the first answer is not taken from memory
-    page.wait_for_timeout(2300)
-    _refresh(page)
-    expect(card.locator(".refused")).to_have_count(0)
-    assert conn.execute("SELECT state, answer FROM remote_ask WHERE token='a-1'").fetchone() == ("done", "y")
+    now = time.time()
+    _ask(conn, "a", "a-1", 1000, summary="pytest -q")
+    key = {"X-Stoner-Operator": browser_api.server.operator}
+
+    def card(answered, seen):
+        with conn:
+            conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=?", (answered,))
+            conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=? WHERE session_id='a'", (now - 1200, seen))
+        card = _board(browser_api, **key)[1]["session:a"]
+        assert card["column"] == "work" and "requests" not in card
+        return card["answered"]
+    assert card(now - 300, now - 300) == "given"
+    assert card(now - 700, now - 700) == "silent"
+    assert card(now - 700, now - 30) == "given"  # it has done something since
 
 
-DIALOG = "Bash command\n  pytest -q\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
-
-
-@pytest.mark.parametrize("change, again", [
-    ("", True),
-    ("UPDATE session_wait SET cleared_at=1", False),  # it ended: what is on the screen is only its text
-    ("UPDATE session_wait SET tool_use_id='next'", False),  # the same command again, with its own request
-    ("UPDATE remote_ask SET mode='away'", False),  # no key was pressed
-    ("UPDATE remote_ask SET state='stale'", False)])
-def test_only_the_prompt_that_was_answered_opens_again(browser_api, seeded, monkeypatch, change, again):
-    from stoner import top_web_write
+def test_an_answer_leaves_the_other_prompt_in_the_tab_open(browser_api, seeded):
+    from tests.test_top_web import _rows
     conn, _ = seeded
-    _ask(conn, "a", "a-1", summary="pytest -q")
-    keys = _real_terminal(monkeypatch, DIALOG, lambda *_: True)
     now = time.time()
     with conn:
-        conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=?", (now,))
-        if change:
-            conn.execute(change)
-    assert top_web_write.recheck("a-1", "sent", now + 2) is again
-    assert conn.execute("SELECT state='sent' AND answered_at IS NULL FROM remote_ask").fetchone() == (int(again),)
-    assert not keys  # it only looks
+        _claude_session(conn, "a", now, "a")
+        conn.execute("UPDATE agent_session SET last_seen_at=?, last_prompt_at=? WHERE session_id='a'", (now - 10, now - 600))
+    for n, command in enumerate(("cat one", "npm run build")):
+        remote.handle_hook("claude", {"session_id": "a", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                      "tool_input": {"command": command}}, now - 9.9 + n / 20)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=? WHERE summary LIKE 'npm%'", (now,))
+    assert [row["ask"]["summary"] for row in _rows(browser_api, "responses")] == ["cat one"]
 
 
 @pytest.mark.parametrize("answer", ["Allow", "Deny"])
@@ -1486,6 +1472,37 @@ def test_news_does_not_stop_a_list_that_rolls(dispatcher_page, seeded):
     assert page.evaluate("() => window.kept")
     expect(_card(page, "session:late")).to_have_count(1)  # as soon as it stands still
     assert abs(page.evaluate("""() => document.querySelector('[data-column="mine"] .body').scrollTop - window.at""")) <= 1
+
+
+@TOUCH
+def test_a_message_under_the_finger_does_not_stop_the_board(dispatcher_page, seeded):
+    """The text that the finger touches leaves the page with the next message, and the end of the touch goes with it."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, summary="command a")
+    talk = [("user" if i % 2 else "assistant", f"line {i} " + "words " * 40) for i in range(20)]
+    _transcript("a", talk)
+    _open(page, 390, 844)
+    page.locator('[data-key="card:session:a"]').tap()
+    article = page.locator("#board-pane article").last
+    expect(article).to_be_visible()
+    page.wait_for_timeout(QUIET)
+    box, cdp = article.bounding_box(), page.context.new_cdp_session(page)
+
+    def touch(kind, y=None):
+        cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [] if y is None else [{"x": box["x"] + 60, "y": y}]})
+    y = min(box["y"] + 40, 700)
+    touch("touchStart", y)
+    for step in range(1, 8):
+        touch("touchMove", y + 12 * step)
+        page.wait_for_timeout(16)
+    _transcript("a", [*talk, ("assistant", "a new line")])
+    page.evaluate("() => conversation.refresh()")
+    expect(article).to_contain_text("a new line")
+    touch("touchEnd")
+    _ask(conn, "b", "b-1", 10, summary="command b")
+    _refresh(page)
+    expect(page.locator('[data-card="session:b"]')).to_have_count(1)
 
 
 @TOUCH

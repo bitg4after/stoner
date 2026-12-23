@@ -270,7 +270,7 @@ def test_what_an_agent_said_before_it_asked_reaches_only_the_operator_browser(br
                      "VALUES('t-1','asking','permission','Bash','git push','sent',?)", (now - 30,))
     folder = Path(os.environ["HOME"]) / ".claude/projects/unit"
     folder.mkdir(parents=True)
-    top_history._known_path.cache_clear()
+    top_history._paths.clear()
 
     def write(*rows):
         (folder / "asking.jsonl").write_text("".join(json.dumps({

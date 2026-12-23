@@ -293,8 +293,6 @@ def _open_asks(conn, sid, now):
             continue
         ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
         ask["token"] = row["token"]
-        if row["answer"]:
-            ask["stuck"] = True  # it was answered, but the prompt stayed on the screen (top_web_write.recheck)
         if row.get("origin_at") and row["origin_at"] < row["created_at"]:
             ask["reissued"] = {"since": row["origin_at"], "tokens": [old for (old,) in conn.execute(
                 "SELECT token FROM remote_ask WHERE session_id = ? AND state = 'reissued' "
@@ -320,14 +318,16 @@ def _first_ask(conn, row, sid, now):
 def answered_wait(conn, sid) -> dict | None:
     """The answer to the open wait (at, refused: the agent stopped there), when it came from outside its tab.
     The wait stays open until the tool ends, which can take long: without this, an allowed command looks like a new question.
-    An answer to another prompt of the same turn does not count."""
+    An answer to another prompt of the same turn does not count, and another prompt that is still recorded keeps the wait."""
     from stoner import remote
     row = conn.execute(
         "SELECT r.answered_at, r.answer, r.mode, r.kind FROM session_wait w JOIN remote_ask r ON r.session_id = w.session_id "
         "WHERE w.session_id = ? AND w.cleared_at IS NULL AND w.reason IN ('permission', 'question') AND r.state = 'done' "
         "AND r.kind IN ('permission', 'choice') AND r.answered_at >= w.since "
         "AND CASE WHEN w.tool_use_id IS NULL OR r.wait_key IS NULL THEN r.created_at >= w.since - ? ELSE r.wait_key = w.tool_use_id END "
-        "ORDER BY r.answered_at DESC LIMIT 1", (sid, remote.STALE_SLACK)).fetchone()
+        "AND NOT EXISTS (SELECT 1 FROM remote_ask o WHERE o.session_id = w.session_id AND o.state = 'recorded' AND o.mode IS NULL "
+        "AND o.kind IN ('permission', 'choice') AND o.created_at >= w.since - ?) "
+        "ORDER BY r.answered_at DESC LIMIT 1", (sid, remote.STALE_SLACK, remote.STALE_SLACK)).fetchone()
     if not row:
         return None
     at, answer, mode, kind = row
@@ -370,8 +370,6 @@ def _tab_ask(conn, session_id, now):
     if (row["kind"] == "permission" and len(rows) == 1 and screenable
             and now - row["created_at"] <= remote.ttl(conn)):
         ask["token"] = row["token"]
-        if row["answer"]:
-            ask["stuck"] = True
     else:
         ask["note"] = "tab"
     return ask

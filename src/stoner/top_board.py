@@ -207,7 +207,8 @@ def snapshot(conn, now, responses) -> dict:
             if status == "stopped" and not sent["read"] and now - sent["at"] < UNREAD:
                 made.update(status="unread", since=sent["at"])
         if answered and status in ("running", "stopped"):
-            made["answered"] = "refused" if refused else "given"
+            silent = now - answered >= UNREAD and (info.get("seen") or 0) <= answered + UNREAD / 10
+            made["answered"] = "refused" if refused else "silent" if silent else "given"
         if status == "waiting":
             made["note"] = next((web._text(row.task.next_step) for row in rows if row.task.state == "waiting-session"), "")
         return made

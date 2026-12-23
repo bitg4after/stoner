@@ -112,32 +112,6 @@ def _session_answer(conn, sid: str, payload: dict, now: float) -> dict:
     return _answer_ask(conn, sid, f"session:{sid}", payload, now)
 
 
-def recheck(token: str, state: str, now: float) -> bool | None:
-    """Open a request again when its prompt is still on the screen a moment after the key: the terminal took the key but the
-    prompt did not. Nothing else would show it any more, because its answer is recorded. It only reads the screen.
-    True if it was opened again, None if the screen could not be read."""
-    from stoner import remote
-    with closing(store.connect()) as conn:
-        rows = remote._rows(conn, "token = ? AND state = 'done' AND answered_at IS NOT NULL", (token,))
-        if not rows or rows[0].get("mode") in (remote.HOOK, "away"):  # no key was pressed
-            return False
-        row, sid = rows[0], rows[0]["session_id"]
-        term = remote._surface(conn, sid, row) or remote._surface(conn, sid)
-        if not (term and (screen := remote._screen(term)).strip()):
-            return None
-        shown = remote._on_screen(row, screen) if row["kind"] == "choice" else remote._shows(row, screen)
-        if not shown or remote._moved_on(conn, row):
-            return False
-        with conn:
-            again = conn.execute("UPDATE remote_ask SET state = ?, answered_at = NULL WHERE token = ? AND state = 'done' AND answered_at = ? "
-                                 "AND EXISTS (SELECT 1 FROM session_wait WHERE session_id = ? AND cleared_at IS NULL "
-                                 "AND (tool_use_id IS NULL OR ? IS NULL OR tool_use_id = ?))",
-                                 (state, token, row["answered_at"], sid, row["wait_key"], row["wait_key"])).rowcount
-        if again:
-            remote._unanswered(conn, row, row["answer"], "web", remote.t("키 입력 실패"), now)
-        return bool(again)
-
-
 def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: float) -> dict:
     from stoner import remote
 
@@ -146,7 +120,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         answered = conn.execute("SELECT 1 FROM remote_ask WHERE token=? AND state='done' AND answered_at IS NOT NULL",
                                 (payload["token"],)).fetchone()
         # A key press that was reported as failed may still have arrived: the terminal can answer too late (remote.press).
-        return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered), "before": row["state"],
+        return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered),
                 **({"unsure": True} if not answered and result == remote.t("키 입력 실패") else {})}
 
     if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \

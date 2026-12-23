@@ -38,7 +38,8 @@ const board = (() => {
       noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 세션이 끝나 쓰던 말을 보내지 않음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
       other: "다르게 하라고 쓰기", otherText: "그 명령은 실행하지 말고 다른 방법으로 이어서 해 주세요.",
       sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
-      result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요."},
+      result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
+        silent: "답한 뒤 소식이 없습니다. 오래 걸리는 명령이거나, 터미널에 확인 창이 남아 있을 수 있습니다."},
       log: "기록", gave: (title, asked, said) => `${title}: "${asked}" ${said}`,
       change: "답을 바꾸는 말 쓰기", changeText: (asked, said) => `"${asked}" ${said}. 이 답을 바꿉니다. `,
       did: "했다고 쓰기", didText: title => `"${title}" 일은 제가 했습니다. 이어서 해 주세요.`, task: n => `할 일 #${n} 보기`,
@@ -73,7 +74,8 @@ const board = (() => {
       unsaid: (title, body) => `${title}: the session ended, so your message was not sent. "${body}"`, nudge: "Ask it to continue",
       nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
       sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
-      result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next."},
+      result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
+        silent: "Nothing has happened since your answer. The command may take long, or the prompt may still be open in the terminal."},
       log: "History", gave: (title, asked, said) => `${title}: "${asked}" ${said}`,
       change: "Write to change the answer", changeText: (asked, said) => `"${asked}" ${said}. I want to change this answer. `,
       did: "Write that you did this", didText: title => `I have done "${title}". Please continue.`,
@@ -431,9 +433,14 @@ const board = (() => {
     held = false;
     resume();
   };
-  for (const end of ["pointerup", "contextmenu", "touchend", "touchcancel"]) document.addEventListener(end, release, true);
-  // A finger that scrolls ends its "pointer" at once, but it is still there until touchend.
-  document.addEventListener("pointercancel", event => { if (event.pointerType !== "touch") release(); }, true);
+  document.addEventListener("contextmenu", release, true);
+  for (const end of ["pointerup", "pointercancel"]) document.addEventListener(end, event => { if (event.pointerType !== "touch") release(); }, true);
+  // A finger that scrolls ends its "pointer" at once, but it is still there until touchend. That event goes to the element where the
+  // finger began, and not to the document when a new message has replaced that element.
+  const lifted = event => { if (!event.touches.length) release(); };
+  stage.addEventListener("touchstart", event => {
+    for (const end of ["touchend", "touchcancel"]) event.target.addEventListener(end, lifted);
+  }, {capture: true, passive: true});
   // A list that is drawn again stops under the finger, or while it still rolls.
   root.addEventListener("scroll", event => {
     if (ours.get(event.target) === event.target.scrollTop) return;

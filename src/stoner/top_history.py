@@ -56,7 +56,6 @@ def _parts(row, agent, sid):
         if (
             row.get("sessionId") != sid
             or row.get("isSidechain")
-            or row.get("isMeta")
             or row.get("isCompactSummary")
             or not isinstance(row.get("message"), dict)
         ):
@@ -86,8 +85,10 @@ def _parts(row, agent, sid):
         if role == "user" and value.lstrip().startswith(("<", "# AGENTS.md", "[stoner ", "[Stoner ")):
             continue
         text.append(value)
+    if row.get("isMeta"):
+        text, tools = [], []
     if body := "\n".join(text).strip():
-        yield role, web._text(body)
+        yield role, web.incident.scrub_credentials(body)
     elif role == "user" and content:
         yield "hidden", ""  # a turn that no user wrote: an assignment, a notice or a command
     for name in tools:
@@ -99,7 +100,8 @@ def _tail(path, agent, sid, inode, length, modified):
     return _read(path, agent, sid, inode, length, modified, MAX_BYTES)
 
 
-def _read(path, agent, sid, inode, length, modified, limit, hidden=False):
+def _read(path, agent, sid, inode, length, modified, limit, turn=False):
+    """turn: whole texts, and where a turn began that no user wrote (_words)."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
@@ -136,7 +138,7 @@ def _read(path, agent, sid, inode, length, modified, limit, hidden=False):
                 continue
             stamp = _timestamp(raw)
             for n, (role, text) in reversed(list(enumerate(_parts(raw, agent, sid)))):
-                if role == "hidden" and not hidden:
+                if role == "hidden" and not turn:
                     continue
                 result.append(
                     {
@@ -145,7 +147,7 @@ def _read(path, agent, sid, inode, length, modified, limit, hidden=False):
                         "source": "terminal",
                         "mine": role == "user",
                         "kind": role,
-                        "text": text,
+                        "text": text if turn else text[:4000],
                     }
                 )
         except (KeyError, TypeError, OverflowError, OSError, ValueError, RecursionError):
@@ -167,16 +169,25 @@ def _terminal(agent, sid):
     return ()
 
 
-@lru_cache(maxsize=256)
-def _known_path(agent, sid, minute):
-    """Looks through the folders once a minute: a new session may not have written yet."""
-    return _path(agent, sid)
+_paths = {}
+
+
+def _known_path(agent, sid, now):
+    """A file that was found keeps its place. One that is missing is looked for once a minute: a new session may not have written yet."""
+    path, again = _paths.get((agent, sid), (None, 0))
+    if (path and path.exists()) or now < again:
+        return path
+    if len(_paths) >= 1000:
+        _paths.clear()
+    path = _path(agent, sid)
+    _paths[agent, sid] = path, now + 60
+    return path
 
 
 @lru_cache(maxsize=128)
 def _words(path, agent, sid, inode, length, modified):
     """The agent's own text in this turn, whoever began it. A session that waits does not write, so this is read once."""
-    for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES, hidden=True)):
+    for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES, turn=True)):
         if row["kind"] in ("user", "hidden"):
             break
         if row["kind"] == "assistant":
@@ -213,7 +224,7 @@ def _before_asking(conn, card, row):
     if guard.guarded(conn, sid) or mailbox.is_dispatcher(conn, sid) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
         return ""
     try:
-        if path := _known_path(card["agent"], sid, int(time.time() // 60)):
+        if path := _known_path(card["agent"], sid, time.time()):
             info = path.stat()
             return _shorten(_words(path, card["agent"], sid, info.st_ino, info.st_size, info.st_mtime_ns))
     except (KeyError, OSError, RuntimeError, ValueError, RecursionError):
