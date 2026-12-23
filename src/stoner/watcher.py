@@ -7,15 +7,16 @@ import shutil
 import threading
 import time
 
-from stoner import mailbox, store
+from stoner import mailbox, store, tasks
 from stoner.periodic_check import DAY, FAILED, _command
 
 
 def local(conn, now):
     items = {}
-    for tid, in conn.execute("""
+    # Rows added for directly opened sessions close themselves (tasks.settle_direct).
+    for tid, in conn.execute(f"""
         SELECT t.id FROM task t JOIN agent_session s ON s.session_id=t.owner
-        WHERE t.done_at IS NULL AND s.ended_at IS NOT NULL AND s.continued_in IS NULL
+        WHERE t.done_at IS NULL AND s.ended_at IS NOT NULL AND s.continued_in IS NULL AND NOT ({tasks.DIRECT_ROW})
     """):
         items[f"task #{tid}"] = "owner session ended"
     for tid, repo, number in conn.execute("""

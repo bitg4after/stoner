@@ -510,6 +510,20 @@ def readdress(conn: sqlite3.Connection, new_sid: str, now: float, old_sid: str |
     return n
 
 
+def _left(conn, session_id: str, now: float) -> None:
+    """역할을 내놓은 세션을 남김. spawned_session 은 직접 맡은 세션엔 없고 7일 뒤 지워져서 나중에 알아볼 수 없음."""
+    from stoner import health
+    health.observe(conn, health.DISPATCHER_LEFT, {"id": f"{session_id}@{now!r}", "session": session_id}, now)
+
+
+def former_dispatchers(conn: sqlite3.Connection) -> set[str]:
+    """dispatcher 를 맡았다가 내놓은 세션 (이어진 세션이면 지금 ID)."""
+    from stoner import health
+    rows = conn.execute("SELECT DISTINCT json_extract(payload, '$.session') FROM event_log WHERE kind = ?",
+                        (health.DISPATCHER_LEFT,)).fetchall()
+    return {store.resolve_session(conn, sid) for (sid,) in rows}
+
+
 def assign(conn: sqlite3.Connection, session_id: str, now: float, spawned: bool = False, role: str = ROLE,
            old_live: bool = False) -> None:
     """역할을 맡김. 이전에 맡은 세션이 못 받은 메시지는 새 세션으로 옮김 (old_live 면 새 요청만)."""
@@ -518,6 +532,7 @@ def assign(conn: sqlite3.Connection, session_id: str, now: float, spawned: bool 
     if role == ROLE and old and old.session_id != session_id:
         from stoner import top_message
         top_message.expire_pending(conn, old.session_id, now)
+        _left(conn, old.session_id, now)
     conn.execute("INSERT INTO session_role (role, session_id, assigned_at, spawned_at) VALUES (?, ?, ?, ?) "
                  "ON CONFLICT(role) DO UPDATE SET session_id = excluded.session_id, "
                  "assigned_at = excluded.assigned_at, spawned_at = excluded.spawned_at",
@@ -534,6 +549,7 @@ def unassign(conn: sqlite3.Connection, role: str = ROLE) -> None:
     if role == ROLE and (old := get_role(conn, role)):
         from stoner import top_message
         top_message.expire_pending(conn, old.session_id, time.time())
+        _left(conn, old.session_id, time.time())
     conn.execute("DELETE FROM session_role WHERE role = ?", (role,))
 
 

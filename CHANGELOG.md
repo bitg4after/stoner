@@ -12,11 +12,19 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - `send --to new --effort low|medium|high|xhigh` (MCP `effort`) sets the reasoning effort of a new worker. `xhigh` is used only when you ask for it; the usage policy still stops at `high`. A level the engine does not support is refused before launch. The launch report and the one-time approval card show the level.
 - `--model` accepts the full IDs `claude-opus-5-6` and `claude-sonnet-5-6`. `claude-opus-5-6` is the model behind the default `opus`, so it needs no `model: <ID>` line in the original request.
 
+### Changed
+
+- The board row added for a session you opened yourself is now open only while that session is running and has no other open task. It closes when the session ends and comes back when you resume it. Rows whose title, state, owner or next step was edited are left alone. The local watch no longer reports these rows as "owner session ended".
+
 ### Fixed
 
 - A worker approved from the one-time card for a folder outside the work root keeps the effort chosen by the usage policy. Before, it always started at `medium`.
 - **Needs you** in the `stoner top` web view now shows the question a worker asked in its reply above the answer box (personal browser only). It used to say only "Waiting for your reply", so you had to open the chat to read the question. Rows are titled with the task being decided instead of the session name, and the waiting reason in **Tasks** ends with the question.
 - The terminal `stoner top` task list keeps the waiting reason on narrow screens (less than 104 columns of content). Group names and reasons get their own lines, so `permission wait 47m` is no longer cut off at 48 or 80 columns, and the command or question in the prompt follows it when it was recorded. Task details show the same. `--once` prints the reason only. Below 72 columns the left tabs shrink to icons.
+- A dispatcher handoff to a session you opened yourself no longer leaves two open rows. The automatic row folds away and returns when the handoff is finished, if the session is still running.
+- One unreadable transcript no longer keeps other sessions from getting their board rows.
+- A session that used to be the dispatcher no longer gets a row of its own, even after its launch record is cleaned up. This applies to role changes made after the update.
+- Secrets in Korean sentences, such as "비번은 hunter2" or "비밀번호: hunter2", are masked in the titles of automatic board rows, quoted dispatcher prompts and danger notices. A command that contains one can no longer be approved remotely.
 
 ## [0.2.20] - 2026-12-23
 
