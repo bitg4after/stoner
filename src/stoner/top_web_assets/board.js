@@ -83,7 +83,7 @@ const board = (() => {
       lost: (title, body) => `${title}: the question closed, so your answer was not sent. "${body}"`,
     },
   };
-  const text = () => labels[language];
+  const text = () => labels[language], howToConnect = () => words().askNotes.connect;
   let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = 0, rolling, left = null, from = null;
   let places = new Map(), arrived = new Set();
   const unfolded = new Set();
@@ -206,7 +206,7 @@ const board = (() => {
         last && make("p", {class: last.sent ? "said ok" : "said", role: "status", tabindex: "-1", "data-key": "state:" + card.id}, last.text,
           rested(card) && {running: make("span", {class: "live"}, words.back), stopped: make("span", {class: "halt"}, words.status.stopped)}[data.cards.find(({id}) => id === card.id)?.status]));
       if (tall.has(card.id)) el.style.minHeight = tall.get(card.id) + "px";
-      if (row && open !== card.id) el.append(answers.controls(row, card, {open: () => visit(card.id)}));
+      if (row && open !== card.id && !answers.unconnected(row)) el.append(answers.controls(row, card, {open: () => visit(card.id)}));
       if (last?.sent && more) {
         el.append(make("div", {class: "row"}, button("another:" + card.id, words.another(more), () => {
           said.delete(card.id);
@@ -303,6 +303,7 @@ const board = (() => {
         make("span", {}, String(tally(column, cards))),
         risky > 0 && find("risky", words.risky(risky), card => waiting(card).some(row => row.ask.danger)),
         chores > 0 && find("chores", words.chores(chores), card => card.chores?.length)),
+      column === "mine" && cards.some(card => waiting(card).some(answers.unconnected)) && make("p", {class: "connect"}, howToConnect()),
       body(column, cards));
   }
 
@@ -644,7 +645,7 @@ const board = (() => {
     if (!sid) return;
     let row;
     try {
-      const response = await fetch(`/api/linked/sessions/${encodeURIComponent(sid)}`, {headers: apiHeaders(), cache: "no-store"});
+      const response = await fetch(`/api/linked/sessions/${encodeURIComponent(sid)}`, {headers: apiHeaders(true), cache: "no-store"});
       if (response.status >= 500) throw response;  // busy, which says nothing about the session
       row = response.ok && await response.json();
     } catch {

@@ -258,7 +258,7 @@ def test_question_text_reaches_only_the_operator_browser(browser_api, seeded):
     personal = _board(browser_api, **key)[1]["session:web-sid"]["requests"][0]
     assert personal["question"] == "SECRET_QUESTION shall I continue?" and personal["reason"].startswith("SECRET_QUESTION")
     for _ in range(2):  # the shared cache never keeps the personal copy
-        assert b"SECRET_QUESTION" not in browser_api("/api/board")[2]
+        assert b"SECRET_QUESTION" not in browser_api("/api/board", operator=False)[2]
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -284,7 +284,7 @@ def test_what_an_agent_said_before_it_asked_reaches_only_the_operator_browser(br
     key = {"X-Stoner-Operator": browser_api.server.operator}
     write(("user", "Fix it"), ("assistant", "SECRET_WORDS I fixed it."))
     assert says(**key) == "SECRET_WORDS I fixed it."
-    assert says() is None
+    assert says(operator=False) is None
     write(("assistant", "About the work before."), ("user", "Now something else"))
     assert says(**key) is None  # nothing said about this request yet
     write(("assistant", "First sentence. " + "word " * 40 + "end. It cannot be undone."))

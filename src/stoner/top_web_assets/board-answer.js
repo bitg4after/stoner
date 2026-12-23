@@ -63,6 +63,9 @@ const boardAnswers = (() => {
     return ask.screen && ask.note !== "cut" ? "screen" : "elsewhere";
   }
 
+  // A browser without a key of its own only reads. The board says once how to connect, not on every card.
+  const unconnected = ({ask}) => writable && !personal && Boolean(ask) && (["connect", "reply", "codex"].includes(ask.note) || !ask.note);
+
   async function send(row, card, said, answer, more) {
     const state = entry(row), {ask} = row;
     if (state.sending || state.done) return;
@@ -252,7 +255,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {key, kind, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), sendingText: state => text().sending(state.said),
+  return {key, kind, unconnected, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), sendingText: state => text().sending(state.said),
     missed: state => state.unsure ? text().unsure(state.unsure) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();

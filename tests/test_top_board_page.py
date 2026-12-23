@@ -300,6 +300,30 @@ def test_a_command_that_may_hold_a_secret_is_shown_only_where_it_is_answered(dis
 
 
 @personal
+def test_a_browser_that_is_not_connected_reads_how_to_connect_and_gets_no_buttons(dispatcher_page, browser_api, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        for n, command in enumerate(("ls", "rm -rf build")):
+            _claude_session(conn, f"s{n}", now - 60, f"Work {n}")
+            _open_wait(conn, f"s{n}", now - 60)
+            conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = ?", (f"key{n}", f"s{n}"))
+            conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,danger,state,created_at,wait_key) VALUES(?,?,'permission','Bash',?,?,'sent',?,?)",
+                         (f"t{n}", f"s{n}", command, "rm -rf" if n else None, now - 60, f"key{n}"))
+    other = page.context.browser.new_context(viewport={"width": 1440, "height": 900}).new_page()
+    other.goto(f"{browser_api.server.origin}/?view=board#{browser_api.server.token}")
+    mine = other.locator('#board [data-column="mine"]')
+    expect(mine.locator(".card")).to_have_count(2)
+    expect(mine.locator(".connect")).to_have_count(1)
+    expect(mine.locator(".connect")).to_contain_text("Connect another browser")
+    expect(mine.locator(".answer")).to_have_count(0)
+    _open(page)  # the connected one answers as before
+    expect(_card(page, "session:s0", "mine").get_by_role("button", name="Allow", exact=True)).to_be_visible()
+    expect(page.locator("#board .connect")).to_have_count(0)
+
+
+@personal
 def test_requests_the_page_cannot_answer_and_chores_come_after_the_questions(dispatcher_page, seeded):
     page, expect = dispatcher_page
     conn, tid = seeded

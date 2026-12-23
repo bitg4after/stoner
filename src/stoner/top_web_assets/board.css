@@ -54,6 +54,7 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board-skip:not(:focus-visible) { width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 #board .group { margin-top: .7rem; color: var(--soft); font-size: var(--small); font-weight: 600; }
 #board .group:first-child { margin-top: .1rem; }
+#board .connect { padding: .1rem .1rem .6rem; color: var(--soft); }
 #board .none { padding: .3rem .1rem; color: var(--soft); }
 :is(#board, #board-pane) .link { border: 0; padding: .2rem 0; background: none; color: var(--strong); font-size: var(--small); text-align: start; text-decoration: underline; text-underline-offset: .2em; }
 #board .rail { display: flex; flex-direction: column; align-items: center; gap: .5rem; align-self: start; min-height: 9rem; margin-top: 2.5rem; padding: .6rem 0; border: 1px solid var(--line); border-radius: .5rem; background: none; color: var(--soft); }

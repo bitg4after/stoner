@@ -70,6 +70,10 @@ INSTANCE = "/api/dashboard-instance"
 # 다른 브라우저 연결: 운영자 브라우저가 1회용 코드를 받고(pair), 다른 브라우저가 그 코드로 자기 운영자 키를 받음(claim).
 # 키·코드는 daemon 메모리에만 있어서 daemon 이 끝나면 전부 폐기됨.
 OPERATOR_POSTS = ("/api/operator/pair", "/api/operator/claim", "/api/operator/browsers", "/api/operator/revoke")
+# token 은 제어 파일에 있어 같은 계정의 작업 세션도 읽을 수 있음 → 사용자로서 하는 일(확인창 답·탭 키 입력·메시지·설정·정리 적용)은
+# 운영자 키가 있어야 받음. 여기 있는 것만 token 으로 됨: 세션이 stoner 명령으로도 할 수 있거나 아무것도 정하지 않는 쓰기.
+TOKEN_POSTS = re.compile(r"/api/(?:memos(?:/[0-9]+)?|tasks/[0-9]+(?:/state)?|sessions/[A-Za-z0-9_-]+/(?:focus|review)"
+                         r"|report/(?:weekly|receipt)/publish|clean/start|operator/claim|dashboard-instance)")
 PAIR_TTL = 60.0
 PAIR_MAX = 8  # 동시에 살아 있는 연결 코드 상한
 # 업데이트로 바뀐 대시보드의 마무리 (Server.retire): 열려 있는 화면이 끝날 때까지 기다렸다가 스스로 끝남
@@ -259,6 +263,10 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return next((k for k in self.server.operators if secrets.compare_digest(keys[0], k)), None)
 
+    def _connected(self) -> bool:
+        """사용자로서 답할 수 있는 브라우저인지. 임시 Codex 창의 token 은 파일에 남지 않고 그 창에만 있음."""
+        return bool(self.server.codex or self._operator_key())
+
     def _operator(self):
         # The token in the daemon's address file is not proof of an operator launch.
         if not self.server.dashboard.writable:
@@ -335,6 +343,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest", TABS_CLOSE) and not self._operator():
             return
         if self.path in OPERATOR_POSTS and self.path != "/api/operator/claim" and not self._operator():
+            return
+        if not server.codex and not TOKEN_POSTS.fullmatch(self.path) and not self._operator():
             return
         if self.path == INSTANCE:
             self._instance(stop=True)
@@ -594,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
                 if row is None:
                     self._send(404)
                 else:
-                    self._json(200, row)
+                    self._json(200, row if self._connected() else top_web_data.unanswerable(row))
             return
         try:
             since = parse_qs(url.query, max_num_fields=1).get("since", [""])[0]
@@ -624,7 +634,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Scope this tab's drafts to its paired browser, outside the shared dashboard cache.
                 self._json(200, {**snapshot, "browserId": server.operators[self._operator_key()]["id"]})
             else:
-                self._json(200, snapshot)
+                self._json(200, snapshot if self._connected() else top_web_data.unanswerable(snapshot))
 
 
 class Server(HTTPServer):
