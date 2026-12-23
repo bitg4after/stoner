@@ -130,8 +130,10 @@ def test_web_routes_need_write_mode_token_and_confirm(judged, monkeypatch):
         thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01))
         thread.start()
 
-        def call(path, payload=None, token=True):
+        def call(path, payload=None, token=True, operator=None):
             headers = {"X-Stoner-Token": server.token} if token else {}
+            if operator:
+                headers["X-Stoner-Operator"] = operator
             if payload is not None:
                 headers |= {"Origin": server.origin, "Content-Type": "application/json"}
             conn = http.client.HTTPConnection(server.host, timeout=3)
@@ -150,8 +152,10 @@ def test_web_routes_need_write_mode_token_and_confirm(judged, monkeypatch):
             if not writable:
                 assert call("/api/clean/start", {})[0] == 405
                 continue
-            assert call("/api/clean/apply", {"ids": ["tab:cmux:S1"]})[0] == 400  # confirm 없음
-            status, raw = call("/api/clean/apply", {"ids": ["tab:cmux:S1"], "confirm": True})
+            assert call("/api/clean/apply", {"ids": ["tab:cmux:S1"], "confirm": True})[0] == 403  # token 만으로는 안 됨
+            assert top_clean.load()["state"] == "done"
+            assert call("/api/clean/apply", {"ids": ["tab:cmux:S1"]}, operator=server.operator)[0] == 400  # confirm 없음
+            status, raw = call("/api/clean/apply", {"ids": ["tab:cmux:S1"], "confirm": True}, operator=server.operator)
             assert status == 200 and json.loads(raw)["state"] == "applying"
             assert call("/clean.js")[0] == 200
         finally:
