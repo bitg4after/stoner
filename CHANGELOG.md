@@ -25,6 +25,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- During a remote approval session, a risky command whose text had to be partly hidden, such as `token=[hidden]`, still got an Allow button in the channel. The hidden part can hold another command. It now gets no button and says to check on the computer.
+- Reading a tab screen in the web dashboard needs a connected browser. The access token alone could show commands that the lists hide because they may hold secrets.
 - In a writable dashboard, answering a request, typing into a tab, sending a message, changing a setting and applying a cleanup now need a connected browser (the one that opened first, or one linked with **More → Connect another browser**). The access token alone, which worker sessions on the same account can read, was enough before. A browser that is not connected no longer receives the means to answer or commands that may hold secrets, and says how to connect.
 - Allow and Deny from the web, Telegram and Slack no longer go to a different prompt that is on screen. When Claude calls several tools together, it shows one prompt at a time, and allowing the later command could approve the command shown first. Keys are now sent only when the command inside the open prompt is the requested one. Otherwise you are told that nothing was sent. Tools whose prompt stoner does not recognize, such as `Skill`, must be answered in the tab.
 - When several tools are called together, the button you get is for the prompt that is open now. Requests in the middle can be answered too.
