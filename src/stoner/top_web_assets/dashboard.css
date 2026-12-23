@@ -157,7 +157,11 @@ td[data-tone="accent"] { border-inline-start: 3px solid var(--accent); }
 #report dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); gap: .8rem; }
 #report dl div { border-top: 1px solid var(--line); padding-top: .6rem; }
 #report dd { font: 700 1.55rem ui-monospace, monospace; margin-bottom: .2rem; }
-#empty { margin: 0; padding: 1.5rem .75rem; color: var(--muted); }
+#empty { margin: 0; padding: 2rem .75rem; color: var(--muted); }
+#empty strong { display: block; margin-bottom: .35rem; color: var(--fg); font-size: 1.05rem; }
+#empty button { display: block; min-height: 2.3rem; margin-top: 1rem; padding: .4rem .8rem; background: var(--surface); border: 1px solid var(--line); border-radius: .35rem; color: var(--fg); font: inherit; }
+#empty button:hover { border-color: var(--accent); }
+#empty-news { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; white-space: nowrap; }
 aside { padding: 1rem; }
 aside header { display: flex; gap: .5rem; justify-content: space-between; align-items: start; }
 h2 { margin: 0; overflow-wrap: anywhere; font-size: 1.1rem; }

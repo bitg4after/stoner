@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from stoner import i18n, lanes, reply_choices, store
 
 _EN = {
-    "진행 중": "running", "리뷰": "review", "선택 대기": "waiting", "유휴": "idle", "다른 세션 대기": "waiting for session",
+    "진행 중": "running", "리뷰": "review", "내 답 필요": "needs you", "유휴": "idle", "다른 세션 대기": "waiting for session",
     "완료": "done", "실패": "failed", "거절됨": "declined",
     "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
     "{days}일째 대기": "waiting for {days} days",
@@ -89,8 +89,8 @@ IDLE = "idle"  # 보기 전용: working 인데 주인 세션이 턴을 끝내고
 VIEW_STATES = ("waiting-user", OWNER_ENDED, IDLE, "working", "review", "waiting-session")
 DONE_STATES = ("done", "failed", "declined")
 STATES = OPEN_STATES + DONE_STATES
-# 작업 세션 상태 이름(lanes.LABELS: 선택 대기·진행 중·유휴·완료)과 맞춤
-LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "선택 대기", IDLE: "유휴", "waiting-session": "다른 세션 대기",
+# 작업 세션 상태 이름(lanes.LABELS)과 맞춤. 사용자가 답할 일은 웹과 같은 말로 (탭 레인 이름은 선택 대기)
+LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "내 답 필요", IDLE: "유휴", "waiting-session": "다른 세션 대기",
           OWNER_ENDED: "세션 끝남 · 확인 필요",
           "done": "완료", "failed": "실패", "declined": "거절됨"}
 DONE_MARK = {"done": "✓", "failed": "✗", "declined": "–"}

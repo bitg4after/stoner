@@ -381,7 +381,7 @@ WORK_PROMPT = {
 - 일이 끝나면 회신한 뒤 반드시 `stoner ack <id> --state completed` (못 하게 됐으면 failed, 안 맡으면 declined)
 - dispatcher에게 단순 경과만 알릴 때는 본문을 `[progress] `로 시작한다. 질문·결정·긴급 보고에는 붙이지 않는다.
 - 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
-- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '선택 대기' 로 바뀌고, 답이 오면 다시 '진행 중'
+- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '내 답 필요'(사용자 답을 기다림)로 바뀌고, 답이 오면 다시 '진행 중'
 - 고를 보기가 여러 개면 `--choices` 에 question 과 순서대로 options 를 첨부. 각 보기의 label 필수, recommended·impact 선택
 - completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
@@ -395,7 +395,7 @@ WORK_PROMPT = {
 - When the work is done, reply and then always run `stoner ack <id> --state completed` (failed if you could not do it, declined if you do not take it)
 - Prefix routine progress to the dispatcher with `[progress] `. Never use it for questions, decisions or urgent reports.
 - If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
-- If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as waiting until the answer comes
+- If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as 'needs you' (waiting for the user) until the answer comes
 - If there are several options, attach `--choices` with a question and options in order. Each option takes a label and optional recommended and impact fields
 - Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
 }
@@ -417,7 +417,7 @@ WORK_PROMPT_CODEX = {
 - 질문·확인 요청은 터미널에만 쓰고 멈추지 말고 반드시 `send` 회신으로 (터미널 글은 dispatcher 가 못 봄)
 - dispatcher에게 단순 경과만 알릴 때는 본문을 `[progress] `로 시작한다. 질문·결정·긴급 보고에는 붙이지 않는다.
 - 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
-- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '선택 대기' 로 바뀌고, 답이 오면 다시 '진행 중'
+- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '내 답 필요'(사용자 답을 기다림)로 바뀌고, 답이 오면 다시 '진행 중'
 - 고를 보기가 여러 개면 send 인자(또는 routine 의 arguments)에 choices={question, options} 첨부. 보기 순서대로 label 필수, recommended·impact 선택
 - completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
@@ -433,7 +433,7 @@ WORK_PROMPT_CODEX = {
 - Ask questions and confirmations with a `send` reply, never only in the terminal and then stop (the dispatcher cannot see terminal text)
 - Prefix routine progress to the dispatcher with `[progress] `. Never use it for questions, decisions or urgent reports.
 - If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
-- If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as waiting until the answer comes
+- If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as 'needs you' (waiting for the user) until the answer comes
 - If there are several options, include choices={question, options} in send or routine's arguments. Keep options in order, each with a label and optional recommended and impact fields
 - Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
 }
