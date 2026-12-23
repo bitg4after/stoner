@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- After you answer in the web's **Needs you**, it shows what happens next: sent → read → "Moving again after waiting 38m" → replied. It stays through a reload and tells you to check the worker's tab when an answer is unread for over 5 minutes. Before, it only said "Saved · receipt unconfirmed" and the task turned into "⚠ quiet 49m", which looked worse than before you answered. The task list and `stoner status` also show "answer sent" and "answer read · working again". Answering a worker's question from the terminal `stoner top` now ends its wait at once, too.
+
 ## [0.2.22] - 2026-12-23
 
 ### Fixed
