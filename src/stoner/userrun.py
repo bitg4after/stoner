@@ -1230,7 +1230,8 @@ def _sweep_lost(conn: sqlite3.Connection, ch, now: float, log) -> None:
         log(f"run #{row['id']} 이어서 지켜봄 (pid {row['pid']})")
         if row["thread_ref"]:
             _post_or_keep(conn, ch, now, log, row["id"], row["thread_ref"], t(
-                "🔄 #{id}: listen 이 다시 시작됨. 스크립트는 계속 돌고 있음 → 끝나면 알림. 중단: `/run stop`", id=row["id"]), None)
+                "🔄 #{id}: listen 이 다시 시작됨. 스크립트는 계속 돌고 있음 → 끝나면 알림. 중단: `/run stop`", id=row["id"])
+                + f"\n`{_plain(_clean(Path(row['path']).name, 60))}`", None)
 
 
 def _lose(conn: sqlite3.Connection, ch, row: dict, now: float, log, state: str = "lost") -> None:
@@ -1255,11 +1256,12 @@ def _lose(conn: sqlite3.Connection, ch, row: dict, now: float, log, state: str =
         _tell(conn, reader(conn, row["requester"]), row["id"], told, now, wake=True)
     log(f"run #{row['id']} → {state}")
     if row["thread_ref"]:
-        _post_or_keep(conn, ch, now, log, row["id"], row["thread_ref"], said, None)
+        _post_or_keep(conn, ch, now, log, row["id"], row["thread_ref"],
+                      said + f"\n`{_plain(_clean(Path(row['path']).name, 60))}`", None)  # 무엇의 결과인지
 
 
-def _watch_adopted(conn: sqlite3.Connection, ch, cfg: Config | None, now: float, log) -> None:
-    """이어받은 실행이 끝났는지. 제한 시간은 처음 시작한 때부터 셈."""
+def _watch_adopted(conn: sqlite3.Connection, ch, now: float, log) -> None:
+    """이어받은 실행이 끝났는지. 제한 시간은 처음 시작한 때부터 세고, 도는 사이 원격 실행을 꺼도(/run off) 그대로 적용함."""
     global _slot
     with _lock:
         slot = _slot
@@ -1267,7 +1269,8 @@ def _watch_adopted(conn: sqlite3.Connection, ch, cfg: Config | None, now: float,
         return
     rows = _rows(conn, "id = ?", (slot.id,))
     if slot.proc.poll() is None:
-        over = now - (rows[0]["started_at"] or now) - cfg.timeout if rows and cfg else 0
+        limit = _num(conn, TIMEOUT_KEY, TIMEOUT, TIMEOUT_MIN, TIMEOUT_MAX)
+        over = now - (rows[0]["started_at"] or now) - limit if rows else 0
         if over > 0:
             slot.late = True
             _kill(slot.proc, signal.SIGKILL if over > KILL_WAIT else signal.SIGTERM)
@@ -1311,7 +1314,7 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
     실행은 하지 않음 (실행은 channel_command 가 받은 코드로만)."""
     cfg, why = load(conn, ch.name)
     _sweep_lost(conn, ch, now, log)
-    _watch_adopted(conn, ch, cfg, now, log)
+    _watch_adopted(conn, ch, now, log)
     _sweep_unstarted(conn, ch, now, log)
     marks = ",".join("?" * len(OPEN))
     rows = _rows(conn, f"state IN ({marks}) ORDER BY created_at", OPEN)
@@ -1418,11 +1421,24 @@ def _recall_untold(conn: sqlite3.Connection, cfg: Config, now: float) -> None:
         rows = _rows(conn, "id = ? AND started_at IS NOT NULL AND finished_at > ?", (run_id, now - UNSENT_KEEP * 4))
         if rows:
             with _lock:
-                _unsent.append((now, run_id, cfg.chat, "\n".join([
-                    t("(결과 글을 제때 못 보냄)"), _outcome(rows[0]),
-                    t("전체 출력: `{log}`", log=_plain(_clean(rows[0]["output_path"] or "-")))]), None))
+                _unsent.append((now, run_id, cfg.chat, _late_text(rows[0]), None))
         else:
             _untold(conn, run_id, add=False)
+
+
+def _shorten(conn: sqlite3.Connection, now: float, late: list) -> None:
+    """오래 못 보낸 결과 글(맥이 밤새 잠듦): 출력은 버리고 결과 한 줄만 남김. 그것도 하루를 넘기면 그만둠."""
+    for _, run_id, thread, _, _ in late:
+        rows = _rows(conn, "id = ? AND started_at IS NOT NULL AND finished_at > ?", (run_id, now - UNSENT_KEEP * 4))
+        if rows:
+            with _lock:
+                _unsent.append((now, run_id, thread, _late_text(rows[0]), None))
+        else:
+            _untold(conn, run_id, add=False)
+
+
+def _late_text(row: dict) -> str:
+    return "\n".join([t("(결과 글을 제때 못 보냄)"), _outcome(row), t("전체 출력: `{log}`", log=_plain(_clean(row["output_path"] or "-")))])
 
 
 def _edit_or_keep(ch, thread: str, ext: str, text: str, run_id: str, log) -> None:
@@ -1438,10 +1454,12 @@ def _edit_or_keep(ch, thread: str, ext: str, text: str, run_id: str, log) -> Non
 def _send_unsent(conn: sqlite3.Connection, ch, now: float, log) -> None:
     """못 보낸 결과 글을 다시 보냄. 결과를 모르면 사용자가 배포 같은 일을 한 번 더 시킬 수 있음. 한 회차에 하나, 실패하면 다음 회차."""
     with _lock:
-        for x in [x for x in _unsent if now - x[0] >= UNSENT_KEEP]:
-            _unsent.remove(x)
-        item = _unsent[0] if _unsent else None
+        late = [x for x in _unsent if now - x[0] >= UNSENT_KEEP]
+        _unsent[:] = [x for x in _unsent if x not in late]
         fix = _unedited[0] if _unedited else None
+    _shorten(conn, now, late)
+    with _lock:
+        item = _unsent[0] if _unsent else None
     if fix:
         try:
             if not waiting_post(fix[1]):

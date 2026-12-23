@@ -297,7 +297,7 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
             result = t("⏭ 높음 — 따로 승인")
         elif item.kind == "run" and decline:
             why = t("사용자가 묶음에서 거부함")
-            ok = userrun.cancel(conn, item.ref, now, why, tell=True)
+            ok = userrun.cancel(conn, item.ref, now, why, tell=True, refused=True)
             result = why if ok else t("⏭ 이미 처리됐거나 만료됨")
         elif item.kind == "run":
             result = _run(conn, m, cfg, card, item, approver, now)
