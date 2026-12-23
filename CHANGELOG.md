@@ -8,8 +8,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 
-- When a watched source (GitHub, Jira, Slack or local work) fails three times in a row, `stoner listen` tells the dispatcher once, and once more when it works again. A failing source is retried less often, up to hourly. Before, failures only went to the log every 5 minutes.
-- The Jira watch reads only open tickets assigned to you, instead of every ticket you ever finished. A ticket that leaves the list is reported with its final status when it was finished in the last 7 days.
+- When a watched source (GitHub, Jira, Slack or local work) fails three times in a row, `stoner listen` tells the dispatcher once, and once more when it works again. A failing source is retried less often, so after a long outage its changes can arrive up to an hour late. Before, failures only went to the log every 5 minutes.
+- The Jira watch reads only open tickets assigned to you, instead of every ticket you ever finished. A ticket that leaves the list is reported with its final status.
 
 ### Fixed
 

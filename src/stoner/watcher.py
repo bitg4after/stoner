@@ -13,6 +13,7 @@ from stoner.periodic_check import DAY, FAILED, _command
 
 ALERT_AFTER = 3  # consecutive failures before the dispatcher hears about a source
 MAX_BACKOFF = 3600
+FAILING = "failing sources"  # watcher_state row: sources already reported as failing
 
 
 def local(conn, now):
@@ -64,6 +65,9 @@ def prs(repo, old):
     for number in old.keys() - items.keys():
         try:
             state = json.loads(_command(["gh", "pr", "view", number, "--repo", repo, "--json", "state"]))["state"]
+        except subprocess.TimeoutExpired:  # Each one can take 90 s. Leave the rest for the next round.
+            items.update((n, old[n]) for n in old.keys() - items.keys() - removed.keys())
+            break
         except (subprocess.SubprocessError, ValueError, KeyError):
             items[number] = old[number]  # Look this PR up again next round without holding back the others.
             continue
@@ -73,15 +77,16 @@ def prs(repo, old):
 
 def _jira(condition):
     rows = json.loads(_command(["acli", "jira", "workitem", "search", "--jql", f"assignee = currentUser() AND {condition}",
-                                "--fields", "key,status", "--paginate", "--json"]))
+                                "--fields", "key,status", "--paginate", "--json"]) or "[]")
     return {r["key"]: r["fields"]["status"]["name"] for r in rows}
 
 
 def jira(old):
-    """Read open tickets only. Recently finished ones are read just when a known ticket leaves that list."""
+    """Read open tickets only. Finished ones are read just when a known ticket leaves that list. That read has no
+    date limit: snapshots from 0.2.20 hold every finished ticket, and each must compare equal to stay silent."""
     items = _jira("statusCategory != Done")
     gone = old.keys() - items.keys()
-    done = _jira("statusCategory = Done AND updated >= -7d") if gone else {}
+    done = _jira("statusCategory = Done") if gone else {}
     return items, {key: done.get(key, "no longer listed") for key in gone}
 
 
@@ -145,14 +150,14 @@ def discover(conn, now):
     return sorted(set(sources))
 
 
-def _round(stop, sources, failures, now, seconds, batch, automatic, log):
-    """Poll each source that is due. A failing source is retried less often, up to hourly, and the dispatcher
-    hears once when it keeps failing and once when it works again. failures: {source: (count, next try)}."""
-    changes = []
+def _round(stop, sources, failures, now, seconds, batch, automatic, log, complete=True):
+    """Poll each source that is due and retry a failing one less often, up to hourly.
+    failures: {source: (count, next try, error)}. complete: sources is the full current list (discovery worked)."""
+    healthy = set()
     for source in sources:
         if stop.is_set():
             return
-        count, retry_at = failures.get(source, (0, 0))
+        count, retry_at, _ = failures.get(source, (0, 0, ""))
         if now < retry_at:
             continue
         try:
@@ -160,17 +165,37 @@ def _round(stop, sources, failures, now, seconds, batch, automatic, log):
                 poll(conn, source, now, batch, automatic=automatic)
         except Exception as exc:
             log(f"watch {source}: {type(exc).__name__}")
-            count += 1
-            failures[source] = count, now + min(seconds * 2 ** (count - 1), max(seconds, MAX_BACKOFF))
-            if count == ALERT_AFTER:
-                changes.append(f"{source} · failed {count} times in a row ({type(exc).__name__}) · check its login or network")
+            failures[source] = count + 1, now + min(seconds * 2 ** count, max(seconds, MAX_BACKOFF)), type(exc).__name__
         else:
-            if failures.pop(source, (0, 0))[0] >= ALERT_AFTER:
-                changes.append(f"{source} · working again")
-    if changes:
-        with closing(store.connect()) as conn, conn:
-            mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
-                         subject=f"watch · sources · {int(now)}", body="\n".join(changes), now=now)
+            failures.pop(source, None)
+            healthy.add(source)
+    if complete:
+        for source in failures.keys() - set(sources):
+            del failures[source]
+    _report(sources if complete else None, failures, healthy, now)
+
+
+def _report(sources, failures, healthy, now):
+    """Tell the dispatcher once when a source keeps failing and once when it works again. What was reported is saved
+    with the notice, so a restart does not repeat it and a notice that could not be stored is sent next round."""
+    down = {s for s, (count, _, _) in failures.items() if count >= ALERT_AFTER}
+    with closing(store.connect()) as conn:
+        row = conn.execute("SELECT snapshot FROM watcher_state WHERE source=?", (FAILING,)).fetchone()
+        reported = set(json.loads(row[0])) if row else set()
+        current = (reported | down) - healthy
+        if sources is not None:
+            current &= set(sources)
+        if current == reported:
+            return
+        lines = [f"{s} · failed {failures[s][0]} times in a row ({failures[s][2]})"
+                 + ("" if s == "local" else " · check its login or network") for s in sorted(current - reported)]
+        lines += [f"{s} · working again" for s in sorted(reported & healthy)]
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if lines:
+                mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
+                             subject=f"watch · sources · {int(now)}", body="\n".join(lines), now=now)
+            conn.execute("INSERT OR REPLACE INTO watcher_state VALUES (?,?)", (FAILING, json.dumps(sorted(current))))
 
 
 def start(stop, log):
@@ -195,15 +220,16 @@ def start(stop, log):
     def run():
         failures = {}
         while not stop.is_set():
-            extra = []
+            extra, complete = [], True
             if automatic:
                 try:
                     with closing(store.connect()) as conn:
                         extra = discover(conn, time.time())
                 except Exception as exc:
+                    complete = False
                     log(f"watch discovery: {type(exc).__name__}")
             try:
-                _round(stop, sources + extra, failures, time.time(), seconds, batch, automatic, log)
+                _round(stop, sources + extra, failures, time.time(), seconds, batch, automatic, log, complete)
             except Exception as exc:  # the notice itself could not be stored
                 log(f"watch notice: {type(exc).__name__}")
             stop.wait(seconds)

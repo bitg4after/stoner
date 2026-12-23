@@ -312,3 +312,86 @@ def test_short_failure_is_not_reported(monkeypatch):
     for at in (0, 300, 900):
         watcher._round(threading.Event(), ["jira"], failures, NOW + at, 300, 10, False, lambda line: None)
     assert not messages(store.connect()) and not failures
+
+
+def test_jira_snapshot_with_finished_tickets_stays_silent(monkeypatch):
+    conn = store.connect()
+    everything = {f"A-{n}": "Done" for n in range(50)} | {"A-99": "Open"}
+    with conn:  # 0.2.20 stored finished tickets too
+        conn.execute("INSERT INTO watcher_state VALUES ('jira', ?)", (json.dumps(everything),))
+
+    def acli(argv):
+        done = "statusCategory = Done" in argv[argv.index("--jql") + 1]
+        return json.dumps([{"key": k, "fields": {"status": {"name": v}}} for k, v in everything.items() if (v == "Done") == done])
+
+    monkeypatch.setattr(watcher, "_command", acli)
+    watcher.poll(conn, "jira", NOW, 10)
+    assert not messages(conn)
+    assert json.loads(conn.execute("SELECT snapshot FROM watcher_state WHERE source='jira'").fetchone()[0]) == {"A-99": "Open"}
+
+
+def test_jira_empty_output_means_no_tickets(monkeypatch):
+    monkeypatch.setattr(watcher, "_command", lambda argv: "")
+    assert watcher.jira({"A-1": "Open"}) == ({}, {"A-1": "no longer listed"})
+
+
+def test_pr_lookup_timeout_leaves_the_rest_for_the_next_round(monkeypatch):
+    lookups = []
+
+    def gh(args):
+        if "view" not in args:
+            return "[]"
+        lookups.append(args[3])
+        raise subprocess.TimeoutExpired(args, 90)
+
+    monkeypatch.setattr(watcher, "_command", gh)
+    old = {str(n): "mine · open" for n in range(5)}
+    assert watcher.prs("a/b", old) == (old, {}) and len(lookups) == 1
+
+
+def _rounds(failures, start, count, sources=("jira",), **kw):
+    for n in range(count):
+        watcher._round(threading.Event(), list(sources), failures, NOW + start + n * 4000, 300, 10, False, lambda line: None, **kw)
+
+
+def test_failure_notice_survives_restart_and_a_failed_send(monkeypatch):
+    down = [True]
+
+    def collect(conn, source, old, now):
+        if down[0]:
+            raise ValueError
+        return {}, []
+
+    monkeypatch.setattr(watcher, "collect", collect)
+    conn = store.connect()
+    with monkeypatch.context() as patch:
+        def locked(*args, **kwargs):
+            raise RuntimeError("locked")
+        patch.setattr(watcher.mailbox, "send", locked)
+        failures = {}
+        _rounds(failures, 0, 2)
+        with pytest.raises(RuntimeError):
+            _rounds(failures, 8000, 1)
+    _rounds(failures, 12000, 1)  # sent in the next round
+    assert len(messages(conn)) == 1 and "failed 4 times" in messages(conn)[0]
+    _rounds({}, 20000, 5)  # restarted, still failing
+    assert len(messages(conn)) == 1
+    down[0] = False
+    _rounds({}, 60000, 2)  # restarted again, fixed
+    assert messages(conn)[1:] == ["jira · working again"]
+
+
+def test_source_that_left_discovery_starts_over(monkeypatch):
+    def collect(conn, source, old, now):
+        if source == "jira":
+            raise ValueError
+        return {}, []
+
+    monkeypatch.setattr(watcher, "collect", collect)
+    failures = {}
+    _rounds(failures, 0, 2, ("local", "jira"))
+    _rounds(failures, 8000, 1, ("local",), complete=False)  # discovery failed: keep what is known
+    assert failures["jira"][0] == 2
+    _rounds(failures, 12000, 1, ("local",))
+    _rounds(failures, 16000, 1, ("local", "jira"))
+    assert failures["jira"][0] == 1 and not messages(store.connect())
