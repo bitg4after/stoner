@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 
 from stoner import adapters, i18n, store, watchdog
 
@@ -30,8 +31,11 @@ _EN = {
         "unfinished work: {ids} (after that session runs stoner ack <id> --state completed)",
     "아직 못 받은 메시지 {n}건": "{n} undelivered messages",
     "못 받은 메시지를 넘겨받을 dispatcher 없음": "no dispatcher to take over its undelivered messages",
-    "쉬는 중이 아니거나 화면을 확인 못 함 (작업 중·확인 창·최근 {sec}초 안 활동)":
-        "not idle, or its screen cannot be checked (working, at a prompt, or active within {sec}s)",
+    "방금까지 활동함 (최근 {sec}초 안)": "active within the last {sec}s",
+    "화면을 확인하지 못함": "its screen could not be read",
+    "확인 창이 떠 있음 — 그 탭에서 답해야 함": "stopped at a prompt — answer it in that tab",
+    "작업 중": "working",
+    "마지막 글을 읽지 못함 (대화 기록 없음)": "its last message could not be read (no transcript)",
     "터미널 닫기 실패": "closing the terminal failed",
     "닫음 (다시 열기: {cmd})": "closed (reopen: {cmd})",
     "끝난 일 없음": "no finished work",
@@ -48,8 +52,10 @@ _EN = {
     "끝난 탭이 아님": "not a finished tab",
     "stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기":
         "not a session stoner spawned — close it one at a time from 'Finished tabs' in top web",
-    "닫을 수 있음 ({n}개)": "can close ({n})",
-    "안 닫음 ({n}개)": "kept open ({n})",
+    "닫을 수 있음 ({n}개) — 아직 안 닫음": "can close ({n}) — not closed yet",
+    "닫을 수 있음 (0개)": "can close (0)",
+    "닫기: stoner close {ids}": "to close: stoner close {ids}",
+    "자동으로는 안 닫음 ({n}개) — 확인한 뒤 닫기: stoner close <ID>": "not closed automatically ({n}) — check, then: stoner close <ID>",
 }
 t = i18n.translator(_EN)
 
@@ -119,18 +125,23 @@ def reopen(conn: sqlite3.Connection, sid: str) -> str:
     return f"codex resume {sid}" if row and row[0] == "codex" else f"claude --resume {sid}"
 
 
-def idle_terminal(s: watchdog.Session, pid: int, now: float, idle_sec: float, *, in_herdr=False) -> adapters.Term | None:
-    """그 세션이 도는 터미널 — 분명히 쉬고 있을 때만 (아니면 None). pid 는 프로세스 목록으로 확인한 값이어야 함
+def idle_terminal(s: watchdog.Session, pid: int, now: float, idle_sec: float, *,
+                  in_herdr=False) -> tuple[adapters.Term | None, str]:
+    """그 세션이 도는 터미널 — 분명히 쉬고 있을 때만 (아니면 None 과 이유). pid 는 프로세스 목록으로 확인한 값이어야 함
     (기록된 pid 는 다른 프로세스가 물려받았을 수 있음). 화면을 못 읽으면 쉬는지 알 수 없으므로 None."""
     from stoner import remote
     if now - s.last_seen_at < idle_sec:
-        return None
+        return None, t("방금까지 활동함 (최근 {sec}초 안)", sec=int(idle_sec))
     term = adapters.herdr_terminal(s.session_id) if in_herdr else adapters.terminal_of(pid, s.session_id)
     scr = remote._screen(term) if term else ""
     # 작업 중 표시는 대소문자를 가리지 않고 봄 (ingress.nudge 가 Codex 화면을 볼 때와 같음)
-    if not scr.strip() or any(m in scr for m in remote.DIALOG_MARKS) or any(m in scr.lower() for m in watchdog.BUSY_MARKS):
-        return None
-    return term
+    if not scr.strip():
+        return None, t("화면을 확인하지 못함")
+    if any(m in scr for m in remote.DIALOG_MARKS):
+        return None, t("확인 창이 떠 있음 — 그 탭에서 답해야 함")
+    if any(m in scr.lower() for m in watchdog.BUSY_MARKS):
+        return None, t("작업 중")
+    return term, ""
 
 
 def _background(term: adapters.Term) -> bool:
@@ -149,7 +160,7 @@ def _background(term: adapters.Term) -> bool:
 
 
 def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: float | None = None, *,
-          preview=False, automatic=False, explicit=False) -> tuple[bool, str]:
+          preview=False, automatic=False, explicit=False, _prs_read=False) -> tuple[bool, str]:
     """그 세션의 터미널 탭을 닫음. (닫았는지, 결과 또는 닫지 않은 이유). idle_sec: 이만큼 hook 활동이 없어야 쉬는 것으로 봄
     (기본 watchdog_busy_sec). explicit: 운영자가 top 웹에서 그 탭 하나를 골라 닫음 — stoner 가 띄우지 않은 세션도
     작업 세션과 같은 조건으로 닫음 (닫은 기록은 띄운 기록 표에만 남으므로 이때는 안 남음)."""
@@ -181,9 +192,9 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
     elif unread and not role:
         return False, t("못 받은 메시지를 넘겨받을 dispatcher 없음")
     idle_sec = watchdog.setting(conn, "watchdog_busy_sec") if idle_sec is None else idle_sec
-    term = idle_terminal(s, pid, now, idle_sec, in_herdr=store.session_in_herdr(conn, sid))
+    term, busy = idle_terminal(s, pid, now, idle_sec, in_herdr=store.session_in_herdr(conn, sid))
     if not term:
-        return False, t("쉬는 중이 아니거나 화면을 확인 못 함 (작업 중·확인 창·최근 {sec}초 안 활동)", sec=int(idle_sec))
+        return False, busy
     if automatic:
         from stoner import tasks
         if tasks.has_open_for_session(conn, sid):
@@ -198,16 +209,23 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
                        else remote._cmux_close_args(term.id, workspaces))
             if not allowed:
                 return False, t("stoner 작업 공간 밖 탭 (개인 작업 공간은 닫지 않음)") if preview else sid
-    if automatic:
-        from stoner import sync
+    closed_prs = [r[0] for r in conn.execute(
+        "SELECT sp.url FROM session_pr sp JOIN pull_request p ON p.url = sp.url WHERE sp.session_id = ? AND p.state = 'CLOSED' "
+        "AND NOT EXISTS (SELECT 1 FROM watchdog w WHERE w.kind = ? AND w.ref = sp.url AND w.since > ? AND w.attempts = 0)",
+        (sid, PR_KIND, now - PR_FRESH_SEC))] if automatic and not _prs_read else []
+    if closed_prs:
         # CLOSED can reopen after the last check. MERGED is terminal. The network call comes after the local checks:
         # the watch round repeats this for a tab that stays open for another reason.
-        for url, in conn.execute("SELECT sp.url FROM session_pr sp JOIN pull_request p ON p.url = sp.url "
-                                 "WHERE sp.session_id = ? AND p.state = 'CLOSED'", (sid,)).fetchall():
-            state = (sync.gh_pr(url, timeout=5) or {}).get("state")
-            if state not in ("CLOSED", "MERGED"):
-                return False, (t("작성 PR 이 열려 있음: {url}", url=url) if state
-                               else t("작성 PR 상태를 확인하지 못함 (gh 로 읽지 못함): {url}", url=url))
+        began = time.monotonic()
+        unread = check_prs(conn, now, closed_prs)
+        for url in closed_prs:
+            if url in unread:
+                return False, t("작성 PR 상태를 확인하지 못함 (gh 로 읽지 못함): {url}", url=url)
+            if conn.execute("SELECT state FROM pull_request WHERE url = ?", (url,)).fetchone()[0] == "OPEN":
+                return False, t("작성 PR 이 열려 있음: {url}", url=url)
+        # 읽는 몇 초 사이에 새 일이 오거나 사용자가 입력했을 수 있음 → 위 검사를 처음부터 다시
+        return close(conn, sid, now + time.monotonic() - began, live, idle_sec, preview=preview, automatic=True,
+                     explicit=explicit, _prs_read=True)
     if preview:
         return _background(term), sid
     if kind == "dispatcher" and role:
@@ -245,8 +263,8 @@ def _done_at(conn: sqlite3.Connection, sid: str) -> float | None:
     return row[0] if row else None
 
 
-def _asks(conn: sqlite3.Connection, sid: str) -> bool:
-    """마지막 assistant 글이 질문 또는 승인 요청으로 끝나는지. Claude 대화 기록을 못 읽으면 물은 것으로 봄.
+def _asks(conn: sqlite3.Connection, sid: str) -> bool | None:
+    """마지막 assistant 글이 질문 또는 승인 요청으로 끝나는지. Claude 대화 기록을 못 찾으면 None (물었는지 모름).
     Codex 는 기록 형식이 달라 안 봄."""
     from stoner import account, lanes, remote
     row = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
@@ -254,7 +272,7 @@ def _asks(conn: sqlite3.Connection, sid: str) -> bool:
         return False
     path = account.transcript_of(sid)
     if not path:
-        return True
+        return None
     text = remote.last_assistant_text(path).strip()
     return bool(QUESTION_END.search(text)) or lanes.asks_approval(text)
 
@@ -290,6 +308,7 @@ def _dirty(conn: sqlite3.Connection, sid: str) -> str | None:
 _BLOCKING_PR = ("FROM session_pr sp LEFT JOIN pull_request p ON p.url = sp.url "
                 "WHERE (p.state IS NULL OR p.state NOT IN ('CLOSED', 'MERGED'))")
 PR_KIND = "pr-check"        # watchdog 기록 종류: 탭 닫기를 막는 PR 을 마지막으로 확인한 시각 (ref = PR 주소)
+PR_FRESH_SEC = 60.0         # 이 안에 읽은 닫힌 PR 은 탭을 닫기 직전에 또 읽지 않음
 PR_CHECK_SEC = 3600.0       # 같은 PR 은 이만큼 지나야 다시 확인
 PR_SEEN_DAYS = 14           # 이보다 오래 조용한 세션의 PR 은 감시기가 확인하지 않음
 
@@ -304,10 +323,11 @@ def check_prs(conn: sqlite3.Connection, now: float, urls: list[str]) -> set[str]
         return set()
     with ThreadPoolExecutor(min(8, len(urls))) as pool:
         fetched = list(zip(urls, pool.map(lambda url: sync.gh_pr(url, timeout=5), urls)))
-    with conn:
+    with conn:  # attempts 1 = 못 읽음
         sync.record_prs(conn, now, fetched)
-        conn.executemany("INSERT INTO watchdog (kind, ref, since, attempts) VALUES (?, ?, ?, 0) "
-                         "ON CONFLICT(kind, ref) DO UPDATE SET since = excluded.since", [(PR_KIND, url, now) for url in urls])
+        conn.executemany("INSERT INTO watchdog (kind, ref, since, attempts) VALUES (?, ?, ?, ?) ON CONFLICT(kind, ref) "
+                         "DO UPDATE SET since = excluded.since, attempts = excluded.attempts",
+                         [(PR_KIND, url, now, int(not pr)) for url, pr in fetched])
     return {url for url, pr in fetched if not pr}
 
 
@@ -335,7 +355,9 @@ def ready(conn: sqlite3.Connection, sid: str, now: float, wait: float, unread_pr
     from stoner import tasks, waittab
     if waittab.waiting(conn, sid):
         return t("응답 대기 중")
-    if _asks(conn, sid):
+    if (asks := _asks(conn, sid)) is None:
+        return t("마지막 글을 읽지 못함 (대화 기록 없음)")
+    if asks:
         return t("마지막 글이 질문으로 끝남")
     if tasks.has_open_for_session(conn, sid):
         return t("맡은 요청이 아직 열려 있음")
@@ -385,9 +407,12 @@ def stale_lines(conn, now: float) -> list[str]:
     tabs = done_tabs(conn, now, fresh=True)
     ready_ids = [x["session"] for x in tabs if x["ok"] and not x["manual"]]
     kept = [x for x in tabs if x["session"] not in ready_ids]
-    lines = [t("닫을 수 있음 ({n}개)", n=len(ready_ids)), *ready_ids]
+    names = {x["session"]: x["name"] for x in tabs}
+    lines = ([t("닫을 수 있음 ({n}개) — 아직 안 닫음", n=len(ready_ids)), *(f"  {names[sid]}" for sid in ready_ids),
+              t("닫기: stoner close {ids}", ids=" ".join(sid[:8] for sid in ready_ids))]
+             if ready_ids else [t("닫을 수 있음 (0개)")])
     if kept:
-        lines.append(t("안 닫음 ({n}개)", n=len(kept)))
+        lines.append(t("자동으로는 안 닫음 ({n}개) — 확인한 뒤 닫기: stoner close <ID>", n=len(kept)))
         for x in kept:
             why = t("stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기") if x["ok"] else x["reason"]
             lines.append(f"  {x['name']} — {why}")

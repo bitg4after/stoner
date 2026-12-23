@@ -12,7 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- Finished tabs close again after their pull request is merged. The PR state was only read by `stoner sync`, so on a machine without a scheduled sync a PR merged a week ago still counted as open and `stoner close --stale` could close nothing. `close --stale` now asks GitHub right away, `stoner listen` checks one PR per round, and the reason says whether the PR is open or could not be read.
+- Finished tabs close again after their pull request is merged. The PR state was only read by `stoner sync`, so on a machine without a scheduled sync a PR merged a week ago still counted as open and `stoner close --stale` could close nothing. `close --stale` now asks GitHub right away, the watchdog checks one PR per round, and the reason says whether the PR is open or could not be read. The list also names each tab that can be closed with the command to close it, and says whether a kept tab is working, at a prompt, or unreadable.
 
 ## [0.2.22] - 2026-12-23
 

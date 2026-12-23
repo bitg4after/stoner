@@ -51,7 +51,7 @@ def test_stale_preview_checks_idle_work_without_closing(env, said, monkeypatch, 
     monkeypatch.setattr(waittab, "_tree", lambda _: [{"selected": True, "panes": [{"surfaces": [surface]}]}])
     monkeypatch.setattr(sys, "argv", ["stoner", "close", "--stale"])
     cli.main()
-    assert WORK in capsys.readouterr().out and env["closed"] == []
+    assert f"stoner close {WORK[:8]}" in capsys.readouterr().out and env["closed"] == []
     surface["selected_in_pane"] = True
     cli.main()
     assert WORK not in capsys.readouterr().out and env["closed"] == []
@@ -157,14 +157,16 @@ def test_not_closed_unless_clearly_idle(env):
     conn = env["conn"]
     _, live = work(conn)
     now = T0 + 5 * MIN
-    for screen in ("✻ Thinking… (esc to interrupt)", "Do you want to proceed?\n❯ 1. Yes", "\n  "):  # 작업 중 · 확인 창 · 못 읽음
+    for screen, why in (("✻ Thinking… (esc to interrupt)", "작업 중"), ("Do you want to proceed?\n❯ 1. Yes", "그 탭에서 답해야 함"),
+                        ("\n  ", "화면을 확인하지 못함")):
         env["screens"]["surf-7"] = screen
-        assert not tabs.close(conn, WORK, now, live)[0]
+        ok, text = tabs.close(conn, WORK, now, live)
+        assert not ok and why in text
     del env["screens"]["surf-7"]
     with conn:  # 방금 hook 활동 (watchdog_busy_sec 60초 안)
         conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (now - 30, WORK))
     ok, text = tabs.close(conn, WORK, now, live)
-    assert not ok and "쉬는 중이 아니거나" in text and env["closed"] == []
+    assert not ok and "방금까지 활동함" in text and env["closed"] == []
     assert tabs.close(conn, WORK, now + MIN, live)[0]
 
 
@@ -257,9 +259,7 @@ PR_URL = "https://github.com/example/project/pull/56"
 
 @pytest.mark.parametrize("state, protected", [(None, True), ("OPEN", True), ("CLOSED", False), ("MERGED", False)])
 def test_pr_creator_is_protected_until_pr_is_closed(env, said, monkeypatch, state, protected):
-    from stoner import sync
-
-    monkeypatch.setattr(sync, "gh_pr", lambda url, **_: {"state": state})
+    _gh(monkeypatch, {PR_URL: state})
     conn = env["conn"]
     _, live = work(conn)
     with conn:
@@ -274,17 +274,15 @@ def test_pr_creator_is_protected_until_pr_is_closed(env, said, monkeypatch, stat
         assert env["closed"] == []
 
 
-@pytest.mark.parametrize("current", [{"state": "OPEN"}, None])
+@pytest.mark.parametrize("current", ["OPEN", None])
 def test_cached_closed_pr_requires_confirmation_before_auto_close(env, said, monkeypatch, current):
-    from stoner import sync
-
     conn = env["conn"]
     _, live = work(conn)
     with conn:
         conn.execute("INSERT INTO session_pr VALUES (?, ?, ?)", (WORK, PR_URL, T0))
         conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
                      "VALUES (?, 'project', 56, 'feature', 'main', 'CLOSED', 'u', ?, ?)", (PR_URL, T0, T0))
-    monkeypatch.setattr(sync, "gh_pr", lambda url, **_: current)
+    _gh(monkeypatch, {PR_URL: current})
 
     assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == []
     assert env["closed"] == []
@@ -325,7 +323,9 @@ def test_stale_reads_pr_states_now_instead_of_trusting_the_last_sync(env, said, 
     states = {old: "MERGED", new: "MERGED"}
     asked = _gh(monkeypatch, states)
     assert "열려 있음" in tabs.done_tabs(conn, T0 + WAIT, live)[0]["reason"] and asked == []  # 웹 목록은 기록만 봄
-    assert tabs.stale_lines(conn, T0 + WAIT)[:2] == ["닫을 수 있음 (1개)", WORK] and sorted(asked) == [old, new]
+    lines = tabs.stale_lines(conn, T0 + WAIT)
+    assert lines[0].startswith("닫을 수 있음 (1개)") and WORK[:8] in lines[1] and lines[2] == f"닫기: stoner close {WORK[:8]}"
+    assert sorted(asked) == [old, new]
     assert env["closed"] == []
 
 
@@ -376,6 +376,42 @@ def test_closed_pr_is_not_asked_again_while_the_tab_is_busy(env, said, monkeypat
     env["screens"]["surf-7"] = "✻ Thinking… (esc to interrupt)"
     asked = _gh(monkeypatch, {PR_URL: "CLOSED"})
     assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [] and asked == []
+
+
+@pytest.mark.parametrize("what", ["handoff", "typed", "nothing"])
+def test_work_that_arrives_while_github_is_asked_keeps_the_tab(env, said, monkeypatch, what):
+    """닫힌 PR 을 다시 읽는 몇 초 사이에 새 일이 오거나 사용자가 입력하면 닫지 않음."""
+    from stoner import sync
+    conn = env["conn"]
+    _, live = work(conn)
+    _pr_row(conn, WORK, PR_URL, "CLOSED")
+
+    def gh_pr(url, **_):
+        other = store.connect()  # 다른 스레드에서 돎
+        with other:
+            if what == "handoff":
+                mailbox.send(other, kind="handoff", sender="disp", to_type="session", to_value=WORK, body="새 일", now=T0 + WAIT)
+            elif what == "typed":
+                other.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (T0 + WAIT, WORK))
+        other.close()
+        return {"number": 56, "title": "t", "state": "CLOSED", "baseRefName": "main", "headRefName": "feature"}
+    monkeypatch.setattr(sync, "gh_pr", gh_pr)
+    tabs.close_done(conn, T0 + WAIT, WAIT, live)
+    assert env["closed"] == ([] if what != "nothing" else ["surf-7"])
+
+
+def test_reopened_or_unreadable_pr_keeps_the_tab(env, said, monkeypatch):
+    conn = env["conn"]
+    _, live = work(conn)
+    _pr_row(conn, WORK, PR_URL, "CLOSED")
+    states = {}
+    asked = _gh(monkeypatch, states)
+    for n in range(2):  # 못 읽은 것을 '방금 확인함' 으로 여기지 않음
+        assert tabs.close_done(conn, T0 + WAIT + n, WAIT, live) == []
+    states[PR_URL] = "OPEN"
+    for n in range(3):  # 다시 열린 것은 기록해서 회차마다 묻지 않음
+        assert tabs.close_done(conn, T0 + WAIT + 5 + n, WAIT, live) == []
+    assert len(asked) == 3 and env["closed"] == []
 
 
 def test_auto_close_rechecks_assignment_after_reading_terminal(env, said, monkeypatch):
@@ -463,8 +499,8 @@ def test_waiting_session_is_not_auto_closed(env, said):
 def test_session_that_ended_with_a_question_is_not_auto_closed(env, said, last):
     conn = env["conn"]
     _, live = work(conn)
-    said["value"] = last  # None: 대화 기록을 못 찾음 → 물은 것으로 봄
-    assert "질문" in tabs.ready(conn, WORK, T0 + WAIT, WAIT)
+    said["value"] = last  # None: 대화 기록을 못 찾음 → 물었는지 모르므로 안 닫음
+    assert ("질문" if last else "마지막 글을 읽지 못함") in tabs.ready(conn, WORK, T0 + WAIT, WAIT)
     assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == []
     said["value"] = "제안은 회신에 적음. 끝."
     assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [WORK]
@@ -621,7 +657,7 @@ def test_done_tabs_reports_each_finished_tab_without_closing(env, said, monkeypa
     assert not found["home-0001"]["ok"] and "작업 공간 밖" in found["home-0001"]["reason"]
     assert found[WORK]["ok"] and not found[WORK]["manual"] and found[WORK]["reason"] is None
     assert found["mine-0001"]["ok"] and found["mine-0001"]["manual"]
-    assert not found["busy-0001"]["ok"] and "쉬는 중이 아니거나" in found["busy-0001"]["reason"]
+    assert not found["busy-0001"]["ok"] and found["busy-0001"]["reason"] == "작업 중"
     env["mine_hidden"] = False  # 지금 보고 있는 탭은 닫을 수 있음으로 안 셈
     mine = next(x for x in tabs.done_tabs(conn, now, live) if x["session"] == "mine-0001")
     assert not mine["ok"] and "보고 있는" in mine["reason"]
@@ -629,7 +665,7 @@ def test_done_tabs_reports_each_finished_tab_without_closing(env, said, monkeypa
     monkeypatch.setattr(tabs, "done_tabs", lambda conn, now, **_: list(found.values()))
     cli.main()
     out = capsys.readouterr().out
-    assert WORK in out and "busy-000" in out and "쉬는 중이 아니거나" in out and "top 웹" in out
+    assert f"닫기: stoner close {WORK[:8]}" in out and "아직 안 닫음" in out and "busy-000" in out and "작업 중" in out and "top 웹" in out
     assert env["closed"] == []
 
 
