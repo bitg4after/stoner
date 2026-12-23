@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
+- **Messages** shows the message you open, and a line of each reply in the list. It used to open the chat of the recipient, where the reply could not be read. Only a connected browser gets the text, and only of verified assignments and their replies. Values that look like secrets stay hidden.
 - Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
 
 ### Changed

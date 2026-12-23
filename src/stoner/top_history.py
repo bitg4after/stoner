@@ -296,6 +296,28 @@ def task_previews(conn, rows):
     return previews
 
 
+def _bodies(conn, ids):
+    """Text of verified assignments and of their workers' replies, for the operator's browser only (the rules of timeline)."""
+    marks = ",".join("?" for _ in ids)
+    return dict(conn.execute(f"SELECT id,question FROM temp.{web.WORKER_VIEW} WHERE id IN ({marks}) "
+                             "AND NOT EXISTS (SELECT 1 FROM session_guard WHERE session_id=sid)", tuple(ids))) if ids else {}
+
+
+def message_text(conn, mid):
+    if conn.execute("SELECT 1 FROM message WHERE id=?", (mid,)).fetchone() is None:
+        raise top_web_write.Rejected(404, "missingRow")
+    text = _bodies(conn, [mid]).get(mid)
+    if text is None:  # sent from this dashboard
+        text = next((text for text, in conn.execute(f"SELECT text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE id=? AND context IS NULL", (mid,))), None)
+    return {"id": mid, "text": text}
+
+
+def with_message_previews(conn, rows):
+    """Copies of the message rows with the line that matters. Without it, four replies in the list all read "Reply"."""
+    texts = _bodies(conn, [row["id"] for row in rows if row["reply"]])
+    return [{**row, "preview": web.question_line(texts[row["id"]])} if texts.get(row["id"]) else row for row in rows]
+
+
 def with_questions(conn, view, rows):
     """Copies of rows that wait for a reply, with the worker's question. For the operator's browser only: the text
     comes from the same screened projection as timeline, so rows shared with other clients stay unchanged.

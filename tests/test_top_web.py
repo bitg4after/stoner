@@ -3431,6 +3431,47 @@ def _dispatcher(conn, sid="desk"):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_workers_reply_can_be_read_where_it_is_listed(browser_api, seeded, dispatcher_page):
+    """메시지에서 회신을 누르면 받는 세션의 대화가 열려, 정작 그 회신은 어디서도 못 읽었음. 글은 연결된 브라우저에만."""
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        order = mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid", subject="Retry limit",
+                             body="PRIVATE_ORDER", sender_verified=True, now=now - 90)
+        reply = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=order,
+                             body="Moved the limit.\n\ntoken=abc_credential_that_must_be_masked\n\nShould it be 5?", sender_verified=True, now=now - 60)
+        doubtful = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=order,
+                                body="DOUBTFUL_REPLY", sender_verified=False, now=now - 50)
+        aside = mailbox.send(conn, kind="event", sender="web-sid", to_type="session", to_value="desk", subject="Aside", body="ASIDE_BODY", now=now - 40)
+    status, _, raw = browser_api("/api/messages")
+    assert status == 200 and b"abc_credential" not in raw and b"DOUBTFUL_REPLY" not in raw and b"PRIVATE_ORDER" not in raw
+    listed = {row["id"]: row for row in json.loads(raw)["rows"]}
+    assert listed[reply]["preview"] == "Should it be 5?" and "preview" not in listed[doubtful] and "preview" not in listed[order]
+    said = json.loads(browser_api(f"/api/messages/{reply}")[2])
+    assert said["text"].startswith("Moved the limit.") and "abc_credential" not in said["text"]
+    assert json.loads(browser_api(f"/api/messages/{order}")[2])["text"] == "PRIVATE_ORDER"
+    for hidden in (doubtful, aside):
+        assert json.loads(browser_api(f"/api/messages/{hidden}")[2]) == {"id": hidden, "text": None}
+    assert browser_api("/api/messages/missing")[0] == 404
+    # The token alone is readable by every session of this account.
+    assert b"Should it be 5?" not in browser_api("/api/messages", operator=False)[2]
+    assert browser_api(f"/api/messages/{reply}", operator=False)[0] == 403
+
+    page, expect = dispatcher_page
+    page.goto(page.url.split("#")[0] + "?view=messages")
+    row = page.locator(f'#rows tr[data-id="{reply}"]')
+    expect(row.locator(".message-preview")).to_have_text("Should it be 5?")
+    row.locator(".row-title").click()
+    expect(page.locator("#message-text")).to_contain_text("Moved the limit.")
+    page.locator(f'#rows tr[data-id="{aside}"] .row-title').click()
+    expect(page.locator("#message-text")).to_contain_text("The text of this message is not available here.")
+    with conn:
+        conn.execute("INSERT INTO session_guard VALUES ('web-sid','other',?)", (now,))
+    assert json.loads(browser_api(f"/api/messages/{reply}")[2])["text"] is None
+    assert b"Should it be 5?" not in browser_api("/api/messages")[2]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_dispatcher_personal_roundtrip_and_two_related_workers(browser_api, seeded, _no_detached_deliver):
     conn, tid = seeded
     _dispatcher(conn)

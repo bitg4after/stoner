@@ -671,6 +671,14 @@ fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: v
 #conversation .tab-screen small { font-variant-numeric: tabular-nums; color: var(--muted); }
 #reply-preview button, #reply-preview span { font-size: .84rem; color: var(--muted); }
 #conversation :is(#reply-requests, #reply-preview, #reply-status):empty { display: none; }
+#message-text { padding: .2rem .2rem .9rem; border-block-end: 1px solid var(--line); margin-block-end: .8rem; }
+#message-text > p { margin: 0; }
+#message-text > p + p { margin-block-start: .5rem; }
+.message-route { color: var(--muted); font-size: .82rem; }
+.message-body { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 70ch; line-height: 1.6; }
+.message-note { color: var(--muted); }
+.message-preview { color: var(--muted); font-size: .85rem; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+#detail:has(> #message-text:not([hidden])) #reply-history { display: none; }  /* 받는 세션의 다른 대화. 이 메시지의 앞뒤는 아래 흐름에 있음 */
 #reply-history { max-height: min(26vh, 19rem); overflow: auto; overscroll-behavior: contain; }
 #reply-history article { border-inline-start: 2px solid var(--line); margin: .45rem 0; padding: .15rem .6rem; }
 #reply-history article[data-mine="true"] { border-color: var(--accent); }
