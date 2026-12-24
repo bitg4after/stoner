@@ -196,7 +196,7 @@ def test_telegram_does_not_pass_a_decision_on_to_the_session(telegram, linked):
     ingest(conn, channel, msg(2, say("dist 는 남겨 줘"), author="42"), now=time.time())
     close(conn)
     ingest(conn, channel, msg(3, say("응"), author="42", reply_to="ask-p1"), now=time.time())
-    assert "버튼으로 답해" in channel.sent[-1][1]
+    assert "이미 거부한 확인임" in channel.sent[-1][1]
     assert [text.splitlines()[-1] for text in mail(conn)] == ["dist 는 남겨 줘"]
     ingest(conn, channel, msg(4, say("응"), author="42"), now=time.time())
     assert mail(conn)[-1] == "응"
@@ -235,7 +235,60 @@ def test_a_reply_to_the_prompt_of_another_session_goes_nowhere(telegram):
         direct.link(conn, "telegram", "55", "web-sid", time.time())
     prompt(conn, sid="other-sid", token="p2")
     ingest(conn, channel, msg(1, "허용", author="42", reply_to="ask-p2"), now=time.time())
-    assert "버튼으로 답해" in channel.sent[-1][1] and mail(conn) == []
+    assert "버튼이나 컴퓨터에서" in channel.sent[-1][1] and mail(conn) == []
+
+
+@pytest.mark.parametrize("text", ["허용", "응", "ok"])
+def test_a_reply_of_yes_to_a_prompt_is_not_received_as_if_it_had_worked(telegram, text):
+    """The usual chat, not linked to a session. It said "received → dispatcher", and the user believed that it was allowed."""
+    conn, channel = telegram
+    prompt(conn)
+    (_, routed), = ingest(conn, channel, msg(1, text, author="42", reply_to="ask-p1"), now=time.time())
+    assert routed.status == "command" and not routed.react
+    assert "허용·거부되지 않으니" in channel.sent[-1][1] and "/pending" in channel.sent[-1][1]
+    assert conn.execute("SELECT COUNT(*) FROM message WHERE body LIKE ?", (f"%{text}",)).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("answer, said", [("y", "이미 허용한 확인임"), ("n", "이미 거부한 확인임"), (None, "이 답장으로는 허용·거부되지 않음 (열린")])
+def test_a_reply_of_yes_to_a_prompt_that_is_over(telegram, answer, said):
+    """In a Slack thread every message is a reply to the prompt, also the answer to what the dispatcher asks there later."""
+    conn, channel = telegram
+    prompt(conn)
+    close(conn, answer=answer)
+    if answer is None:
+        with conn:
+            conn.execute("UPDATE remote_ask SET state='stale', answered_at=NULL")
+    (_, routed), = ingest(conn, channel, msg(1, "네", author="42", reply_to="ask-p1"), now=time.time())
+    assert routed.status == "routed" and "접수" in channel.sent[-1][1] and said in channel.sent[-1][1]
+    (_, routed), = ingest(conn, channel, msg(2, "그 결과도 정리해 줘", author="42", reply_to="ask-p1"), now=time.time())
+    assert routed.react and said not in routed.reply
+
+
+def test_yes_in_reply_to_the_dispatcher_has_no_note(telegram):
+    conn, channel = telegram
+    prompt(conn)
+    (_, routed), = ingest(conn, channel, msg(1, "네", author="42", reply_to="a question of the dispatcher"), now=time.time())
+    assert routed.react and "확인창" not in routed.reply
+
+
+def test_a_sentence_in_reply_to_a_prompt_arrives_and_says_that_the_prompt_waits(telegram):
+    conn, channel = telegram
+    prompt(conn)
+    (_, routed), = ingest(conn, channel, msg(1, "좋습니다 그렇게 진행해 주시면 됩니다", author="42", reply_to="ask-p1"), now=time.time())
+    assert routed.status == "routed" and not routed.react
+    assert "접수" in channel.sent[-1][1] and "이 답장으로는 허용·거부되지 않으니" in channel.sent[-1][1]
+    ingest(conn, channel, msg(2, "내일 할 일도 정리해 줘", author="42"), now=time.time())
+    assert "허용" not in channel.sent[-1][1] and "확인창" not in channel.sent[-1][1]
+
+
+def test_yes_to_the_dispatcher_arrives_and_says_that_the_prompt_waits(telegram):
+    conn, channel = telegram
+    prompt(conn)
+    (_, routed), = ingest(conn, channel, msg(1, "네", author="42"), now=time.time())
+    assert routed.status == "routed" and "확인창 1개는 그대로임" in channel.sent[-1][1]
+    close(conn)
+    (_, routed), = ingest(conn, channel, msg(2, "네", author="42"), now=time.time())
+    assert routed.react and "확인창" not in routed.reply
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

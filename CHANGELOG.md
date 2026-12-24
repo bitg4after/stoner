@@ -30,6 +30,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - `stoner top` ends when its terminal is gone. Under a parent that ignores hangups (such as `nohup`), it used to keep running and take a whole CPU core.
 - Opening a choice in the web puts the cursor on the question. It used to go to the reply box, where a typed answer left as a message and the question stayed open. After an answer from the keyboard, the focus no longer drops to the top of the page.
 - The web keeps Allow, Deny and the choices for as long as the prompt is open. They used to go away without a word ten minutes after the request, and the open page went back to the list. The page also stays on the same request when the hook of a worker stops waiting and the normal prompt opens. Channel buttons still expire.
+- The channels say that nothing was allowed when you reply "allow" or "ok" to a permission message that still waits, or to what the dispatcher wrote about it, and ask for the buttons. They said "received → dispatcher", as if the reply had worked. A longer reply still goes to the dispatcher, with the same note. A prompt that you answered with a button says whether it was allowed or denied. A bare "yes" to the dispatcher says how many prompts still wait.
 
 ## [0.2.25] - 2026-12-24
 
