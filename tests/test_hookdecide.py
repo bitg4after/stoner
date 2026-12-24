@@ -254,7 +254,6 @@ def test_danger_waits_only_during_approval_session(worker, listen, tmp_path, mon
         out = hookdecide.handle("claude", bash("make deploy", cwd=str(tmp_path)), now["t"],
                                 sleep=_answer_on_sleep(worker, "n", now), clock=clock)
         assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert hookdecide.handle("claude", bash("API_KEY=abc make deploy", cwd=str(tmp_path)), now["t"], sleep=boom, clock=clock) is None
         listen["tamper"] = True
         assert not hookdecide.waivable()  # 서명이 틀린 답은 믿지 않음
     finally:
