@@ -2331,7 +2331,7 @@ def test_who_is_stuck_longest_comes_first(dispatcher_page, seeded):
             tasks.add(conn, f"Stuck for {ago}", now, owner=f"s{n}")
             _turn(conn, f"s{n}", now - ago - 60, now - ago)
     _open(page)
-    names = page.locator('[data-column="work"] .card .open').all_inner_texts()
+    names = page.locator('[data-column="work"] .card .open').all_text_contents()
     assert [name for name in names if name.startswith("Stuck")] == ["Stuck for 7200", "Stuck for 3600", "Stuck for 600"]
 
 

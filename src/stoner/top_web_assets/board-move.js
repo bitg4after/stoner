@@ -256,9 +256,10 @@ const boardMoves = (() => {
     ids.splice(at, 0, id);
     put(id, ids, wish?.id === id && wish.state !== "failed" && wish.was || all);  // several steps are taken back at once
   }
+  // Up and down go past the next card that is in sight, and past those that a search hides on the way.
   const step = (id, key) => {
-    const all = hooks.group(id), at = all.indexOf(id);
-    place(id, {top: 0, up: at - 1, down: at + 1, bottom: all.length - 1}[key]);
+    const all = hooks.group(id), seen = hooks.group(id, true), by = key === "up" ? -1 : 1, next = seen[seen.indexOf(id) + by];
+    place(id, {top: 0, bottom: all.length - 1}[key] ?? (next ? all.indexOf(next) : all.indexOf(id) + by));
   };
   // As the user put it, until the server says the same.
   function lined(cards) {
@@ -385,12 +386,12 @@ const boardMoves = (() => {
     const next = others.findIndex(el => y < el.getBoundingClientRect().top + el.offsetHeight / 2), at = next < 0 ? others.length : next;
     if (!others.length) return;
     others[Math.min(at, others.length - 1)].classList.add(next < 0 ? "after" : "before");
-    grip.near = {before: ids.slice(0, at), next: ids.slice(at), n: at + 1};
+    grip.near = {before: ids.slice(0, at), next: ids.slice(at)};
   }
-  // The board may have heard of other cards while this one was in the hand, and those behind "Show more" were not in sight.
-  function land(id, {before, next}) {
+  // The board may have heard of other cards while this one was in the hand. Those behind "Show more" or hidden by a search were not in sight.
+  function spot(id, {before, next}) {
     const ids = hooks.group(id).filter(other => other !== id), here = other => ids.includes(other);
-    place(id, next.some(here) ? ids.indexOf(next.find(here)) : ids.indexOf(before.findLast(here)) + 1);
+    return next.some(here) ? ids.indexOf(next.find(here)) : ids.indexOf(before.findLast(here)) + 1;
   }
   function over(event) {
     const at = document.elementFromPoint(event.clientX, event.clientY)?.closest("#board :is([data-column], .rail)");
@@ -399,7 +400,7 @@ const boardMoves = (() => {
     if (kind) at.classList.add("aim");
     grip.to = kind ? column : null;
     between(column === "backlog" && orders(grip.card) ? event.clientY : null);
-    const says = column === "backlog" && grip.card.column === column && !personal ? text().no.connect : grip.near ? text().place(grip.near.n) : column === grip.card.column ? "" : kind ? text().can[kind] : why || "";
+    const says = column === "backlog" && grip.card.column === column && !personal ? text().no.connect : grip.near ? text().place(spot(grip.card.id, grip.near) + 1) : column === grip.card.column ? "" : kind ? text().can[kind] : why || "";
     if (grip.says.textContent !== says) grip.says.textContent = says;
     // All of it stays in the window, with the line that says what a drop does.
     const {offsetWidth: width, offsetHeight: height} = grip.copy, within = (at, most) => Math.max(8, Math.min(at, most - 8)) + "px";
@@ -448,7 +449,7 @@ const boardMoves = (() => {
       document.addEventListener("click", stop, {capture: true, once: true});
       setTimeout(() => document.removeEventListener("click", stop, true));
       if (to) go(card, to);
-      else if (near) land(card.id, near);
+      else if (near) place(card.id, spot(card.id, near));
     });
     for (const what of ["pointercancel", "contextmenu"]) document.addEventListener(what, () => { if (grip) end(root); }, true);
     window.addEventListener("blur", () => { if (grip) end(root); });
@@ -500,5 +501,5 @@ const boardMoves = (() => {
       else if (!move.posts) ready(move);
     }
   }
-  return {start, follow, shown, lined, line, handle, store, restore, dragging: () => Boolean(grip?.copy)};
+  return {start, follow, shown, lined, line, handle, store, restore, pending: id => moves.has(id) || wish?.id === id, dragging: () => Boolean(grip?.copy)};
 })();

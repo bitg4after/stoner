@@ -11,6 +11,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Permission prompts name the kind of risky work: deleting, deploying or publishing, sending data out, reading secrets, writing startup or CI files, rewriting git history, installing software, and more. These go through the dispatcher and keep their buttons. For a script the message names the file and says when it lies outside the work folder. When stoner does not recognize a command, it says so and asks you to read it.
 - `stoner run request` prints when the request expires, and warns when `--ttl` was cut to `run_ttl_sec`.
 - `remote_relay_max_sec` sends a permission prompt that has buttons for the dispatcher when it takes longer than this. It only matters with `remote_via_dispatcher on`, and is off by default.
+- Find a card on the **Board**: type in **Find a card** or press `/`. It looks in titles, questions, commands, goals, pull requests, task numbers and the other work of an agent, marks what it found, and shows how many of all are left in each column. How many questions the search hides is always in sight, and a new question is told as before. A card that was found stays until you change the words, so you can answer, move and order cards meanwhile. Escape clears the search, and a reload does too.
 
 ### Changed
 
@@ -23,6 +24,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - The dispatcher can send the buttons of an open prompt again with the token it first got, as often as needed. It was told "already sent to the channel or handled" once the buttons had been renewed. The buttons of the earlier message are taken away.
 - Buttons that could not be posted because the channel was down can be sent again with `/pending`.
+- In Safari, a long title of a **Board** card is cut after three lines, as in other browsers.
 
 ## [0.2.27] - 2026-12-24
 

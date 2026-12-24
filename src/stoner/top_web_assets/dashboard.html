@@ -17,6 +17,7 @@
   <script src="/side-pane.js" defer></script>
   <script src="/board-answer.js" defer></script>
   <script src="/board-move.js" defer></script>
+  <script src="/board-find.js" defer></script>
   <script src="/board.js" defer></script>
   <script src="/dashboard.js" defer></script>
   <script src="/clean.js" defer></script>
@@ -50,6 +51,12 @@
         <button id="board-new" type="button" hidden></button>
         <span id="board-heard" role="status"></span>
         <details id="board-log" hidden><summary></summary><ul></ul></details>
+        <div id="board-find" role="search" hidden>
+          <button id="find-open" type="button"></button>
+          <input id="find-words" type="search" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" maxlength="200" aria-keyshortcuts="/">
+          <button id="find-close" type="button"></button>
+          <span id="find-heard" role="status"></span>
+        </div>
         <div id="controls" class="controls">
           <input type="search" id="search" aria-label="검색" placeholder="검색">
           <select id="audience" aria-label="대상" hidden></select>
