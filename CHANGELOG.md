@@ -6,24 +6,41 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.25] - 2026-12-24
+
+Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.
+
 ### Added
 
+- When you get expired run requests again, the notice shows when each was made (`yesterday 22:51 (13h ago)`) and lets you get them one by one. The new approval post also says when it was first made.
+- A run request that is no longer needed can be withdrawn even after it expired: `stoner run cancel <ID>`. When a new request replaces an earlier one, `stoner run request … --replaces <ID>` withdraws the earlier one too. A withdrawn request can no longer be got again.
 - Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered, and what you were writing stays on the card, to send in the chat. A message to the agent in that chat stays whole when its work changes or a question comes or goes, and the agent is told when it does not answer what it is asking. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press, and neither does one whose question was not on the screen from its beginning. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
 - Drag a card on the **Board** to finish a task, to put finished work back into the backlog, or to ask the dispatcher for an agent or a merge. Columns light up where the card can go and say why not elsewhere. Nothing is sent for 8 seconds, so **Undo** leaves no trace; reloading or closing the page, or a computer that goes to sleep, sends nothing either. An agent without work stays on the board, under **Finished**. The **⋯** menu and `M` do the same without a mouse. A drag never allows a command and never merges.
 
 ### Changed
 
+- A run request made more than 6 hours ago is posted again only after you confirm once more. The session that registered it and the dispatcher are told at that moment, so they can withdraw work that is already done. Before, one press brought back every request, including a deploy script that had already been replaced.
 - Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
 - The web has no Allow button for a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `\u{202e}`.
 
 ### Fixed
 
+- A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
+- That prompt also stays in **Needs you** and in the task list while it is on the screen. It used to disappear there when the main conversation went on.
+- The notice shows run requests that a session withdrew. The name that session gave is not verified, so it reads `unknown (self-reported: …)`. If the file changes while a request is being posted again, it is not posted under the earlier request's name.
 - A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
 - A question that an agent asked in plain text takes one answer. A second window could answer it again.
 - A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. It also survives a reload in the same tab, and closing the page asks first.
 - A task whose agent waits for a run approval, or for the answer to a question in a channel, is shown as "needs you" in the task list, `stoner task` and the terminal `stoner top`. It was shown as idle or working.
 - When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
 - The web hides only the characters of a secret in a command, as the channels do. It used to hide what runs behind the secret as well. A command with a hidden part takes a typed "allow" on every page.
+- A secret in a session title is hidden in the notice that a prompt was answered.
+- The record of a permission answered on the web hides every secret that the page hides. It used an older rule, so a password after `vault login` or `sqlcmd -P` stayed in the local history.
+- A bare "allow", "yes", "ok" or "1" typed into the message box while a session waits for a permission is no longer sent as a message. It never answered the prompt, but the agent read it afterwards, even when the prompt had been denied. The web, `stoner top` and Telegram (`/to …` and direct links) now say to answer in the prompt. In the web and `stoner top` the text stays in the box, also when the prompt closes while you write. Ordinary sentences are sent as before.
+- The list of tasks says "Denied" or "Allowed" after such an answer. It kept showing the last message, so a denied task could read "You → worker · allow".
+- The web says which answer it sent to a Codex prompt. Allow and deny showed the same line.
+- One permission request takes one key. When the web answered at the same moment as the code or button of a risky command, as the automatic denial while away, or as a key of the screen view, two keys went into the terminal, and the second could have answered the next prompt. The second answer now says "Already answered elsewhere". A key that did not go in can be sent again.
+- Denying a request of a subagent no longer sends Escape into a prompt whose head is not visible. It could have been a prompt of the main conversation, which Escape stops.
 
 ## [0.2.24] - 2026-12-24
 

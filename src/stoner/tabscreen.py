@@ -12,6 +12,7 @@ from stoner import adapters, i18n, incident
 
 _EN = {
     "세션 터미널을 모름": "The session's terminal is unknown",
+    "방금 다른 곳에서 키를 넣음 — 잠시 뒤 화면을 다시 확인하고 누르세요": "A key was just sent from elsewhere — check the screen again in a moment",
     "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요": "The screen changed — check the new screen and press again",
     "키 입력 실패": "Key input failed",
     "보냄: {key}": "Sent: {key}",
@@ -128,13 +129,28 @@ def _deliver(term: adapters.Term, key: str) -> bool:
 
 def press(conn, sid: str, expected: str, key: str) -> dict:
     """화면 해시가 expected 와 같을 때만 키를 넣음. 결과: {'result': 글, 'sent': bool, ...새 화면(view)}.
-    다르면 sent=False·error=screenChanged 와 새 화면."""
+    다르면 sent=False·error=screenChanged 와 새 화면. 같은 창에 채널 버튼이나 자동 거부의 키가 함께 들어가지 않게 차례를 잡음."""
+    import os
+    from stoner import remote
+    tag = f"screen-{os.getpid()}"
+    held = remote.claim_screen(conn, sid, tag)
+    if held is None:
+        return {"sent": False, "error": "answering", "result": t("방금 다른 곳에서 키를 넣음 — 잠시 뒤 화면을 다시 확인하고 누르세요")}
+    result = {}
+    try:
+        result = _press(conn, sid, expected, key, lambda: all(remote._still_mine(conn, row) for row in held))
+        return result
+    finally:
+        remote.release_screen(conn, held, tag if result.get("sent") and key not in ("up", "down") else "")  # an arrow closes no prompt
+
+
+def _press(conn, sid: str, expected: str, key: str, mine) -> dict:
     term, screen = _capture(conn, sid)
     if not term:
         return {"sent": False, "error": "noTerminal", "result": t("세션 터미널을 모름")}
     if fingerprint(screen) != expected:
         return {"sent": False, "error": "screenChanged", "result": t("화면이 바뀜 — 새 화면을 확인하고 다시 누르세요"),
                 "screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind}
-    if not _deliver(term, key):
+    if not mine() or not _deliver(term, key):
         return {"sent": False, "error": "keyFailed", "result": t("키 입력 실패")}
     return {"sent": True, "result": t("보냄: {key}", key=key)}
