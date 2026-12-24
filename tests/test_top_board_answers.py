@@ -2824,7 +2824,7 @@ def test_no_word_is_lost_when_the_work_changes(dispatcher_page, seeded, change):
     assert "#" + report in json.loads(refs)
 
 
-@pytest.mark.parametrize("event", ["comes", "goes"])
+@pytest.mark.parametrize("event", ["comes", "goes", "comes unseen"])
 def test_a_question_that_comes_or_goes_does_not_lock_the_message(dispatcher_page, seeded, event):
     page, expect = dispatcher_page
     conn, tid = seeded
@@ -2845,21 +2845,24 @@ def test_a_question_that_comes_or_goes_does_not_lock_the_message(dispatcher_page
     field = page.locator("#reply-body")
     field.click()
     page.keyboard.type("Please stop before")
-    if event == "comes":
-        comes()
-    else:
+    if event == "comes unseen":  # the page does not know it yet when the message is sent
+        page.route("**/api/board*", lambda route: route.abort())
+    if event == "goes":
         waittab.clear(conn, "web-sid", time.time())
         conn.commit()
-    _refresh(page)
-    page.wait_for_timeout(700)
+    else:
+        comes()
+    if event != "comes unseen":
+        _refresh(page)
+        page.wait_for_timeout(700)
     page.keyboard.type(" you delete the table")
     expect(field).to_have_value("Please stop before you delete the table")
     page.keyboard.press("Enter")
     expect(field).to_have_value("")
     subject, body = conn.execute("SELECT subject, body FROM message WHERE sender='user'").fetchone()
     assert body == "Please stop before you delete the table"
-    assert (subject == "Not the answer to what you are asking") == (event == "comes")  # and the agent is told so
-    assert conn.execute("SELECT count(*) FROM session_wait WHERE cleared_at IS NULL").fetchone()[0] == (event == "comes")
+    assert (subject == "Not the answer to what you are asking") == (event != "goes")  # and the agent is told so
+    assert conn.execute("SELECT count(*) FROM session_wait WHERE cleared_at IS NULL").fetchone()[0] == (event != "goes")
 
 
 def test_a_question_of_the_dispatcher_marks_none_of_its_tasks(browser_api, seeded):
@@ -2938,20 +2941,26 @@ def test_a_message_after_an_answer_is_an_ordinary_message(dispatcher_page, seede
     assert conn.execute("SELECT subject, body FROM message WHERE sender='user'").fetchall() == [(None, "Please go on in another way.")]
 
 
-def test_words_for_an_agent_that_left_the_board_are_in_the_log(dispatcher_page, seeded, delivered):
+@pytest.mark.parametrize("closed", [True, False])
+def test_words_for_an_agent_that_left_the_board_are_in_the_log(dispatcher_page, seeded, delivered, closed):
     page, expect = dispatcher_page
     conn, _ = seeded
     _ask(conn, "a", "a-1", 60)
     _open(page)
     _card(page, "session:a").locator(".open").click()
     page.locator("#reply-body").fill("Keep the old table.")
-    page.locator("#board-pane .x").click()
+    if closed:
+        page.locator("#board-pane .x").click()
     with conn:  # /compact and the like: the same agent goes on under another ID
         conn.execute("INSERT INTO agent_session(session_id, agent, started_at, last_seen_at) VALUES('a2', 'claude', ?, ?)", (time.time(), time.time()))
         conn.execute("UPDATE agent_session SET ended_at=?, continued_in='a2' WHERE session_id='a'", (time.time(),))
     for _ in range(2):
         _refresh(page)
     log = page.locator("#board-log")
+    if not closed:  # as long as the chat is open the words stay in their box, and only there
+        expect(page.locator("#reply-body")).to_have_value("Keep the old table.")
+        expect(log).not_to_contain_text("Keep the old table.")
+        page.locator("#board-pane .x").click()
     expect(log).to_contain_text('Work of a: the agent left the board, so your message was not sent. "Keep the old table."')
     assert log.inner_text().count("Keep the old table.") <= 1
 
