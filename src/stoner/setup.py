@@ -58,6 +58,7 @@ _EN = {
     "주기 sync (launchd)": "periodic sync (launchd)", "Jira 주소 (설정 jira_url)": "Jira URL (setting jira_url)",
     "Slack webhook (report 발행)": "Slack webhook (report publishing)",
     "Slack 채널 (stoner listen --channel slack)": "Slack channel (stoner listen --channel slack)",
+    "에이전트 선로 (다른 사람 요청을 relay 로 함께 받기)": "agent lane (also receive other people's requests over the relay)",
     "없으면 세션 기록이 안 남음": "without it no sessions are recorded",
     "없으면 에이전트가 메시지 도구를 못 씀 (CLI 는 됨)": "without it agents cannot use message tools (CLI still works)",
     "없으면 에이전트가 stoner 사용법을 모름": "without it agents do not know how to use stoner",
@@ -270,6 +271,7 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
         fast_read = guard.fast_read_mode(conn)
         from stoner.channels.slack import cli as slack_cli
         slack_ok, slack_detail, slack_missing = slack_cli.status(conn)
+        lane_ok, lane_detail = slack_cli.lane_status(conn)
     finally:
         conn.close()
     from stoner import distribution, scanner, updates
@@ -329,6 +331,7 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
         *ai_checks,
         Check(t("Slack 채널 (stoner listen --channel slack)"), False, slack_ok, slack_detail,
               f"{slack_detail} {slack_missing}".strip()),
+        Check(t("에이전트 선로 (다른 사람 요청을 relay 로 함께 받기)"), False, lane_ok, lane_detail, lane_detail),
         Check(t("dispatcher 자동 기동 (설정 dispatcher_command)"), False, bool(dispatcher), dispatcher,
               t("없으면 Slack·Telegram 으로 받은 일이 dispatcher 를 맡는 세션이 생길 때까지 대기 (stoner setup 이 제안)")),
         Check(t("dispatcher 원칙 (설정 dispatcher_principles)"), False, principles.lower() not in ("off", "none"),

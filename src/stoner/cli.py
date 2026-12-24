@@ -417,6 +417,17 @@ _EN = {
     "외부 채널 설정 (Slack)": "set up external channels (Slack)",
     "relay 서버 주소": "relay server URL",
     "stoner listen 이 받을 Slack user_id (쉼표로 여럿)": "Slack user_ids stoner listen accepts (comma separated)",
+    "slack: relay 하나로 받음 · relay: 지금 쓰는 개인 앱·Telegram 과 함께 받음":
+        "slack: receive over the relay only · relay: receive together with the app or Telegram you use now",
+    "relay 하나로 받던 것을 개인 Slack 앱(나와의 대화) + relay(다른 사람 요청)로 나눔":
+        "separate relay-only receiving into your own Slack app (your chat) + the relay (requests from others)",
+    "나누기 전으로 되돌림": "go back to how it was before the split",
+    "on 이면 개인 앱·Telegram 과 함께 relay 로 다른 사람 요청도 받음 (켜기: stoner channel link relay, 기본 off)":
+        "on: receive requests from others over the relay together with your own app or Telegram (set by stoner channel link relay, default off)",
+    "relay_link 로 연결한 내 Slack user_id (stoner channel link relay 가 채움)":
+        "my Slack user_id linked with relay_link (filled by stoner channel link relay)",
+    "주 채널이 이미 relay 라 함께 쓸 수 없음 → 개인 앱으로 나누기: stoner channel split":
+        "the main channel already is the relay, so it cannot be added → separate it from your own app: stoner channel split",
     "Slack 채널 모드 app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)": "Slack channel mode app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)",
     "Slack relay 서버 주소": "Slack relay server URL",
     "on 이면 relay 모드에서도 권한 확인 버튼·입력 대기 답장·직접 연결을 처리 (기본 off)":
@@ -1244,6 +1255,8 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "slack_allowed_users": "stoner listen 이 받을 Slack user_id (쉼표로 여럿)",
                "slack_mode": "Slack 채널 모드 app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)",
                "slack_relay_url": "Slack relay 서버 주소",
+               "relay_link": "on 이면 개인 앱·Telegram 과 함께 relay 로 다른 사람 요청도 받음 (켜기: stoner channel link relay, 기본 off)",
+               "relay_allowed_users": "relay_link 로 연결한 내 Slack user_id (stoner channel link relay 가 채움)",
                "slack_relay_remote": "on 이면 relay 모드에서도 권한 확인 버튼·입력 대기 답장·직접 연결을 처리 (기본 off)",
                "slack_codex_approval_notices": "off 면 Slack의 Codex 승인 대기 상태 알림 끔 (기본 on)",
                "slack_relay_guard": "off 면 relay 로 온 명령을 받은 세션에 도구 제한 표시를 안 붙임 (기본 on)",
@@ -1461,6 +1474,11 @@ def _approve(conn, key: str) -> None:
     print(t("{key} 승인", key=key))
 
 
+def slack_lane_conflict(conn) -> bool:
+    from stoner.channels.slack import cli as slack_cli
+    return slack_cli.lane_conflict(conn)
+
+
 def _config_key(key: str) -> str:
     if key.startswith(("autonomy.", "report_hours.")):
         raise SystemExit("use role set ROLE --autonomy LEVEL or goal set NAME --autonomy LEVEL (--report-hours N)")
@@ -1550,6 +1568,10 @@ def cmd_config(args: argparse.Namespace) -> None:
                               + _why_suffix())
             elif args.key == "reminders_title" and args.value not in ("body", "id"):
                 raise SystemExit("reminders_title: body | id")
+            elif args.key == "relay_link" and args.value not in ("off", "on"):
+                raise SystemExit("relay_link: off | on")
+            elif args.key == "relay_link" and args.value == "on" and slack_lane_conflict(conn):
+                raise SystemExit(t("주 채널이 이미 relay 라 함께 쓸 수 없음 → 개인 앱으로 나누기: stoner channel split"))
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
             elif args.key == nudge.DAY and args.value.strip().lower() not in nudge.DAYS:
@@ -1839,10 +1861,12 @@ def _main() -> None:
     cs.add_argument("--mode", choices=["app", "relay"])
     cs.add_argument("--server", help=t("relay 서버 주소"))
     cl = chan_sub.add_parser("link", help=t("relay 연결: Slack 에서 /stoner-link 로 받은 코드"))
-    cl.add_argument("name", choices=["slack"])
+    cl.add_argument("name", choices=["slack", "relay"], help=t("slack: relay 하나로 받음 · relay: 지금 쓰는 개인 앱·Telegram 과 함께 받음"))
     cl.add_argument("code")
     cl.add_argument("--server", help=t("다른 relay 서버 주소 (/stoner-link 답장 명령에 실려 옴)"))
     cl.add_argument("--yes", action="store_true", help=t("relay 가 알려 준 계정을 묻지 않고 연결 (터미널이 아닐 때)"))
+    csp = chan_sub.add_parser("split", help=t("relay 하나로 받던 것을 개인 Slack 앱(나와의 대화) + relay(다른 사람 요청)로 나눔"))
+    csp.add_argument("--undo", action="store_true", help=t("나누기 전으로 되돌림"))
     cp = chan_sub.add_parser("peers", help=t("사람 간 메시지 받기 정책 (relay, 기본 전체 허용. 인자 없으면 보기)"))
     cp.add_argument("name", choices=["slack"])
     cp.add_argument("--mode", choices=["blacklist", "whitelist"],
@@ -2417,7 +2441,9 @@ def _main() -> None:
         if args.channel_cmd == "setup":
             slack_cli.setup(args.mode, args.server)
         elif args.channel_cmd == "link":
-            slack_cli.link(args.code, args.server, args.yes)
+            slack_cli.link(args.code, args.server, args.yes, **({"lane": True} if args.name == "relay" else {}))
+        elif args.channel_cmd == "split":
+            slack_cli.split(args.undo)
         elif args.channel_cmd == "devices":
             slack_cli.devices(args.revoke, args.revoke_others)
         else:

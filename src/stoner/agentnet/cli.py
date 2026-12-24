@@ -351,7 +351,7 @@ class ConsoleChannel:
 
 
 LIVE_CHANNEL_KEYS = ("telegram_allowed_users", "slack_allowed_users", "telegram_chat", "slack_chat", "slack_mode",
-                     "slack_relay_url")
+                     "slack_relay_url", "relay_link", "relay_allowed_users")
 
 
 def test_profile_problem(conn) -> str | None:

@@ -705,7 +705,7 @@ def settings_section(conn, page: str | None = None) -> Section:
                             ((shown + ("" if approved else note)) if shown else t("없음"), "badge"),
                             (t("바꾸기: stoner config set {key} '[\"~/폴더\"]' (터미널 승인) · 이 폴더에서 띄운 작업 세션은 확인창 없이 실행",
                                key=ingress.WORKER_BYPASS), "muted")], "setting", "page:"))
-    relay = store.get_setting(conn, "slack_mode", "") == "relay"
+    relay = store.get_setting(conn, "slack_mode", "") == "relay" or store.get_setting(conn, "relay_link", "") == "on"
     items.append(cell_item([(t("사람 간 메시지"), "accent"),
                             (peer.label(peer.cached(conn)) if relay else peer.t("relay 모드에서만"), "badge"),
                             (t("Enter 로 열기 · 다른 사람이 stoner 로 보내는 메시지를 누구에게 받을지"), "muted")],

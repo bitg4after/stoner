@@ -74,6 +74,21 @@ stoner send "리뷰 부탁" --to user:<이름|Slack ID>  # 보내기 (받는 사
 
 받는 쪽에서는 Slack DM 알림으로 오고, dispatcher 에는 "전달된 참고 정보" 로 들어감 (받는 사람의 지시로 취급하지 않음)
 
+## 개인 앱과 relay 를 함께 쓰기
+
+나와의 대화·보고·권한 확인은 개인 Slack 앱(또는 Telegram)에서 하고, 다른 사람의 요청만 공유 relay 로 받음.
+
+| 지금 | 할 일 |
+|---|---|
+| 개인 앱이나 Telegram 을 씀 | Slack 에서 `/stoner-link` → 답장 명령의 `link slack` 을 `link relay` 로 바꿔 실행 → `stoner listen --restart` |
+| relay 만 씀 | `stoner channel split` (개인 앱 토큰을 묻고 listen 을 다시 띄움) → 새 봇에게 DM 한 번 |
+
+- 공유 앱에 쓴 내 말은 지시로 받지 않고 "개인 대화 채널로 보내 달라" 고만 답함
+- 다른 사람에게 보내기 전 [보내기] 확인은 개인 앱에 뜸. 받은 요청의 [승인] 은 지금처럼 공유 앱에서 누름
+- relay 가 끊겨도 개인 앱은 계속 받고, 다시 붙으면 밀린 요청을 이어서 받음 (relay 는 하루 동안 보관)
+- 되돌리기: `stoner channel split --undo`. 더하기만 했으면 `stoner config set relay_link off` 뒤 `stoner listen --restart`
+- 확인·승인을 기다리는 사람 간 메시지가 있으면 `split` 은 멈춤 → 버튼을 누른 뒤 다시 실행
+
 ## 끄기 · 연결 정리 · 다른 PC
 
 - **받기 끄기:** `stoner install-listen --uninstall` (다시 켜기: `stoner install-listen --channel slack`)
@@ -106,4 +121,4 @@ stoner send "리뷰 부탁" --to user:<이름|Slack ID>  # 보내기 (받는 사
   | 받는 방식 | relay 가 받고, 이 PC 는 자기 대기열만 롱폴링 | 이 PC 가 Slack 에 직접 연결 (Socket Mode) |
   | 이 PC 의 비밀값 | 기기 토큰 하나 (키체인, Slack 토큰 없음) | 봇·앱 토큰 (키체인) |
   | 설정 | `/stoner-link` → 답장 명령 실행 | `stoner channel setup slack --mode app` (토큰은 화면에 안 보이게 입력) → `/stoner-link` 답장의 user_id 로 `stoner config set slack_allowed_users <user_id>` → `stoner install-listen --channel slack` |
-  | 사람 간 메시지 | 됨 | 안 됨 |
+  | 사람 간 메시지 | 됨 | [relay 를 함께 쓰면](#개인-앱과-relay-를-함께-쓰기) 됨 |

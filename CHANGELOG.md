@@ -159,6 +159,17 @@ Permission buttons sent before the upgrade no longer allow anything once `stoner
 - The channels say that nothing was allowed when you reply "allow" or "ok" to a permission message that still waits, or to what the dispatcher wrote about it, and ask for the buttons. They said "received → dispatcher", as if the reply had worked. A longer reply still goes to the dispatcher, with the same note. A prompt that you answered with a button says whether it was allowed or denied. A bare "yes" to the dispatcher says how many prompts still wait.
 - An answer key that you press twice in the terminal view of the web goes in once for a recorded permission request. The second press could allow the prompt that comes next. The arrow keys still repeat.
 - A permission or a question that appears by itself in an open task takes no press for 0.8 seconds. A click that was meant for the last request could allow the one that took its place.
+### Added
+
+- Use your own Slack app (or Telegram) together with the shared relay: your chat, reports and permission prompts stay in your own app, and requests from other people come over the relay. Turn it on with `stoner channel link relay <code> --server <url>`, or with `stoner channel split` if you used the relay only (undo: `--undo`). Off by default ([guide](docs/guide/slack.md#your-own-app-together-with-the-relay)).
+
+### Changed
+
+- `stoner channel link slack` on a PC that uses its own Slack app no longer switches to the relay at once. It asks whether to use both or to switch, and with `--yes` it stops without changing anything.
+
+### Fixed
+
+- Receiving could keep failing with `400 bad_cursor` after switching from your own Slack app to the relay.
 
 ## [0.2.25] - 2026-12-24
 

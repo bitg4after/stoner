@@ -107,6 +107,7 @@ class Channel(Protocol):
 
 
 NAMES = ("telegram", "slack")
+LANE = "relay"  # 에이전트 선로: 주 채널과 함께 받는 공유 relay (설정 relay_link). 고르는 채널이 아니라 NAMES 에 없음
 
 
 def get(name: str, conn) -> Channel:
@@ -116,4 +117,7 @@ def get(name: str, conn) -> Channel:
     if name == "slack":
         from stoner.channels import slack
         return slack.from_settings(conn)
+    if name == LANE:
+        from stoner.channels.slack import relay
+        return relay.from_settings(conn, LANE)
     raise ValueError(name)

@@ -374,7 +374,7 @@ def _worker_channel(conn, channel: str, thread: str | None) -> bool:
     if store.get_setting(conn, "slack_codex_approval_notices", "on").strip().lower() in ("off", "0", "false", "no"):
         return False
     return (
-        store.get_setting(conn, "slack_mode", "") != "relay"
+        not ingress.relay_channel(conn, channel)
         or store.get_setting(conn, ingress.RELAY_REMOTE, "off") == "on"
     )
 
@@ -3137,7 +3137,7 @@ def answer_forwarded(conn, token: str, answer: str, ref: str, now: float) -> str
                        (channel, ref.lstrip("#"))).fetchone() if channel else None
     if not src or src[1] or src[0] not in ingress.allowed_users(conn, channel) or msg[1] <= row["forwarded_at"]:
         raise ValueError(t("--ref 는 질문을 넘긴 뒤 사용자가 채널로 직접 보낸 메시지여야 함"))
-    if channel == "slack" and store.get_setting(conn, "slack_mode", "") == "relay" \
+    if ingress.relay_channel(conn, channel) \
             and store.get_setting(conn, ingress.RELAY_REMOTE, "off") != "on":
         raise ValueError(ingress.t("relay 모드에서는 꺼져 있음 — 켜기: stoner config set slack_relay_remote on"))
     if row["kind"] == "question":

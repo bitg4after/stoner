@@ -80,10 +80,8 @@ def link(base: str, code: str, device_name: str) -> dict:
 
 
 class SlackRelay:
-    name = NAME
-
-    def __init__(self, base: str, token: str | None, load=None):
-        self.base = base
+    def __init__(self, base: str, token: str | None, load=None, name: str = NAME):
+        self.base, self.name = base, name  # name: 주 채널이면 slack, 에이전트 선로면 relay (커서·받은 기록이 섞이지 않게)
         self._token, self._load, self._stale = token, load, False
 
     def _call(self, method: str, path: str, body=None, params=None, timeout: float = 30) -> dict:
@@ -111,7 +109,7 @@ class SlackRelay:
         for it in r.get("items") or []:
             data = {k: v for k, v in it.items() if k in _INBOUND_FIELDS}
             try:
-                items.append(Inbound(channel=NAME, **data))
+                items.append(Inbound(channel=self.name, **data))
             except TypeError:  # 필수 필드가 빠진 항목은 건너뜀 (커서는 넘어감)
                 continue
         return items, str(r.get("cursor") or cursor or "0")
@@ -184,6 +182,6 @@ class SlackRelay:
         return True
 
 
-def from_settings(conn) -> SlackRelay:
+def from_settings(conn, name: str = NAME) -> SlackRelay:
     from stoner import store
-    return SlackRelay(store.get_setting(conn, "slack_relay_url", ""), device_token(), load=device_token)
+    return SlackRelay(store.get_setting(conn, "slack_relay_url", ""), device_token(), load=device_token, name=name)

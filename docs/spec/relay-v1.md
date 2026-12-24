@@ -282,6 +282,17 @@ relay 가 위조할 수 있는 입력이 세션 키 입력·사용자 본인 명
 
 - `relay` 표시는 사람 ID 가 아니므로 "요청한 사람에게 답장은 확인 없이" 예외에 쓰이지 않음 (`--to user:relay` 도 [보내기] 확인을 거침)
 
+### 주 채널과 함께 받기 (`relay_link`)
+
+`relay_link=on` 이면 `stoner listen` 이 주 채널(`slack_mode=app` 의 개인 앱 또는 Telegram)과 relay 를 함께 받음. 서버는 바뀌지 않음.
+
+- 로컬 채널 이름은 `relay`. 커서(정수)·받은 기록·허용 사용자(`relay_allowed_users`)를 주 채널과 따로 둠. 받기는 스레드·DB 연결·재시도가 따로라 한쪽 장애가 다른 쪽을 막지 않음
+- 처리하는 것은 사람 간 메시지(`peer`)와 그 [승인]·[거절]·[차단] 버튼(`pa:`·`pr:`·`pb:`)뿐. 사용자 본인 메시지는 `ignored` 로 남기고 안내만 함. `po:`·`ra:`·`dl:` 등 다른 버튼과 명령(`/memo` 등)은 처리하지 않음
+- `user:` 메시지의 미리보기·결과는 주 채널에, `/v1/resolve`·`/v1/send` 는 relay 로. 버튼 글 하나에 다 안 들어가는 긴 본문은 버튼 앞에 전체를 먼저 올림
+- 받은 요청(`external:relay`)에 `--reply` 하면 보낸 사람(`user:<ID>`)에게 감
+- 주 채널이 이미 relay(`slack_mode=relay`)면 같은 대기열을 두 번 읽게 되므로 켜지 않음
+- `stoner channel split [--undo]`: listen 을 끄고 잠금을 쥔 채, 설정과 커서(`slack` ↔ `relay`)를 한 트랜잭션으로 바꾼 뒤 다시 띄움. 바꾸기 전 대화(`slack_threads_since` 이전)로는 회신하지 않고 기본 대화로 보냄 (새 봇은 옛 봇의 DM 에 쓸 수 없음). 커서를 쓰기 직전에 끊겨 다시 온 항목은 두 이름 모두에서 중복을 확인함
+
 ## Slack 이벤트 받기
 
 | 방식 | 설정 | 비고 |

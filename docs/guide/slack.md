@@ -74,6 +74,21 @@ stoner send "please review" --to user:<name|Slack ID>  # send (the recipient mus
 
 The recipient gets a Slack DM notice, and their dispatcher gets it as forwarded reference info (never treated as the recipient's own instruction)
 
+## Your own app together with the relay
+
+Chat, reports and permission prompts stay in your own Slack app (or Telegram), and only requests from other people come over the shared relay.
+
+| Now | What to do |
+|---|---|
+| You use your own app or Telegram | `/stoner-link` in Slack → run the reply command with `link relay` instead of `link slack` → `stoner listen --restart` |
+| You use the relay only | `stoner channel split` (asks for your app's tokens and restarts listen) → DM the new bot once |
+
+- What you write to the shared app is not taken as an instruction. It only answers that you should use your own chat channel
+- The [Send] confirmation before a message leaves appears in your own app. [Approve] for received requests stays in the shared app
+- If the relay is down, your own app keeps receiving. Once it is back, waiting requests continue (the relay keeps them for a day)
+- Undo: `stoner channel split --undo`. If you only added the relay: `stoner config set relay_link off`, then `stoner listen --restart`
+- `split` stops while a person-to-person message waits for a button → press it, then run `split` again
+
 ## Turning off · clearing the link · another PC
 
 - **Stop receiving:** `stoner install-listen --uninstall` (turn back on: `stoner install-listen --channel slack`)
@@ -106,4 +121,4 @@ Start with `stoner doctor` to see how far you got. Logs: `~/.stoner/data/listen.
   | How messages arrive | the relay receives them; this PC long-polls only its own queue | this PC connects to Slack directly (Socket Mode) |
   | Secrets on this PC | one device token (keychain, no Slack token) | bot and app tokens (keychain) |
   | Setup | `/stoner-link` → run the reply command | `stoner channel setup slack --mode app` (tokens asked hidden) → `stoner config set slack_allowed_users <user_id>` with the user_id from the `/stoner-link` reply → `stoner install-listen --channel slack` |
-  | Messages between people | yes | no |
+  | Messages between people | yes | yes, [together with the relay](#your-own-app-together-with-the-relay) |
