@@ -72,10 +72,11 @@ const conversation = (() => {
     if (page() === "responses" || row.managed || !row.message?.to) return true;
     return answerModes.get(answerKey(row)) ?? (page() !== "sessions");
   }
-  // On the board the box holds words for the agent, whatever it works on or asks: only another agent makes them stale.
+  // On the board the box holds words for the agent, whatever it works on or asks. It shares nothing with the boxes of the other pages,
+  // which belong to a task: a task can go to another agent, and these words would go with it.
   const identity = row => row.apart ? JSON.stringify([row.message?.to]) : JSON.stringify([row.message?.to, row.message?.replyTo, row.message?.quote, row.message?.waitSince, row.binding,
     row.message?.turn, row.message?.generation, answeringQuestion(row) ? [row.ask.token, row.ask.summary] : null]);
-  const keyFor = row => answeringQuestion(row) ? answerKey(row) :
+  const keyFor = row => row.apart ? `agent:${row.message?.to || row.id}` : answeringQuestion(row) ? answerKey(row) :
     page() === "responses" ? `response:${row.id}` :
     row.managed ? `codex:${row.message.to}` : row.binding ? `task:${row.binding.task}` : row.message?.quote ? `quote:${row.message.quote}` :
     page() === "tasks" && row.stateEdit ? `task:${row.id}` : `session:${row.message?.to || row.id}`;
@@ -84,11 +85,12 @@ const conversation = (() => {
   function fresh(row) {
     const mode = answeringQuestion(row) ? "answer" : row.managed ? (row.message.turn ? "steer" : "start") : "send";
     const response = page() === "responses" ? {id: row.id, title: rowTitle(row)} : null;
-    return {address: identity(row), body: "", mode, quote: null, feedback: "", response, home: home(row), waits: row.message?.waitSince ?? null};
+    return {address: identity(row), body: "", mode, quote: null, feedback: "", response, home: home(row), waits: row.message?.waitSince ?? null,
+      agent: row.apart ? {id: row.message?.to || row.id, title: row.apart} : null};
   }
   // The work of an agent can change while the user writes to it. The text stays with the agent: without this the field was emptied,
   // and only the rest of the sentence was sent.
-  const home = row => page() === "sessions" && !row.managed ? row.id : null;
+  const home = row => page() === "sessions" && !row.managed && !row.apart ? row.id : null;
   function follow(row, key) {
     const at = home(row), now = drafts.get(key);
     if (!at || now?.body || now?.sending) return;
@@ -99,7 +101,7 @@ const conversation = (() => {
       drafts.delete(old);
       drafts.set(key, draft);
       // The same agent reads it. When a question came or went in between, the text waits for the user to move it.
-      if (row.message?.to && (row.apart || draft.waits === (row.message.waitSince ?? null))) draft.address = identity(row);
+      if (row.message?.to && draft.waits === (row.message.waitSince ?? null)) draft.address = identity(row);
       return;
     }
   }
@@ -148,7 +150,7 @@ const conversation = (() => {
     const enabled = (draft.mode === "answer" ? canAnswer(row) : Boolean(row.message?.to)) && !stale && !draft.sending && !draft.answered && !live?.closed;
     const blocked = live && (live.busy || (draft.mode === "steer" && row.pending) || (draft.mode === "queue" && live.queued));
     const note = draft.mode === "note";
-    field.readOnly = !enabled && !(stale && !draft.sending && !draft.answered && !live?.closed);  // it cannot be sent as it is, but no key is lost
+    field.readOnly = !enabled;
     mode.disabled = !enabled;
     field.maxLength = answering && webQuestion(row) ? 2000 : 4000;
     field.placeholder = answering ? text().replyHint : beside(current) ? text().aside : webQuestion(row) && !note ? text().chatHint : text().write;
@@ -441,7 +443,7 @@ const conversation = (() => {
     const key = keyFor(row);
     const sid = row.message?.to;
     follow(row, key);
-    const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== page();
+    const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== page(), before = current?.draft;
     const name = row.dispatcher && language === "ko" ? "디스패처" :
       row.recipient || (page() === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
     let draft = drafts.get(key);
@@ -501,10 +503,10 @@ const conversation = (() => {
       history.replaceChildren();
       filters.replaceChildren();
       history.hidden = filters.hidden = latest.hidden = sourceSelect.hidden = true;
-      if (field.value !== draft.body) {
-        field.value = draft.body;
-        composing = false;
-      }
+    }
+    if ((changed || before !== draft) && field.value !== draft.body) {  // never write over words that are not on the screen
+      field.value = draft.body;
+      composing = false;
     }
     const recipient = focused ? text().replyLabel(name) : name;
     destination.textContent = [recipient, shortSessionId(sid), draft.mode !== "answer" && row.binding && `#${row.binding.task}`].filter(Boolean).join(" · ");
@@ -666,5 +668,8 @@ const conversation = (() => {
   const keep = () => [...drafts].filter(([key, draft]) => draft.body.trim() && !draft.answered && !key.startsWith("codex:"))
     .map(([key, draft]) => [key, draft.sending ? {...draft, sending: false, error: true, uncertain: true, feedback: text().retry} : draft]);
   const restore = kept => { for (const [key, draft] of kept) if (!drafts.has(key)) drafts.set(key, draft); };
-  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft, unsent, keep, restore};
+  // Words for agents that are not here any more, which nobody can send. The caller shows them; here they would stay hidden.
+  const strays = here => [...drafts].filter(([, draft]) => draft.agent && draft.body.trim() && !draft.sending && !here.has(draft.agent.id))
+    .map(([key, draft]) => (drafts.delete(key), [draft.agent.title, draft.body.trim()]));
+  return {render, focus, suggest, strays, refresh, catchingUp, reconcileResponses, hasDraft, unsent, keep, restore};
 })();

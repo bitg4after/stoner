@@ -2784,8 +2784,7 @@ def _job(conn, tid, body="Do it"):
 
 
 @pytest.mark.parametrize("change", ["done", "added", "another"])
-@pytest.mark.parametrize("begun", ["reply", "list"])
-def test_no_word_is_lost_when_the_work_changes(dispatcher_page, seeded, change, begun):
+def test_no_word_is_lost_when_the_work_changes(dispatcher_page, seeded, change):
     """"Please stop before you delete the table": only "you delete the table" was sent."""
     page, expect = dispatcher_page
     conn, tid = seeded
@@ -2797,16 +2796,13 @@ def test_no_word_is_lost_when_the_work_changes(dispatcher_page, seeded, change, 
         _pr(conn, "web-sid", 7, now)
     job, = conn.execute("SELECT id FROM task WHERE handoff_id=?", (root,)).fetchone()
     field = page.locator("#reply-body")
-    if begun == "list":
-        page.evaluate(f"openView('tasks', '{job}')")
-        field.fill("Please stop before")
-        page.evaluate("openView('tasks')")
+    page.evaluate(f"openView('tasks', '{job}')")
+    field.fill("Written in the list")
     _open(page)
     page.locator('#board [data-card="session:web-sid"] .open').click()
-    if begun == "reply":
-        page.locator("#board-pane #reply-history article", has_text="Report number 2").get_by_role("button", name="Reply").click()
-        page.keyboard.type("Please stop before")
-    expect(field).to_have_value("Please stop before")
+    expect(field).to_have_value("")  # the boxes of the other pages belong to a task, this one to the agent
+    page.locator("#board-pane #reply-history article", has_text="Report number 2").get_by_role("button", name="Reply").click()
+    page.keyboard.type("Please stop before")
     field.focus()
     page.keyboard.press("End")
     if change == "done":
@@ -2825,7 +2821,7 @@ def test_no_word_is_lost_when_the_work_changes(dispatcher_page, seeded, change, 
     expect(field).to_have_value("")
     body, refs = conn.execute("SELECT body, refs FROM message WHERE sender='user'").fetchone()
     assert body == "Please stop before you delete the table"
-    assert begun == "list" or "#" + report in json.loads(refs)
+    assert "#" + report in json.loads(refs)
 
 
 @pytest.mark.parametrize("event", ["comes", "goes"])
@@ -2874,3 +2870,112 @@ def test_a_question_of_the_dispatcher_marks_none_of_its_tasks(browser_api, seede
     with conn:  # it holds many, and which one it means is not known
         conn.execute("INSERT OR REPLACE INTO session_role(session_id, role, assigned_at) VALUES('a', 'dispatcher', ?)", (now,))
     assert tasks.question_since(conn, "a", now) is None
+
+
+def _reassign(conn, job, sid):
+    with conn:
+        conn.execute("UPDATE task SET owner=? WHERE id=?", (sid, job))
+        conn.execute("UPDATE assignment SET session_id=? WHERE task_id=?", (sid, job))
+
+
+@pytest.mark.parametrize("stays", [True, False])
+def test_words_for_one_agent_never_show_in_the_chat_of_another(dispatcher_page, seeded, delivered, stays):
+    """The task went from A to B, and with it the words that were meant for A."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    root = _job(conn, tid)
+    now = time.time()
+    with conn:
+        _turn(conn, "web-sid", now - 200, now - 80)
+        if stays:
+            _pr(conn, "web-sid", 7, now)
+    _ask(conn, "b", "b-1", 60)
+    job, = conn.execute("SELECT id FROM task WHERE handoff_id=?", (root,)).fetchone()
+    _open(page)
+    field = page.locator("#reply-body")
+    page.locator('#board [data-card="session:web-sid"] .open').click()
+    field.fill("Wait.")
+    _reassign(conn, job, "b")
+    _refresh(page)
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:b").locator(".open").click()
+    expect(page.locator('#board [data-card="session:b"].on')).to_be_visible()
+    expect(page.locator("#conversation")).to_be_visible()
+    expect(field).to_have_value("")
+    field.fill("Drop the old table.")
+    field.press("Enter")
+    expect(field).to_have_value("")
+    assert conn.execute("SELECT to_value, body FROM message WHERE sender='user'").fetchall() == [("b", "Drop the old table.")]
+    page.locator("#board-pane .x").click()  # the columns beside an open chat are folded
+    page.wait_for_timeout(QUIET)
+    if stays:
+        page.locator('#board [data-card="session:web-sid"] .open').click()
+        expect(field).to_have_value("Wait.")
+    else:  # nothing opens its chat any more
+        expect(page.locator("#board-log")).to_contain_text('so your message was not sent. "Wait."')
+
+
+@pytest.mark.parametrize("answer", ["Allow", "Deny"])
+def test_a_message_after_an_answer_is_an_ordinary_message(dispatcher_page, seeded, delivered, answer):
+    """The wait stays open until the command ends. Nothing is being asked any more."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 60)
+    waittab.mark(conn, "a", "permission", time.time() - 60, move=False)
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), answer).click()
+    expect(_card(page, "session:a")).to_contain_text(f"You answered: {answer}")
+    with conn:  # the hook has done its work; the tool has not ended
+        conn.execute("UPDATE remote_ask SET state='done', answer=?, answered_at=? WHERE token='a-1'", (answer[0].lower().replace("a", "y").replace("d", "n"), time.time()))
+    _refresh(page)
+    page.wait_for_timeout(QUIET)
+    page.locator('#board [data-card="session:a"] .open').click()
+    page.locator("#reply-body").fill("Please go on in another way.")
+    page.locator("#reply-body").press("Enter")
+    expect(page.locator("#reply-body")).to_have_value("")
+    assert conn.execute("SELECT count(*) FROM session_wait WHERE session_id='a' AND cleared_at IS NULL").fetchone()[0] == 1
+    assert conn.execute("SELECT subject, body FROM message WHERE sender='user'").fetchall() == [(None, "Please go on in another way.")]
+
+
+def test_words_for_an_agent_that_left_the_board_are_in_the_log(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 60)
+    _open(page)
+    _card(page, "session:a").locator(".open").click()
+    page.locator("#reply-body").fill("Keep the old table.")
+    page.locator("#board-pane .x").click()
+    with conn:  # /compact and the like: the same agent goes on under another ID
+        conn.execute("INSERT INTO agent_session(session_id, agent, started_at, last_seen_at) VALUES('a2', 'claude', ?, ?)", (time.time(), time.time()))
+        conn.execute("UPDATE agent_session SET ended_at=?, continued_in='a2' WHERE session_id='a'", (time.time(),))
+    for _ in range(2):
+        _refresh(page)
+    log = page.locator("#board-log")
+    expect(log).to_contain_text('Work of a: the agent left the board, so your message was not sent. "Keep the old table."')
+    assert log.inner_text().count("Keep the old table.") <= 1
+
+
+def test_a_message_that_was_refused_is_never_written_over(dispatcher_page, seeded):
+    """On the session page the box moves on with the work of the agent. What the server refused came back unseen, and the next keys replaced it."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    root = _job(conn, tid)
+    job, = conn.execute("SELECT id FROM task WHERE handoff_id=?", (root,)).fetchone()
+    page.evaluate("openView('sessions', 'web-sid')")
+    field = page.locator("#reply-body")
+    held = []
+    page.route("**/api/messages", lambda route: held.append(route))
+    field.fill("First message")
+    field.press("Enter")
+    page.wait_for_timeout(200)
+    with conn:
+        tasks.update(conn, job, time.time(), state="done")
+    _refresh(page)
+    held[0].continue_()
+    page.unroute("**/api/messages")
+    page.wait_for_timeout(500)
+    field.fill("Second message")
+    field.press("Enter")
+    expect(field).to_have_value("First message")  # refused, and on the screen again
+    assert [body for body, in conn.execute("SELECT body FROM message WHERE sender='user'")] == ["Second message"]

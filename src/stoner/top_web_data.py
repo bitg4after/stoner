@@ -30,7 +30,7 @@ t = i18n.translator({
     "탭에 확인창이 더 있을 수 있음": "the tab may have another prompt",
     "비밀값이 있을 수 있어 명령을 가림": "Command hidden: it may contain a secret",
     "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
-    "실행 승인": "Run approval", "실행 승인 대기": "Waiting for run approval",
+    "실행 승인": "Run approval", "지금 묻고 있는 것의 답이 아님": "Not the answer to what you are asking", "실행 승인 대기": "Waiting for run approval",
     "승인 요청 #{id}": "Approval request #{id}",
     "내 액션 필요": "Needs your action", "내 액션": "your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
@@ -857,6 +857,13 @@ def _run_row(conn, now, request, writable):
             row["message"] = {"reason": "ownerEnded" if session else "noOwner"}
     _attach_ask(row, {"kind": "run", "tool": "", "summary": t("승인 요청 #{id}", id=rid), "options": [], "note": "run", "until": expires}, writable)
     return row
+
+
+def asking(conn, sid, now) -> bool:
+    """Whether the agent waits for the user, by the same requests as on its card and in "Needs you"."""
+    wait = conn.execute("SELECT reason FROM session_wait WHERE session_id=? AND cleared_at IS NULL", (sid,)).fetchone()
+    return bool(wait and wait[0] in lanes.ASK_REASONS or _open_asks(conn, sid, now)
+                or any(store.resolve_session(conn, request[2]) == sid for request in _run_requests(conn, now)))
 
 
 def _responses(conn, now, _root, *, writable=False):

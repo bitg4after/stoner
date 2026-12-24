@@ -232,10 +232,15 @@ def _message(conn, payload: dict, now: float, request_id=None):
                               or type(bound["task"]) is not int or not 0 < bound["task"] < 2**63
                               or bound["epoch"] is not None and type(bound["epoch"]) is not int):
         raise ValueError
-    return _enqueue(conn, payload, now, request_id, lambda receipt: top_message.send(
-        conn, recipient, body, now, subject=subject.strip() or None, reply_to=reply_to, bound=bound,
-        quote=quote, note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside="aside" in payload),
-        bound is not None or since is not None)
+
+    def send(receipt):
+        from stoner import top_web_data
+        aside = "aside" in payload
+        # The agent would take "yes, looks good" for the answer to what it is asking.
+        title = subject.strip() or (top_web_data.t("지금 묻고 있는 것의 답이 아님") if aside and top_web_data.asking(conn, recipient, now) else None)
+        return top_message.send(conn, recipient, body, now, subject=title, reply_to=reply_to, bound=bound, quote=quote,
+                                note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside=aside)
+    return _enqueue(conn, payload, now, request_id, send, bound is not None or since is not None)
 
 
 def _enqueue(conn, payload, now, request_id, send, pinned):

@@ -35,7 +35,7 @@ const board = (() => {
         codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "답을 기다립니다. 질문은 대화에 있습니다.",
         run: via => via ? `${via}에서 실행 승인을 기다립니다.` : "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
       close: "대화 닫기", next: title => `다음 질문: ${title}`, fresh: n => `새 질문 ${n}개 보기`, few: n => `새 질문 ${n}개`, gone: "이 카드는 보드에서 내려갔습니다.",
-      noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 세션이 끝나 쓰던 말을 보내지 않음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
+      noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 에이전트가 보드에서 사라져 쓰던 말을 보내지 않음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
       other: "다르게 하라고 쓰기", otherText: "그 명령은 실행하지 말고 다른 방법으로 이어서 해 주세요.",
       after: "그 뒤에 말을 더 보냈습니다.", unread: "보낸 말을 아직 읽지 않았습니다.", sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
       result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
@@ -71,7 +71,7 @@ const board = (() => {
         decisions: n => `${n} decision${n > 1 ? "s" : ""} to make.`, chore: "It did not say what you need to do."},
       close: "Close chat", next: title => `Next question: ${title}`, fresh: n => `Show ${n} new question${n > 1 ? "s" : ""}`, few: n => `${n} new question${n > 1 ? "s" : ""}`,
       gone: "This card has left the board.", noTalk: "The chat of this session cannot be opened here.",
-      unsaid: (title, body) => `${title}: the session ended, so your message was not sent. "${body}"`, nudge: "Ask it to continue",
+      unsaid: (title, body) => `${title}: the agent left the board, so your message was not sent. "${body}"`, nudge: "Ask it to continue",
       nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
       after: "You wrote to it after that.", unread: "It has not read your message yet.", sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
       result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
@@ -535,7 +535,7 @@ const board = (() => {
   // Text for a question that closed stays on the card, where it was being written, until it is sent in the chat or thrown away.
   function strand(state, why = "") {
     if (!state.card) return note(text().lost(state.title, state.body.trim()));
-    const given = !why && knownAnswers().find(item => item.card === state.card.id && item.asked && item.kind !== "said" && item.at > state.born && Date.now() / 1000 - item.at < 60 && state.asked.startsWith(item.asked.slice(0, 200)));
+    const given = !why && knownAnswers().find(item => item.card === state.card.id && item.asked && item.kind !== "said" && item.at > state.born && Date.now() / 1000 - item.at < 60 && (item.asked.length < 200 ? state.asked === item.asked : state.asked.startsWith(item.asked.slice(0, 200))));
     Object.assign(state, {closed: Date.now(), why: given ? answers.answeredElsewhere(state.asked, given.said) : why});
     if (!rank.has(state.card.id)) rank.set(state.card.id, state.card.since || 0);
     answered = false;
@@ -668,12 +668,22 @@ const board = (() => {
     shade();
     if (stacked && active === "board" && window.history.state?.chat) window.history.back();
     stacked = false;
+    unsaid();
     if (!back) return;
     paint(true);
     const card = root.querySelector(`[data-key="${CSS.escape("card:" + id)}"]`);
     const at = card || root.querySelector("h2, .tabs button");
     at?.focus({preventScroll: true});
     at?.scrollIntoView({block: "nearest"});  // the board may have moved on below the chat
+  }
+  // What was written to an agent that has left the board, or has gone on under another ID, goes into the log: from there it can be copied.
+  function unsaid(gone = null) {
+    if (!data) return;
+    const here = new Set([...data.cards.filter(chats).map(card => card.session), talking]);
+    here.delete(gone);
+    const lines = conversation.strays(here).map(([title, body]) => text().unsaid(title, body));
+    for (const line of lines) note(line);
+    if (lines.length) paintLog();
   }
   // The same row as on the session page, without its question: what is typed here is a message, never an answer.
   async function load() {
@@ -695,15 +705,11 @@ const board = (() => {
       return;
     }
     if (open !== id || turn !== asking) return;
-    const field = document.getElementById("reply-body"), typed = talking && field.value.trim();
-    if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: true, aside: waiting(shown).length > 0});
+    if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: name(shown), aside: waiting(shown).length > 0});
     else conversation.render();
     talking = row ? sid : null;
     pane.classList.remove("loading");
-    if (!row && typed) {
-      note(text().unsaid(name(shown), typed));
-      paintLog();
-    }
+    if (!row) unsaid(sid);
     pane.querySelector(".no-talk").hidden = Boolean(row);
     for (const el of pane.querySelectorAll(".quick")) el.hidden = !row?.message?.to;
     handOver();
@@ -948,6 +954,7 @@ const board = (() => {
       return;
     }
     if (next !== data) update(next);
+    unsaid();
     paint(back);
     paintLog();
     // On a phone the chat covers the board, and Back closes it.

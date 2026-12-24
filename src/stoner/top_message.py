@@ -2,9 +2,7 @@
 
 import json
 
-from stoner import assignment, i18n, lanes, mailbox, shared, tasks, waittab
-
-t = i18n.translator({"지금 묻고 있는 것의 답이 아님": "Not the answer to what you are asking"})
+from stoner import assignment, lanes, mailbox, shared, tasks, waittab
 
 DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
 
@@ -185,9 +183,6 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     implied = wait_since is None and not note and not aside and (not quote or quote == (bound or {}).get("question"))
     if implied:
         wait_since = asked_since(conn, sid, bound)
-    if aside and not subject and (tasks.question_since(conn, sid, now) or conn.execute(
-            "SELECT 1 FROM session_wait WHERE session_id=? AND cleared_at IS NULL", (sid,)).fetchone()):
-        subject = t("지금 묻고 있는 것의 답이 아님")  # the agent would take "yes, looks good" for its answer
     parent = reply_to or (None if aside else quote)
     reference = quote if aside else question  # a message that the user chose to reply to stays named
     if wait_since is not None:
