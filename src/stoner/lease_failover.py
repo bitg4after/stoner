@@ -12,6 +12,8 @@ stoner listen 관리 회차(ingress.watch)마다 한 번. 작업 세션이 맡�
 - lease 만료, 확정 종료 아님, 사용자 대기 (열린 session_wait 또는 그 뒤 활동이 없는 열린 remote_ask) → 깨우지도
   재배정하지도 않음. 대기마다 dispatcher 에 한 번만 알림 ('⏸ 사용자 대기' 머리글). 깨우기 기록도 지워 대기 시간이 응답 대기로
   세지지 않음. 대기가 풀리면 다음 회차에 resume 부터 다시 (12-12 failover 연쇄: 확인 창에 멈춘 세션을 응답 없음으로 봄).
+- lease 만료, 살아 있음, 턴을 끝내고 쉬는 목표 담당의 '담당을 준 할 일' → 깨우지 않고 같은 epoch 에 새 lease (goals.resting_lead).
+  담당은 다음 일을 기다리는 것이 일이라 조용한 것이 실패가 아님. 턴 도중에 멈춘 담당과 담당의 다른 할 일은 아래 규칙 그대로.
 - 확정 종료 → 바로 확정 실패: resume@exited 를 지원하는 어댑터가 없음 (engine_capabilities).
 - lease 만료, 확정 종료 아님 → resume 먼저: 같은 세션에 깨우는 알림 하나 + 어댑터 깨우기 한 번.
   · 응답 대기는 깨우기가 닿은 것을 확인한 때부터, listener 활성 시간(assignment.active_clock)으로 셈 — 맥이 자던 시간은 안 셈.
@@ -62,7 +64,7 @@ import time
 import uuid
 from dataclasses import dataclass
 
-from stoner import assignment, i18n, mailbox, shared, store
+from stoner import assignment, goals, i18n, mailbox, shared, store
 
 _EN = {
     "작업 세션 배정이 확정 실패하면 새 세션을 띄워 재배정 (on/off, 기본 off. on 은 터미널 승인 필요: stoner config approve "
@@ -117,11 +119,10 @@ _EN = {
         "worker launch failed {attempts} times; manual reassignment needed",
     "할 일 #{id} epoch {epoch} · 이전 담당 {owner} 의 보류 회신 (기록 인용)":
         "task #{id} epoch {epoch} · held reply from previous owner {owner} (recorded quote)",
-    "[stoner] 할 일 #{id} epoch {epoch} 의 lease 가 만료됨. 아직 진행 중이면 그대로 이어 가면 됨 (이 세션의 활동이 보이면 같은 "
-    "배정으로 lease 를 다시 줌. 맡은 일이 여럿이면 이 일의 handoff 에 회신해야 함). 못 이어 가면 dispatcher 에 알릴 것.":
-        "[stoner] the lease of task #{id} epoch {epoch} ran out. If you are still on it, just carry on (activity from "
-        "this session renews the same assignment; with several tasks, reply to this task's handoff). If you cannot "
-        "continue, tell the dispatcher.",
+    "[stoner] 할 일 #{id} epoch {epoch} 의 lease 가 만료됨. 계속 맡으려면 stoner task heartbeat {id} --epoch {epoch} 를 하고 이어 "
+    "가면 됨. 못 이어 가면 dispatcher 에 알릴 것.":
+        "[stoner] the lease of task #{id} epoch {epoch} ran out. To keep the task, run stoner task heartbeat {id} --epoch "
+        "{epoch} and carry on. If you cannot continue, tell the dispatcher.",
 }
 t = i18n.translator(_EN)
 
@@ -435,6 +436,11 @@ def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
     ingress.spawn(template, sid, cwd, prompt, name=title, workspace=lanes.spawn_workspace(conn), profile=profile)
 
 
+def _launch_error(launch_id: str) -> str | None:
+    from stoner import ingress
+    return ingress.launch_error(launch_id)
+
+
 def _dispatcher(conn) -> str | None:
     row = conn.execute("SELECT session_id FROM session_role WHERE role = 'dispatcher'").fetchone()
     return store.resolve_session(conn, row[0]) if row else None
@@ -642,7 +648,6 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
         return False
     _forward_held_results(conn, task_id, epoch, owner, now)
     new_epoch, _ = assignment._reassign(conn, task_id, epoch, session_id, now)
-    from stoner import goals
     goals.inherit_orchestrator(conn, owner, session_id, latest[2], now)
     conn.execute("INSERT INTO launch_intent (id, task_id, epoch, state, created_at, updated_at) "
                  "VALUES (?, ?, ?, 'launched', ?, ?)", (launch_id, task_id, new_epoch, started_at, now))
@@ -715,9 +720,8 @@ def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) 
         from stoner import ingress
         with conn:
             event = ingress.tell(conn, row.sid, t(
-                "[stoner] 할 일 #{id} epoch {epoch} 의 lease 가 만료됨. 아직 진행 중이면 그대로 이어 가면 됨 (이 세션의 활동이 "
-                "보이면 같은 배정으로 lease 를 다시 줌. 맡은 일이 여럿이면 이 일의 handoff 에 회신해야 함). 못 이어 가면 "
-                "dispatcher 에 알릴 것.", id=row.task_id, epoch=row.epoch), now)
+                "[stoner] 할 일 #{id} epoch {epoch} 의 lease 가 만료됨. 계속 맡으려면 stoner task heartbeat {id} --epoch {epoch} 를 "
+                "하고 이어 가면 됨. 못 이어 가면 dispatcher 에 알릴 것.", id=row.task_id, epoch=row.epoch), now)
         reached = wake(row.sid)
         with conn:
             conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, attempt_at, tried, alerted_at) "
@@ -781,7 +785,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
         if not row.sender or row.sender.startswith("external:") or row.sid == disp:
             continue  # 채널 요청 접수·dispatcher 자신의 일은 dispatcher failover 쪽
         if on and row.launch and (pending := row.launch[1]):
-            if now <= row.launch[2]:
+            if now <= row.launch[2] and not (error := _launch_error(pending)):
                 done.append((row.task_id, row.epoch, "launch-pending"))
                 continue
             with conn:
@@ -789,6 +793,8 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                 failed = _fail_attempt(conn, pending, now)
             if not failed:
                 continue
+            if now <= row.launch[2]:
+                log(f"lease failover: task #{row.task_id} epoch {row.epoch}: {error}")
             if row.launch[0] >= MAX_ATTEMPTS:
                 unsure.append((row, t("새 세션 기동 {attempts}회 실패 · 수동 재배정 필요", attempts=MAX_ATTEMPTS)))
             done.append((row.task_id, row.epoch, "launch-failed"))
@@ -830,6 +836,13 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                     waiting.append((row, t("{what} 대기 ({at} 부터)", what=what,
                                            at=time.strftime("%m-%d %H:%M", time.localtime(since)))))
                     done.append((row.task_id, row.epoch, "user-wait"))
+                continue
+            elif life is True and goals.resting_lead(conn, row.sid, row.task_id):
+                try:  # 할 일이 없어 쉬는 목표 담당: 깨우지 않고 같은 배정을 이어 감
+                    assignment.revive(conn, row.task_id, row.epoch, row.sid)
+                    done.append((row.task_id, row.epoch, "goal-lead"))
+                except assignment.Stale:  # 그새 다른 세션이 맡음
+                    pass
                 continue
             elif not on:
                 why = t("lease 만료")

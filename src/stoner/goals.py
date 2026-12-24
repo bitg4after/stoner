@@ -105,6 +105,15 @@ def orchestrator_goal(conn, sid: str) -> str | None:
     return name if conn.execute("SELECT 1 FROM goal WHERE name = ? AND state = 'open'", (name,)).fetchone() else None
 
 
+def resting_lead(conn, sid: str, task_id: int) -> bool:
+    """턴을 끝내고 쉬는, 열린 목표의 담당 세션이고 task_id 가 그 역할을 준 할 일인지 (등록과 같은 시각에 기록된 인계. 나중에 다시 넘겨도 같은 할 일)."""
+    return conn.execute(
+        "SELECT 1 FROM session_role r JOIN goal g ON r.role = 'goal:' || g.name AND g.state = 'open' "
+        "JOIN agent_session s ON s.session_id = r.session_id AND s.turn_ended_at >= COALESCE(s.last_prompt_at, 0) "
+        "JOIN assignment a ON a.task_id = ? JOIN message m ON m.id = a.handoff_id AND m.kind = 'handoff' AND m.created_at = r.assigned_at "
+        "WHERE r.session_id = ? LIMIT 1", (task_id, sid)).fetchone() is not None
+
+
 def orchestrator_target(conn, sender: str, kind: str, to_type: str, to_value: str | None, verified: bool) -> str:
     """이미 떠 있는 세션을 담당자로 지정할 때의 확인. 받는 세션의 지금 전체 ID. 프로세스 목록을 읽으므로 쓰기 잠금 밖에서 부른다."""
     from stoner import ingress, mailbox, store

@@ -31,9 +31,10 @@ M1c active-time leases (setting `assignment_lease_sec`, default LEASE_DEFAULT; 0
   consecutive samples only when that gap is positive and at most `failover_sleep_gap_sec` (its default when
   the setting is 0). A sleep, a stopped listener or a wall clock that went backwards adds nothing.
 - A new assignment row gets `lease_until_active_tick = active clock + lease`. It is expired once the clock
-  reaches it. An expired session is read-only: ACK, `task set` and heartbeat raise `Expired`, a task-linked
+  reaches it. An expired session is read-only: ACK and `task set` raise `Expired`, a task-linked
   reply is held. Exception (#236): a completed·failed ACK of the newest epoch's owner still lands — nobody took the
-  task over, so closing it fences no one. Nothing revives an expired lease. With leases off, nothing expires (rollback switch), and
+  task over, so closing it fences no one. For the same reason an explicit `heartbeat(task, epoch)` of that owner gives the
+  epoch a fresh lease. No hook, ACK or reply revives an expired lease. With leases off, nothing expires (rollback switch), and
   rows without a lease (backfilled, issued while off) never expire.
 - Renewal: an explicit `heartbeat(task, epoch)`, an accepted ACK or reply of the current session, and a
   PostToolUse of a session with exactly one active assignment (`renew_on_tool_use`, also native hook.rs).
@@ -68,15 +69,16 @@ _EN = {
     "메시지 {id} 가 할 일 여러 개({tasks})에 이어져 어느 배정인지 알 수 없음 — 반영하지 않음 (dispatcher 에게 확인)":
         "message {id} is linked to several tasks ({tasks}), so the assignment is ambiguous; not applied "
         "(ask the dispatcher)",
-    "할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 이 세션은 이제 읽기만, 쓰기는 반영하지 않음. "
-    "자동 재배정은 없음: 계속하려면 일반 메시지(stoner send --to role:dispatcher)로 알려 dispatcher 가 handoff 로 다시 맡겨야 함":
-        "task #{id} epoch {epoch} ({owner}): lease expired; this session is read-only now and the write was not "
-        "applied. Nothing reassigns it automatically: to continue, tell the dispatcher with a general message "
-        "(stoner send --to role:dispatcher) so it hands the task off again",
+    "할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 쓰기는 반영하지 않음. "
+    "계속하려면 stoner task heartbeat {id} --epoch {epoch} 뒤에 다시 하기. 못 이어 가면 dispatcher 에 알리기 (stoner send --to role:dispatcher)":
+        "task #{id} epoch {epoch} ({owner}): lease expired; the write was not applied. To continue, run "
+        "stoner task heartbeat {id} --epoch {epoch} and try again. If you cannot go on, tell the dispatcher "
+        "(stoner send --to role:dispatcher)",
     "회신 보류: 할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 전달하지 않고 dispatcher 검토로 남김 "
-    "(stoner task --json held_replies). 다른 주소로 다시 보내지 말 것":
+    "(stoner task --json held_replies). 보내려면 stoner task heartbeat {id} --epoch {epoch} 뒤에 같은 회신을 다시 보내기. 다른 주소로 보내지 말 것":
         "reply held: task #{id} epoch {epoch} ({owner}): lease expired; not delivered, kept for dispatcher review "
-        "(stoner task --json held_replies). Do not resend it another way",
+        "(stoner task --json held_replies). To deliver it, run stoner task heartbeat {id} --epoch {epoch} and send the same "
+        "reply again. Do not send it another way",
     "할 일 #{id} 은 배정 기록이 없음": "task #{id} has no assignment",
     "할 일 #{id} epoch {epoch} 은 이미 끝남": "task #{id} epoch {epoch} is already finished",
     "[stoner 재배정] 할 일 #{id} · epoch {epoch} — 지난 배정 epoch {old} ({owner}, {why})을 이어받음.\n"
@@ -129,9 +131,9 @@ class Expired(Stale):
 
     def __init__(self, task_id: int, epoch: int, owner: str, writer: str | None = None):
         self.task_id, self.epoch, self.owner, self.writer = task_id, epoch, owner, writer
-        ValueError.__init__(self, t("할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 이 세션은 이제 읽기만, "
-                                    "쓰기는 반영하지 않음. 자동 재배정은 없음: 계속하려면 일반 메시지(stoner send --to "
-                                    "role:dispatcher)로 알려 dispatcher 가 handoff 로 다시 맡겨야 함",
+        ValueError.__init__(self, t("할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 쓰기는 반영하지 않음. "
+                                    "계속하려면 stoner task heartbeat {id} --epoch {epoch} 뒤에 다시 하기. 못 이어 가면 dispatcher 에 "
+                                    "알리기 (stoner send --to role:dispatcher)",
                                     id=task_id, epoch=epoch, owner=owner[:8]))
 
 
@@ -142,7 +144,8 @@ class Held(ValueError):
         self.task_id, self.epoch, self.owner = task_id, epoch, owner
         if expired:
             super().__init__(t("회신 보류: 할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 전달하지 않고 dispatcher 검토로 "
-                               "남김 (stoner task --json held_replies). 다른 주소로 다시 보내지 말 것",
+                               "남김 (stoner task --json held_replies). 보내려면 stoner task heartbeat {id} --epoch {epoch} 뒤에 같은 "
+                               "회신을 다시 보내기. 다른 주소로 보내지 말 것",
                                id=task_id, epoch=epoch, owner=owner[:8]))
             return
         super().__init__(t("회신 보류: 할 일 #{id} 은 이제 epoch {epoch} ({owner}) 배정 — 전달하지 않고 dispatcher 검토로 남김 "
@@ -601,8 +604,10 @@ def renew_on_tool_use(conn: sqlite3.Connection, session_id: str) -> None:
 
 
 def heartbeat(conn: sqlite3.Connection, task_id: int, epoch: int, session_id: str) -> float | None:
-    """`stoner task heartbeat <id> --epoch <n>`: renew the named current, unexpired assignment and return its
-    new lease_until_active_tick (None when it has no lease). Raises Stale or Expired otherwise."""
+    """`stoner task heartbeat <id> --epoch <n>`: renew the named current assignment and return its new
+    lease_until_active_tick (None when it has no lease). Raises Stale otherwise. An expired lease is renewed too while
+    its epoch is the newest and still open: nobody took the task over, and the call names the task and the epoch. A
+    replacement that is being launched is then refused when it registers (lease_failover._unchanged)."""
     from stoner import store
     me = store.resolve_session(conn, session_id)
     with conn:
@@ -615,7 +620,12 @@ def heartbeat(conn: sqlite3.Connection, task_id: int, epoch: int, session_id: st
         if last[3] is not None:
             raise ValueError(t("할 일 #{id} epoch {epoch} 은 이미 끝남", id=task_id, epoch=epoch))
         if _expired(conn, task_id, epoch):
-            raise Expired(task_id, epoch, last[1], me)
+            from stoner import lease_failover
+            conn.execute("UPDATE assignment SET lease_until_active_tick = ? WHERE task_id = ? AND epoch = ?",
+                         (_new_lease(conn), task_id, epoch))
+            conn.execute("DELETE FROM watchdog WHERE kind IN (?, ?) AND ref = ?",  # the next expiry is watched and told anew
+                         (lease_failover.RESUME_KIND, lease_failover.CANDIDATE_KIND, f"{task_id}:{epoch}"))
+            return _lease_of(conn, task_id, epoch)
         return _renew(conn, task_id)
 
 
