@@ -18,6 +18,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Buttons are never placed under a cut command: one that grows when hidden characters are spelled out is posted in full first, a long session title no longer pushes the command out, and in Slack the buttons are removed when the command could not be posted.
 - Characters that nobody can see, or that turn the text around, are spelled out (`\u{202e}`) in the commands sent to a channel.
 - A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
+- That prompt also stays in **Needs you** and in the task list while it is on the screen. It used to disappear there when the main conversation went on.
+- A secret in a session title is hidden in the notice that a prompt was answered.
 
 ## [0.2.23] - 2026-12-24
 
