@@ -134,6 +134,8 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 /* Where it can go, all of the column takes the card, and nothing of what is there shows through the words. */
 #board.dragging .can > .drop { bottom: 0; padding-top: 2.4rem; border: 0; background: color-mix(in srgb, var(--strong) 9%, var(--bg)); color: var(--strong); font-size: 1rem; font-weight: 650; }
 #board.dragging .can.aim > .drop { background: color-mix(in srgb, var(--strong) 22%, var(--bg)); color: var(--ink); }
+#board.dragging .card:is(.before, .after)::before { content: ""; position: absolute; z-index: 2; inset: -.4rem 0 auto; height: 3px; border-radius: 2px; background: var(--strong); }
+#board.dragging .card.after::before { inset: auto 0 -.4rem; }
 .board-move { width: min(27rem, calc(100vw - 2rem)); box-sizing: border-box; max-height: calc(100dvh - 2rem); overflow: auto; padding: 1.1rem 1.2rem; border: 1px solid var(--line); border-radius: .6rem; background: var(--surface); color: var(--ink); word-break: keep-all; overflow-wrap: anywhere; }
 .board-move::backdrop { background: rgb(8 10 20 / .5); }
 .board-move h2 { margin: 0 0 .5rem; font-size: 1.05rem; line-height: 1.4; }
@@ -147,7 +149,9 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 .board-move label { display: flex; gap: .55rem; align-items: center; min-height: 2.4rem; }
 .board-move textarea { width: 100%; box-sizing: border-box; padding: .5rem .6rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); font: inherit; }
 .board-move .note { margin-top: .7rem; color: var(--soft); font-size: var(--small); }
-.board-move .row { display: flex; gap: .5rem; }
+.board-move .row { display: flex; flex-wrap: wrap; gap: .5rem; }
+.board-move .order { margin-bottom: .9rem; padding-bottom: .9rem; border-bottom: 1px solid var(--line); }
+.board-move .order p { margin-bottom: .4rem; }
 :is(#board-stage, .side-pane) :is(.answer, .row) > button, .write > button { min-height: 2.3rem; padding: .35rem .85rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }
 :is(#board-stage, .side-pane) :is(.answer, .row) > button:hover:not(:disabled) { border-color: var(--strong); }
 :is(#board-stage, .side-pane) .answer .main, :is(#board-stage, .side-pane) .row > .main { background: var(--strong); border-color: var(--strong); color: var(--bg); font-weight: 650; }

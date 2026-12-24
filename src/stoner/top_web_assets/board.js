@@ -894,7 +894,7 @@ const board = (() => {
   function update(next) {
     raw = next;
     moves.follow(next.cards);
-    next = {...next, cards: next.cards.map(card => moves.shown(card, fit() > 1))};
+    next = {...next, cards: moves.lined(next.cards).map(card => moves.shown(card, fit() > 1))};
     const now = new Map(next.cards.map(card => [card.id, card.column])), before = data && new Set(requestsOf(data.cards).map(([key]) => key));
     const requests = requestsOf(next.cards), keys = new Set(requests.map(([key]) => key));
     // A question that closed without an answer from here: "all answered" would not be true.
@@ -917,10 +917,12 @@ const board = (() => {
       note(line, kind);
       paintLog();
     },
-    // id: a card that was just moved here, or taken back. Its column opens when it is folded, and a keyboard goes on from the card.
-    changed(id = null, sent = false) {
+    // The cards that a card of the backlog is put in order with.
+    group: id => groups("backlog", cardsOf("backlog")).map(([, cards]) => cards.map(card => card.id)).find(ids => ids.includes(id)) || [],
+    // id: a card that was just moved here, or taken back. What hides it opens, and a keyboard goes on from the card.
+    changed(id = null, sent = false, keys = ["undo:", "card:"]) {
       if (!raw) return;
-      data = {...raw, cards: raw.cards.map(card => moves.shown(card, fit() > 1))};
+      data = {...raw, cards: moves.lined(raw.cards).map(card => moves.shown(card, fit() > 1))};
       places = new Map(data.cards.map(card => [card.id, card.column]));
       const card = id && data.cards.find(card => card.id === id);
       if (moves.dragging()) {  // a card is in the hand: the columns say where it can go
@@ -928,9 +930,10 @@ const board = (() => {
         return;
       }
       if (card && limit > 1 && !unfoldedColumns().includes(card.column)) rail = card.column;
+      if (card) groups(card.column, cardsOf(card.column)).forEach(([, items, first], index) => { if (items.indexOf(card) >= first) unfolded.add(`fold:${card.column}:${index}`); });
       paint(Boolean(id));  // what happens by itself waits for a button that is held down and for a syllable that is being typed
       if (card) root.querySelector(`[data-card="${CSS.escape(id)}"]`)?.scrollIntoView({block: "nearest"});
-      if (card && !pane.contains(document.activeElement)) root.querySelector(["undo:", "card:"].map(key => `[data-key="${CSS.escape(key + id)}"]`).find(at => root.querySelector(at)))?.focus({preventScroll: true});
+      if (card && !pane.contains(document.activeElement)) root.querySelector(keys.map(key => `[data-key="${CSS.escape(key + id)}"]`).find(at => root.querySelector(at)))?.focus({preventScroll: true});
       if (sent && active === "board") {
         stopPolling();
         poll();

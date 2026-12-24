@@ -102,6 +102,18 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
     return ref
 
 
+def _board_order(conn, payload: dict) -> dict:
+    """What to do first, as the user put it. An order only: nothing is handed out and no task changes."""
+    from stoner import top_board
+    ids = payload.get("order")
+    if set(payload) != {"order"} or not isinstance(ids, list) or not 0 < len(ids) <= 500 or len({str(key) for key in ids}) != len(ids) or not all(
+            isinstance(key, str) and re.fullmatch(r"(?:task:[1-9][0-9]{0,18}|goal:\S{1,64})", key) for key in ids):
+        raise ValueError
+    # The page sends one group of the column. The others keep their order behind it.
+    store.set_setting(conn, top_board.ORDER, json.dumps([*ids, *(key for key in top_board.order(conn) if key not in ids)][:500], ensure_ascii=False))
+    return {"order": len(ids)}
+
+
 def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
     """내 답 필요: 할 일을 맡은 세션이 기다리는 확인에 답함 (채널 버튼·답과 같은 remote 경로·검사).
     권한은 y(허용)·n(거부). 위험 확인을 허용하려면 confirm 에 '허용' 을 한 번 더 받음. 권한 답은 event_log 에 남김.
@@ -396,7 +408,8 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     if dispatch_note:
         path = "/api/memos"
     match = re.fullmatch(r"/api/(tasks|memos|messages|settings|dispatcher)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
-    if not match and not session:
+    board = path == "/api/board/order"
+    if not match and not session and not board:
         raise Rejected(404, "missingRow")
     view, row_id, state_route = match.groups() if match else ("sessions", None, None)
     if (view == "tasks" and row_id is None) or (view in ("messages", "settings", "dispatcher") and row_id) or (state_route and view != "tasks"):
@@ -409,6 +422,8 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
         now = time.time()
+        if board:
+            return _board_order(conn, payload)
         if session and session[2] == "review":
             from stoner import remote
             if set(payload) != {"since"} or type(payload["since"]) not in (float, int):
