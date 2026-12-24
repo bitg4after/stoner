@@ -69,7 +69,8 @@ def test_bypass_risky_tool_matches_python(i, native_dir, box):  # noqa: F811
     py = run_hook([PY, "-m", "stoner.entry", "hook"], env, payload)
     assert run_hook([str(native_dir / "stoner-hook")], env, payload) == py
     rs = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": "/nonexistent/python"}, payload)
-    assert rs == "" and (tmp / "h/app/data/hook-errors.log").exists(), "Rust 가 혼자 끝냄"
+    # 넘길 Python 이 없음: 판정하지 못한 호출은 거부하고 기록함
+    assert '"permissionDecision":"deny"' in rs and (tmp / "h/app/data/hook-errors.log").exists(), "Rust 가 혼자 끝냄"
 
 
 def test_python_denies_the_risky_writes(native_dir, box):  # noqa: F811

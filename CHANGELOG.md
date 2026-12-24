@@ -6,22 +6,63 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.25] - 2026-12-24
+
+Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.
+
+### Added
+
+- When you get expired run requests again, the notice shows when each was made (`yesterday 22:51 (13h ago)`) and lets you get them one by one. The new approval post also says when it was first made.
+- A run request that is no longer needed can be withdrawn even after it expired: `stoner run cancel <ID>`. When a new request replaces an earlier one, `stoner run request … --replaces <ID>` withdraws the earlier one too. A withdrawn request can no longer be got again.
+- Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered, and what you were writing stays on the card, to send in the chat. A message to the agent in that chat stays whole when its work changes or a question comes or goes, and the agent is told when it does not answer what it is asking. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press, and neither does one whose question was not on the screen from its beginning. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
+
+### Changed
+
+- A run request made more than 6 hours ago is posted again only after you confirm once more. The session that registered it and the dispatcher are told at that moment, so they can withdraw work that is already done. Before, one press brought back every request, including a deploy script that had already been replaced.
+- Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
+- The web has no Allow button for a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `\u{202e}`.
+
+### Fixed
+
+- A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
+- That prompt also stays in **Needs you** and in the task list while it is on the screen. It used to disappear there when the main conversation went on.
+- The notice shows run requests that a session withdrew. The name that session gave is not verified, so it reads `unknown (self-reported: …)`. If the file changes while a request is being posted again, it is not posted under the earlier request's name.
+- A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
+- A question that an agent asked in plain text takes one answer. A second window could answer it again.
+- A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. It also survives a reload in the same tab, and closing the page asks first.
+- A task whose agent waits for a run approval, or for the answer to a question in a channel, is shown as "needs you" in the task list, `stoner task` and the terminal `stoner top`. It was shown as idle or working.
+- When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
+- The web hides only the characters of a secret in a command, as the channels do. It used to hide what runs behind the secret as well. A command with a hidden part takes a typed "allow" on every page.
+- A secret in a session title is hidden in the notice that a prompt was answered.
+- The record of a permission answered on the web hides every secret that the page hides. It used an older rule, so a password after `vault login` or `sqlcmd -P` stayed in the local history.
+- A bare "allow", "yes", "ok" or "1" typed into the message box while a session waits for a permission is no longer sent as a message. It never answered the prompt, but the agent read it afterwards, even when the prompt had been denied. The web, `stoner top` and Telegram (`/to …` and direct links) now say to answer in the prompt. In the web and `stoner top` the text stays in the box, also when the prompt closes while you write. Ordinary sentences are sent as before.
+- The list of tasks says "Denied" or "Allowed" after such an answer. It kept showing the last message, so a denied task could read "You → worker · allow".
+- The web says which answer it sent to a Codex prompt. Allow and deny showed the same line.
+- One permission request takes one key. When the web answered at the same moment as the code or button of a risky command, as the automatic denial while away, or as a key of the screen view, two keys went into the terminal, and the second could have answered the next prompt. The second answer now says "Already answered elsewhere". A key that did not go in can be sent again.
+- Denying a request of a subagent no longer sends Escape into a prompt whose head is not visible. It could have been a prompt of the main conversation, which Escape stops.
+
+## [0.2.24] - 2026-12-24
+
+**After upgrading, run `stoner install-listen --channel <your channel>` once** (for example `telegram`). Replies and approvals get the higher priority below only after that. Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.
+
 ### Added
 
 - Risky commands with a secret in them can be allowed from the phone with a clear view of what runs. During a remote approval session only the characters of the secret are hidden, so `auth=x|./deploy.sh` is shown as `auth=[가림]|./deploy.sh`. When it is not certain that nothing runs inside a hidden part (quotes, a here-document), a line says so. **Allow** asks once more, and the second button works only for that request, for the person who pressed, once, within 60 seconds.
 - A risky prompt that was announced without buttons, because no approval session was open yet, can be answered from outside: send the bot any message in the 1:1 chat, then `/pending`. The notice now says so.
 
+### Changed
+
+- `stoner listen` runs at the same CPU priority as apps, so Telegram replies and approval buttons should be held up less when the Mac is busy. macOS ran it at a lower priority before. In a test program doing similar work on a very busy Mac, one round took 0.8 s instead of 7.3 s (median). If you skip the command above, the next Homebrew `stoner update` after this one applies it.
+
 ### Fixed
 
-- One permission request takes one key. When the web answered at the same moment as the code or button of a risky command, as the automatic denial while away, or as a key of the screen view, two keys went into the terminal, and the second could have answered the next prompt. The second answer now says "Already answered elsewhere". A key that did not go in can be sent again.
-- Denying a request of a subagent no longer sends Escape into a prompt whose head is not visible. It could have been a prompt of the main conversation, which Escape stops.
+- In sessions that skip permission prompts, a command that stoner could not check no longer runs. This happened when the Mac was busy, the database was locked, the check failed or Python did not start. The command is now refused with the reason and what to do next, and `stoner doctor` lists it under recent incidents. Other sessions still leave the decision to Claude Code.
+- A word such as `~nosuchuser/…` in a command no longer makes the whole check fail, and writes outside the work folder spelled with `~+` or `~-` are now recognized.
+- In sessions that skip permission prompts, a push to the default branch is refused when `git` does not answer within 2 seconds. It used to go through.
 - Passwords given as command arguments are hidden in channels, the web and reports, and such commands count as risky: `--password …`, `--token …`, `mysql -p…`, `curl -u name:…`, `docker login -p …`, `PGPASSWORD=…`, `scheme://name:…@host` and others. They went to the channel as they were. Also when only the password is quoted, or when a long command is cut in the middle of it.
 - A request that no longer matches the message its buttons came with is not allowed, and the option buttons of a question can never allow a permission prompt. After listen restarts, permission prompts need new buttons from `/pending`. After `/revoke`, the buttons already sent for risky actions no longer allow them (they can still deny).
 - Buttons are never placed under a cut command: one that grows when hidden characters are spelled out is posted in full first, a long session title no longer pushes the command out, and in Slack the buttons are removed when the command could not be posted.
 - Characters that nobody can see, or that turn the text around, are spelled out (`\u{202e}`) in the commands sent to a channel.
-- A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
-- That prompt also stays in **Needs you** and in the task list while it is on the screen. It used to disappear there when the main conversation went on.
-- A secret in a session title is hidden in the notice that a prompt was answered.
 
 ## [0.2.23] - 2026-12-24
 

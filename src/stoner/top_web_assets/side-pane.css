@@ -1,0 +1,88 @@
+/* The pane at the right of a board or a list (side-pane.js). Loaded after board.css, which has the colors, the small lines and the buttons
+   that cards and panes share.
+     <aside>  header > .top (h2, .x), .line (state, time), .foot (goal, agent, links), .row (buttons)
+              .content                    anything that is no conversation: it scrolls
+              #conversation               moved in here: the history scrolls, the message box stays at the end
+              .requests > .request        what is asked, above the message box
+              .compose                    another field that stays at the end
+   A page that scrolls as a whole adds "sticks": the pane stays in the window, above the line of the dispatcher.
+   "#_" matches nothing. It gives a rule the weight of an ID, which dashboard.css uses for the parts of the conversation. */
+.side-pane { color: var(--ink); word-break: keep-all; overflow-wrap: anywhere; }
+.side-pane { flex: none; width: clamp(24rem, 32vw, 36rem); box-sizing: border-box; min-height: 0; margin-inline-start: 1rem; padding: 0; display: flex; flex-direction: column; overflow: auto; border: 1px solid var(--line); border-bottom: 0; border-radius: .6rem .6rem 0 0; background: var(--surface); }
+.side-scrim { position: fixed; inset: 0; z-index: 11; background: rgb(8 10 20 / .5); }
+@media (max-width: 1199px), (max-height: 600px) {
+  .side-pane { position: fixed; z-index: 12; inset: 0 0 0 auto; width: min(34rem, 100%); margin: 0; border-block: 0; border-radius: 0; box-shadow: -12px 0 32px rgb(0 0 0 / .28); }
+}
+@media (max-width: 700px) {
+  .side-pane { width: 100%; border: 0; box-shadow: none; }
+}
+@media (min-width: 1200px) and (min-height: 601px) {
+  .side-pane.sticks { position: sticky; top: var(--pane-top, 1rem); align-self: start; height: calc(100dvh - var(--pane-top, 1rem) - var(--desk-space, 1rem)); }
+}
+.side-pane > .content { flex: 1 1 0; min-height: 0; overflow: auto; padding: 1rem 1.2rem; }
+.side-pane > .compose { flex: none; margin: .7rem 1.2rem .9rem; }
+
+/* The browser would keep the message box in place when a request comes, and move the "Allow" of the new one under the hand. */
+:is(.side-pane, #_), :is(.side-pane, #_) .requests { overflow-anchor: none; }
+:is(.side-pane, #_) > header { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; padding: 1rem 1.2rem .8rem; border-bottom: 1px solid var(--line); }
+:is(.side-pane, #_) .top { display: flex; gap: .5rem; align-items: start; }
+:is(.side-pane, #_) h2 { flex: 1; min-width: 0; font-size: 1.16rem; line-height: 1.38; }
+:is(.side-pane, #_) .x { flex: none; min-width: 2.3rem; min-height: 2.3rem; border: 1px solid var(--rim); border-radius: .4rem; background: none; color: inherit; font-size: 1.1rem; }
+:is(.side-pane, #_) .foot { margin: 0; }
+:is(.side-pane, #_) .row:empty { display: none; }
+:is(.side-pane, #_) .requests { order: 1; flex: 0 1 auto; min-height: 0; max-height: 72%; margin-top: auto; overflow: auto; box-sizing: border-box; padding: .9rem 1.2rem 1rem; background: var(--tray); box-shadow: inset 0 2px var(--wait); }
+:is(.side-pane, #_) .requests:not(:has(.request)) { background: none; box-shadow: inset 0 1px var(--line); }  /* nothing waits: only the last answer */
+:is(.side-pane, #_) .requests .said { margin: 0; }
+:is(.side-pane, #_) .answer > .main { justify-self: start; }
+:is(.side-pane, #_) .answer > .link { justify-self: start; border: 0; padding-inline: 0; background: none; }
+:is(.side-pane, #_) .request + .request, :is(.side-pane, #_) .said + .request { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
+:is(.side-pane, #_) .ask { display: block; font-size: 1.08rem; white-space: pre-line; }
+:is(.side-pane, #_) .request .ask { overflow-wrap: anywhere; }
+/* The field for the answer stays in view under a long question, so that nobody answers in the message box below it. */
+:is(.side-pane, #_) .answer:has(.write) { position: sticky; bottom: -1rem; margin-bottom: -1rem; padding-block: .3rem 1rem; background: var(--tray); }
+/* The conversation, the request and the message box read from top to bottom as one chat. */
+:is(.side-pane, #_) #conversation { --muted: var(--soft); --accent: var(--strong); }
+:is(.side-pane, #_) #conversation { display: contents !important; }
+:is(.side-pane, #_) #conversation[hidden] > :not(.requests) { display: none; }  /* no conversation yet: the requests stay */
+:is(.side-pane, #_).loading::after { content: ""; order: 2; flex: none; height: 5.45rem; }
+:is(.side-pane, #_).loading:has(.request)::after { height: 7.05rem; }  /* and the line that says that the message is not the answer */
+/* The message box is one row here: the title above already says whom it goes to, and the request needs the room. */
+:is(.side-pane, #_) #reply-compose { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .45rem; align-items: end; }
+:is(.side-pane, #_) :is(.reply-to, .reply-footer) { display: contents; }
+:is(.side-pane, #_) :is(#reply-target, #reply-help[data-shortcuts="true"]) { display: none; }
+:is(.side-pane, #_) #reply-help, :is(.side-pane, #_) #reply-quote { grid-column: 1 / -1; margin: 0; }
+:is(.side-pane, #_) #reply-help { order: 1; }
+:is(.side-pane, #_) #reply-quote:has(> small) { padding: 0; background: none; color: var(--soft); }
+:is(.side-pane, #_) #reply-quote > small { font-size: var(--small); line-height: 1.4; }
+:is(.side-pane, #_) #reply-body { order: 2; }
+:is(.side-pane, #_) #reply-mode { order: 3; max-width: 7rem; }
+:is(.side-pane, #_) #reply-send { order: 4; }
+/* The request reads the terminal screen by itself, in its own panel. */
+:is(.side-pane, #_):has(.request .tab-screen) #reply-preview, :is(.side-pane, #_) .task-ask > .request-heading, :is(.side-pane, #_) .task-ask:has(> .tab-screen) > p { display: none; }
+:is(.side-pane, #_) .task-ask { margin: 0; padding: 0; border: 0; background: none; }
+:is(.side-pane, #_) .requests .request :is(strong, [role="status"]) { color: var(--ink); }
+:is(.side-pane, #_) .tab-screen { display: flex; flex-flow: row wrap; align-items: center; gap: .45rem .7rem; }
+:is(.side-pane, #_) .tab-screen > :is(pre, .task-ask-actions, [role="status"], .approval-summary, .approval-head, details) { flex: 1 1 100%; min-width: 0; margin: 0; box-sizing: border-box; }
+:is(.side-pane, #_) .request .tab-screen button { min-height: 2.3rem; padding: .3rem .8rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }
+:is(.side-pane, #_) #reply-filters { display: none; }  /* where a message came from is on the page of the session */
+:is(.side-pane, #_) #history-tools { flex: none; padding: .35rem 1.2rem 0; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .45rem; }
+:is(.side-pane, #_) #reply-history { flex: 1 1 0; min-height: 3.4rem; max-height: none; margin: 0; padding: .3rem 1.2rem; overflow: auto; }
+:is(.side-pane, #_) #reply-latest { order: 1; align-self: end; margin: .2rem 1.2rem; }
+:is(.side-pane, #_) #reply-compose { order: 2; flex: none; margin: .7rem 1.2rem .9rem; }
+:is(.side-pane, #_) :is(#reply-status, #reply-move) { order: 2; flex: none; margin: 0 1.2rem .7rem; }
+:is(.side-pane, #_) #reply-status:empty { display: none; }
+:is(.side-pane, #_) #reply-body::placeholder { white-space: nowrap; }
+:is(.side-pane, #_) #reply-body:focus { outline: none; }  /* the frame around it shows the focus */
+:is(.side-pane, #_) #reply-body { min-height: 2.3rem; margin: 0; height: auto; field-sizing: content; max-height: 20dvh; }
+/* A low window or large text: the request comes first, then the message box. The conversation follows by scrolling.
+   Without a request the conversation has the room, and its end, with the newest message, stays in view. */
+@media (min-width: 1200px) and (max-height: 870px), (max-height: 645px) {
+  :is(.side-pane, #_):has(.request) .requests { order: 0; margin-top: 0; flex: none; max-height: none; }
+  :is(.side-pane, #_):has(.request) #reply-compose, :is(.side-pane, #_).loading:has(.request)::after { order: 1; }
+  :is(.side-pane, #_):has(.request) :is(#history-tools, #reply-history) { order: 2; }
+  :is(.side-pane, #_):has(.request) #reply-history { flex: none; max-height: 20rem; overscroll-behavior: auto; }
+}
+@media (max-width: 700px) {
+  :is(.side-pane, #_) #reply-body { grid-column: 1 / -1; }
+  :is(.side-pane, #_) #reply-mode { justify-self: start; }
+}

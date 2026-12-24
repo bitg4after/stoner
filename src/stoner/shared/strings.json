@@ -355,6 +355,18 @@
     "ko": "[stoner] 이 입력의 원문 ID: #{id} — 이 입력으로 생긴 일을 handoff 로 넘길 때 --ref '#{id}' 를 붙이면 받는 세션에 사용자 원문으로 보임",
     "en": "[stoner] ID of this input: #{id} — add --ref '#{id}' when handing off work from this input, so the receiving session sees the user's own words"
   },
+  "guard.unchecked": {
+    "ko": "차단 (권한 확인 생략 세션): 맥이 바쁘거나 명령이 커서 제한 시간 안에 확인하지 못함. 실행하지 않았으니 잠시 뒤 그대로 다시 할 것. 계속 막히면 명령을 작게 나누거나 dispatcher 에 알릴 것",
+    "en": "Blocked (worker with permission prompts skipped): this call could not be checked in time because the Mac is busy or the command is large. It did not run. Try the same call again shortly. If it keeps happening, split the command into smaller ones or tell the dispatcher"
+  },
+  "guard.failed": {
+    "ko": "차단 (권한 확인 생략 세션): 이 호출을 확인하다 오류가 나서 실행하지 않음. 명령을 더 단순하게 나눠 다시 할 것. 계속 막히면 dispatcher 에 알릴 것 (원인: stoner log --file hook-errors)",
+    "en": "Blocked (worker with permission prompts skipped): checking this call ended in an error, so it did not run. Split it into simpler commands and try again. If it keeps happening, tell the dispatcher (cause: stoner log --file hook-errors)"
+  },
+  "guard.no_python": {
+    "ko": "차단 (권한 확인 생략 세션): stoner 의 Python 이 실행되지 않아 이 호출을 확인하지 못함. 실행하지 않았음. stoner 를 업그레이드하는 중이면 잠시 뒤 다시 하면 됨. 계속 막히면 stoner 설치가 깨진 것이니 사용자에게 이렇게 알릴 것: 터미널에서 `stoner setup` 을 실행하고, 그것도 안 되면 `brew reinstall bitg4after/tap/stoner` 뒤에 `stoner setup`. 그동안 급한 일은 권한 확인을 켠 보통 세션에서 할 수 있음",
+    "en": "Blocked (worker with permission prompts skipped): this call could not be checked because Stoner's Python did not run. The call did not run. If Stoner is being upgraded, try again shortly. If it keeps happening, the Stoner install is broken; tell the user: run `stoner setup` in a terminal, and if that fails too, `brew reinstall bitg4after/tap/stoner` and then `stoner setup`. Until then, urgent work can be done in a normal session with permission prompts on"
+  },
   "hook.codex_session": {
     "ko": "[stoner] 이 세션 ID: {session_id} (stoner MCP 도구의 session, CLI 의 --from·--session 으로 넘길 것)"
   },

@@ -15,6 +15,8 @@ def test_every_text_id_used_exists():
         used |= set(re.findall(r'(?:shared\.text|\bt|text::text)\(\s*["\']((?:mcp|mailbox|ago|hook|cli)\.[a-z_]+)["\']',
                                path.read_text()))
     used |= set(re.findall(r'"text": "([a-z_.]+)"', (shared.DIR / "mcp_tools.json").read_text()))
+    for path in (SRC / "guard.py", NATIVE / "bin/hook.rs"):  # 거부 이유는 골라서 넘김 (guard.refusal·hook.rs refusal)
+        used |= set(re.findall(r'"(guard\.(?:unchecked|failed|no_python))"', path.read_text()))
     used |= {"ago.days", "ago.hours", "ago.minutes", "ago.now"}  # report.ago·text::ago 가 표로 부름
     assert used - set(shared.STRINGS) == set()
     assert set(shared.STRINGS) - used == set()  # 안 쓰는 문구가 남지 않게

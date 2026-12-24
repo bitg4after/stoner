@@ -1,6 +1,7 @@
 """확인 창이 기록한 요청의 창인지 (claude_dialog.py). 화면은 12-24 에 시험 세션(Claude Code v2.1.357)에서 뜬 것 그대로."""
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -208,7 +209,10 @@ def test_reading_any_mix_of_dialog_lines_never_fails():
                 claude_dialog.could_be(row, dialog)
 
 
-def test_a_deeply_nested_value_is_unknown_instead_of_an_error():
+def test_a_deeply_nested_value_is_unknown_instead_of_an_error(request):
+    limit = sys.getrecursionlimit()  # eth_account (the agentnet extra) raises it to 100000 for the whole process
+    request.addfinalizer(lambda: sys.setrecursionlimit(limit))
+    sys.setrecursionlimit(1000)
     deep = '{"text": ' + "[" * 3000 + "]" * 3000 + "}"
     dialog = claude_dialog.read(SCREENS["mcp"])
     row = {"tool_name": "mcp__lab__note_it", "summary": deep}
