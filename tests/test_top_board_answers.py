@@ -3121,3 +3121,90 @@ def test_a_reply_to_a_message_of_ended_work_can_still_be_sent(dispatcher_page, s
     field.press("Enter")
     expect(field).to_have_value("")
     assert [body for body, in conn.execute("SELECT body FROM message WHERE sender='user'")] == ["Please stop before you delete the table"]
+
+
+def _swap(page, pattern, change):
+    """The server, or anything on the way, gives this page a wrong address."""
+    def handle(route):
+        response = route.fetch()
+        if response.status != 200:  # nothing new
+            return route.fulfill(response=response)
+        data = response.json()
+        change(data)
+        route.fulfill(response=response, json=data)
+    page.route(pattern, handle)
+
+
+@pytest.mark.parametrize("kind", ["permission", "choice", "question"])
+def test_an_answer_never_goes_to_another_agent_than_the_card_shows(dispatcher_page, seeded, delivered, kind):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, kind, "Which one?", ["Red", "Blue"] if kind == "choice" else None)
+    _ask(conn, "b", "b-1", 60, kind, "Which other?", ["Red", "Blue"] if kind == "choice" else None)
+
+    def change(data):  # the card of A carries the question of B, and the other way round
+        a, b = ([card for card in data["cards"] if card["id"] == name][0] for name in ("session:a", "session:b"))
+        a["requests"], b["requests"] = b["requests"], a["requests"]
+    board = re.compile(r"/api/board")
+    _swap(page, board, change)
+    _open(page)
+    card = _card(page, "session:a")
+    page.wait_for_timeout(QUIET)
+    if kind == "question":
+        card.locator("textarea").fill("Oak")
+        card.locator("textarea").press("Enter")
+    else:
+        _button(card, "Red" if kind == "choice" else "Allow").click()
+    expect(card).to_contain_text("Not sent: it would have gone to another agent than the one on the screen.")
+    assert delivered == []
+    if kind == "question":
+        expect(card.locator("textarea")).to_have_value("Oak")
+    page.unroute(board)
+    conn.execute("UPDATE task SET title='Work of b again' WHERE owner='b'")
+    conn.commit()
+    _refresh(page)
+    good = _card(page, "session:b")  # and with the right address it answers
+    expect(good).to_contain_text("Work of b again")
+    page.wait_for_timeout(QUIET)
+    if kind == "question":
+        good.locator("textarea").fill("Elm")
+        good.locator("textarea").press("Enter")
+    else:
+        _button(good, "Red" if kind == "choice" else "Allow").click()
+    expect(good).to_contain_text("You answered")
+    assert [token for token, _ in delivered] == ["b-1"]
+
+
+@pytest.mark.parametrize("wrong", ["address", "name"])
+def test_a_message_never_goes_to_another_agent_than_the_chat_shows(dispatcher_page, seeded, delivered, wrong):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90)
+    _ask(conn, "b", "b-1", 60)
+    if wrong == "address":  # the chat of A is answered with the row of B
+        page.route("**/api/linked/sessions/a", lambda route: route.fulfill(response=route.fetch(url=route.request.url.replace("/sessions/a", "/sessions/b"))))
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:a").locator(".open").click()
+    field = page.locator("#reply-body")
+    field.fill("Drop the old table.")
+    if wrong == "name":  # the name above the chat has changed, and the box has not
+        page.route(re.compile(r"/api/board"), lambda route: route.abort())
+        page.evaluate("() => { document.getElementById('board-pane').dataset.to = 'b'; }")
+    field.press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text("Not sent: it would have gone to another agent than the one on the screen.")
+    expect(field).to_have_value("Drop the old table.")
+    assert conn.execute("SELECT count(*) FROM message WHERE sender='user'").fetchone()[0] == 0
+
+
+def test_a_button_on_the_card_of_another_agent_sends_nothing(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90)
+    _open(page)
+    page.route(re.compile(r"/api/board"), lambda route: route.abort())
+    page.evaluate("""() => { document.querySelector('#board [data-card="session:a"]').dataset.card = 'session:b'; }""")
+    page.wait_for_timeout(QUIET)
+    _button(page.locator('#board [data-card="session:b"]'), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("Not sent: it would have gone to another agent than the one on the screen.")
+    assert delivered == []

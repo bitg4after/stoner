@@ -591,6 +591,11 @@ const conversation = (() => {
     if (!current || composing || submit.disabled || field.readOnly || form.hidden || (taskList() && !form.getClientRects().length)) return;
     const {draft, row, key} = current;
     if (draft.address !== identity(row) || draft.sending) return;
+    // The last check, whatever went wrong before: the agent on the screen, the owner of these words and the address are the same.
+    if (!row.managed && draft.mode !== "answer" && row.message.to !== (row.apart ? draft.agent?.id === board.chatWith() && draft.agent.id : destination.title)) {
+      Object.assign(draft, {error: true, feedback: boardAnswers.astray()});
+      return update();
+    }
     const responding = current.view === "responses";
     const direct = draft.mode === "answer" && webQuestion(row);
     let payload = direct ? {token: row.ask.token, answer: field.value.trim()} :

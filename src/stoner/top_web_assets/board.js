@@ -755,6 +755,7 @@ const board = (() => {
     if (without) view.at(-1).hidden = false;
     const fresh = make("header", {}, view);
     if (fresh.innerHTML !== head.innerHTML) head.replaceChildren(...view);
+    Object.assign(pane.dataset, {chat: open, to: shown.session || ""});  // whose name is on the screen
 
     // The line about the last answer stays until the chat closes; the question itself leaves with its answer.
     const rows = now ? waiting(now) : [], was = [...asks.children];
@@ -978,5 +979,5 @@ const board = (() => {
     if (at === document.body || !at.getClientRects().length) root.querySelector(`[data-key="${CSS.escape(left)}"]`)?.focus({preventScroll: true});
     left = null;
   }
-  return {render, backFrom, home: remembered, unsent: answers.unsent, store: answers.store, restore: answers.restore, lost, relog, chatting: () => Boolean(open), refresh: () => missed && open ? load() : conversation.refresh()};
+  return {render, backFrom, home: remembered, unsent: answers.unsent, store: answers.store, restore: answers.restore, lost, relog, chatting: () => Boolean(open), chatWith: () => !pane.hidden && pane.dataset.to, refresh: () => missed && open ? load() : conversation.refresh()};
 })();

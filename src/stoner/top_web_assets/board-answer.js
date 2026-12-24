@@ -30,6 +30,7 @@ const boardAnswers = (() => {
       elsewhere: "이 요청이 있는 화면 열기", retry: "전달됐는지 알 수 없습니다. 같은 답을 다시 보내도 두 번 전달되지 않습니다.",
       check: "이미 전달됐을 수 있습니다. 대화를 확인한 뒤 다시 답해 주세요.",
       still: "답을 보냈지만 에이전트가 아직 기다리고 있습니다.", closed: "질문이 그사이 닫히거나 바뀌었습니다.",
+      astray: "보내지 않았습니다. 화면에 보이는 에이전트와 받을 에이전트가 다릅니다. 카드를 다시 열어 주세요.",
       unsent: asked => `보내기 전에 닫힌 질문: "${asked}"`, elsewhereSaid: (asked, said) => `다른 창에서 이미 답한 질문: "${asked}" 보낸 답: ${said}`, wrote: said => `보낸 말: ${said}`, inChat: "대화에서 보내기", discard: "지우기", about: (asked, body) => asked ? `"${asked}" 질문에 대한 내 답입니다: ${body}` : body,
       missed: (said, why) => `전달되지 않은 답: ${said}. ${why}`,
       unsure: said => `전달됐는지 확인하지 못한 답: ${said}. 대화에서 확인해 주세요.`},
@@ -38,6 +39,7 @@ const boardAnswers = (() => {
       elsewhere: "Open the page with this request", retry: "It is unknown whether this arrived. Sending the same answer again delivers it only once.",
       check: "It may have arrived. Check the chat before you answer again.",
       still: "Your answer was sent, but the agent is still waiting.", closed: "The question closed or changed in the meantime.",
+      astray: "Not sent: it would have gone to another agent than the one on the screen. Open the card again.",
       unsent: asked => `The question closed before you sent this: "${asked}"`, elsewhereSaid: (asked, said) => `You answered this question in another window: "${asked}" You answered: ${said}`, wrote: said => `You wrote: ${said}`, inChat: "Send in the chat", discard: "Discard", about: (asked, body) => asked ? `My answer to "${asked}": ${body}` : body,
       missed: (said, why) => `Not delivered: ${said}. ${why}`,
       unsure: said => `It is unknown whether this arrived: ${said}. Check the chat.`},
@@ -68,9 +70,19 @@ const boardAnswers = (() => {
   // A browser without a key of its own only reads. The board says once how to connect, not on every card.
   const unconnected = ({ask}) => ask?.note === "connect" || writable && !personal && Boolean(ask) && (["reply", "codex"].includes(ask.note) || !ask.note);
 
-  async function send(row, card, said, answer, more) {
+  // The last check, whatever went wrong before: the card or chat on the screen, and the address, are the same agent.
+  function astray(row, card, box) {
+    const at = box.closest("[data-card], [data-chat]")?.dataset, to = row.ask.token ? row.ask.path.split("/")[3] : row.message?.to;
+    return (at?.card ?? at?.chat) !== card.id || Boolean(card.session) && card.session !== to;
+  }
+
+  async function send(row, card, box, said, answer, more) {
     const state = entry(row), {ask} = row;
     if (state.sending || state.done) return;
+    if (astray(row, card, box)) {
+      state.error = text().astray;
+      return changed(card, state);
+    }
     // The token, or the time this wait began, names one question. The server refuses the answer if it is no longer open.
     const payload = ask.token ? {token: ask.token, answer, ...more} :
       {...row.message, mode: "send", body: answer, binding: row.binding, subject: ""};
@@ -95,10 +107,10 @@ const boardAnswers = (() => {
   // The line that says what happened to an answer. It takes the focus, so that a second Enter never answers anything.
   const report = (card, says, cls) => make("p", {class: cls, role: "status", tabindex: "-1", "data-key": "state:" + card.id}, says);
 
-  function textField(row, card, state, asked) {
+  function textField(row, card, box, state, asked) {
     const t = text(), id = key(row);
     Object.assign(state, {card, asked});
-    const submit = button("send:" + id, t.send, () => send(row, card, field.value.trim(), field.value.trim()), {class: "main", disabled: !state.body.trim()});
+    const submit = button("send:" + id, t.send, () => send(row, card, box, field.value.trim(), field.value.trim()), {class: "main", disabled: !state.body.trim()});
     const field = make("textarea", {rows: "1", maxlength: row.ask.token ? "2000" : "4000", placeholder: t.hint,
       "aria-label": t.to(card.title), "data-key": "text:" + id, oninput: () => {
         state.body = field.value;
@@ -148,12 +160,12 @@ const boardAnswers = (() => {
     if (state.sending) return add(box, report(card, t.sending(state.said), "said"));
     if (state.error) box.append(report(card, state.error, "refused"));
     if (ask.listed && !pane) return add(box, button("open:" + id, t.openToSee, open, {class: "opens"}));
-    const act = (name, label, answer, cls) => button(`${name}:${id}`, label, () => send(row, card, label, answer), {class: cls});
+    const act = (name, label, answer, cls) => button(`${name}:${id}`, label, () => send(row, card, box, label, answer), {class: cls});
     if (cut && ["choice", "question"].includes(what)) return add(box, button("open:" + id, t.openToSee, open, {class: "opens"}));
     if (what === "permission" && !cut && !ask.masked) return add(box, make("div", {class: "row"}, act("allow", t.allow, "y", "main"), act("deny", t.deny, "n")));
     if (what === "danger" || what === "permission") {
       if (!pane) return add(box, make("div", {class: "row"}, button("open:" + id, cut && !ask.danger ? t.openWhole : t.openToAllow, open, {class: "opens"}), act("deny", t.deny, "n")));
-      const allow = button("allow:" + id, t.allow, () => send(row, card, t.allow, "y", {confirm: typed.value.trim().toLowerCase()}));
+      const allow = button("allow:" + id, t.allow, () => send(row, card, box, t.allow, "y", {confirm: typed.value.trim().toLowerCase()}));
       const typed = make("input", {placeholder: words().typeAllow, "aria-label": words().typeAllow, "data-key": "confirm:" + id, autocomplete: "off", autocapitalize: "none",
         oninput: () => {
           state.confirm = typed.value;
@@ -171,7 +183,7 @@ const boardAnswers = (() => {
       return add(box, ask.options.map((label, i) => add(act("pick" + i, label, String(i + 1), "option"),
         ask.details?.[i] && make("small", {}, ask.details[i]))));
     }
-    if (what === "question") return add(box, textField(row, card, state, asked));
+    if (what === "question") return add(box, textField(row, card, box, state, asked));
     if (what === "screen") return add(box, pane ? askPanel(row) : button("open:" + id, t.screen, open, {class: "opens"}));
     if (row.managed) return add(box, button("open:" + id, t.elsewhere, () => openView("responses", row.id), {class: "opens"}));
     return add(box, make("p", {class: "why"}, ask.danger ? words().permissionAtTerminal : words().askNotes[ask.note] || words().askElsewhere));
@@ -292,7 +304,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {key, kind, unconnected, left, remains, drop, store, restore, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), wrote: said => text().wrote(said), answeredElsewhere: (asked, said) => text().elsewhereSaid(asked, said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
+  return {astray: () => text().astray, key, kind, unconnected, left, remains, drop, store, restore, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), wrote: said => text().wrote(said), answeredElsewhere: (asked, said) => text().elsewhereSaid(asked, said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
     missed: state => state.unsure ? text().unsure(state.unsure) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();
