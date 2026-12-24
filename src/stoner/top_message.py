@@ -61,7 +61,7 @@ def check_decision(conn, sid, text, prompted=False):
         return
     if at_prompt(conn, sid):
         raise DecideInPrompt
-    if prompted and prompted_since(conn, sid, time.time() - 6 * 3600):  # the board says it of every question
+    if prompted and prompted_since(conn, sid, time.time() - 6 * 3600):  # a page that was opened before an upgrade says it of every question
         raise PromptClosed
 
 

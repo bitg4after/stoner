@@ -65,7 +65,7 @@ def test_the_server_keeps_a_decision_out_of_the_mail(browser_api, seeded):
     close(conn)
     status, said = post(browser_api, "web-sid", "네", prompted=True)
     assert (status, said["error"]) == (409, "promptClosed")
-    with conn:  # the board marks what is written beside any question
+    with conn:  # an older page marks what is written beside any question
         conn.execute("UPDATE remote_ask SET created_at=1, answered_at=1")
         conn.execute("UPDATE session_wait SET cleared_at=1")
     assert post(browser_api, "web-sid", "네", prompted=True)[0] == 200
@@ -169,6 +169,27 @@ def test_the_chat_of_the_board_sends_no_decision_either(browser_api, seeded, dis
     message.press("Enter")
     expect(message).to_have_value("")
     assert mail(conn) == ["no, use the other folder"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_yes_beside_a_question_that_is_no_prompt_is_a_message(browser_api, seeded, dispatcher_page):
+    from tests.test_top_board_answers import _ask, _close
+    from tests.test_top_board_page import _card, _open, _refresh
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "web-sid", "b-1", 30, summary="ls")  # a prompt a moment ago, which has nothing to do with it
+    _close(conn, "b-1")
+    _ask(conn, "web-sid", "c-1", 5, kind="choice", summary="Which folder?", options=["build", "dist"])
+    _open(page)
+    _card(page, "session:web-sid").locator(".open").click()
+    message = page.locator("#reply-body")
+    message.fill("yes")
+    _close(conn, "c-1")
+    _refresh(page)
+    expect(page.locator("#board-pane .request")).to_have_count(0)
+    message.press("Enter")
+    expect(message).to_have_value("")
+    assert mail(conn) == ["yes"]
 
 
 @pytest.fixture

@@ -27,7 +27,7 @@ const board = (() => {
       groups: {elsewhere: "다른 곳에서 답할 것", chores: "직접 해 줘야 하는 일", stopped: "멈춤", going: "일하는 중", waits: "기다리는 중", stale: "3일 넘게 멈춤",
         again: "다시 맡길 일", goals: "담당 없는 목표", free: "맡은 일 없이 열려 있는 에이전트"},
       open: n => n > 1 ? `열린 PR ${n}개` : "열린 PR", chores: n => `직접 할 일 ${n}`, risky: n => `위험한 명령 ${n}`, halted: n => `멈춤 ${n}`, more: n => `${n}개 더 보기`, show: n => `${n}개 보기`, less: "줄이기",
-      rail: (name, n) => `${name} ${n}건, 펴기`, others: n => `다른 일 ${n}개`, asks: n => `질문 ${n}개 더`, another: n => `이 에이전트의 다음 질문 보기 (${n})`, lead: "목표 담당",
+      rail: (name, n) => `${name} ${n}건, 펴기`, others: n => `다른 일 ${n}개`, asks: n => `질문 ${n}개 중 1`, another: n => `이 에이전트의 다음 질문 보기 (${n})`, lead: "목표 담당",
       crew: ({total, asking}) => asking ? `맡긴 일 ${total}개 중 ${asking}개가 내 답을 기다립니다.` : `맡긴 일 ${total}개의 결과를 기다립니다.`,
       results: ([done, total]) => `핵심 결과 ${done}/${total}`, left: n => n < 0 ? `${-n}일 지남` : n ? `${n}일 남음` : "오늘까지",
       workers: n => `일하는 에이전트 ${n}명`, dispatcher: "디스패처",
@@ -58,7 +58,7 @@ const board = (() => {
       groups: {elsewhere: "Answer elsewhere", chores: "For you to do", stopped: "Stopped", going: "Working", waits: "Waiting", stale: "Stopped for over 3 days",
         again: "Hand out again", goals: "Goals without a lead", free: "Open agents without work"},
       open: n => n > 1 ? `${n} open pull requests` : "Open pull request", chores: n => `${n} to do`, risky: n => `${n} risky`, halted: n => `${n} stopped`, more: n => `Show ${n} more`, show: n => `Show ${n}`, less: "Show fewer",
-      rail: (name, n) => `Open ${name}, ${n}`, others: n => `${n} other task${n > 1 ? "s" : ""}`, asks: n => `${n} more question${n > 1 ? "s" : ""}`, another: n => `Show its next question (${n})`,
+      rail: (name, n) => `Open ${name}, ${n}`, others: n => `${n} other task${n > 1 ? "s" : ""}`, asks: n => `Question 1 of ${n}`, another: n => `Show its next question (${n})`,
       lead: "goal lead",
       crew: ({total, asking}) => asking ? `${asking} of its ${total} agents need${asking > 1 ? "" : "s"} you.` :
         `Waiting for ${total} agent${total > 1 ? "s" : ""}.`,
@@ -228,7 +228,8 @@ const board = (() => {
           paint(true, "ask:" + card.id);
         })));
       }
-      foot(...about, row && more > 1 && words.asks(more - 1));
+      // Right below the buttons, where it is seen before the first answer. It comes and goes there, so no button moves.
+      foot(row && more > 1 && make("span", {class: "count"}, words.asks(more)), ...about);
       add(el, moves.line(card.id));
       return el;
     }
@@ -699,7 +700,8 @@ const board = (() => {
       return;
     }
     if (open !== id || turn !== asking) return;
-    if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: name(shown), aside: waiting(shown).length > 0});
+    if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: name(shown), aside: waiting(shown).length > 0,
+      permission: waiting(shown).some(row => row.ask?.kind === "permission")});
     else conversation.render();
     talking = row ? sid : null;
     pane.classList.remove("loading");

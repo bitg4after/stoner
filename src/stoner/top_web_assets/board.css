@@ -80,6 +80,8 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 :is(#board, .side-pane) .says { margin-top: .4rem; padding-inline-start: .65rem; border-inline-start: 2px solid var(--rim); color: var(--soft); font-size: var(--small); line-height: 1.5; }
 :is(#board, .side-pane) .foot { display: flex; flex-wrap: wrap; align-items: baseline; gap: .05rem .75rem; margin-top: .3rem; color: var(--soft); font-size: var(--small); }
 :is(#board, .side-pane) .foot:empty { display: none; }
+#board .foot .count { color: var(--ink); font-weight: 650; }
+#board .foot .count::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-inline-end: .35rem; border-radius: 50%; background: var(--wait); }
 :is(#board, .side-pane) .foot a { position: relative; z-index: 1; color: var(--strong); text-underline-offset: .2em; }
 #board .failed { color: var(--ink); font-weight: 650; }
 #board .card.backlog { background: none; border: 1px dashed var(--rim); }

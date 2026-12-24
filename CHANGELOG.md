@@ -10,6 +10,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Drag a card on the **Board** to finish a task, to put finished work back into the backlog, or to ask the dispatcher for an agent or a merge. Columns light up where the card can go and say why not elsewhere. Nothing is sent for 8 seconds, so **Undo** leaves no trace; reloading or closing the page, or a computer that goes to sleep, sends nothing either. An agent without work stays on the board, under **Finished**. The **⋯** menu and `M` do the same without a mouse. A drag never allows a command and never merges.
 
+### Changed
+
+- When an agent has several questions, its **Board** card says so right below the buttons: `Question 1 of 2`. It was small and at the end of the card, easy to miss before the first answer.
+
+### Fixed
+
+- A `yes` written in the **Board** chat beside a question that is no permission prompt is sent as a message. A permission prompt that had closed earlier held it back once.
+
 ## [0.2.25] - 2026-12-24
 
 Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.
