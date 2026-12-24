@@ -57,6 +57,7 @@ Pod 재시작에도 기기 토큰·대기열이 남아야 하는 배포용. 드�
 
 - 서버는 표를 만들지 않음. 관리자 계정으로 [mysql_schema.sql](mysql_schema.sql) 을 먼저 실행 (MySQL 8.0+). 표가 없으면 서버가 표 이름을 대며 멈춤
 - 서버를 올릴 때도 이 파일을 **먼저** 다시 실행할 것 (없는 표만 더함). 옛 서버는 새 표를 안 쓰므로 순서대로 하면 끊기지 않고, 이전 버전으로 되돌려도 표는 그대로 둬도 됨
+- 에이전트 메시지가 있는 버전에서 이전 버전으로 되돌릴 때: `/v1/send` 의 보류와 이미 승인된 대기열은 옛 서버가 그대로 이어 받음. 공유 앱에 올라간 에이전트 메시지 버튼은 눌러도 처리되지 않고, 내 PC 에서 승인할 메시지는 아무 기기에도 안 나감(기기별로 따로 저장). 새 버전으로 다시 올리면 24시간 안의 것은 이어짐
 - 앱 계정 권한은 그 DB 의 `SELECT, INSERT, UPDATE, DELETE` 만
 - replica 는 1개만. 롱폴링 깨우기(`threading.Condition`)와 Socket Mode 연결이 프로세스 안에 있어서 여러 개면 새 항목을 늦게 받음
 - 테스트: `STONER_RELAY_TEST_MYSQL=user:password@host:port uv run --extra relay-mysql pytest tests/test_relay.py` — 서버마다 새 DB 를 만들어 같은 블랙박스 테스트를 MySQL 로 돌림

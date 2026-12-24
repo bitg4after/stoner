@@ -12,7 +12,7 @@ import uuid
 import pytest
 
 from stoner.relay import messages, server as relay_server
-from stoner.relay.db import SQLiteDatabase
+from stoner.relay.db import MySQLDatabase, SQLiteDatabase
 
 UA, UB, UC = "UALICE", "UBOB", "UCAROL"
 
@@ -314,9 +314,9 @@ def test_local_approval_goes_to_one_device_without_slack(net):
     items = net.inbox(tb)
     assert [(i["text"], i["approved"], i["relay"]["local"]) for i in items] == [("리뷰 부탁", False, True), ("옛 경로", False, True)]
     other = net.ok("GET", "/v1/inbox", tb2, cursor=0)
-    assert other["items"] == [] and int(other["cursor"]) == items[-1]["seq"]
+    assert other["items"] == [] and int(other["cursor"]) < items[-1]["seq"]  # 안 보인 항목을 지나치지 않음
     path = f"/v1/messages/{m['id']}/state"
-    assert net.http("POST", path, tb2, {"state": "accepted"})[1]["error"] == "approval_required"
+    assert net.http("POST", path, tb2, {"state": "accepted"})[1]["error"] == "wrong_device"
     assert net.http("POST", path, tb, {"state": "completed"})[1]["error"] == "approval_required"
     net.ok("POST", path, tb, {"state": "accepted"})
     assert net.ok("GET", f"/v1/messages/{m['id']}", ta)["state"] == "accepted"
@@ -370,3 +370,164 @@ def test_signed_payload_is_carried_as_is_and_must_match(net):
     item, = net.inbox(tb)
     assert item["text"] == "서명한 글" and {k: item["relay"][k] for k in ("payload", "key", "sig")} == {
         k: sent[k] for k in ("payload", "key", "sig")}
+
+
+# ---------- 리뷰에서 나온 경우 ----------
+
+def local_pair(net):
+    """앨리스가 밥에게 보내고, 밥은 PC 두 대 중 첫 번째에서 승인함."""
+    ta, tb, tb2 = net.link(UA), net.link(UB), net.link(UB)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    return ta, tb, tb2
+
+
+def device_id(net, token):
+    return next(d["id"] for d in net.ok("GET", "/v1/devices", token)["devices"] if d["current"])
+
+
+@pytest.mark.parametrize("change", ["revoke", "relay"])
+def test_waiting_local_message_stays_with_its_pc(net, change):
+    """승인하기로 한 PC 가 끊기거나 승인 위치를 relay 로 바꿔도 다른 PC 가 보거나 승인하지 못함."""
+    ta, tb, tb2 = local_pair(net)
+    m = msg()
+    net.ok("POST", "/v1/messages", ta, m)
+    if change == "revoke":
+        net.ok("POST", "/v1/devices/revoke", tb2, {"id": device_id(net, tb)})
+    else:
+        net.ok("POST", "/v1/approval", tb2, {"place": "relay"})
+    assert net.inbox(tb2) == []
+    assert net.http("POST", f"/v1/messages/{m['id']}/state", tb2, {"state": "accepted"})[0] == 403
+    assert net.ok("GET", f"/v1/messages/{m['id']}", ta)["state"] == "held"
+
+
+def test_moving_approval_delivers_waiting_messages_to_the_new_pc_only(net):
+    ta, tb, tb2 = local_pair(net)
+    m = msg()
+    net.ok("POST", "/v1/messages", ta, m)
+    assert [i["text"] for i in net.inbox(tb)] == ["리뷰 부탁"]
+    cursor = net.ok("GET", "/v1/inbox", tb2, cursor=0)["cursor"]
+    net.ok("POST", "/v1/approval", tb2, {"place": "local"})
+    assert [i["text"] for i in net.inbox(tb2, cursor=cursor)] == ["리뷰 부탁"] and net.inbox(tb) == []
+    assert net.http("POST", f"/v1/messages/{m['id']}/state", tb, {"state": "accepted"})[0] == 403
+    net.ok("POST", f"/v1/messages/{m['id']}/state", tb2, {"state": "accepted"})
+    # 새 PC 가 승인한 뒤에도 옛 PC 는 '승인됨' 을 확인받지 못함 (두 번 전달되지 않게)
+    assert net.http("POST", f"/v1/messages/{m['id']}/state", tb, {"state": "accepted"})[0] == 403
+
+
+def test_message_for_a_disconnected_pc_waits_for_the_next_choice(net):
+    ta, tb, tb2 = local_pair(net)
+    net.ok("POST", "/v1/devices/revoke", tb2, {"id": device_id(net, tb)})
+    net.ok("POST", "/v1/messages", ta, msg())
+    assert net.inbox(tb2) == [] and "stoner peer approval" in net.slack.posts[-1][1]  # 본문 없이 안내만
+    assert "리뷰 부탁" not in "".join(t for _, t, _ in net.slack.posts)
+    net.ok("POST", "/v1/approval", tb2, {"place": "local"})
+    assert [i["text"] for i in net.inbox(tb2)] == ["리뷰 부탁"]
+
+
+def test_public_keys_are_stored_in_one_form(net):
+    ta, tb = net.link(UA), net.link(UB)
+    padded = base64.urlsafe_b64encode(b"\xfb" * 32).decode()
+    assert padded.endswith("=")
+    net.ok("POST", "/v1/keys", tb, {"sign": padded, "seal": padded})
+    assert net.ok("GET", "/v1/keys", ta, user=UB)["sign"] == padded.rstrip("=")
+
+
+def test_rows_an_older_server_reads_have_only_the_fields_it_knows(net):
+    """서버를 옛 버전으로 되돌려도 기존 보류·대기열이 읽힘. 내 PC 에서 승인할 글은 옛 서버의 조회(user_id 로만 찾음)에 안 걸림."""
+    ta, tb = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/send", ta, {"to": UB, "text": "옛 경로"})
+    data, = net.relay.db.execute("SELECT data FROM hold").fetchone()
+    assert "relay" not in json.loads(data)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    net.ok("POST", "/v1/messages", ta, msg())
+    assert net.relay.db.execute("SELECT COUNT(*) FROM item WHERE user_id = ?", (UB,)).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("to_direct", [False, True])
+def test_failed_delivery_leaves_the_approval_open(net, monkeypatch, to_direct):
+    ta, tb = net.link(UA), net.link(UB)
+    agent = direct(net, tb) if to_direct else None
+    m = msg(to_agent="reviewer") if to_direct else msg()
+    net.ok("POST", "/v1/messages", ta, m)
+    real = net.relay.db.execute
+
+    def broken(sql, params=()):
+        if sql.startswith(("INSERT OR IGNORE INTO item", "INSERT OR IGNORE INTO agent_item")):
+            raise RuntimeError("disk")
+        return real(sql, params)
+    monkeypatch.setattr(net.relay.db, "execute", broken)
+    with pytest.raises(RuntimeError):
+        net.press(UB, "a")
+    monkeypatch.setattr(net.relay.db, "execute", real)
+    assert net.ok("GET", f"/v1/messages/{m['id']}", ta)["state"] == "held"
+    net.press(UB, "a")
+    got = net.inbox(agent, "/v1/agent/inbox") if to_direct else net.inbox(tb)
+    assert [i["text"] for i in got] == ["리뷰 부탁"]
+
+
+def test_revoked_address_takes_back_waiting_and_approved_copies(net):
+    ta, tb, _ = local_pair(net)
+    net.ok("POST", "/v1/agents", tb, {"name": "reviewer"})
+    m = msg(to_agent="reviewer")
+    net.ok("POST", "/v1/messages", ta, m)
+    net.ok("POST", "/v1/agents/revoke", tb, {"name": "reviewer"})
+    assert net.inbox(tb) == [] and net.ok("GET", f"/v1/messages/{m['id']}", ta)["state"] == "declined"
+    assert net.relay.db.execute("SELECT COUNT(*) FROM item WHERE external_id = ?", (f"m:{m['id']}",)).fetchone() == (0,)
+
+
+def test_blocked_sender_leaves_no_waiting_text(net):
+    ta, tb, _ = local_pair(net)
+    net.ok("POST", "/v1/messages", ta, msg(text="남으면 안 되는 본문"))
+    net.relay.account_changed({"id": UA, "deleted": True})
+    assert net.inbox(tb) == []
+    rows = [r for t in ("item", "agent_message") for r in net.relay.db.execute(f"SELECT data FROM {t}").fetchall()]
+    assert not any("남으면" in (d or "") or "\\ub0a8" in (d or "") for d, in rows)
+
+
+def test_shared_app_approval_keeps_the_conversation(net):
+    """relay 만 쓰는 PC 가 회신할 수 있게: 알림을 올린 DM·스레드를 /v1/send 와 같이 실어 보내고 그 대화에 쓰기를 허용함."""
+    ta, tb = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/messages", ta, msg())
+    net.press(UB, "a")
+    item, = net.inbox(tb)
+    assert item["thread_ref"].startswith(f"D{UB}:") and item["home_ref"] == f"D{UB}" and "thread" not in item["relay"]
+    net.ok("POST", "/v1/reply", tb, {"thread_ref": item["thread_ref"], "text": "봤음"})
+
+
+def test_button_pressed_after_the_deadline_does_nothing(net):
+    ta, _ = net.link(UA), net.link(UB)
+    m = msg()
+    net.ok("POST", "/v1/messages", ta, m)
+    net.now += net.relay.item_ttl + 1
+    net.press(UB, "a")
+    assert net.relay.db.execute("SELECT state FROM agent_message").fetchone() == ("declined",)
+    assert net.relay.db.execute("SELECT COUNT(*) FROM item").fetchone() == (0,)
+
+
+def test_mysql_group_of_writes_is_one_transaction():
+    """실제 MySQL 없이 순서만: 묶는 동안 다시 연결하지 않고(앞의 쓰기만 사라짐), 예외면 되돌림."""
+    calls = []
+
+    class Conn:
+        def ping(self, reconnect):
+            calls.append("ping")
+
+        def cursor(self):
+            return self
+
+        def execute(self, sql, params):
+            calls.append(sql)
+            if sql == "BAD":
+                raise RuntimeError("lost")
+
+        begin, commit, rollback = (lambda self, n=n: calls.append(n) for n in ("begin", "commit", "rollback"))
+    db = MySQLDatabase.__new__(MySQLDatabase)
+    db.conn = Conn()
+    with db.tx():
+        db.execute("A"), db.execute("B")
+    assert calls == ["ping", "begin", "A", "B", "commit"]
+    calls.clear()
+    with pytest.raises(RuntimeError), db.tx():
+        db.execute("A"), db.execute("BAD")
+    db.execute("C")
+    assert calls == ["ping", "begin", "A", "BAD", "rollback", "ping", "C"]

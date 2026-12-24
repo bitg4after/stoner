@@ -921,7 +921,7 @@ def _route_lane(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
         return Routed("ignored", reply=t("여기서는 다른 사람의 요청만 받음. 지시는 개인 대화 채널로 보내 주세요"))
     if m.text.partition(":")[0] not in (peer.APPROVE, peer.DECLINE, peer.BLOCK):
         return Routed("ignored", callback=t("여기 버튼은 더 이상 쓰지 않음. 개인 대화 채널에서 /pending 으로 다시 받아 주세요"))
-    if relay_trust.local_approval(conn):  # 승인은 이 PC 의 주 채널에서만: relay 로 온 버튼 누름은 지어낼 수 있음
+    if relay_trust.local_approval(conn):  # 승인은 이 PC 의 주 채널에서만 (설정 전에 받은 것도)
         return Routed("ignored", callback=t("승인은 개인 대화 채널에서만 받음"))
     toast, edit, block = peer.answer_button(conn, m.channel, m.text, now, ROLE)
     return Routed("command", callback=toast, edit=edit, block=block)
@@ -934,12 +934,12 @@ def _route_peer(conn: sqlite3.Connection, m: Inbound, text: str, now: float) -> 
         return Routed("rejected")
     if not text:
         return Routed("ignored", reply=t("텍스트만 받음"))
-    local = relay_trust.local_approval(conn)
+    local = relay_trust.is_local(conn, m)
     if m.approved and not local:
-        msg_id = peer.deliver_approved(conn, m.channel, m.author_name or m.author_id, m.author_id,
+        msg_id = peer.deliver_approved(conn, m.channel, m.author_name or m.author_id, relay_trust.sender_address(m, m.relay or {}),
                                        relay_trust.context(conn, m.external_id) + text, now, ROLE)
         return Routed("routed", message_id=msg_id)
-    if local and m.channel == LANE:  # 버튼은 주 채널에 올림 (relay_trust.flush)
+    if local:  # 버튼은 주 채널에 올림 (relay_trust.flush)
         return Routed(peer.HELD)
     notice, buttons = peer.hold_notice(m.author_name or m.author_id, m.external_id)
     return Routed(peer.HELD, reply=notice, buttons=buttons)
@@ -1221,7 +1221,7 @@ def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, 
         if until is not None and (failed or time.monotonic() >= until):
             break
         thread = thread_for(conn, ch.name, reply_to)
-        thread_ref = thread[0] if thread else default_thread(conn, ch.name)
+        thread_ref = (thread and thread[0]) or default_thread(conn, ch.name)
         status, ext, err = "failed", None, None
         if not thread_ref:
             err, attempts = t("보낼 대화 없음"), OUTBOUND_MAX_ATTEMPTS - 1  # 다시 해도 같으므로 포기
@@ -1307,7 +1307,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
     lane: 주 채널과 따로 있는 에이전트 선로(relay). 있으면 미리보기·결과는 주 채널(ch)에, 이름 확인·발송은 선로로.
     예외: 사용자가 승인한 요청을 받은 세션(guard)이 그 요청을 보낸 사람에게 하는 답장은 확인 없이 보냄.
     없는 채널이거나 확인받을 대화가 없으면 다시 해도 같으므로 바로 포기로 남김."""
-    from stoner import guard, peer, relay_trust, userrun
+    from stoner import peer, relay_trust, userrun
     edit = getattr(ch, "edit_message", None)
 
     def edit_preview(thread_ref, preview, text):  # 내 DM 의 미리보기 글을 지금 상태로 (#258)
@@ -1325,7 +1325,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
                                                  to=peer.recipient_label(to, uid, name)))
     rows = conn.execute(
         "SELECT m.id, m.sender, m.body, m.to_value, o.status, COALESCE(o.attempts, 0), o.resolved_user, "
-        "o.resolved_name, o.thread_ref, o.external_id FROM message m "
+        "o.resolved_name, o.thread_ref, o.external_id, m.reply_to FROM message m "
         "LEFT JOIN outbound o ON o.message_id = m.id WHERE m.to_type = 'user' "
         "AND (m.expires_at IS NULL OR m.expires_at > ?) "
         "AND (o.message_id IS NULL OR o.status = ? OR (o.status IN ('failed', 'unconfirmed') AND o.attempts < ?)) "
@@ -1335,14 +1335,14 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
     send_buttons = getattr(ch, "send_buttons", None)
     sent = 0
     resolve = getattr(lane or ch, "resolve_peer", None)
-    for msg_id, sender, body, to, prev, attempts, resolved, name, thread_ref, preview in rows:
+    for msg_id, sender, body, to, prev, attempts, resolved, name, thread_ref, preview, reply_to in rows:
         footer = _footer(conn, sender, msg_id)
         status, ext, err = "failed", None, None
         if prev not in (peer.APPROVED, "failed"):  # 미리보기 글은 [보내기] 뒤(재시도 포함)에만 고침
             thread_ref = preview = None
         if not send_peer:
             err, attempts = t("사람 간 메시지는 이 채널에서 못 보냄 (Slack relay 모드만)"), OUTBOUND_MAX_ATTEMPTS - 1
-        elif prev in (None, "unconfirmed") and relay_trust.split_address(to)[0] not in guard.peers_of(conn, sender) - {guard.RELAY}:  # 확인 전 → 미리보기
+        elif prev in (None, "unconfirmed") and not relay_trust.answers(conn, sender, to, reply_to):  # 확인 전 → 미리보기
             thread_ref = default_thread(conn, ch.name)
             status = "unconfirmed"
             if not (thread_ref and send_buttons):

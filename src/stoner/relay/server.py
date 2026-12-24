@@ -176,6 +176,12 @@ def _hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _item_data(m: Inbound) -> str:
+    """대기열·보류에 저장할 모양. relay 는 에이전트 메시지에만 넣음 (옛 버전 서버로 되돌려도 저장한 보류를 읽을 수 있게)."""
+    return json.dumps({k: v for k, v in asdict(m).items() if k != "channel" and not (k == "relay" and v is None)},
+                      ensure_ascii=False)
+
+
 def normalize_code(code: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", code.upper())
 
@@ -307,17 +313,20 @@ class Relay:
 
     def enqueue(self, user_id: str, m: Inbound, channel: str) -> None:
         """대기열에 넣고 보내기를 허용할 대화를 기록. DM 은 대화 전체, 공유 채널은 그 사람이 멘션한 스레드만."""
-        data = {k: v for k, v in asdict(m).items() if k != "channel"}
-        thread_ts = m.thread_ref.partition(":")[2] if m.thread_ref.partition(":")[0] == channel else ""
         with self.cond:
-            if _is_dm(channel):
-                self.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (user_id, channel))
-            elif thread_ts and not m.callback_id:
-                self.db.execute("INSERT OR IGNORE INTO conversation_thread (user_id, channel_id, thread_ts) VALUES (?, ?, ?)",
-                                (user_id, channel, thread_ts))
-            self.db.execute("INSERT OR IGNORE INTO item (user_id, external_id, data, created_at) VALUES (?, ?, ?, ?)",
-                            (user_id, m.external_id, json.dumps(data, ensure_ascii=False), self.clock()))
+            self.put_item(user_id, m, channel)
             self.cond.notify_all()
+
+    def put_item(self, user_id: str, m: Inbound, channel: str, device: str | None = None) -> None:
+        """enqueue 의 쓰기. device: 그 기기만 받을 항목 (messages.device_key). lock 안에서."""
+        thread_ts = m.thread_ref.partition(":")[2] if m.thread_ref.partition(":")[0] == channel else ""
+        if _is_dm(channel):
+            self.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (user_id, channel))
+        elif thread_ts and not m.callback_id:
+            self.db.execute("INSERT OR IGNORE INTO conversation_thread (user_id, channel_id, thread_ts) VALUES (?, ?, ?)",
+                            (user_id, channel, thread_ts))
+        self.db.execute("INSERT OR IGNORE INTO item (user_id, external_id, data, created_at) VALUES (?, ?, ?, ?)",
+                        (messages.device_key(user_id, device) if device else user_id, m.external_id, _item_data(m), self.clock()))
 
     # ---------- link·인증 ----------
 
@@ -403,7 +412,7 @@ class Relay:
         """비활성화 등으로 막힌 계정: 기기 토큰 전부 폐기, 대기열·보류 메시지 정리."""
         with self.cond:
             n = self.db.execute("DELETE FROM device WHERE user_id = ?", (user_id,)).rowcount
-            self.db.execute("DELETE FROM item WHERE user_id = ?", (user_id,))
+            self.db.execute("DELETE FROM item WHERE user_id = ? OR user_id LIKE ?", (user_id, messages.device_key(user_id, "%")))
             self.db.execute("DELETE FROM hold WHERE user_id = ? OR sender = ?", (user_id, user_id))
             self.cond.notify_all()
         self.messages.drop_user(user_id)
@@ -472,10 +481,10 @@ class Relay:
 
         def fetch(after):
             self.db.execute("DELETE FROM item WHERE created_at < ?", (self.clock() - self.item_ttl,))
-            rows = self.db.execute("SELECT seq, data FROM item WHERE user_id = ? AND seq > ? ORDER BY seq LIMIT 100",
-                                   (user_id, after)).fetchall()
+            rows = self.db.execute("SELECT seq, data FROM item WHERE user_id IN (?, ?) AND seq > ? ORDER BY seq LIMIT 100",
+                                   (user_id, messages.device_key(user_id, device), after)).fetchall()
             items = [{**json.loads(d), "seq": s} for s, d in rows]
-            return ([i for i in items if self.messages.visible(user_id, device, i)], rows[-1][0] if rows else after)
+            return ([i for i in items if self.messages.deliverable(i)], rows[-1][0] if rows else after)
         return self._poll(cursor, timeout, device, "item", fetch)
 
     def agent_inbox(self, user_id: str, agent: str, cursor: str, timeout: float) -> dict:
@@ -733,8 +742,7 @@ class Relay:
         with self.lock:
             self.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (rid, dm))
             self.db.execute("INSERT INTO hold (id, user_id, sender, data, created_at) VALUES (?, ?, ?, ?, ?)",
-                            (hold_id, rid, user_id, json.dumps({k: v for k, v in asdict(item).items() if k != "channel"},
-                                                               ensure_ascii=False), self.clock()))
+                            (hold_id, rid, user_id, _item_data(item), self.clock()))
         buttons = [[("✅ 승인 → 내 dispatcher", f"pq:{hold_id}:a"), ("✖ 거절", f"pq:{hold_id}:r"),
                     ("⛔ 차단", f"pq:{hold_id}:b")]]
         button_ext = self._slack(self.slack.post_buttons, dm, f"승인 전에는 어느 에이전트 세션에도 전달하지 않음 · "

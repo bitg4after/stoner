@@ -285,6 +285,12 @@ CREATE TABLE IF NOT EXISTS relay_message (
     to_agent        TEXT,
     kind            TEXT,
     refused         TEXT,               -- in: 받지 않은 이유
+    route           TEXT,               -- in: 받을 때 정한 승인 위치 relay | local. 설정을 바꿔도 이 글은 그대로
+    key_fp          TEXT,               -- in: 서명을 확인한 키의 지문 (없으면 서명 없이 받음)
+    expires_at      REAL,               -- in: 이 시각이 지나면 승인 안 됨
+    approved_at     REAL,               -- in: local — 사용자가 [승인] 을 누른 때 (relay 확인 전)
+    card_thread     TEXT,               -- in: 주 채널에 올린 승인 글
+    card            TEXT,
     request         TEXT,               -- out: 보낸 요청 JSON (다시 보낼 때 같은 것)
     state           TEXT,               -- in: relay 에 알린 상태
     notified_at     REAL,

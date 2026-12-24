@@ -49,6 +49,11 @@ _EN = {
     "🚫 {who} 이름으로 온 메시지를 받지 않음: {why}": "🚫 Refused a message sent as {who}: {why}",
     "📨 {who} 의 요청 — 승인 전에는 어느 에이전트 세션에도 전달하지 않음":
         "📨 Request from {who} — not passed to any agent session until you approve",
+    "표시 이름 (relay 가 알려 준 것)": "display name (as the relay says)",
+    "보낸 사람의 키를 더는 믿지 않음": "the sender's key is no longer trusted",
+    "기한이 지남": "expired",
+    "보낸 쪽이 거뒀거나 기한이 지났거나 다른 PC 에서 처리함": "withdrawn by the sender, expired, or handled on another PC",
+    "🚫 전달하지 않음: {why}": "🚫 Not delivered: {why}",
     "받는 에이전트": "to agent", "종류": "kind",
     "question": "question", "task": "task", "reply": "reply",
     "(위 글이 받은 메시지 전체)": "(the message above is the full text)",
@@ -62,6 +67,10 @@ _EN = {
     "relay 내 키 올림: {fp}": "relay: uploaded my key {fp}",
 }
 t = i18n.translator(_EN)
+
+
+class _BadKey(ChannelError):
+    """relay 가 준 공개키를 읽을 수 없음. 다시 받아도 같음."""
 
 
 class _OldRelay(Exception):
@@ -95,8 +104,9 @@ def _b64(raw: bytes) -> str:
 
 
 def _unb64(value, size: int | None = None) -> bytes:
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", value):
         raise ValueError("base64url")
+    value = value.rstrip("=")
     raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
     if size is not None and len(raw) != size:
         raise ValueError(f"{size} bytes")
@@ -183,11 +193,14 @@ def _fetch(ch, user: str, agent: str | None) -> tuple[str, str, str] | None:
             return None
         if getattr(e, "code", None) == "not_found":
             raise _OldRelay from None
+        if getattr(e, "status", None) in (400, 403):
+            raise _BadKey(str(e)) from None
         raise
     try:
-        return fingerprint(address(user, agent), _unb64(r.get("sign"), 32), _unb64(r.get("seal"), 32)), r["sign"], r["seal"]
+        sign, seal = _unb64(r.get("sign"), 32), _unb64(r.get("seal"), 32)
     except ValueError:
-        raise ChannelError(f"relay /v1/keys: {address(user, agent)}") from None
+        raise _BadKey(f"relay /v1/keys: {address(user, agent)}") from None
+    return fingerprint(address(user, agent), sign, seal), _b64(sign), _b64(seal)
 
 
 # ---------- 상대 키 ----------
@@ -259,7 +272,8 @@ def prepare(conn, ch, items: list[Inbound], now: float) -> None:
         if not m.peer or m.callback_id:
             continue
         info = m.relay = dict(m.relay) if isinstance(m.relay, dict) else {}
-        info.pop("check", None), info.pop("refused", None)
+        for k in ("check", "refused", "seen"):
+            info.pop(k, None)
         try:
             _shape(info)
             info["check"] = _check(conn, ch, m, info, ingress.allowed_users(conn, ch.name), now)
@@ -287,6 +301,8 @@ def _check(conn, ch, m: Inbound, info: dict, me: set[str], now: float) -> str:
             key = _fetch(ch, *split_address(addr))
         except _OldRelay:
             key = None
+        except _BadKey:  # 이 글만 거부 — 다시 받아도 같으므로 받기 전체를 멈추지 않게
+            raise Refused(t("형식이 틀림")) from None
         if key:
             with conn:
                 _add(conn, addr, key, "pinned", now)
@@ -308,7 +324,7 @@ def _check(conn, ch, m: Inbound, info: dict, me: set[str], now: float) -> str:
         raw = _unb64(info["payload"])
         Ed25519PublicKey.from_public_bytes(_unb64(active[2], 32)).verify(_unb64(info.get("sig"), 64), SIGN_DOMAIN + raw)
         inner = json.loads(raw)
-    except (InvalidSignature, ValueError):
+    except (InvalidSignature, ValueError, RecursionError):
         raise Refused(t("서명이 틀림")) from None
     if not isinstance(inner, dict) or inner.get("from") != m.author_id or inner.get("to") not in me or any(
             (inner.get(k) or None) != (info.get(k) or None) for k in ("id", "from_agent", "to_agent", "kind", "reply_to")):
@@ -316,10 +332,11 @@ def _check(conn, ch, m: Inbound, info: dict, me: set[str], now: float) -> str:
     created, expires, text = inner.get("created_at"), inner.get("expires_at"), inner.get("text")
     if not (type(created) is type(expires) is int and created <= now + CLOCK_SKEW and now < expires <= created + MESSAGE_TTL):
         raise Refused(t("만료됐거나 날짜가 틀림"))
-    if not isinstance(text, str) or not text.strip() or len(text) > TEXT_MAX:
+    if not isinstance(text, str) or not text.strip() or len(text) > TEXT_MAX or re.search("[\ud800-\udfff]", text):
         raise Refused(t("형식이 틀림"))
     m.text = text
-    info.update(auto=inner.get("auto") is True, context_id=inner.get("context_id"), seen=(active[1], inner["id"], expires))
+    info.update(auto=inner.get("auto") is True, context_id=inner.get("context_id"), seen=(active[1], inner["id"], expires),
+                expires_at=expires)
     return active[4]
 
 
@@ -332,10 +349,59 @@ def record(conn, m: Inbound, now: float) -> str | None:
         if not conn.execute("INSERT OR IGNORE INTO relay_seen (fingerprint, message_id, expires_at) VALUES (?, ?, ?)",
                             info["seen"]).rowcount:
             refused = t("이미 받은 글이 다시 옴")
-    conn.execute("INSERT OR IGNORE INTO relay_message (direction, ref, relay_id, address, sender, to_agent, kind, refused, created_at) "
-                 "VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?)",
-                 (m.external_id, info.get("id"), sender_address(m, info), label(m, info), info.get("to_agent"), info.get("kind"), refused, now))
+    until = info.get("expires_at")
+    until = min(until, now + MESSAGE_TTL) if type(until) in (int, float) else now + MESSAGE_TTL
+    conn.execute("INSERT OR IGNORE INTO relay_message (direction, ref, relay_id, address, sender, to_agent, kind, refused, route, key_fp, "
+                 "expires_at, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (m.external_id, info.get("id"), sender_address(m, info), label(m, info), info.get("to_agent"), info.get("kind"), refused,
+                  "local" if is_local(conn, m) else "relay", info["seen"][0] if info.get("seen") else None, until, now))
     return refused
+
+
+def is_local(conn, m: Inbound) -> bool:
+    """이 글을 주 채널에서 승인받을지. relay 가 이 PC 로 넘긴 것(local)은 그 뒤 설정을 바꿨어도 여기서만."""
+    from stoner import ingress
+    return (m.channel == ingress.LANE and local_approval(conn)) or (m.relay or {}).get("local") is True
+
+
+def held(conn, ref: str) -> dict | None:
+    """보류한 글의 기록 (이 기능이 생기기 전에 받은 것이면 None)."""
+    row = conn.execute("SELECT route, relay_id, address, key_fp, expires_at, approved_at FROM relay_message WHERE direction = 'in' AND ref = ?",
+                       (ref,)).fetchone()
+    return dict(zip(("route", "relay_id", "address", "key_fp", "expires_at", "approved_at"), row)) if row else None
+
+
+def stale(conn, ref: str, now: float) -> str | None:
+    """받은 뒤에 사정이 바뀌어 더는 승인하면 안 되는 이유. 버튼을 누를 때와 전달하기 직전에 다시 봄."""
+    h = held(conn, ref)
+    if not h:
+        return None
+    if h["expires_at"] and now >= h["expires_at"]:
+        return t("기한이 지남")
+    keys = {r[1]: r[4] for r in rows(conn, h["address"])}
+    if h["key_fp"] and keys.get(h["key_fp"]) not in ACTIVE:
+        return t("보낸 사람의 키를 더는 믿지 않음")
+    if not h["key_fp"] and keys:
+        return t("서명이 없음 (이 상대는 서명해서 보내던 사람)")
+    return None
+
+
+def close(conn, ref: str, why: str) -> str:
+    """보류한 글을 전달하지 않고 닫음 → 승인 글에 남길 문구."""
+    conn.execute("UPDATE inbound SET status = 'rejected' WHERE external_id = ? AND peer = 1 AND status = 'held'", (ref,))
+    conn.execute("UPDATE relay_message SET refused = ? WHERE direction = 'in' AND ref = ?", (why, ref))
+    return t("🚫 전달하지 않음: {why}", why=why)
+
+
+def answers(conn, sender: str, to: str, reply_to: str | None) -> bool:
+    """이 세션이 자기가 받은 요청에 답하는 것인지 → [보내기] 확인 없이 보냄. 에이전트가 보낸 요청이면 그 에이전트 주소로,
+    그 요청에 단 답장(--reply)일 때만 (같은 주인의 다른 에이전트나 요청과 무관한 글은 확인받음)."""
+    from stoner import guard
+    if to == guard.RELAY or to not in guard.peers_of(conn, sender):
+        return False
+    return "/" not in to or conn.execute(
+        "SELECT 1 FROM relay_message r JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 "
+        "WHERE r.direction = 'in' AND i.message_id = ? AND r.address = ?", (reply_to, to)).fetchone() is not None
 
 
 def sender_address(m: Inbound, info: dict) -> str:
@@ -373,11 +439,54 @@ def flush(conn, ch, lane, now: float, log) -> None:
     relay = lane or ch
     if not hasattr(relay, "get_key"):
         return
-    for step in (lambda: publish(conn, relay, now, log), lambda: _notify(conn, ch, now), lambda: _report(conn, relay, now)):
+    for step in (lambda: publish(conn, relay, now, log), lambda: _settle(conn, ch, relay, now, log), lambda: _notify(conn, ch, now),
+                 lambda: _report(conn, relay, now)):
         try:
             step()
         except ChannelError as e:
             log(f"relay: {e}")
+
+
+def _permanent(e: ChannelError) -> bool:
+    """relay 가 이 메시지에 대해 거절함 (다시 해도 같음). not_found 는 기능이 없는 옛 relay."""
+    return getattr(e, "status", None) in (400, 403, 404, 409) and getattr(e, "code", None) != "not_found"
+
+
+def _settle(conn, ch, relay, now: float, log) -> None:
+    """주 채널에서 승인할 글: 사용자가 [승인] 을 누른 것은 relay 에서 이 PC 의 승인으로 확정한 뒤 전달하고 (거뒀거나 만료됐거나 다른 PC 로
+    옮겨 간 글, 두 번 전달을 막음), 키가 폐기되거나 기한이 지난 글은 닫음. relay 의 답만으로는 승인되지 않음 — 누른 기록이 있어야 함."""
+    from stoner import ingress, peer
+    for ref, relay_id, approved_at, card_thread, card in conn.execute(
+            "SELECT r.ref, r.relay_id, r.approved_at, r.card_thread, r.card FROM relay_message r JOIN inbound i ON i.external_id = r.ref "
+            "AND i.peer = 1 WHERE r.direction = 'in' AND r.route = 'local' AND i.status = ? ORDER BY r.created_at", (peer.HELD,)).fetchall():
+        why, gone = stale(conn, ref, now), False
+        if not why and not approved_at:
+            continue
+        if not why and relay_id:
+            if now < _retry_at.get(ref, 0):
+                continue
+            try:
+                relay.set_message_state(relay_id, "accepted")
+            except ChannelError as e:
+                if not _permanent(e):
+                    _retry_at[ref] = now + 30
+                    log(f"relay: {e}")
+                    continue
+                why, gone = t("보낸 쪽이 거뒀거나 기한이 지났거나 다른 PC 에서 처리함"), True
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            why = why or stale(conn, ref, now)  # relay 에 묻는 사이에 폐기했을 수 있음
+            if why:
+                text = close(conn, ref, why)
+            else:
+                text = peer.approve(conn, ref, now, ingress.ROLE)
+            if gone or not why:  # gone: relay 쪽은 이미 정해짐 → 더 알리지 않음
+                conn.execute("UPDATE relay_message SET state = ? WHERE direction = 'in' AND ref = ?", ("gone" if gone else "accepted", ref))
+        if card and (edit := getattr(ch, "edit_message", None)):
+            try:
+                edit(card_thread, card, text)
+            except ChannelError as e:
+                log(f"relay: {e}")
 
 
 def _notify(conn, ch, now: float) -> None:
@@ -385,11 +494,11 @@ def _notify(conn, ch, now: float) -> None:
     waiting = conn.execute(
         "SELECT r.ref, r.sender, r.to_agent, r.kind, r.refused, i.text, i.author_name FROM relay_message r "
         "JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 WHERE r.direction = 'in' AND r.notified_at IS NULL "
-        "AND (r.refused IS NOT NULL OR (i.status = ? AND i.channel = ?)) ORDER BY r.created_at", (peer.HELD, ingress.LANE)).fetchall()
+        "AND (r.refused IS NOT NULL OR (i.status = ? AND r.route = 'local')) ORDER BY r.created_at", (peer.HELD,)).fetchall()
     if not waiting:
         return
-    thread, buttons = ingress.default_thread(conn, ch.name), getattr(ch, "send_buttons", None)
-    if not thread or not buttons:
+    thread, card = ingress.default_thread(conn, ch.name), None
+    if not thread or not getattr(ch, "send_buttons", None):
         return
     for ref, sender, to_agent, kind, refused, text, name in waiting:
         if refused:
@@ -398,17 +507,17 @@ def _notify(conn, ch, now: float) -> None:
             if not told:
                 ch.reply(thread, t("🚫 {who} 이름으로 온 메시지를 받지 않음: {why}", who=sender, why=refused), None)
         else:
-            head = t("📨 {who} 의 요청 — 승인 전에는 어느 에이전트 세션에도 전달하지 않음", who=f"{name or ''} · {sender}".strip(" ·"))
-            extra = [f"{t('받는 에이전트')}: {to_agent}"] if to_agent else []
-            extra += [f"{t('종류')}: {t(kind)}"] if kind else []
-            body = channels.redact(text)  # 안 보고 승인하면 승인이 뜻이 없음 → 본문을 보임 (토큰 모양은 가림)
-            post = "\n".join([head, *extra]) + "\n\n" + body
-            if len(post) > ingress.CONFIRM_MAX:
-                ch.reply(thread, body, None)
-                post = "\n".join([head, *extra]) + "\n\n" + t("(위 글이 받은 메시지 전체)")
-            buttons(thread, post, peer.hold_notice(name or sender, ref)[1])
+            # 첫 줄은 확인한 주소와 확인 수준만. 이름은 relay 가 알려 준 값이라 따로 한 줄로
+            head = [t("📨 {who} 의 요청 — 승인 전에는 어느 에이전트 세션에도 전달하지 않음", who=sender)]
+            head += [f"{t('표시 이름 (relay 가 알려 준 것)')}: {peer.one_line(name)}"] if name else []
+            head += [f"{t('받는 에이전트')}: {to_agent}"] if to_agent else []
+            head += [f"{t('종류')}: {t(kind)}"] if kind else []
+            # 안 보고 승인하면 승인이 뜻이 없음 → 본문을 보임 (토큰 모양은 가림)
+            card = ingress.post_confirm(ch, thread, "\n".join(head), channels.redact(text), t("(위 글이 받은 메시지 전체)"),
+                                        peer.hold_notice(sender, ref)[1])
         with conn:
-            conn.execute("UPDATE relay_message SET notified_at = ? WHERE direction = 'in' AND ref = ?", (now, ref))
+            conn.execute("UPDATE relay_message SET notified_at = ?, card_thread = ?, card = ? WHERE direction = 'in' AND ref = ?",
+                         (now, thread, None if refused else card, ref))
 
 
 _STATES = {"submitted": "accepted", "accepted": "accepted", "working": "working", "completed": "completed", "failed": "failed",
@@ -420,15 +529,18 @@ def _report(conn, relay, now: float) -> None:
     for ref, relay_id, told, status, state in conn.execute(
             "SELECT r.ref, r.relay_id, r.state, i.status, m.state FROM relay_message r JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 "
             "LEFT JOIN message m ON m.id = i.message_id WHERE r.direction = 'in' AND r.relay_id IS NOT NULL AND r.created_at > ? "
-            "AND COALESCE(r.state, '') NOT IN ('completed', 'failed', 'declined')", (now - MESSAGE_TTL,)).fetchall():
+            "AND COALESCE(r.state, '') NOT IN ('completed', 'failed', 'declined', 'canceled', 'gone')", (now - MESSAGE_TTL,)).fetchall():
         want = "declined" if status in ("rejected", "declined") else _STATES.get(state) if status == "routed" else None
-        if not want or want == told:
+        if not want or want == told or now < _retry_at.get(ref, 0):
             continue
         try:
             relay.set_message_state(relay_id, want)
         except ChannelError as e:
-            if getattr(e, "status", None) not in (400, 403, 404, 409):  # 거두거나 만료된 것은 다시 해도 같음
+            if not _permanent(e):
                 raise
+            # 거절됨 → 보고했다고 적지 않고 relay 의 지금 상태를 적음. 아직 안 끝난 상태면 나중에 다시
+            want = "gone" if e.status == 404 else relay.message(relay_id).get("state")
+            _retry_at[ref] = now + RETRY_SEC
         with conn:
             conn.execute("UPDATE relay_message SET state = ? WHERE direction = 'in' AND ref = ?", (want, ref))
 
@@ -445,8 +557,8 @@ def outgoing(conn, relay, msg_id: str, to_user: str, to_agent: str | None, auto:
     signed = mine.get("url") == getattr(relay, "base", None) and bool(mine)
     kind, body, parent = conn.execute("SELECT kind, body, reply_to FROM message WHERE id = ?", (msg_id,)).fetchone()
     found = conn.execute("SELECT r.relay_id FROM relay_message r JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 "
-                         "WHERE r.direction = 'in' AND r.relay_id IS NOT NULL AND i.message_id = ? AND i.author_id = ?",
-                         (parent, to_user)).fetchone() if parent else None
+                         "WHERE r.direction = 'in' AND r.relay_id IS NOT NULL AND i.message_id = ? AND r.address = ?",
+                         (parent, address(to_user, to_agent))).fetchone() if parent else None
     if not (signed or to_agent or found):
         return None
     reply_to = found[0] if found else None

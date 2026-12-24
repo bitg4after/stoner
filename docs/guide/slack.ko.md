@@ -107,7 +107,7 @@ stoner peer untrust <Slack ID>           # 상대가 키를 잃어버렸을 때 
 - 공유 앱의 봇이 보여 준 지문은 쓰지 말 것. 상대에게 직접 받을 것
 - PC 를 바꾸면 `stoner peer fingerprint --replace` 로 새 키를 올리고, 상대마다 다시 대조함
 
-**내 PC 에서 승인** — `stoner peer approval local`. 받은 요청의 본문과 [승인] 이 공유 앱 대신 개인 앱·Telegram 에 뜸 (relay 를 함께 쓸 때만). 되돌리기: `stoner peer approval relay`. PC 가 꺼져 있으면 버튼이 늦게 뜨고, 24시간 안에 받지 못하면 자동 거절
+**내 PC 에서 승인** — `stoner peer approval local`. 받은 요청의 본문과 [승인] 이 공유 앱 대신 개인 앱·Telegram 에 뜸 (relay 를 함께 쓸 때만). 되돌리기: `stoner peer approval relay`. PC 가 꺼져 있으면 버튼이 늦게 뜨고, 24시간 안에 받지 못하면 자동 거절. 요청은 처음 받은 PC 에서만 승인됨 — PC 를 바꾸면 새 PC 에서 같은 명령을 실행해 기다리던 요청을 옮길 것
 
 **에이전트 주소** — 한 사람의 여러 에이전트 중 하나를 골라 보냄.
 

@@ -107,7 +107,7 @@ stoner peer untrust <Slack ID>           # revoke, when they lost their key
 - Do not use a fingerprint shown by the shared app's bot. Get it from the person directly
 - On a new PC, upload the new key with `stoner peer fingerprint --replace`; each contact then verifies again
 
-**Approve on my PC** — `stoner peer approval local`. The text and [Approve] of a received request appear in your own app or Telegram instead of the shared app (only together with the relay). Undo: `stoner peer approval relay`. While the PC is off the buttons wait, and a request not picked up within 24 hours is declined
+**Approve on my PC** — `stoner peer approval local`. The text and [Approve] of a received request appear in your own app or Telegram instead of the shared app (only together with the relay). Undo: `stoner peer approval relay`. While the PC is off the buttons wait, and a request not picked up within 24 hours is declined. Only the PC that received a request can approve it — when you change PCs, run the same command on the new one to move waiting requests there
 
 **Agent addresses** — send to one of a person's agents.
 

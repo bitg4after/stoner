@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS agent_message (
     hops INT NOT NULL,
     state VARCHAR(16) NOT NULL,
     place VARCHAR(16) NOT NULL,
+    device VARCHAR(16),
     hold_id CHAR(16) NOT NULL,
     button_ext VARCHAR(128),
     data MEDIUMTEXT,
