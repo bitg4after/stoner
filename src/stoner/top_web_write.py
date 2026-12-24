@@ -151,8 +151,8 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         from stoner import top_web_data
         if answer == "y" and top_web_data.unread(row):
             raise Rejected(403, "permissionAtTerminal")
-        # 비밀값 모양을 가린 명령도: 가린 자리에서 무엇이 도는지 화면에 안 보임 (auth=x|./deploy.sh|cat)
-        if answer == "y" and (row["danger"] or top_web_data.masked(row)) and payload.get("confirm", "").strip() not in ("허용", "allow"):
+        # A risky command, or one with a hidden part, takes two steps, as in the channels (hiddenask).
+        if answer == "y" and (row["danger"] or top_web_data._shown(row)[2]) and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")
         result = report(remote._answer(conn, row, answer, now, source="web")[0])
         what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]

@@ -183,6 +183,8 @@ def uninstall_schedule() -> None:
 
 
 LISTEN_LABEL = "dev.stoner.listen"
+# launchd 는 이 값이 없으면 앱보다 낮은 CPU 우선순위로 돌려서, 맥이 바쁘면 회신·승인 버튼이 몇 초씩 밀림. 채널 답은 사용자가 기다리는 일
+LISTEN_PROCESS_TYPE = "Interactive"
 
 
 def listen_plist(channel: str) -> tuple[Path, dict]:
@@ -200,6 +202,7 @@ def listen_plist(channel: str) -> tuple[Path, dict]:
         "ProgramArguments": [base["ProgramArguments"][0], "listen", "--channel", channel],
         "RunAtLoad": True,
         "KeepAlive": True,
+        "ProcessType": LISTEN_PROCESS_TYPE,
         "ThrottleInterval": 30,
         "EnvironmentVariables": {**base["EnvironmentVariables"], "PATH": ":".join(dirs)},
         "StandardOutPath": log,

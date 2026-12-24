@@ -1,4 +1,5 @@
 """Read-only projections for the browser. TUI details may contain private records."""
+import functools
 import json
 import os
 import re
@@ -287,16 +288,7 @@ _UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\xad\u061c\u115f\u1160\u1680\u
 
 
 def _seen(text: str | None) -> str:
-    return _UNSEEN.sub(lambda m: f"<U+{ord(m[0]):04X}>", text or "")
-
-
-def _command(text, command) -> str:
-    """A shell command with only the secrets hidden, so that what runs after one stays readable. The agent's description may follow it."""
-    from stoner import shellmask
-    core = (command or "").strip()
-    if core and text.startswith(core):
-        return (shellmask.hide(core).text + incident.scrub_credentials(text[len(core):]))[:4000]
-    return shellmask.hide(text).text[:4000]
+    return _UNSEEN.sub(lambda m: f"\\u{{{ord(m[0]):04x}}}", text or "")  # as in the channels (remote._shown_parts)
 
 
 def _ask_fields(kind, tool, summary, options, danger, command, full=None):
@@ -304,7 +296,7 @@ def _ask_fields(kind, tool, summary, options, danger, command, full=None):
     if kind == "permission":
         summary, command = _seen(full or summary), _seen(command)
     text = command or summary if danger else summary
-    ask = {"kind": kind, "tool": _text(tool), "summary": _command(text, command) if kind == "permission" and tool == "Bash" else _text(text),
+    ask = {"kind": kind, "tool": _text(tool), "summary": _text(text),
            "options": [_text(str(option)) for option in (json.loads(options) if options else [])]}
     if danger:
         from stoner import remote
@@ -315,30 +307,34 @@ def _ask_fields(kind, tool, summary, options, danger, command, full=None):
 
 def _request(row) -> dict:
     ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"], row["full_summary"])
-    if masked(row):
-        ask["masked"] = True  # the user cannot read all of it here, so the board does not take one press for it
-        if _masked(row).unsure:
-            ask["unsure"] = True  # a command may run inside the hidden part
+    if row["kind"] == "permission":
+        core, rest, hidden, unsure = _shown(row)
+        ask["summary"] = (core if row["danger"] else core + rest)[:4000]
+        if hidden:
+            ask["masked"] = "runs" if unsure else True  # not all of it can be read here, so one press does not allow it
     return ask
 
 
-def masked(row) -> bool:
-    return row["kind"] == "permission" and _masked(row).hidden > 0
+def _shown(row) -> tuple[str, str, bool, bool]:
+    """What a permission runs, the description after it, and whether something is hidden and may run. The rule of the channels
+    (remote, shellmask): only the characters of a secret are hidden. The general rule takes the command behind them away as well."""
+    keys = ("kind", "tool_name", "summary", "full_summary", "command", "truncated")
+    return _hide(*(row.get(key) if isinstance(row, dict) else row[key] for key in keys))
 
 
-def _masked(row):
+@functools.lru_cache(maxsize=128)
+def _hide(kind, tool, summary, full, command, truncated):
     from stoner import remote
-    return remote.hidden({"tool_name": row["tool_name"], "summary": _asked(row)})
-
-
-def _asked(row) -> str:
-    return _seen(row["command"] or row["full_summary"] or row["summary"])
+    row = {"kind": kind, "tool_name": tool, "summary": summary, "full_summary": full, "command": command, "truncated": truncated}
+    parts = remote.hidden(row)
+    core, rest = remote._shown_parts(row)
+    return _seen(core), _seen(rest), parts.hidden > 0, parts.unsure
 
 
 def unread(row) -> bool:
     """A permission whose end the page cannot show (_text). Nobody can allow it here, because nobody has read it."""
     return row["kind"] == "permission" and (bool(row.get("truncated") and not row["full_summary"])
-                                            or len(_masked(row).text) > 4000)
+                                            or len(_shown(row)[0]) > 4000)
 
 
 _PENDING = ("(state IN ('sent','forwarded') OR (state IN ('queued','posting') AND mode='hook') "

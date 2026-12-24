@@ -143,3 +143,48 @@ def test_it_stays_in_the_window_on_a_page_that_scrolls(rows, seeded):
     box = pane.bounding_box()
     assert abs(box["y"] - 20) <= 1 and abs(box["height"] - (900 - 120)) <= 1
     expect(page.locator("#row-20")).to_be_focused()
+
+
+def _again(page, state):
+    """The same list once more, with another "state"."""
+    page.evaluate(LIST.replace('state: "row", ', state).replace('"try', '"own').replace("row-", "one-"))
+
+
+@pytest.mark.parametrize("width", [1440, 800])
+def test_a_page_that_keeps_its_own_history(rows, seeded, width):
+    """Without "state" the pane adds nothing to the history: Back would need two presses."""
+    page, expect, *_ = rows(width)
+    _again(page, "")
+    pane, before = page.locator("#own-pane"), page.evaluate("() => [history.length, JSON.stringify(history.state)]")
+    page.locator("#one-3").click()
+    expect(pane).to_be_visible()
+    assert page.evaluate("() => [history.length, JSON.stringify(history.state)]") == before
+    page.keyboard.press("Escape")
+    expect(pane).to_be_hidden()
+    expect(page.locator("#one-3")).to_be_focused()
+    page.wait_for_timeout(100)
+    assert page.evaluate("() => [history.length, JSON.stringify(history.state)]") == before
+
+
+def test_the_desk_can_be_in_the_pane(rows, seeded):
+    page, expect, pane, _ = rows(800)
+    page.locator("#row-2").click()
+    assert page.locator("#desk").evaluate("el => el.inert")
+    page.keyboard.press("Escape")
+    page.evaluate("() => { document.getElementById('row-4').addEventListener('click', () => document.getElementById('try-pane').append(document.getElementById('desk')), {capture: true}); }")
+    page.evaluate("""() => { const pane = document.getElementById("try-pane"), fill = pane.replaceChildren.bind(pane);
+      pane.replaceChildren = (...parts) => { fill(...parts, document.getElementById("desk")); }; }""")
+    page.locator("#row-4").click()
+    expect(pane).to_be_visible()
+    assert not page.locator("#desk").evaluate("el => el.inert")
+    assert page.locator("#try-list").evaluate("el => el.inert")
+
+
+def test_escape_in_a_search_field_clears_the_search(rows, seeded):
+    page, expect, pane, _ = rows(1440)
+    page.evaluate("() => document.getElementById('try').before(Object.assign(document.createElement('input'), {type: 'search', id: 'try-search'}))")
+    page.locator("#row-2").click()
+    page.locator("#try-search").fill("refund")
+    page.keyboard.press("Escape")
+    expect(pane).to_be_visible()
+    expect(page.locator("#try-search")).to_have_value("")

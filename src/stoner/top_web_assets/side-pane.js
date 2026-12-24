@@ -3,7 +3,8 @@
    covers it (side-pane.css). This file knows how a pane covers, closes and gives the focus back. The page that uses it fills it.
 
    const side = sidePane(document.getElementById("my-pane"), {
-     state: "row",                // its key in history.state: Back closes a pane that covers the page
+     state: "row",                // its key in history.state: Back closes a pane that covers the page. Leave it out when the page
+                                  // puts what is open into the history itself
      shown: () => id or null,     // what is open now; null as well while another page is shown
      behind: () => [list],        // what takes no press or focus under it, beside the parts of the page that are always there
      home: id => element or null, // where the focus goes when it closes: the row that was picked
@@ -24,8 +25,8 @@ function sidePane(pane, {state, shown, behind, home, close}) {
   function fit() {
     const on = covers(), id = shown();
     scrim.hidden = !on;
-    for (const el of [...always(), ...behind()]) el.inert = on;
-    if (id == null) return;
+    for (const el of [...always(), ...behind()]) if (el) el.inert = on && !pane.contains(el);  // a page may move the desk into the pane
+    if (id == null || !state) return;
     // The window may also become narrow while the pane is open.
     const was = window.history.state?.[state];
     if (on && was !== id) window.history[was ? "replaceState" : "pushState"]({...window.history.state, [state]: id}, "");
@@ -51,7 +52,7 @@ function sidePane(pane, {state, shown, behind, home, close}) {
   scrim.addEventListener("click", () => close());
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape" || shown() == null || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
-    if (document.getElementById("desk").contains(event.target)) return;
+    if (document.getElementById("desk").contains(event.target) || event.target.matches?.('input[type="search"]')) return;  // there it clears the field
     event.preventDefault();
     close();
   });

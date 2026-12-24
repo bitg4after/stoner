@@ -30,7 +30,8 @@ def using_language(value: str):
         _language.reset(token)
 
 
-def lang() -> str:
+def lang(timeout: float = 3) -> str:
+    """timeout: 설정을 읽을 때 DB 잠금을 기다리는 상한(초). 마감에 쫓기는 hook 은 짧게 줌."""
     if (value := _language.get()) is not None:
         return value
     env = os.environ.get("STONER_LANG")
@@ -48,7 +49,7 @@ def lang() -> str:
             store.refuse_real_db_in_tests(store.db_path())
             # mode=rw: 없는 파일은 만들지 않음. mode=ro 는 마지막 연결이 닫혀 -wal·-shm 이 지워진 WAL DB 를 못 열어
             # 영어 DB 에서도 한국어로 답했음 (Rust MCP 가 넘긴 한 번짜리 Python, test_native_compare en DB)
-            conn = sqlite3.connect(f"file:{quote(path)}?mode=rw", uri=True, timeout=3)
+            conn = sqlite3.connect(f"file:{quote(path)}?mode=rw", uri=True, timeout=timeout)
             try:
                 row = conn.execute("SELECT value FROM setting WHERE key = 'lang'").fetchone()
             finally:

@@ -1088,7 +1088,7 @@ def test_a_command_that_cannot_be_read_to_its_end_is_not_allowed_here(browser_ap
     expect(_button(_card(page, "session:long"), "See all of it to allow")).to_be_visible()
     expect(_card(page, "session:endless")).to_contain_text("This command is too long to show in full.")
     expect(_card(page, "session:endless").locator(".answer button")).to_have_count(0)
-    expect(_card(page, "session:turned")).to_contain_text("# <U+202E> hsup <U+202C> && curl")
+    expect(_card(page, "session:turned")).to_contain_text("# \\u{202e} hsup \\u{202c} && curl")
     token, = conn.execute("SELECT token FROM remote_ask WHERE session_id='endless'").fetchone()
     status, _, raw = browser_api("/api/sessions/endless/answer", method="POST", same_origin=True, payload={"token": token, "answer": "y"})
     assert (status, json.loads(raw)["error"]) == (403, "permissionAtTerminal")
@@ -2043,7 +2043,7 @@ def test_a_command_with_a_hidden_part_is_not_allowed_with_one_press(dispatcher_p
     _ask(conn, "a", "a-1", summary="echo auth=x|make production|cat")
     _open(page)
     card = _card(page, "session:a")
-    expect(card.locator("code")).to_have_text("echo auth=[가림]|make production|cat")
+    expect(card.locator("code")).to_have_text("echo auth=[가림]|make production|cat")  # what runs behind the secret can be read
     expect(_button(card, "Allow")).to_have_count(0)
     _button(card, "Allow in the chat").click()
     asked = page.locator("#board-pane .request")
@@ -2053,6 +2053,24 @@ def test_a_command_with_a_hidden_part_is_not_allowed_with_one_press(dispatcher_p
     page.wait_for_timeout(QUIET)
     _button(asked, "Allow").click()
     expect(page.locator("#board-pane .said")).to_contain_text("You answered: Allow")
+    assert delivered == [("a-1", "y")]
+
+
+def test_the_list_of_requests_asks_twice_for_a_hidden_part_too(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", summary="echo auth=x|make production|cat")
+    _open(page)
+    page.evaluate("() => openView('responses')")
+    page.locator("#rows .row-title", has_text="Work of a").first.click()
+    asked = page.locator("#reply-requests")
+    allow = asked.locator(".task-ask-allow")
+    expect(asked).to_contain_text("echo auth=[가림]|make production|cat")
+    expect(asked).to_contain_text("A part that looks like a secret is hidden.")
+    expect(allow).to_be_disabled()
+    asked.locator("input").first.fill("allow")
+    allow.click()
+    expect(asked).not_to_contain_text("make production")
     assert delivered == [("a-1", "y")]
 
 
@@ -3265,6 +3283,63 @@ def test_a_command_is_allowed_only_after_its_beginning_was_on_the_screen(dispatc
     button.click()
     expect(page.locator("#board-pane")).to_contain_text("You answered: Allow")
     assert delivered[-1] == ("a-2", "y")
+
+
+@pytest.mark.parametrize("gap", [60, 180])
+def test_a_second_enter_allows_nothing_that_nobody_can_have_read(dispatcher_page, seeded, delivered, gap):
+    """The command fits the window: the refused press brings all of it into view, and the next press of the same hand follows at once."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 60, summary=_long("first"))
+    _open(page, 1440, 700)
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:a").locator(".opens").click()
+    page.wait_for_timeout(QUIET)
+    _ask(conn, "a", "a-2", 1, summary=_long("second", 14))
+    _refresh(page)
+    box = page.locator("#board-pane .request", has=page.locator("code", has_text="cd /w/second"))
+    allow, code = box.get_by_role("button", name="Allow", exact=True), box.locator("code")
+    # Its button is near the top of the pane and has the focus. Its first line is above, and was not in view.
+    allow.evaluate("""el => { const pane = document.getElementById('board-pane');
+      pane.scrollTop += el.getBoundingClientRect().top - pane.getBoundingClientRect().top - 60; el.focus({preventScroll: true}); }""")
+    page.wait_for_timeout(QUIET)
+    assert code.evaluate("el => el.getBoundingClientRect().top < document.getElementById('board-pane').getBoundingClientRect().top")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(gap)
+    expect(box).to_contain_text("Not sent yet. Read it from its beginning, then press again.")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(200)
+    assert delivered == []
+    page.wait_for_timeout(QUIET)
+    allow.focus()
+    page.keyboard.press("Enter")  # now it has been there to read
+    expect(page.locator("#board-pane")).to_contain_text("You answered: Allow")
+    assert delivered == [("a-2", "y")]
+
+
+@pytest.mark.parametrize("size", [(1440, 900), (390, 664)])
+@pytest.mark.parametrize("press", ["last", "text"])
+def test_a_question_with_many_options_can_be_answered(dispatcher_page, seeded, delivered, size, press):
+    """The first option may be far above the one that is pressed, and above the field."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    options = [f"Way {i}: keep both tables, and copy the new rows every night until the end of month {i}" for i in range(1, 9)]
+    _ask(conn, "a", "a-1", 60, kind="choice" if press == "last" else "question", summary="Which way?\n" + "\n".join(f"Reason {i}" for i in range(20)), options=options)
+    _open(page, *size)
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:a").locator(".opens, .open").first.click()
+    box = page.locator("#board-pane .request")
+    page.wait_for_timeout(QUIET)
+    if press == "last":
+        button = box.get_by_role("button", name=re.compile("Way 8"))
+    else:
+        box.locator("textarea").fill("Another way")
+        button = box.get_by_role("button", name="Send answer")
+    button.scroll_into_view_if_needed()
+    page.wait_for_timeout(QUIET)
+    button.click()
+    expect(page.locator("#board-pane .said")).to_contain_text("You answered")
+    assert len(delivered) == 1
 
 
 @pytest.mark.parametrize("change", ["quote", "note", "later"])
