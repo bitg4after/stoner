@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.25] - 2026-12-24
+
+Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.
+
 ### Added
 
 - When you get expired run requests again, the notice shows when each was made (`yesterday 22:51 (13h ago)`) and lets you get them one by one. The new approval post also says when it was first made.
@@ -14,6 +18,12 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Changed
 
 - A run request made more than 6 hours ago is posted again only after you confirm once more. The session that registered it and the dispatcher are told at that moment, so they can withdraw work that is already done. Before, one press brought back every request, including a deploy script that had already been replaced.
+
+### Fixed
+
+- A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
+- The notice shows run requests that a session withdrew, and who did. If the file changes while a request is being posted again, it is not posted under the earlier request's name.
+
 
 ## [0.2.24] - 2026-12-24
 
@@ -37,7 +47,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A request that no longer matches the message its buttons came with is not allowed, and the option buttons of a question can never allow a permission prompt. After listen restarts, permission prompts need new buttons from `/pending`. After `/revoke`, the buttons already sent for risky actions no longer allow them (they can still deny).
 - Buttons are never placed under a cut command: one that grows when hidden characters are spelled out is posted in full first, a long session title no longer pushes the command out, and in Slack the buttons are removed when the command could not be posted.
 - Characters that nobody can see, or that turn the text around, are spelled out (`\u{202e}`) in the commands sent to a channel.
-- A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
 
 ## [0.2.23] - 2026-12-24
 
