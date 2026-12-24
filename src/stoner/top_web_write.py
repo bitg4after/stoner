@@ -154,7 +154,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         if answer == "y" and (row["danger"] or top_web_data._shown(row)[2]) and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")
         result = report(remote._answer(conn, row, answer, now, source="web")[0])
-        what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]
+        what = top_web_data._shown(row)[0][:200]  # as the person who allowed it read it
         conn.execute(
             "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
             (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
