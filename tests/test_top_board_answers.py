@@ -3220,9 +3220,9 @@ def test_a_command_is_allowed_only_after_its_beginning_was_on_the_screen(dispatc
     """The "Allow" of a second request came to where the first one was, with only the end of its command in view."""
     page, expect = dispatcher_page
     conn, _ = seeded
-    page.set_viewport_size({"width": size[0], "height": size[1]})
     _ask(conn, "a", "a-1", 60, summary=_long("first"))
     _open(page)
+    page.set_viewport_size({"width": size[0], "height": size[1]})
     page.wait_for_timeout(QUIET)
     _card(page, "session:a").locator(".opens").click()
     allow = page.locator("#board-pane .answer").get_by_role("button", name="Allow", exact=True)
@@ -3241,16 +3241,19 @@ def test_a_command_is_allowed_only_after_its_beginning_was_on_the_screen(dispatc
     page.mouse.click(spot["x"] + spot["width"] / 2, spot["y"] + spot["height"] / 2)
     page.wait_for_timeout(300)
     assert "a-2" not in [token for token, _ in delivered]
+    if first == "stays":
+        assert [token for token, _ in delivered] == ["a-1"]  # the hand was on it, and it stayed there
+        return
     # Whatever is pressed next: the second command is not allowed before its first line was in view.
     box = page.locator("#board-pane .request", has=page.locator("code", has_text="cd /w/second"))
     button = box.get_by_role("button", name="Allow", exact=True)
     button.focus()  # with the keyboard, which goes to the end of the command
-    began = code.evaluate("el => el.getBoundingClientRect().top") >= page.locator("#board-pane").evaluate("el => el.getBoundingClientRect().top")
     page.keyboard.press("Enter")
     page.wait_for_timeout(300)
-    if began:  # it fits: the whole command is on the screen, and Enter allowed it or came too early
-        return
     expect(box).to_contain_text("Not sent yet. Read it from its beginning, then press again.")
+    page.keyboard.press("Enter")  # at once again: the button has the focus, and is below the window now
+    page.wait_for_timeout(300)
+    assert "a-2" not in [token for token, _ in delivered]
     top = code.evaluate("el => el.getBoundingClientRect().top")
     assert 0 <= top < size[1] - 16, "the page goes to the beginning"
     page.wait_for_timeout(QUIET)
@@ -3323,3 +3326,29 @@ def test_the_box_takes_the_rest_when_the_agent_ends(dispatcher_page, seeded, del
     expect(page.locator("#reply-send")).to_be_disabled()
     page.locator("#board-pane .x").click()
     expect(page.locator("#board-log")).to_contain_text('was not sent. "Please stop before you delete the table"')
+
+
+def test_the_board_goes_on_after_a_refused_press(dispatcher_page, seeded, delivered):
+    """The question closed elsewhere after the press was refused, and the board stood still from then on."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    _ask(conn, "a", "a-1", 60, summary=_long("first"))
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:a").locator(".opens").click()
+    allow = page.locator("#board-pane .answer").get_by_role("button", name="Allow", exact=True)
+    page.route(re.compile(r"/api/board"), lambda route: route.abort())
+    page.wait_for_timeout(QUIET)
+    page.evaluate("() => { document.getElementById('board-pane').dataset.chat = 'session:x'; }")  # any reason to refuse
+    allow.focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("#board-pane .refused")).to_contain_text("Not sent")
+    page.unroute(re.compile(r"/api/board"))
+    _close(conn, "a-1")
+    _ask(conn, "b", "b-1", 5)
+    _refresh(page)
+    expect(_card(page, "session:b")).to_be_visible()
+    expect(page.locator("#board-log")).to_contain_text("Not delivered: Allow.")
+    assert errors == [] and delivered == []
