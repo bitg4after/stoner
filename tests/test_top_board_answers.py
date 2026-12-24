@@ -1653,7 +1653,7 @@ def test_back_closes_a_chat_that_a_narrower_window_put_over_the_board(dispatcher
     _open(page)
     _button(_card(page, "session:a"), "Work of a").click()
     page.set_viewport_size({"width": 900, "height": 800})
-    expect(page.locator("#board-scrim")).to_be_visible()
+    expect(page.locator("#board-stage .side-scrim")).to_be_visible()
     page.go_back()
     expect(page.locator("#board-pane")).to_be_hidden()
     expect(page.locator("#board")).to_be_visible()
