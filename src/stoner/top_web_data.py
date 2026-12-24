@@ -1,4 +1,5 @@
 """Read-only projections for the browser. TUI details may contain private records."""
+import functools
 import json
 import os
 import re
@@ -6,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import classify, digest, goals, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write
+from stoner import classify, digest, goals, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write, waittab
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
@@ -30,13 +31,13 @@ t = i18n.translator({
     "탭에 확인창이 더 있을 수 있음": "the tab may have another prompt",
     "비밀값이 있을 수 있어 명령을 가림": "Command hidden: it may contain a secret",
     "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
-    "실행 승인": "Run approval", "실행 승인 대기": "Waiting for run approval",
+    "실행 승인": "Run approval", "지금 묻고 있는 것의 답이 아님": "Not the answer to what you are asking", "실행 승인 대기": "Waiting for run approval",
     "승인 요청 #{id}": "Approval request #{id}",
     "내 액션 필요": "Needs your action", "내 액션": "your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
     "분류": "Class", "무엇이 바뀌었나": "What changed", "관련": "Related", "원래 종류": "Raw kind", "정확한 시각": "Exact time",
     "작업 요청": "Operation request", "실행 요청": "Run request", "묶음 승인": "Batch approval",
-    "가드 예외 사용": "Guard exception used", "웹 권한 답": "Web permission answer", "메모 완료": "Memo done",
+    "가드 예외 사용": "Guard exception used", "웹 권한 답": "Web permission answer", "웹 질문 답": "Web answer", "메모 완료": "Memo done",
     "메모 완료 해제": "Memo reopened", "Jira 상태 바뀜": "Jira status changed", "PR 새로 열림": "PR opened", "PR 머지됨": "PR merged", "PR 닫힘": "PR closed",
     "PR 상태 바뀜": "PR state changed", "worktree 정리": "Worktree cleaned",
     "웹에서 권한 허용": "Permission allowed on the web", "웹에서 권한 거부": "Permission denied on the web",
@@ -269,7 +270,20 @@ def _task_references(conn, task, tags, jira_base):
     return [[label, url] for url, label in links.items()][:12]
 
 
-def _ask_fields(kind, tool, summary, options, danger, command):
+# Marks that change the order of the text around them, or cannot be told from a space or nothing: a command must not look like another one.
+_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\xad\u061c\u115f\u1160\u1680\u180e\u034f\u17b4\u17b5\u180b-\u180d\u180f\u2800\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\u3164\ufeff\uffa0\ufff0-\ufffb"
+                     "\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+                     "|(?<![\u2190-\u2bff\U0001f000-\U0001faff])[\ufe00-\ufe0f]")  # after a symbol these only choose the picture
+
+
+def _seen(text: str | None) -> str:
+    return _UNSEEN.sub(lambda m: f"\\u{{{ord(m[0]):04x}}}", text or "")  # as in the channels (remote._shown_parts)
+
+
+def _ask_fields(kind, tool, summary, options, danger, command, full=None):
+    """full: the whole text when summary is only its beginning."""
+    if kind == "permission":
+        summary, command = _seen(full or summary), _seen(command)
     ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
            "options": [_text(str(option)) for option in (json.loads(options) if options else [])]}
     if danger:
@@ -277,6 +291,38 @@ def _ask_fields(kind, tool, summary, options, danger, command):
         ask["danger"] = _text(remote.t(danger) if danger != "?" else remote.t("내용 모름"))
         ask["secret"] = danger == remote.SECRET or remote.SECRET in remote.dangers(command or summary or "")  # 보이는 글만
     return ask
+
+
+def _request(row) -> dict:
+    ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"], row["full_summary"])
+    if row["kind"] == "permission":
+        core, rest, hidden, unsure = _shown(row)
+        ask["summary"] = (core if row["danger"] else core + rest)[:4000]
+        if hidden:
+            ask["masked"] = "runs" if unsure else True  # not all of it can be read here, so one press does not allow it
+    return ask
+
+
+def _shown(row) -> tuple[str, str, bool, bool]:
+    """What a permission runs, the description after it, and whether something is hidden and may run. The rule of the channels
+    (remote, shellmask): only the characters of a secret are hidden. The general rule takes the command behind them away as well."""
+    keys = ("kind", "tool_name", "summary", "full_summary", "command", "truncated")
+    return _hide(*(row.get(key) if isinstance(row, dict) else row[key] for key in keys))
+
+
+@functools.lru_cache(maxsize=128)
+def _hide(kind, tool, summary, full, command, truncated):
+    from stoner import remote
+    row = {"kind": kind, "tool_name": tool, "summary": summary, "full_summary": full, "command": command, "truncated": truncated}
+    parts = remote.hidden(row)
+    core, rest = remote._shown_parts(row)
+    return _seen(core), _seen(rest), parts.hidden > 0, parts.unsure
+
+
+def unread(row) -> bool:
+    """A permission whose end the page cannot show (_text). Nobody can allow it here, because nobody has read it."""
+    return row["kind"] == "permission" and (bool(row.get("truncated") and not row["full_summary"])
+                                            or len(_shown(row)[0]) > 4000)
 
 
 _PENDING = ("(state IN ('sent','forwarded') OR (state IN ('queued','posting') AND mode='hook') "
@@ -293,10 +339,13 @@ def _open_asks(conn, sid, now):
     for row in rows:
         if now - row["created_at"] > (remote.QUESTION_TTL if row["kind"] == "question" else limit):
             continue
-        if row["state"] == "done" and remote._moved_on(conn, row):
+        if row["state"] == "done" and remote._moved_on(conn, row) or row["kind"] == "question" and remote.went_on(conn, sid, row["created_at"]):
             continue
-        ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
-        ask["token"] = row["token"]
+        ask = _request(row)
+        if unread(row):
+            ask["note"] = "cut"
+        else:
+            ask["token"] = row["token"]
         if row.get("origin_at") and row["origin_at"] < row["created_at"]:
             ask["reissued"] = {"since": row["origin_at"], "tokens": [old for (old,) in conn.execute(
                 "SELECT token FROM remote_ask WHERE session_id = ? AND state = 'reissued' "
@@ -358,6 +407,8 @@ def _tab_ask(conn, session_id, now):
     ).fetchone()
     if not wait or wait[0] not in ("permission", "question"):
         return None  # 턴 끝 질문(ask-text·ask-reply)은 할 일 회신 보기·메시지로 답함
+    if waittab.answered(conn, session_id):
+        return None
     reason, since, tool_key, agent = wait
     blank = {"kind": "permission" if reason == "permission" else "choice", "tool": "", "summary": "", "options": []}
     if agent == "codex":
@@ -365,12 +416,12 @@ def _tab_ask(conn, session_id, now):
     row, others = _open_record(conn, session_id, reason, since, tool_key)
     if not row:
         return {**blank, "note": "tab"}
-    note = "tabMany" if others else "tab"
-    ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
+    ask = _request(row)
+    note = "cut" if unread(row) else "tabMany" if others else "tab"
     # 화면 확인(remote._shows)이 그 창을 가려낼 수 있을 때만 웹 답: 같은 대기에 기록된 창이 하나이고 Bash 명령·파일 이름이
     # 있는 도구. 그 밖의 도구(MCP·WebFetch 등)는 확인 창 문구만 보므로 다른 창에 y 가 들어갈 수 있음 → 탭에서
     screenable = row["tool_name"] in ("Bash", *remote.SAFE_EDIT_TOOLS, "Read") and (row["summary"] or "").strip()
-    if (row["kind"] == "permission" and row["state"] == "recorded" and row["mode"] is None and not others and screenable
+    if (note != "cut" and row["kind"] == "permission" and row["state"] == "recorded" and row["mode"] is None and not others and screenable
             and now - row["created_at"] <= remote.ttl(conn)):
         ask["token"] = row["token"]
     else:
@@ -447,6 +498,9 @@ def _task_row(conn, r, now, jira_base, writable):
         row["cells"][0] = t("내 액션 필요")
         ask = {"kind": "action", "tool": "", "summary": _text(task.next_step), "options": [],
                "note": "action" if task.next_step else "actionMissing"}
+    elif not ask and r.wait_reason == tasks.RUN_WAIT:
+        rid = next((request[1] for request in _run_requests(conn, now) if request[2] == task.owner), "")
+        ask = {"kind": "run", "tool": "", "summary": t("승인 요청 #{id}", id=rid), "options": [], "note": "run"}
     elif not ask and r.shown_state == "waiting-user":
         # 확인창이 아니라 회신 질문: 회신 보기가 있으면 버튼(그 보기로 맡은 세션에 회신), 없으면 '사용자 답 대기'
         choices = r.choices or {}
@@ -530,7 +584,7 @@ def _taskless_waits(conn, now, writable):
     ):
         if agent != "codex" and pid and not store._alive(pid):  # tasks._view_row 과 같은 종료 판정
             continue
-        if tasks.has_open_for_session(conn, sid):
+        if tasks.has_open_for_session(conn, sid) or waittab.answered(conn, sid):
             continue
         name = title or sid[:8]
         status = tasks.t(tasks.LABELS["waiting-user"])
@@ -581,6 +635,8 @@ def _session_now(conn, sid, now):
         f"SELECT id, title FROM task WHERE owner = ? AND state IN ({marks}) ORDER BY updated_at DESC, id DESC",
         (sid, *tasks.OPEN_STATES),
     ).fetchall()
+    if wait and (answer := waittab.answered(conn, sid)):
+        return (t("유휴"), "", open_tasks) if answer["refused"] else (t("진행 중"), "ok", open_tasks)
     if wait:
         reason, since = wait
         detail = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(reason, reason)),
@@ -819,6 +875,13 @@ def _run_row(conn, now, request, writable):
     return row
 
 
+def asking(conn, sid, now) -> bool:
+    """Whether the agent waits for the user, by the same requests as on its card and in "Needs you"."""
+    wait = conn.execute("SELECT reason FROM session_wait WHERE session_id=? AND cleared_at IS NULL", (sid,)).fetchone()
+    return bool(wait and wait[0] in lanes.ASK_REASONS or _open_asks(conn, sid, now)
+                or any(store.resolve_session(conn, request[2]) == sid for request in _run_requests(conn, now)))
+
+
 def _responses(conn, now, _root, *, writable=False):
     """Join by session, then count actual requests before any list limits. No approval authority here."""
     from stoner import remote
@@ -1024,7 +1087,7 @@ _REQUEST_STATES = {
 }
 _EVENT_KINDS = {
     "operation_request": "작업 요청", "user_run": "실행 요청", "approval_batch": "묶음 승인", "guard_exception": "가드 예외 사용",
-    "web_approval": "웹 권한 답", "memo_done": "메모 완료", "memo_reopen": "메모 완료 해제",
+    "web_approval": "웹 권한 답", "web_answer": "웹 질문 답", "memo_done": "메모 완료", "memo_reopen": "메모 완료 해제",
     "jira_status_changed": "Jira 상태 바뀜", "pr_opened": "PR 새로 열림", "pr_merged": "PR 머지됨", "pr_closed": "PR 닫힘",
     "pr_state_changed": "PR 상태 바뀜", "worktree_removed": "worktree 정리", "worktree_gc": "worktree 정리",
 }

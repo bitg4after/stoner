@@ -1,10 +1,10 @@
 "use strict";
 
-// One editor for the selected task, session, response or quoted message. Drafts never leave this tab.
+// One editor for the selected task, session, response or quoted message. Drafts never leave this tab, which keeps them over a reload.
 const conversation = (() => {
   const labels = {
     ko: {
-      replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요",
+      replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말", notAnswer: "위 질문의 답으로 가지 않습니다.", sentBeside: "말을 보냈습니다. 위 질문은 아직 답을 기다립니다.",
       closedQuestion: "요청이 닫히거나 교체됐습니다.", changes: n => "요청 이후 최근 활동 " + n + "건",
       checkDelivery: "전달 여부를 알 수 없습니다. 다시 보내기 전에 세션을 확인하세요.",
       answer: "질문에 글로 답장", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
@@ -17,7 +17,7 @@ const conversation = (() => {
       write: "바로 답장을 입력하세요", to: "받는 세션", message: "메시지", reply: "답장", send: "보내기",
       note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 닫기",
       noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 권한을 바꾸지 않습니다. 위 확인창에서 결정하세요.",
-      changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기",
+      changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기", tooLong: (now, most) => `지금 ${now}자입니다. ${most}자까지 보낼 수 있습니다.`,
       taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "저장됨 · 수신 미확인",
       history: "최근 대화 · 공개 제목, 이 탭에서 보낸 글과 Top에 온 회신", me: "나", quote: "인용 답장", unquote: "인용 해제",
       pending: "전달 대기", delivered: "전달 기록 있음", acknowledged: "수신 확인", answered: "회신 도착",
@@ -29,7 +29,7 @@ const conversation = (() => {
       preview: "세션 화면", question: "질문", protected: "이 대화의 내용은 원래 세션에서 확인하세요."
     },
     en: {
-      replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session",
+      replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it", notAnswer: "This does not answer the question above.", sentBeside: "Sent. The question above still waits for an answer.",
       closedQuestion: "The request was closed or replaced.", changes: n => "Recent activity since this request (" + n + ")",
       checkDelivery: "Delivery is uncertain. Check the session before sending again.",
       answer: "Type an answer", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
@@ -42,7 +42,7 @@ const conversation = (() => {
       write: "Type a reply", to: "Recipient", message: "Message", reply: "Reply", send: "Send",
       note: "Note for later", leave: "Leave note", shortcuts: "Enter send · Shift+Enter new line · Esc close",
       noteHint: "Available at the session’s next activity without waking it.", blocked: "Messages cannot grant permission. Use the controls above.",
-      changed: "The assignment or question changed. Your draft is safe.", move: "Move draft to new target",
+      changed: "The assignment or question changed. Your draft is safe.", move: "Move draft to new target", tooLong: (now, most) => `${now} characters. At most ${most} can be sent.`,
       taskEnded: "This task has ended. Open the session for a new request.", saved: "Saved · awaiting receipt",
       history: "Recent conversation · public subjects, messages sent here and local replies", me: "Me", quote: "Quote", unquote: "Clear quote",
       pending: "Queued", delivered: "Delivery recorded", acknowledged: "Acknowledged", answered: "Reply received",
@@ -61,27 +61,49 @@ const conversation = (() => {
   const info = get("reply-status"), move = get("reply-move"), hint = get("reply-help");
   const drafts = new Map(), originals = new Map(), answerModes = new Map();
   const text = () => labels[language];
+  // The chat next to the board works as on the session page.
+  const page = () => active === "board" ? "sessions" : active;
   let current, loading, composing = false;
   const webQuestion = row => !row.managed && row.ask?.kind === "question" && row.ask.token && !row.ask.note && !row.ask.danger;
-  const canAnswer = row => webQuestion(row) || (row.managed && row.ask?.other && (row.pending === 1 || active === "responses"));
-  const answerKey = row => `answer:${active}:${row.id}:${row.ask.token}`;
+  const canAnswer = row => webQuestion(row) || (row.managed && row.ask?.other && (row.pending === 1 || page() === "responses"));
+  const answerKey = row => `answer:${page()}:${row.id}:${row.ask.token}`;
   function answeringQuestion(row) {
     if (!canAnswer(row)) return false;
-    if (active === "responses" || row.managed || !row.message?.to) return true;
-    return answerModes.get(answerKey(row)) ?? (active !== "sessions");
+    if (page() === "responses" || row.managed || !row.message?.to) return true;
+    return answerModes.get(answerKey(row)) ?? (page() !== "sessions");
   }
-  const identity = row => JSON.stringify([row.message?.to, row.message?.replyTo, row.message?.quote, row.message?.waitSince, row.binding,
+  // On the board the box holds words for the agent, whatever it works on or asks. It shares nothing with the boxes of the other pages,
+  // which belong to a task: a task can go to another agent, and these words would go with it.
+  const identity = row => row.apart ? JSON.stringify([row.message?.to]) : JSON.stringify([row.message?.to, row.message?.replyTo, row.message?.quote, row.message?.waitSince, row.binding,
     row.message?.turn, row.message?.generation, answeringQuestion(row) ? [row.ask.token, row.ask.summary] : null]);
-  const keyFor = row => answeringQuestion(row) ? answerKey(row) :
-    active === "responses" ? `response:${row.id}` :
+  const keyFor = row => row.apart ? `agent:${row.message?.to || row.id}` : answeringQuestion(row) ? answerKey(row) :
+    page() === "responses" ? `response:${row.id}` :
     row.managed ? `codex:${row.message.to}` : row.binding ? `task:${row.binding.task}` : row.message?.quote ? `quote:${row.message.quote}` :
-    active === "tasks" && row.stateEdit ? `task:${row.id}` : `session:${row.message?.to || row.id}`;
+    page() === "tasks" && row.stateEdit ? `task:${row.id}` : `session:${row.message?.to || row.id}`;
   const hasDraft = row => Boolean(drafts.get("task:" + row.id)?.body.trim() ||
     (canAnswer(row) && drafts.get(answerKey(row))?.body.trim()) || drafts.get(keyFor(row))?.body.trim());
   function fresh(row) {
     const mode = answeringQuestion(row) ? "answer" : row.managed ? (row.message.turn ? "steer" : "start") : "send";
-    const response = active === "responses" ? {id: row.id, title: rowTitle(row)} : null;
-    return {address: identity(row), body: "", mode, quote: null, feedback: "", response};
+    const response = page() === "responses" ? {id: row.id, title: rowTitle(row)} : null;
+    return {address: identity(row), body: "", mode, quote: null, feedback: "", response, home: home(row), waits: row.message?.waitSince ?? null,
+      agent: row.apart ? {id: row.message?.to || row.id, title: row.apart} : null};
+  }
+  // The work of an agent can change while the user writes to it. The text stays with the agent: without this the field was emptied,
+  // and only the rest of the sentence was sent.
+  const home = row => page() === "sessions" && !row.managed && !row.apart ? row.id : null;
+  function follow(row, key) {
+    const at = home(row), now = drafts.get(key);
+    if (!at || now?.body || now?.sending) return;
+    // What stands in the box of this chat belongs to it, also when it was begun on another page.
+    const shown = current?.view === page() && current.row.id === row.id ? current.draft : null;
+    for (const [old, draft] of drafts) {
+      if (old === key || (draft.home !== at && draft !== shown) || !draft.body || draft.sending || draft.mode === "answer") continue;
+      drafts.delete(old);
+      drafts.set(key, draft);
+      // The same agent reads it. When a question came or went in between, the text waits for the user to move it.
+      if (row.message?.to && draft.waits === (row.message.waitSince ?? null)) draft.address = identity(row);
+      return;
+    }
   }
   function reconcileResponses(rows) {
     // Another question may be selected when this one disappears.
@@ -95,12 +117,17 @@ const conversation = (() => {
       drafts.delete(key);
     }
   }
+  // A choice has its own buttons. What is typed below it is another message, and the agent goes on waiting.
+  const beside = ({row, draft}) => row.aside || (row.ask?.kind === "choice" && draft.mode !== "answer" && row.message?.waitSince == null);
+  // Sent, and the question is still there: the line that is always there says so, and nothing moves.
+  const sentBeside = ({row, draft}) => beside({row, draft}) && draft.savedId && !draft.error && !draft.body;
   function showQuote() {
     const {row, draft} = current;
-    const label = draft.mode === "answer" || draft.response ? "" : draft.quote?.label || (row.message?.quote && row.cells[1]) ||
+    const label = draft.mode === "answer" || draft.response ? "" : row.apart ? draft.quote?.label : draft.quote?.label || (row.message?.quote && row.cells[1]) ||
       (row.binding?.question && (row.questionLine || row.question || row.ask?.summary || `${text().question} #${row.binding.question}`));
-    quote.hidden = !label;
+    quote.hidden = !label && !beside(current);
     quote.replaceChildren();
+    if (beside(current)) quote.append(node("small", sentBeside(current) ? text().sentBeside : text().notAnswer));
     if (!label) return;
     quote.append(node("span", "↩ " + label));
     if (draft.quote) {
@@ -109,6 +136,7 @@ const conversation = (() => {
       clear.setAttribute("aria-label", text().unquote);
       clear.onclick = () => {
         draft.quote = null;
+        draft.rejected = false;
         update();
         field.focus();
       };
@@ -123,28 +151,31 @@ const conversation = (() => {
     const enabled = (draft.mode === "answer" ? canAnswer(row) : Boolean(row.message?.to)) && !stale && !draft.sending && !draft.answered && !live?.closed;
     const blocked = live && (live.busy || (draft.mode === "steer" && row.pending) || (draft.mode === "queue" && live.queued));
     const note = draft.mode === "note";
-    field.readOnly = !enabled;
+    // The agent can end while the user writes to it on the board. The box takes the rest, which goes into the log with the beginning.
+    field.readOnly = !enabled && !(row.apart && !row.message?.to && !draft.sending);
     mode.disabled = !enabled;
     field.maxLength = answering && webQuestion(row) ? 2000 : 4000;
-    field.placeholder = answering ? text().replyHint : webQuestion(row) && !note ? text().chatHint : text().write;
+    field.placeholder = answering ? text().replyHint : beside(current) ? text().aside : webQuestion(row) && !note ? text().chatHint : text().write;
     field.setAttribute("aria-label", answering ? text().replyLabel(name) : field.placeholder);
     submit.disabled = !enabled || Boolean(blocked) || !field.value.trim() || field.value.length > field.maxLength;
     submit.textContent = draft.sending ? words().saving : answering ? words().answer :
       draft.mode === "queue" ? text().queue : note ? text().leave : text().send;
-    move.hidden = answering || !stale || live?.closed || draft.sending || !row.message?.to || draft.address === identity(row);
+    move.hidden = answering || !stale || live?.closed || draft.sending || !row.message?.to ||
+      (draft.address === identity(row) && !(draft.rejected && draft.quote));  // the message replied to belongs to work that has ended
     hint.textContent = draft.mode === "queue" ? text().queueHint :
       row.ask?.kind === "permission" ? text().blocked : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
         note ? text().noteHint : text().shortcuts;
     hint.dataset.shortcuts = String(hint.textContent === text().shortcuts);
-    info.textContent = !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
+    info.textContent = enabled && field.value.length > field.maxLength ? text().tooLong(field.value.length, field.maxLength) : !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
       live?.closed ? text().disconnected : stale ? (live ? text().turnChanged : text().changed) :
-        live?.busy ? text().waiting : draft.feedback;
+        live?.busy ? text().waiting : sentBeside(current) || (row.apart && draft.savedId && !draft.error) ? "" : draft.feedback;  // the board says whether it was read
     info.dataset.warn = String(Boolean(stale || draft.error));
     showQuote();
   }
   function change() {
     const {draft} = current;
     draft.body = field.value;
+    if (draft.agent && !draft.body.trim()) draft.payload = draft.signature = null;  // thrown away: the same words written later are another message
     draft.mode = mode.value;
     draft.feedback = "";
     if (mode.value && draft.address === identity(current.row)) draft.rejected = false;
@@ -163,14 +194,16 @@ const conversation = (() => {
     mode.value = value;
     change();
   }
-  function suggest(label) {
-    if (!current || field.readOnly || form.hidden) return;
+  // own: words of the user. Another suggestion may take the place of a prepared text, never of these.
+  function suggest(label, own = false) {
+    if (!current || field.readOnly || form.hidden) return false;
     const value = field.value;
     field.value = (value && value !== current.draft.suggestion ? value + "\n" : "") + label;
-    current.draft.suggestion = label;
+    current.draft.suggestion = own ? null : label;
     change();
     field.focus({preventScroll:true});
     form.scrollIntoView({block:"nearest"});
+    return true;
   }
   const filters = get("reply-filters"), latest = get("reply-latest");
   const sourceSelect = get("task-source");
@@ -189,10 +222,10 @@ const conversation = (() => {
     }
   };
   const worker = row => personal && !row?.managed && (
-    (active === "sessions" && row?.session && row.session.role !== "dispatcher") ||
-    (active === "tasks" && row?.message?.to && row.canNote)
+    (page() === "sessions" && row?.session && row.session.role !== "dispatcher") ||
+    (page() === "tasks" && row?.message?.to && row.canNote)
   );
-  let atEnd = true;
+  let atEnd = true, room = "";
   function jumpToEnd() {
     atEnd = true;
     latest.hidden = true;
@@ -201,6 +234,10 @@ const conversation = (() => {
   latest.onclick = jumpToEnd;
   history.onscroll = () => {
     if (!history.clientHeight) return;
+    // The list or its room changed since the last look: that was not the user, who goes on seeing the end.
+    const was = room;
+    room = [history.clientHeight, history.scrollHeight].join();
+    if (atEnd && room !== was) return jumpToEnd();
     atEnd = history.scrollHeight - history.clientHeight - history.scrollTop < 24;
     if (atEnd) latest.hidden = true;
   };
@@ -231,7 +268,7 @@ const conversation = (() => {
     else updates.lastElementChild.replaceWith(list);
   }
   function viewHistory(rows, timeline = false) {
-    if (active === "responses") return showUpdates(rows);
+    if (page() === "responses") return showUpdates(rows);
     const {row, draft} = current;
     current.rows = rows;
     const root = row.message?.replyTo;
@@ -242,9 +279,9 @@ const conversation = (() => {
       originals.get(m.id)?.key === current.key;
     const recent = rows.filter(m => {
       if (!timeline) return related(m);
-      if (active === "tasks" && m.source !== "terminal" && !related(m)) return false;
+      if (page() === "tasks" && m.source !== "terminal" && !related(m)) return false;
       if (source !== "all") return source === m.source;
-      return active !== "tasks" || !["tool","handoff"].includes(m.kind);
+      return page() !== "tasks" || !["tool","handoff"].includes(m.kind);
     });
     const saved = draft.savedId && rows.find(m => m.id === draft.savedId);
     if (saved && !draft.error && !draft.sending) {
@@ -297,7 +334,7 @@ const conversation = (() => {
       if (m.source) head.append(node("span", text()[m.source]));
       if (m.mine || row.managed) head.append(node("span", m.stage === "reply" ? text().replyStage : text()[m.stage] || ""));
       if (m.unverified) head.append(node("span", text().unverified));
-      const label = originals.get(m.id)?.body || m.text || m.subject || `${text()[m.stage] || text().other} #${m.id}`;
+      const label = m.kind === "answer" ? boardAnswers.label({kind: m.ask, said: m.text}) : originals.get(m.id)?.body || m.text || m.subject || `${text()[m.stage] || text().other} #${m.id}`;
       if (row.message?.to && m.canQuote && !row.message.quote && (!row.binding || root)) {
         const pick = node("button", "↩ " + text().reply);
         pick.type = "button";
@@ -313,7 +350,7 @@ const conversation = (() => {
         };
         head.append(pick);
       }
-      item.append(head, node("p", label));
+      item.append(head, ...(m.asked ? [node("blockquote", m.asked)] : []), node("p", label));
       return item;
     });
     if (timeline && !children.length) children.push(node("small", source === "terminal" ? text().noLog : text().noHistory));
@@ -329,7 +366,7 @@ const conversation = (() => {
   }
   async function refresh() {
     if (!current || !writable || document.hidden) return;
-    if (active === "responses" && !requests.querySelector(".response-updates")) return;
+    if (page() === "responses" && !requests.querySelector(".response-updates")) return;
     const timeline = worker(current.row);
     if (!timeline && !current.row.message?.to) return;
     if (current.row.managed) return viewHistory(current.row.managed.history);
@@ -409,15 +446,16 @@ const conversation = (() => {
     box.hidden = false;
     const key = keyFor(row);
     const sid = row.message?.to;
-    const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== active;
+    follow(row, key);
+    const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== page(), before = current?.draft;
     const name = row.dispatcher && language === "ko" ? "디스패처" :
-      row.recipient || (active === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
+      row.recipient || (page() === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
     let draft = drafts.get(key);
     if (!draft || (draft.address !== identity(row) && !draft.body && !draft.sending)) {
       draft = fresh(row);
       drafts.set(key, draft);
     }
-    current = {key, row, draft, name, view:active, source:states[active].source || "all",
+    current = {key, row, draft, name, view:page(), source:states[active].source || "all",
       rows: changed ? [] : current.rows, historyKey: changed ? null : current.historyKey};
     const ask = row.ask && askPanel(row);
     if ((ask || null) !== requests.firstElementChild) {
@@ -433,7 +471,7 @@ const conversation = (() => {
           if (read && !ask.querySelector("pre")?.textContent) read.click();
         }
       }
-      if (row.pending > 1 && active !== "responses") {
+      if (row.pending > 1 && page() !== "responses") {
         const more = node("button", text().more(row.pending));
         more.onclick = () => openView("responses");
         requests.append(more);
@@ -445,7 +483,7 @@ const conversation = (() => {
       preview.dataset.screen = previewKey;
       taskScreen.hidden = true;
       if (row.managed) liveControls(row.managed);
-      else if (active !== "responses" && writable && sid && !row.ask?.screen) {
+      else if (page() !== "responses" && writable && sid && !row.ask?.screen) {
         const screen = screenPanel({screen: `/api/sessions/${encodeURIComponent(sid)}/screen`});
         preview.append(screen);
         // The optional terminal preview is secondary. A pending approval keeps
@@ -462,13 +500,15 @@ const conversation = (() => {
         }
       }
     }
-    const focused = active === "responses";
+    const focused = page() === "responses";
     form.hidden = !writable || (!canAnswer(row) && (focused ? row.message?.waitSince == null : !sid && !draft.body));
     if (changed) {
       loading?.abort();
       history.replaceChildren();
       filters.replaceChildren();
       history.hidden = filters.hidden = latest.hidden = sourceSelect.hidden = true;
+    }
+    if ((changed || before !== draft) && field.value !== draft.body) {  // never write over words that are not on the screen
       field.value = draft.body;
       composing = false;
     }
@@ -478,7 +518,7 @@ const conversation = (() => {
     history.setAttribute("aria-label", row.managed ? text().historyLive : worker(row) ? text().recent : text().history);
     mode.setAttribute("aria-label", text().choose);
     const options = row.managed ? (row.message.turn ? ["steer", "queue"] : ["start"]).map(k => new Option(text()[k], k)) :
-      [new Option(row.message?.quote || row.message?.replyTo ? text().reply : text().message, "send")];
+      [new Option(!row.aside && (row.message?.quote || row.message?.replyTo) ? text().reply : text().message, "send")];
     if (row.managed?.plan && !row.message.turn) options.push(new Option(text().plan, "plan"));
     if (canAnswer(row)) {
       if (focused || !sid) options.length = 0;
@@ -553,13 +593,23 @@ const conversation = (() => {
     if (!current || composing || submit.disabled || field.readOnly || form.hidden || (taskList() && !form.getClientRects().length)) return;
     const {draft, row, key} = current;
     if (draft.address !== identity(row) || draft.sending) return;
+    // The last check, whatever went wrong before: the agent on the screen, the owner of these words and the address are the same.
+    if (!row.managed && draft.mode !== "answer" && row.message.to !== (row.apart ? draft.agent?.id === board.chatWith() && draft.agent.id : destination.title)) {
+      Object.assign(draft, {error: true, feedback: boardAnswers.astray()});
+      return update();
+    }
     const responding = current.view === "responses";
     const direct = draft.mode === "answer" && webQuestion(row);
-    const payload = direct ? {token: row.ask.token, answer: field.value.trim()} :
+    let payload = direct ? {token: row.ask.token, answer: field.value.trim()} :
       draft.mode === "answer" ? {token: row.ask.token, text: field.value.trim()} :
       {...row.message, mode: draft.mode, body:field.value.trim()};
-    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""});
+    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""}, row.apart && {aside: true});
     if (!direct && draft.quote) payload.quote = draft.quote.id;
+    // Nobody knows whether the last try arrived. The same words go out as the same message, whatever changed since, and count once.
+    const again = !direct && Boolean(payload.body) && draft.uncertain && Boolean(draft.payload) &&
+      ["to", "body", "quote", "mode"].every(part => draft.payload[part] === payload[part]);
+    if (again) payload = draft.payload;
+    else draft.payload = payload;
     const signature = JSON.stringify(payload);
     const retry = signature === draft.signature;
     if (!retry) {
@@ -571,7 +621,8 @@ const conversation = (() => {
     try {
       const path = direct ? row.ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer` :
         row.managed ? "/api/codex" : "/api/messages";
-      const {ok, result} = await postWrite(path, payload, draft.request);
+      const {ok, status, result} = await postWrite(path, payload, draft.request);
+      if (!direct) draft.uncertain = status >= 500;
       draft.error = !ok || (direct && !result.answered);
       if (direct) {
         draft.feedback = ok ? result.result : words()[result.error] || words().saveFailed;
@@ -591,6 +642,7 @@ const conversation = (() => {
         draft.body = "";
         draft.quote = draft.request = draft.signature = draft.suggestion = null;
         draft.savedId = result.id;
+        atEnd = true;  // the next refresh shows what was just sent
         if (personal && !row.managed && draft.mode !== "note") draft.until = Date.now() + 45000;
         draft.feedback = row.managed ? text()[draft.mode === "answer" ? "decided" : draft.mode === "queue" ? "queued" : "waiting"] : `#${result.id} · ${text().saved}`;
         if (responding) {
@@ -600,7 +652,7 @@ const conversation = (() => {
         }
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {
-        draft.rejected = result.error === "targetChanged" || result.error === "missingRow";
+        draft.rejected = !row.apart && !again && (result.error === "targetChanged" || result.error === "missingRow");  // the board sends it again to the same agent
         draft.feedback = words()[result.error] || words().saveFailed;
       }
     } catch {
@@ -609,7 +661,7 @@ const conversation = (() => {
       draft.feedback = text().retry;
     } finally {
       draft.sending = false;
-      if (responding && active === "responses" && current?.draft !== draft) reconcileResponses(states.responses.data.rows);
+      if (responding && page() === "responses" && current?.draft !== draft) reconcileResponses(states.responses.data.rows);
       if (current?.draft === draft) {
         field.value = draft.body;
         update();
@@ -627,5 +679,12 @@ const conversation = (() => {
   });
   const catchingUp = () => current?.draft.until > Date.now();
   const unsent = () => [...drafts.values()].some(draft => draft.sending || draft.body.trim());
-  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft, unsent};
+  // A message on its way keeps its request ID: sent again, it counts once.
+  const keep = () => [...drafts].filter(([key, draft]) => draft.body.trim() && !draft.answered && !key.startsWith("codex:"))
+    .map(([key, draft]) => [key, draft.sending ? {...draft, sending: false, error: true, uncertain: true, feedback: text().retry} : draft]);
+  const restore = kept => { for (const [key, draft] of kept) if (!drafts.has(key)) drafts.set(key, draft); };
+  // Words for agents that are not here any more, which nobody can send. The caller shows them; here they would stay hidden.
+  const strays = here => [...drafts].filter(([, draft]) => draft.agent && draft.body.trim() && !draft.sending && !here.has(draft.agent.id))
+    .map(([key, draft]) => (drafts.delete(key), [draft.agent.title, draft.body.trim(), draft.uncertain && draft.payload?.body === draft.body.trim()]));
+  return {render, focus, suggest, strays, refresh, catchingUp, reconcileResponses, hasDraft, unsent, keep, restore};
 })();

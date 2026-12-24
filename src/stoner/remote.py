@@ -2441,11 +2441,16 @@ def answer_reply(conn, thread_ref: str, reply_to_ext: str | None, text: str, now
     return _type_answer(conn, row, text, now)
 
 
+def went_on(conn, sid: str, asked: float) -> bool:
+    """질문을 올린 뒤 그 세션에 새 말이 들어갔는지: 터미널에서 답했거나 다른 일로 넘어가 이 질문에는 더 답할 수 없음."""
+    last = conn.execute("SELECT last_prompt_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    return bool(last and last[0] and last[0] > asked + STALE_SLACK)
+
+
 def _type_answer(conn, row: dict, text: str, now: float) -> str:
     if row["state"] not in ("sent", "forwarded") or now - row["created_at"] > QUESTION_TTL:
         return t("이미 처리됐거나 만료됨")
-    last = conn.execute("SELECT last_prompt_at FROM agent_session WHERE session_id = ?", (row["session_id"],)).fetchone()
-    if last and last[0] and last[0] > row["created_at"] + STALE_SLACK:
+    if went_on(conn, row["session_id"], row["created_at"]):
         conn.execute("UPDATE remote_ask SET state = 'stale' WHERE token = ?", (row["token"],))
         return t("그 세션이 이미 다음으로 넘어감")
     surface = _surface(conn, row["session_id"], row)
@@ -2456,12 +2461,12 @@ def _type_answer(conn, row: dict, text: str, now: float) -> str:
     if surface.kind == "orca" and not _on_screen(row, _screen(surface)):
         return t("입력 못 함 (그 세션 화면을 못 찾음)")
     # 사용자 본인 말이라 그대로 입력. 채널로 온 글이라 터미널 입력처럼 relay 표시를 풀지 않게 기록
-    from stoner import guard
+    from stoner import guard, mailbox
     guard.typed(conn, row["session_id"], now)
     if not type_in(surface, text):
         return t("입력 못 함 (쓰던 글이나 확인 창이 있음)")
     conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = ? WHERE token = ?",
-                 (now, text[:200], row["token"]))
+                 (now, text[:mailbox.BODY_LIMIT], row["token"]))  # 웹의 대화·기록이 보낸 글을 그대로 보임
     return t("입력함 → {name}", name=_name(conn, row["session_id"]))
 
 

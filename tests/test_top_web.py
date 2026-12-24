@@ -1152,7 +1152,8 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
     monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     # 권한: 웹에서 y·n. 답은 event_log 에 남음 (비밀값 가림)
     assert answer("perm1", "maybe")[0] == 400
-    assert answer("perm1", "y") == (200, {"id": str(task_id), "result": "✅ 허용함"}) and picked == [("perm1", "y")]
+    assert answer("perm1", "y") == (400, {"error": "confirmDanger"}) and picked == []  # a part of it is hidden
+    assert answer("perm1", "y", confirm="허용") == (200, {"id": str(task_id), "result": "✅ 허용함", "answered": False}) and picked == [("perm1", "y")]
     logged = conn.execute("SELECT summary, source FROM event_log WHERE kind = 'web_approval'").fetchone()
     assert logged[1] == "web" and "허용" in logged[0] and "abc_credential_that_must_be_masked" not in logged[0]
     # 위험 확인: 웹엔 명령 원문(비밀값 가림), 허용은 '허용' 입력이 있어야 (쓰기 웹 토큰은 작업 세션도 읽을 수 있음)
@@ -1184,7 +1185,7 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
     picked.clear()
     monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 보냄: B", None))
     assert answer("choice1", "3")[0] == 400 and answer("other", "1")[0] == 404
-    assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B"}) and picked == [("choice1", "2")]
+    assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B", "answered": False}) and picked == [("choice1", "2")]
 
 
 class _NoticeChannel:
@@ -1242,6 +1243,37 @@ def test_web_answers_risky_permission_after_channel_notice(browser_api, seeded, 
         conn.execute("UPDATE remote_ask SET answered_at = NULL, created_at = ? WHERE token = ?",
                      (now - remote.ttl(conn) - 1, token))
     assert (task_ask() or {}).get("token") != token
+
+
+@pytest.mark.parametrize("command, shown, runs", [
+    ("echo auth=x|make production|cat", "echo auth=[가림]|make production|cat", True),
+    ("mysql -u root --password hunter2 shop", "mysql -u root --password [가림] shop", True),
+    ("PASSWORD=$(cat /tmp/p) ./deploy.sh", "PASSWORD=$(cat /tmp/p) ./deploy.sh", False),
+])
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_command_with_a_hidden_part_reads_as_in_the_channels_and_takes_two_steps(browser_api, seeded, monkeypatch, command, shown, runs):
+    """Only the secret is hidden, not what runs behind it. The server asks for the second step too, whatever the page did."""
+    from stoner import remote
+    conn, task_id = seeded
+    now, allowed = time.time(), []
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (allowed.append(choice) or "✅ 허용함", None))
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token, session_id, kind, tool_name, summary, command, state, created_at) VALUES ('hidden1', 'web-sid', 'permission', 'Bash', ?, ?, 'sent', ?)",
+                     (command, command, now))
+    row, = [row for row in _rows(browser_api, "responses") if row.get("ask", {}).get("token") == "hidden1"]
+    assert row["ask"]["summary"] == shown and bool(row["ask"].get("masked")) == runs
+    assert remote.shown(remote._rows(conn, "token = 'hidden1'")[0]) == shown
+
+    def answer(value, **extra):
+        status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True, payload={"token": "hidden1", "answer": value, **extra})
+        return status, json.loads(raw).get("error")
+
+    if runs:
+        assert answer("y") == (400, "confirmDanger") and answer("y", confirm="yes") == (400, "confirmDanger") and allowed == []
+        assert answer("n")[0] == 200 and allowed == ["n"]  # a refusal is always taken at once
+        assert answer("y", confirm="allow")[0] == 200 and allowed == ["n", "y"]
+    else:
+        assert answer("y")[0] == 200 and allowed == ["y"]
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -1548,7 +1580,7 @@ def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded,
     picked = []
     monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
-                                 payload={"token": "rec1", "answer": "y"})
+                                 payload={"token": "rec1", "answer": "y", "confirm": "allow"})  # a part of it is hidden
     assert status == 200 and picked == [("rec1", "y")]
 
     # 만료된 기록은 내용만 보이고 탭에서 답하게
@@ -1662,7 +1694,7 @@ def test_closed_prompt_is_gone_once_the_session_moved_on(closed_prompt):
 
 
 @pytest.mark.parametrize("browser_api", [True, False], indirect=True)
-@pytest.mark.parametrize("command", ["./db-shell password hunter2", "rm -rf dist && ./db-shell password hunter2 shop"])
+@pytest.mark.parametrize("command", ["source .env; ./db-shell hunter2", "rm -rf dist && source .env && ./db-shell hunter2 shop"])
 def test_commands_with_secrets_reach_only_the_prompt_that_can_answer_them(browser_api, closed_prompt, command):
     """가림 규칙이 못 잡는 비밀값: 답할 수 있는 창에는 보이고, 목록·읽기 전용·만료된 창에는 안 보임."""
     from stoner import remote
@@ -1885,7 +1917,7 @@ def test_web_needs_you_lists_prompts_of_sessions_without_tasks(browser_api, seed
         assert status == 405 and picked == []
         return
     assert status == 200, raw
-    assert json.loads(raw) == {"id": "session:lone-sid", "result": "✅ 허용함"} and picked == [("lone1", "y")]
+    assert json.loads(raw) == {"id": "session:lone-sid", "result": "✅ 허용함", "answered": False} and picked == [("lone1", "y")]
     # 다른 세션의 token 이나 끝난 세션은 거절
     status, _, _ = browser_api("/api/sessions/web-sid/answer", method="POST", same_origin=True,
                                payload={"token": "lone1", "answer": "y"})
@@ -2192,10 +2224,10 @@ def test_the_shared_token_alone_cannot_act_as_the_user(browser_api, closed_promp
     conn, now, _ = closed_prompt
     keys = []
     monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
-    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "│ Bash command │\n│   ./db-shell password hunter2 shop │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │")
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "│ Bash command │\n│   source .env; ./db-shell hunter2 shop │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │")
     monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a) or True)
     with conn:
-        _closed_prompt(conn, now, created_at=now - 5, summary="./db-shell password hunter2 shop", command="./db-shell password hunter2 shop",
+        _closed_prompt(conn, now, created_at=now - 5, summary="source .env; ./db-shell hunter2 shop", command="source .env; ./db-shell hunter2 shop",
                        danger=remote.SECRET)
     ours, = [row["ask"] for row in _rows(browser_api, "responses") if row.get("ask", {}).get("token")]
     assert "hunter2" in ours["summary"] and ours["keys"]
@@ -2715,7 +2747,7 @@ def test_answers_from_the_terminal_are_followed(seeded, quoted):
     answer, = answers.recent(conn, now)
     assert (answer.id, answer.task, round(answer.stopped)) == (mid, tid, 120)
     open_wait = conn.execute("SELECT 1 FROM session_wait WHERE session_id='web-sid' AND cleared_at IS NULL").fetchone()
-    assert bool(open_wait) != quoted  # 글 질문의 대기는 다음 턴이 지움
+    assert open_wait is None  # 글 질문도 첫 답이 닫음: 다른 창에서 한 번 더 답할 수 없게
 
 
 def test_a_plain_question_is_not_tied_to_one_of_several_tasks(seeded):
@@ -5047,7 +5079,7 @@ def test_browser_can_queue_dashboard_assets_for_two_tabs():
     from contextlib import ExitStack
 
     paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-inbox.js",
-             "/dispatch-history.js", "/conversation.js", "/clean.js", "/board.js", "/board.css"]
+             "/dispatch-history.js", "/conversation.js", "/clean.js", "/board-answer.js", "/board.js", "/board.css"]
     with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
         clients = []
         for path in paths * 2:
