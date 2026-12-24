@@ -72,6 +72,8 @@
 
 ![카드를 끌어 옮기고 되돌리기](images/web-ui/board-move.gif)
 
+![백로그 순서 바꾸기: 끄는 중, 놓은 뒤, 메뉴](images/web-ui/board-order.png)
+
 | 전 | 후 | 휴대폰 |
 | --- | --- | --- |
 | ![목록만 있던 할 일](images/web-ui/board-before.png) | ![보드로 본 할 일](images/web-ui/board-after.png) | ![휴대폰에서 본 보드](images/web-ui/board-phone.png) |
