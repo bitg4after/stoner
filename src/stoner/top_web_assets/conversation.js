@@ -4,7 +4,7 @@
 const conversation = (() => {
   const labels = {
     ko: {
-      replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말", notAnswer: "위 질문의 답으로 가지 않습니다.",
+      replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말", notAnswer: "위 질문의 답으로 가지 않습니다.", sentBeside: "말을 보냈습니다. 위 질문은 아직 답을 기다립니다.",
       closedQuestion: "요청이 닫히거나 교체됐습니다.", changes: n => "요청 이후 최근 활동 " + n + "건",
       checkDelivery: "전달 여부를 알 수 없습니다. 다시 보내기 전에 세션을 확인하세요.",
       answer: "질문에 글로 답장", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
@@ -29,7 +29,7 @@ const conversation = (() => {
       preview: "세션 화면", question: "질문", protected: "이 대화의 내용은 원래 세션에서 확인하세요."
     },
     en: {
-      replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it", notAnswer: "This does not answer the question above.",
+      replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it", notAnswer: "This does not answer the question above.", sentBeside: "Sent. The question above still waits for an answer.",
       closedQuestion: "The request was closed or replaced.", changes: n => "Recent activity since this request (" + n + ")",
       checkDelivery: "Delivery is uncertain. Check the session before sending again.",
       answer: "Type an answer", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
@@ -114,13 +114,15 @@ const conversation = (() => {
   }
   // A choice has its own buttons. What is typed below it is another message, and the agent goes on waiting.
   const beside = ({row, draft}) => row.aside || (row.ask?.kind === "choice" && draft.mode !== "answer" && row.message?.waitSince == null);
+  // Sent, and the question is still there: the line that is always there says so, and nothing moves.
+  const sentBeside = ({row, draft}) => beside({row, draft}) && draft.savedId && !draft.error && !draft.body;
   function showQuote() {
     const {row, draft} = current;
     const label = draft.mode === "answer" || draft.response ? "" : row.apart ? draft.quote?.label : draft.quote?.label || (row.message?.quote && row.cells[1]) ||
       (row.binding?.question && (row.questionLine || row.question || row.ask?.summary || `${text().question} #${row.binding.question}`));
     quote.hidden = !label && !beside(current);
     quote.replaceChildren();
-    if (beside(current) && !label) quote.append(node("small", text().notAnswer));
+    if (beside(current)) quote.append(node("small", sentBeside(current) ? text().sentBeside : text().notAnswer));
     if (!label) return;
     quote.append(node("span", "↩ " + label));
     if (draft.quote) {
@@ -158,7 +160,7 @@ const conversation = (() => {
     hint.dataset.shortcuts = String(hint.textContent === text().shortcuts);
     info.textContent = !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
       live?.closed ? text().disconnected : stale ? (live ? text().turnChanged : text().changed) :
-        live?.busy ? text().waiting : draft.feedback;
+        live?.busy ? text().waiting : sentBeside(current) ? "" : draft.feedback;
     info.dataset.warn = String(Boolean(stale || draft.error));
     showQuote();
   }
@@ -184,13 +186,14 @@ const conversation = (() => {
     change();
   }
   function suggest(label) {
-    if (!current || field.readOnly || form.hidden) return;
+    if (!current || field.readOnly || form.hidden) return false;
     const value = field.value;
     field.value = (value && value !== current.draft.suggestion ? value + "\n" : "") + label;
     current.draft.suggestion = label;
     change();
     field.focus({preventScroll:true});
     form.scrollIntoView({block:"nearest"});
+    return true;
   }
   const filters = get("reply-filters"), latest = get("reply-latest");
   const sourceSelect = get("task-source");

@@ -9,7 +9,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-from stoner import guard, mailbox, top_web_data as web, top_web_write
+from stoner import guard, mailbox, store, top_web_data as web, top_web_write
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ROWS = 120
@@ -341,15 +341,21 @@ def with_board_questions(conn, cards):
             for card in cards]
 
 
-def given(conn, now):
-    """What the user answered on the web in the last day, newest first. The page shows it again after a reload."""
+def given(conn, now, sid=None):
+    """What the user answered on the web in the last day, newest first. The page shows it again after a reload.
+    sid: all of it to one session, also before it went on under this ID."""
     from stoner import remote, top_board
     found = []
     # A press that the terminal refused is logged too, and the request may have been answered elsewhere since: only what was taken here counts.
+    ids = [row[0] for row in conn.execute("WITH RECURSIVE same(id) AS (SELECT ? UNION SELECT session_id FROM agent_session JOIN same ON continued_in = id) "
+                                          "SELECT id FROM same", (sid,))] if sid else []
+    mine = f"AND COALESCE(m.to_value, json_extract(e.payload, '$.session')) IN ({','.join('?' * len(ids))}) " if ids else ""
     events = conn.execute(
         "SELECT e.ts, e.payload, m.to_value FROM event_log e LEFT JOIN message m ON e.kind = 'top_message' AND m.id = json_extract(e.payload, '$.id') "
         "WHERE e.ts > ? AND (e.kind = 'web_answer' OR e.kind = 'web_approval' AND json_extract(e.payload, '$.answered') "
-        "OR e.kind = 'top_message' AND json_extract(e.payload, '$.answered.since') IS NOT NULL) ORDER BY e.ts DESC LIMIT 60", (now - 86400,)).fetchall()
+        "OR e.kind = 'top_message' AND json_extract(e.payload, '$.answered.since') IS NOT NULL) " + mine + "ORDER BY e.ts DESC LIMIT 60",
+        (now - 86400, *ids)).fetchall()
+    whole = bool(sid)
     for at, payload, sid in events:
         payload = json.loads(payload)
         token, mid, task = payload.get("token"), payload.get("id"), payload.get("work") if "token" in payload else payload["answered"]["task"]
@@ -369,8 +375,8 @@ def given(conn, now):
             said = row[0]
         name = conn.execute("SELECT COALESCE((SELECT title FROM task WHERE id = ?), (SELECT title FROM agent_session WHERE session_id = ?))",
                             (task, sid)).fetchone()[0]
-        found.append({"card": "session:" + sid, "task": task, "at": at, "title": top_board.title(name), "kind": kind,
-                      "asked": web._text(asked)[:300], "said": web._text(said)[:200]})
+        found.append({"card": "session:" + store.resolve_session(conn, sid), "task": task, "at": at, "title": top_board.title(name), "kind": kind,
+                      "asked": web._text(asked)[:300], "said": web._text(said)[:4000 if whole else 200]})
     return found
 
 
@@ -410,9 +416,9 @@ def timeline(conn, sid, now, *, task=None):
             item.update(root=roots[0], canQuote=False)
     terminal = _terminal(session[0], sid)
     # The answers to its questions. One that was typed into the terminal stands there as the user's own words.
-    for item in given(conn, now):
-        if item["card"] == "session:" + sid and item["kind"] and not any(
-                row["mine"] and row.get("text", "").strip() == item["said"] and abs(row["time"] - item["at"]) < 120 for row in terminal):
+    for item in given(conn, now, sid):
+        if item["kind"] and not any(
+                row["mine"] and row.get("text", "").split() == item["said"].split() and abs(row["time"] - item["at"]) < 120 for row in terminal):
             history.append({"id": f"answer-{item['at']}", "time": item["at"], "mine": True, "kind": "answer", "source": "top", "stage": "", "parent": None,
                             "canQuote": False, "text": item["said"], "asked": item["asked"], "ask": item["kind"],
                             **({"root": roots[0]} if roots and item["task"] == task else {})})

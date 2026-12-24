@@ -270,8 +270,9 @@ def _task_references(conn, task, tags, jira_base):
 
 
 # Marks that change the order of the text around them, or cannot be told from a space or nothing: a command must not look like another one.
-_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\xad\u061c\u115f\u1160\u1680\u180e\u034f\u17b4\u17b5\u2800\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\u3164\ufeff\uffa0"
-                     "\U000e0000-\U000e007f]")
+_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\xad\u061c\u115f\u1160\u1680\u180e\u034f\u17b4\u17b5\u180b-\u180d\u180f\u2800\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\u3164\ufeff\uffa0\ufff0-\ufffb"
+                     "\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+                     "|(?<![\u2190-\u2bff\U0001f000-\U0001faff])[\ufe00-\ufe0f]")  # after a symbol these only choose the picture
 
 
 def _seen(text: str | None) -> str:
@@ -322,7 +323,7 @@ def _open_asks(conn, sid, now):
     for row in rows:
         if now - row["created_at"] > (remote.QUESTION_TTL if row["kind"] == "question" else limit):
             continue
-        if row["state"] == "done" and remote._moved_on(conn, row):
+        if row["state"] == "done" and remote._moved_on(conn, row) or row["kind"] == "question" and remote.went_on(conn, sid, row["created_at"]):
             continue
         ask = _request(row)
         if unread(row):

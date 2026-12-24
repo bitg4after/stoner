@@ -30,6 +30,7 @@ const boardAnswers = (() => {
       elsewhere: "이 요청이 있는 화면 열기", retry: "전달됐는지 알 수 없습니다. 같은 답을 다시 보내도 두 번 전달되지 않습니다.",
       check: "이미 전달됐을 수 있습니다. 대화를 확인한 뒤 다시 답해 주세요.",
       still: "답을 보냈지만 에이전트가 아직 기다리고 있습니다.", closed: "질문이 그사이 닫히거나 바뀌었습니다.",
+      unsent: asked => `보내기 전에 닫힌 질문: "${asked}"`, inChat: "대화에서 보내기", discard: "지우기", about: (asked, body) => asked ? `"${asked}" 질문에 대한 내 답입니다: ${body}` : body,
       missed: (said, why) => `전달되지 않은 답: ${said}. ${why}`,
       unsure: said => `전달됐는지 확인하지 못한 답: ${said}. 대화에서 확인해 주세요.`},
     en: {hint: "Type your answer", to: name => `Answer ${name}`, send: "Send answer", sending: said => `Sending: ${said}`,
@@ -37,6 +38,7 @@ const boardAnswers = (() => {
       elsewhere: "Open the page with this request", retry: "It is unknown whether this arrived. Sending the same answer again delivers it only once.",
       check: "It may have arrived. Check the chat before you answer again.",
       still: "Your answer was sent, but the agent is still waiting.", closed: "The question closed or changed in the meantime.",
+      unsent: asked => `The question closed before you sent this: "${asked}"`, inChat: "Send in the chat", discard: "Discard", about: (asked, body) => asked ? `My answer to "${asked}": ${body}` : body,
       missed: (said, why) => `Not delivered: ${said}. ${why}`,
       unsure: said => `It is unknown whether this arrived: ${said}. Check the chat.`},
   };
@@ -93,8 +95,9 @@ const boardAnswers = (() => {
   // The line that says what happened to an answer. It takes the focus, so that a second Enter never answers anything.
   const report = (card, says, cls) => make("p", {class: cls, role: "status", tabindex: "-1", "data-key": "state:" + card.id}, says);
 
-  function textField(row, card, state) {
+  function textField(row, card, state, asked) {
     const t = text(), id = key(row);
+    Object.assign(state, {card, asked});
     const submit = button("send:" + id, t.send, () => send(row, card, field.value.trim(), field.value.trim()), {class: "main", disabled: !state.body.trim()});
     const field = make("textarea", {rows: "1", maxlength: row.ask.token ? "2000" : "4000", placeholder: t.hint,
       "aria-label": t.to(card.title), "data-key": "text:" + id, oninput: () => {
@@ -117,8 +120,26 @@ const boardAnswers = (() => {
       () => fill(label), {class: "option"})), make("div", {class: "write"}, field, submit)];
   }
 
+  // What was being written when its question closed. It stays where it was, and goes nowhere by itself: not to the next question either.
+  const left = id => [...entries.values()].filter(state => state.closed && (!id || state.card.id === id));
+  function remains(state, toChat) {
+    const t = text();
+    const field = make("textarea", {rows: "1", maxlength: "4000", "aria-label": t.unsent(state.asked), "data-key": "text:" + state.key, oninput: () => {
+      state.body = field.value;
+      if (send) send.disabled = !field.value.trim();
+    }, onkeydown: event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) event.preventDefault(); }});  // it was meant to send
+    const send = toChat && button("carry:" + state.key, t.inChat, () => toChat(state, t.about(state.asked, state.body.trim())), {disabled: !state.body.trim()});
+    field.value = state.body;
+    return make("div", {class: "answer left", role: "group", "aria-label": t.to(state.card.title)}, make("p", {class: "refused", role: "alert"}, state.why || t.unsent(state.asked)),
+      make("div", {class: "write"}, field), make("div", {class: "row"}, send, button("drop:" + state.key, t.discard, () => {
+        drop(state);
+        changed(state.card, state);
+      })));
+  }
+  const drop = state => { entries.delete(state.key); };
+
   // pane: the chat is open, the only place where a risky command can be allowed. cut: the card shows only the beginning. open: shows the chat of this card.
-  function controls(row, card, {pane = false, cut = false, open}) {
+  function controls(row, card, {pane = false, cut = false, open, asked = ""}) {
     const state = entry(row), {ask} = row, t = text(), id = key(row), what = kind(row);
     // A changed assignment draws the controls again, with the address that the server will accept.
     const box = make("div", {class: "answer", role: "group", "aria-label": t.to(card.title), "data-to": JSON.stringify([row.message?.replyTo, row.binding])});
@@ -130,25 +151,25 @@ const boardAnswers = (() => {
     if (what === "permission" && !cut && !ask.masked) return add(box, make("div", {class: "row"}, act("allow", t.allow, "y", "main"), act("deny", t.deny, "n")));
     if (what === "danger" || what === "permission") {
       if (!pane) return add(box, make("div", {class: "row"}, button("open:" + id, cut && !ask.danger ? t.openWhole : t.openToAllow, open, {class: "opens"}), act("deny", t.deny, "n")));
-      const allow = button("allow:" + id, t.allow, () => send(row, card, t.allow, "y", {confirm: typed.value.trim()}));
+      const allow = button("allow:" + id, t.allow, () => send(row, card, t.allow, "y", {confirm: typed.value.trim().toLowerCase()}));
       const typed = make("input", {placeholder: words().typeAllow, "aria-label": words().typeAllow, "data-key": "confirm:" + id, autocomplete: "off", autocapitalize: "none",
         oninput: () => {
           state.confirm = typed.value;
-          allow.disabled = !["허용", "allow"].includes(typed.value.trim());
+          allow.disabled = !["허용", "allow"].includes(typed.value.trim().toLowerCase());
         }, onkeydown: event => {
           if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
           event.preventDefault();
           if (!event.repeat) allow.click();
         }});
       typed.value = state.confirm;
-      allow.disabled = !["허용", "allow"].includes(typed.value.trim());
+      allow.disabled = !["허용", "allow"].includes(typed.value.trim().toLowerCase());
       return add(box, ask.danger && make("p", {class: "risk"}, words().askDanger(ask.danger)), ask.masked && make("p", {class: "risk"}, t.masked), make("div", {class: "row"}, typed, allow, act("deny", t.deny, "n")));
     }
     if (what === "choice") {
       return add(box, ask.options.map((label, i) => add(act("pick" + i, label, String(i + 1), "option"),
         ask.details?.[i] && make("small", {}, ask.details[i]))));
     }
-    if (what === "question") return add(box, textField(row, card, state));
+    if (what === "question") return add(box, textField(row, card, state, asked));
     if (what === "screen") return add(box, pane ? askPanel(row) : button("open:" + id, t.screen, open, {class: "opens"}));
     if (row.managed) return add(box, button("open:" + id, t.elsewhere, () => openView("responses", row.id), {class: "opens"}));
     return add(box, make("p", {class: "why"}, ask.danger ? words().permissionAtTerminal : words().askNotes[ask.note] || words().askElsewhere));
@@ -163,7 +184,7 @@ const boardAnswers = (() => {
     if (["PageDown", "PageUp", "ArrowDown", "ArrowUp", "Home", "End", " "].includes(event.key)) byHand = performance.now();
   }, true);
   function protect(area) {
-    let known = new Map(), press = null;
+    let known = new Map(), press = null, took = null;
     const id = el => el.dataset.key ? el.dataset.key + "\n" + el.textContent : el;
     function look(el) {
       const {x, y} = el.getBoundingClientRect(), at = {x, y, left: x, top: y};
@@ -210,9 +231,14 @@ const boardAnswers = (() => {
       const el = answer(event), pointer = event.detail > 0, began = pointer && press;  // the focus follows a button that moves
       press = null;
       if (!event.isTrusted) return;
-      const opens = !el && pointer && event.target.closest(OPENS);
-      if (opens && slipped(opens, event.timeStamp)) return refuse(event, opens);
-      if (!el || (steady(el, event.timeStamp, pointer) && (!began || (began.el === id(el) && began.steady)))) return;
+      const opens = !el && pointer && event.target.closest(OPENS), card = event.target.closest("[data-card]")?.dataset.card;
+      // The second tap of a double tap on an answer: the button is gone, and the card is under the finger.
+      if (opens && (slipped(opens, event.timeStamp) || (took && took.card === card && event.timeStamp - took.at < QUIET))) return refuse(event, opens);
+      if (!el) return;
+      if (steady(el, event.timeStamp, pointer) && (!began || (began.el === id(el) && began.steady))) {
+        took = {card, at: event.timeStamp};
+        return;
+      }
       refuse(event, el);
     }, true);
     function refuse(event, el) {
@@ -226,17 +252,19 @@ const boardAnswers = (() => {
   }
 
   // rows: every request that is open now. What was typed or refused for a question that closed goes to lost, never to
-  // the next question.
+  // the next question. Text stays for a day.
   function reconcile(rows, lost) {
     if (rows.some(row => row.ask?.note === "connect")) return;  // the key of this browser was taken back: nothing is known to have closed
     const open = new Set(rows.map(key));
     for (const [id, state] of entries) {
       if (state.sending) continue;
       if (open.has(id)) {
-        state.seen = Date.now();
+        Object.assign(state, {seen: Date.now(), closed: 0, why: ""});
         continue;
       }
-      if (!state.done && (state.error || state.body.trim())) lost(state);
+      if (state.closed && state.body.trim() && Date.now() - state.closed < 864e5) continue;
+      if (!state.done && !state.closed && (state.error || state.body.trim())) lost(state);
+      if (state.closed && state.body.trim()) continue;
       entries.delete(id);
     }
   }
@@ -251,7 +279,7 @@ const boardAnswers = (() => {
 
   // What was typed survives a reload in this tab. "allow" is typed again. An answer on its way keeps its request ID: sent again, it counts once.
   const store = () => [...entries.values()].filter(state => !state.done && (state.sending || state.body.trim()))
-    .map(({key, body, title, error, unsure, signature, request, said, card, sending}) => ({key, body, title, signature, request, said, card, confirm: "",
+    .map(({key, body, title, error, unsure, signature, request, said, card, sending, asked, closed, why}) => ({key, body, title, signature, request, said, card, asked, closed, why, confirm: "",
       error: sending ? text().retry : error, unsure: sending ? unsure || said : unsure}));
   const restore = kept => { for (const state of kept) if (!entries.has(state.key)) entries.set(state.key, state); };
 
@@ -263,7 +291,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {key, kind, unconnected, store, restore, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
+  return {key, kind, unconnected, left, remains, drop, store, restore, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
     missed: state => state.unsure ? text().unsure(state.unsure) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();

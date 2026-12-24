@@ -811,8 +811,9 @@ RUN_WAIT = "run"  # wait_reason: 이 세션이 낸 실행·작업 요청이 사�
 def question_since(conn, sid, now: float) -> float | None:
     """채널에 올린 글 질문이 아직 답을 기다리면 그 시각 (웹 '내 응답' 과 같은 조건, top_web_data._open_asks)."""
     from stoner import remote
-    return conn.execute("SELECT MIN(created_at) FROM remote_ask WHERE session_id = ? AND state IN ('sent', 'forwarded') AND kind = 'question' "
-                        "AND answered_at IS NULL AND created_at >= ?", (sid, now - remote.QUESTION_TTL)).fetchone()[0]
+    return next((at for token, at in conn.execute(
+        "SELECT token, created_at FROM remote_ask WHERE session_id = ? AND state IN ('sent', 'forwarded') AND kind = 'question' "
+        "AND answered_at IS NULL AND created_at >= ? ORDER BY created_at", (sid, now - remote.QUESTION_TTL)) if not remote.went_on(conn, sid, at)), None)
 
 
 def approval_since(conn, sid, now: float) -> float | None:

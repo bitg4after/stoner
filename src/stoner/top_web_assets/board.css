@@ -115,6 +115,9 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 .write textarea, .answer input { box-sizing: border-box; min-width: 0; min-height: 2.35rem; padding: .4rem .65rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: inherit; font: inherit; }
 .write textarea { flex: 1; resize: none; field-sizing: content; max-height: 9rem; line-height: 1.5; }
 .answer input { width: 8rem; }
+.answer.left { padding: .6rem .7rem; border: 1px dashed var(--wait); border-radius: .4rem; }
+.answer.left .refused { border: 0; padding: 0; color: var(--ink); overflow-wrap: anywhere; }
+#board .answer.left + .ask { margin-top: .8rem; }
 .answer :is(.why, .risk) { color: var(--soft); font-size: var(--small); }
 #board-stage .said { margin-top: .4rem; font-size: var(--small); font-weight: 600; }
 .refused { padding-inline-start: .7rem; border-inline-start: 3px solid var(--wait); font-size: var(--small); }
@@ -205,7 +208,7 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 
 @media (prefers-reduced-motion: no-preference) {
   #board .arrived { animation: board-arrived 1.6s ease-out; }
-  @keyframes board-arrived { from { border-color: var(--strong); box-shadow: 0 0 0 2px var(--strong); } to { box-shadow: 0 0 0 2px transparent; } }
+  @keyframes board-arrived { from { background: color-mix(in srgb, var(--strong) 22%, var(--surface)); } }
 }
 
 #board .tabs { flex: none; display: flex; margin: 0 -.9rem .8rem; padding: 0 .25rem; border-bottom: 1px solid var(--line); }

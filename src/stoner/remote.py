@@ -2227,11 +2227,16 @@ def answer_reply(conn, thread_ref: str, reply_to_ext: str | None, text: str, now
     return _type_answer(conn, row, text, now)
 
 
+def went_on(conn, sid: str, asked: float) -> bool:
+    """질문을 올린 뒤 그 세션에 새 말이 들어갔는지: 터미널에서 답했거나 다른 일로 넘어가 이 질문에는 더 답할 수 없음."""
+    last = conn.execute("SELECT last_prompt_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    return bool(last and last[0] and last[0] > asked + STALE_SLACK)
+
+
 def _type_answer(conn, row: dict, text: str, now: float) -> str:
     if row["state"] not in ("sent", "forwarded") or now - row["created_at"] > QUESTION_TTL:
         return t("이미 처리됐거나 만료됨")
-    last = conn.execute("SELECT last_prompt_at FROM agent_session WHERE session_id = ?", (row["session_id"],)).fetchone()
-    if last and last[0] and last[0] > row["created_at"] + STALE_SLACK:
+    if went_on(conn, row["session_id"], row["created_at"]):
         conn.execute("UPDATE remote_ask SET state = 'stale' WHERE token = ?", (row["token"],))
         return t("그 세션이 이미 다음으로 넘어감")
     surface = _surface(conn, row["session_id"], row)

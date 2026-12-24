@@ -108,9 +108,11 @@ def test_a_press_never_answers_the_question_that_took_its_place(dispatcher_page,
     states = dict(conn.execute("SELECT token, state FROM remote_ask"))
     assert states["b-1"] == "sent" and states.get("a-2", "sent") == "sent"
     pane = page.locator("#board-pane")
-    expect(pane).to_be_visible()  # the second press only opened the chat, where the button had been
+    expect(pane).to_be_hidden()  # the second press did nothing: the title of the card is where the button had been
     if replaced:
+        card.locator(".open").click()
         expect(pane.locator(".ask")).to_be_focused()
+        page.wait_for_timeout(QUIET)
         _button(pane, "Allow").click()
         expect(card).to_contain_text("You answered: Allow")
         assert delivered == [("a-2", "y")]
@@ -127,12 +129,22 @@ def test_text_for_a_closed_question_is_kept_but_never_sent_to_the_next_one(dispa
     _ask(conn, "a", "a-2", kind="question", summary="Delete it?")
     _refresh(page)
     expect(card).to_contain_text("Delete it?")
-    expect(card.locator("textarea")).to_have_value("")
-    expect(page.locator("#board-log.lost")).to_be_visible()  # marked until it is read
-    expect(_button(card, "Send answer")).to_be_disabled()
+    left, new = card.locator(".answer.left"), card.locator(".answer:not(.left)")
+    expect(new.locator("textarea")).to_have_value("")
+    expect(_button(new, "Send answer")).to_be_disabled()
+    expect(left).to_contain_text('The question closed before you sent this: "Which name?"')
+    expect(left.locator("textarea")).to_have_value("half an answer")
+    expect(left.locator("textarea")).to_be_focused()  # the hand is still there
+    page.keyboard.type(", and more")
     page.keyboard.press("Enter")
-    expect(page.locator("#board-log summary")).to_contain_text("half an answer")
     page.wait_for_timeout(QUIET)
+    page.reload()
+    expect(left.locator("textarea")).to_have_value("half an answer, and more")
+    expect(new.locator("textarea")).to_have_value("")
+    page.wait_for_timeout(QUIET)
+    _button(left, "Send in the chat").click()
+    expect(page.locator("#reply-body")).to_have_value('My answer to "Which name?": half an answer, and more')
+    expect(page.locator(".answer.left")).to_have_count(0)
     assert delivered == []
 
 
@@ -368,6 +380,7 @@ def test_choices_and_the_way_back_to_other_pages(dispatcher_page, seeded, delive
     _button(card, "48").click()
     expect(card).to_contain_text("You answered: 48")
     assert delivered == [("a-1", "2")]
+    page.wait_for_timeout(QUIET)
     card.locator(".open").click()
     expect(page.locator("#board-pane #conversation")).to_be_visible()
     _button(page.locator("#board-pane"), f"Show task #{tid}").click()
@@ -406,10 +419,12 @@ def test_a_question_asked_in_a_reply_gets_its_own_answer(dispatcher_page, seeded
     expect(card).to_contain_text("Delete the old one?")
     answers = "SELECT body, reply_to FROM message WHERE sender='user'"
     assert conn.execute(answers).fetchall() == []
-    expect(card.locator("textarea")).to_have_value("")
+    expect(card.locator(".left textarea")).to_have_value("Blue")
+    field = card.locator(".answer:not(.left) textarea")
+    expect(field).to_have_value("")
     page.wait_for_timeout(QUIET)
-    card.locator("textarea").fill("Yes")
-    card.locator("textarea").press("Enter")
+    field.fill("Yes")
+    field.press("Enter")
     expect(card).to_contain_text("You answered: Yes")
     assert conn.execute(answers).fetchall() == [("Yes", second)] and first != second
     assert conn.execute("SELECT count(*) FROM session_wait WHERE cleared_at IS NULL").fetchone()[0] == 0
@@ -706,11 +721,13 @@ def test_typing_goes_on_in_the_same_card_when_its_question_is_replaced(dispatche
     _close(conn, "b-1")
     _ask(conn, "b", "b-2", 30, kind="question", summary="Delete it?")
     _refresh(page)
-    expect(card.locator(".ask")).to_be_focused()
+    expect(card).to_contain_text("Delete it?")
     page.keyboard.type(" blue one")
     page.keyboard.press("Enter")
     page.wait_for_timeout(200)
     expect(page.locator("#board-pane")).to_be_hidden()
+    expect(card.locator(".left textarea")).to_have_value("use the blue one")
+    expect(card.locator(".answer:not(.left) textarea")).to_have_value("")
     assert delivered == []
 
 
@@ -1360,7 +1377,7 @@ def test_the_choices_of_a_reply_fill_the_field(dispatcher_page, seeded):
     expect(field).to_have_value("Not the dark one.\nBlue")
 
 
-def test_text_written_after_a_refusal_is_kept_in_the_log(dispatcher_page, seeded, delivered, monkeypatch):
+def test_text_written_after_a_refusal_stays_on_the_card(dispatcher_page, seeded, delivered, monkeypatch):
     page, expect = dispatcher_page
     conn, _ = seeded
     _ask(conn, "a", "a-1", kind="question", summary="Which name?")
@@ -1374,7 +1391,8 @@ def test_text_written_after_a_refusal_is_kept_in_the_log(dispatcher_page, seeded
     assert page.evaluate("board.unsent()")
     _close(conn, "a-1")
     _refresh(page)
-    expect(page.locator("#board-log li", has_text="a much better answer")).to_have_count(1)
+    expect(card.locator(".left")).to_contain_text("Not delivered: blue. The tab is busy")
+    expect(card.locator(".left textarea")).to_have_value("a much better answer")
 
 
 @pytest.mark.parametrize("second", ["Allow", "Deny"])
@@ -1558,7 +1576,11 @@ def test_a_question_that_closes_while_its_answer_is_on_the_way(dispatcher_page, 
     expect(page.locator("#board-log")).to_contain_text("You answered: blue" if arrived else "Not delivered: blue. Too late")
     page.mouse.move(5, 5)
     page.evaluate("document.activeElement.blur()")
-    expect(_card(page, "session:a", "mine")).to_have_count(0, timeout=7000)
+    if arrived:
+        expect(_card(page, "session:a", "mine")).to_have_count(0, timeout=7000)
+    else:  # what was written can still be sent in the chat
+        page.wait_for_timeout(6000)
+        expect(card.locator(".left textarea")).to_have_value("blue")
     expect(page.locator("#board .clear")).to_have_count(1 if arrived else 0)
 
 
@@ -2154,7 +2176,7 @@ def test_a_reload_loses_neither_the_answers_nor_what_was_being_written(browser_a
     history.locator("summary").click()
     expect(history).to_contain_text('Work of a: "Which way?" You answered: Clean')
     expect(history).to_contain_text('Work of b: "npm run test" You answered: Deny')
-    expect(history).to_contain_text("closes before it is sent")
+    expect(_card(page, "session:d").locator(".left textarea")).to_have_value("closes before it is sent")
     assert history.locator("li", has_text="You answered: Clean").count() == 1
     expect(_card(page, "session:c").locator("textarea")).to_have_value("the short one, because")
     history.get_by_role("button", name="You answered: Clean").click()  # each line leads to its agent
@@ -2379,3 +2401,185 @@ def test_the_chat_calls_the_agent_by_its_name(dispatcher_page, seeded):
     _card(page, "session:a").locator(".open").click()
     said = page.locator("#board-pane #reply-history article", has_text="I need the network")
     expect(said.locator("strong")).to_have_text("Claude")
+
+
+def test_text_stays_in_view_when_its_question_was_answered_elsewhere(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    _ask(conn, "a", "a-1", kind="question", summary="Which name?")
+    _ask(conn, "b", "b-1", 30)
+    _open(page)
+    card = _card(page, "session:a")
+    card.locator("textarea").fill("a long answer")
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answer='x', answered_at=? WHERE token='a-1'", (now,))
+        _turn(conn, "a", now)
+    _refresh(page)
+    expect(_card(page, "session:a", "mine").locator(".answer.left textarea")).to_be_focused()
+    expect(page.locator('[data-column="mine"] .name span')).to_have_text("1")  # only what waits is counted
+    page.wait_for_timeout(6000)
+    expect(card.locator("textarea")).to_have_value("a long answer")
+    page.locator("#board-skip").focus()
+    page.keyboard.press("Enter")
+    expect(_card(page, "session:b").locator(".ask")).to_be_focused()
+    page.wait_for_timeout(QUIET)
+    _button(card, "Discard").click()
+    expect(_card(page, "session:a", "work")).to_be_visible()
+    page.reload()
+    expect(_card(page, "session:a", "work")).to_be_visible()
+
+
+def test_the_words_that_change_an_answer_are_about_the_line_above_them(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, summary="npm run migrate")
+    _open(page)
+    _card(page, "session:a").locator(".open").click()
+    pane, field = page.locator("#board-pane"), page.locator("#reply-body")
+    change = pane.get_by_role("button", name="Write to change the answer")
+    page.wait_for_timeout(QUIET)
+    _button(pane, "Deny").click()
+    expect(pane.locator(".said[data-sign]")).to_have_text("You answered: Deny")
+    expect(change).to_be_visible()
+    _ask(conn, "a", "a-2", 5, summary="npm run test")
+    _refresh(page)
+    page.wait_for_timeout(QUIET)
+    _button(pane, "Allow").click()
+    expect(pane.locator(".said[data-sign]")).to_have_text("You answered: Allow")
+    change.click()
+    expect(field).to_have_value(re.compile('"Allow" to "npm run test"'))
+    field.fill("")
+    for asked, said in (("npm run migrate", "Deny"), ("npm run test", "Allow"), ("npm run migrate", "Deny")):
+        page.locator("#board-log summary").click()
+        page.locator("#board-log").get_by_role("button", name=asked).click()
+        expect(pane).to_contain_text(f"{asked} You answered: {said}")
+        change.click()
+        expect(field).to_have_value(re.compile(f'"{said}" to "{asked}"'))
+        field.fill("")
+
+
+def test_a_question_that_was_answered_in_the_terminal_waits_nowhere(browser_api, seeded):
+    from tests.test_top_board import _board
+    from tests.test_top_web import _rows
+    conn, _ = seeded
+    now = time.time()
+    _ask(conn, "a", "q-1", 300, "question", "Which name?")
+    assert tasks.question_since(conn, "a", now) == pytest.approx(now - 300, abs=1)
+    with conn:
+        _turn(conn, "a", now - 200)
+    assert tasks.question_since(conn, "a", now) is None
+    row, = [row for row in _rows(browser_api) if row["cells"][2] == "Work of a"]
+    assert row["state"] == "working" and not row.get("ask")
+    assert _board(browser_api)[1]["session:a"]["column"] == "work"
+
+
+def test_the_history_keeps_the_keyboard_where_it_is(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    for n, sid in enumerate("abc"):
+        _ask(conn, sid, f"{sid}-1", 90 - n, summary=f"command {sid}")
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    for sid in "ab":
+        _button(_card(page, f"session:{sid}"), "Allow").click()
+        expect(_card(page, f"session:{sid}")).to_contain_text("You answered: Allow")
+    page.locator("#board-log summary").click()
+    line = page.locator("#board-log").get_by_role("button", name="command a")
+    line.focus()
+    _refresh(page)
+    _ask(conn, "d", "d-1", 1)
+    with conn:
+        _turn(conn, "c", time.time())
+        conn.execute("UPDATE remote_ask SET state='stale' WHERE token='c-1'")
+        conn.execute("UPDATE session_wait SET cleared_at=? WHERE session_id='c'", (time.time(),))
+    _refresh(page)
+    expect(page.locator("#board-log ul")).to_contain_text("moved to")
+    expect(line).to_be_focused()
+
+
+@pytest.mark.parametrize("width", [853, 1000])
+def test_the_history_opens_inside_the_window(dispatcher_page, seeded, delivered, width):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, summary="a rather long command --with=" + "x" * 60)
+    _open(page, width, 533)
+    deny = _button(_card(page, "session:a"), "Deny")
+    deny.scroll_into_view_if_needed()
+    page.wait_for_timeout(QUIET)
+    deny.click()
+    expect(page.locator("#board-log")).to_be_visible()
+    page.locator("#board-log summary").click()
+    box = page.locator("#board-log ul").bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= width
+
+
+def test_a_message_beside_a_question_is_confirmed_where_it_was_written(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90)
+    _transcript("a", [("assistant", "I need the network for this")])
+    _open(page, 1280, 800)
+    _card(page, "session:a").locator(".open").click()
+    pane, line = page.locator("#board-pane"), page.locator("#reply-quote")
+    page.locator("#reply-body").fill("Use the other branch")
+    allow = _button(pane, "Allow")
+    was = allow.bounding_box()
+    page.locator("#reply-send").click()
+    expect(line).to_contain_text("Sent. The question above still waits for an answer.")
+    expect(line).to_be_in_viewport()
+    assert allow.bounding_box() == was
+    page.locator("#reply-body").fill("And")
+    expect(line).to_contain_text("This does not answer the question above.")
+
+
+def test_a_double_tap_on_an_answer_does_not_open_the_chat(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    for n, sid in enumerate("ab"):
+        _ask(conn, sid, f"{sid}-1", 90 - n)
+    _open(page, 390, 844)
+    page.wait_for_timeout(QUIET)
+    at = _button(_card(page, "session:a"), "Allow").bounding_box()
+    x, y = at["x"] + at["width"] / 2, at["y"] + at["height"] / 2
+    page.mouse.click(x, y)
+    page.wait_for_timeout(200)
+    page.mouse.click(x, y)
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    expect(page.locator("#board-pane")).to_be_hidden()
+    assert delivered == [("a-1", "y")]
+
+
+def test_the_word_may_be_typed_as_the_button_says_it(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, summary="rm -rf old", danger="삭제")
+    _open(page)
+    _card(page, "session:a").locator(".open").click()
+    pane = page.locator("#board-pane")
+    pane.locator(".answer input").fill("Allow")
+    page.wait_for_timeout(QUIET)
+    _button(pane, "Allow").click()
+    expect(pane).to_contain_text("You answered: Allow")
+    assert delivered == [("a-1", "y")]
+
+
+def test_a_conversation_holds_every_answer_once_and_whole(browser_api, seeded):
+    conn, _ = seeded
+    long = "a rather long answer " * 14
+    _ask(conn, "old", "o-1", 900, "question", "Before?")
+    _ask(conn, "a", "a-1", 100, "question", "Which name?")
+    now = time.time()
+    _transcript("a", [("user", long.replace(" answer", "\nanswer"), {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 9))})])
+    with conn:
+        conn.execute("UPDATE agent_session SET continued_in='a', ended_at=? WHERE session_id='old'", (now - 500,))
+        for n, (token, sid, said) in enumerate([("o-1", "old", "first"), ("a-1", "a", long.strip())]):
+            conn.execute("UPDATE remote_ask SET state='done', answer=?, answered_at=? WHERE token=?", (said, now, token))
+            conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source) VALUES(?,'web_answer','x',?,'top')",
+                         (now - 10 + n, json.dumps({"token": token, "session": sid, "work": None})))
+        conn.executemany("INSERT INTO event_log(ts,kind,summary,payload,source) VALUES(?,'web_answer','x',?,'top')",
+                         [(now, json.dumps({"token": "none", "session": "b", "work": None})) for _ in range(70)])
+    rows = json.loads(browser_api("/api/sessions/a/timeline")[2])["rows"]
+    said = [row["text"] for row in rows if row["kind"] == "answer"]
+    assert said == ["first"]  # the other one stands there as what the user typed
+    assert sum((row.get("text") or "").split() == long.split() for row in rows) == 1
