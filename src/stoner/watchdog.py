@@ -925,6 +925,8 @@ def expired_asks(conn: sqlite3.Connection, now: float) -> str | None:
 
 
 def prune(conn: sqlite3.Connection, now: float) -> None:
+    from stoner import news
+    news.prune(conn, now)  # Also runs when source polling is disabled.
     cutoff = now - 2 * WINDOW
     # 만료 질문 알림 기록은 ASK_WINDOW 동안 남김 (지우면 같은 질문을 다시 알림). 배정 failover 기록(LEASE_KINDS)은 그 배정이
     # 끝날 때 lease_failover 가 지움 — 열린 배정의 후보 알림을 기간이 지났다고 지우면 같은 후보를 다시 알림
