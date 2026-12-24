@@ -795,3 +795,26 @@ def test_board_migrates_ack_and_title_provenance_and_indexes_replies(conn):
         assert all("TEMP B-TREE" not in row[-1] for row in plan)
         handoff(migrated, source, subject=None)
         assert tasks.board(migrated, NOW)[0][0].task.title == "Legacy explicit title"
+
+
+def test_a_finished_task_says_that_its_pull_request_is_still_open(conn):
+    """목록은 '완료', 보드는 '검토·머지 대기' 라 어느 쪽이 맞는지 몰랐음."""
+    task_id = handoff(conn, channel_request(conn)) and only(conn).id
+    with conn:
+        conn.execute("UPDATE task SET state = 'done', created_at = ?, done_at = ? WHERE id = ?", (NOW - 900, NOW - 600, task_id))
+        conn.execute("INSERT INTO session_pr (session_id, url, created_at) VALUES (?, 'u18', ?)", (WORK, NOW - 700))
+        conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+                     "VALUES ('u18', 'o/r', 18, 'h', 'main', 'OPEN', 'w', ?, ?)", (NOW - 700, NOW - 620))
+
+    def line():
+        row = next(r for r in tasks.board(conn, NOW)[1] if r.task.id == task_id)
+        return row.shown_state, tasks.quiet_label(row, NOW)
+
+    assert line() == ("done", "PR #18 검토·머지 대기")
+    with conn:  # 같은 때 다른 일도 했으면 어느 일의 PR 인지 모름
+        other = tasks.add(conn, "다른 일", NOW - 800, owner=WORK)
+    assert line() == ("done", "")
+    with conn:
+        conn.execute("DELETE FROM task WHERE id = ?", (getattr(other, "id", other),))
+        conn.execute("UPDATE pull_request SET state = 'MERGED'")
+    assert line() == ("done", "")

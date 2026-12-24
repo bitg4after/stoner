@@ -64,7 +64,7 @@ _EN = {
     "{when}째 소식 없음": "no news for {when}", "턴을 안 끝낸 채 {when}째 소식 없음 (오래 도는 명령일 수 있음)":
         "no news for {when} with its turn still open (a command may take long)",
     "거부한 뒤 {when}째 멈춤": "stopped {when} ago, after you denied it", "턴을 끝내고 {when}째 멈춤": "finished its turn {when} ago",
-    "{when} 전에 회신함 · 완료 표시 없음": "it replied {when} ago · not marked done", "회신 없음": "no reply yet", "PR #{number} 머지됨 · 완료 표시 없음": "PR #{number} merged · not marked done", "⚠ 세션 끝남": "⚠ session ended",
+    "{when} 전에 회신함 · 완료 표시 없음": "it replied {when} ago · not marked done", "회신 없음": "no reply yet", "PR #{number} 검토·머지 대기": "PR #{number} in review", "PR #{number} 머지됨 · 완료 표시 없음": "PR #{number} merged · not marked done", "⚠ 세션 끝남": "⚠ session ended",
     "세션 끝남 · 확인 필요": "session ended · check",
     "handoff {id} 없음": "handoff {id} not found",
     "이미 할 일 #{id} 가 그 handoff({handoff})를 맡고 있음": "task #{id} already tracks that handoff ({handoff})",
@@ -691,6 +691,7 @@ class Row:
     choices: dict | None = None
     answer: object | None = None  # 이 일의 질문에 사용자가 마지막으로 보낸 답 (answers.Answer)
     stopped: "Stop | None" = None  # shown_state 가 IDLE 일 때, 또는 턴이 도는데 조용할 때
+    open_pr: int | None = None  # 끝난 일을 하는 동안 연 PR 이 아직 열려 있으면 그 번호 (보드의 '검토·머지 대기')
     active_at: float | None = None  # 열린 할 일의 마지막 활동 (할 일 변경·맡은 세션 활동 중 늦은 쪽). 조용 판정과 같은 시각
 
     @property
@@ -846,7 +847,9 @@ def approval_since(conn, sid, now: float) -> float | None:
 
 
 def quiet_label(row: "Row", now: float) -> str:
-    """멈췄거나 오래 소식이 없는 까닭 한 줄. 아는 것만 적음: 끝난 일인지는 완료 표시가 없으면 모름."""
+    """멈췄거나 오래 소식이 없는 까닭, 끝난 일이면 남은 PR 한 줄. 아는 것만 적음: 끝난 일인지는 완료 표시가 없으면 모름."""
+    if row.open_pr:
+        return t("PR #{number} 검토·머지 대기", number=row.open_pr)
     stop, mark = row.stopped, "⚠ " if row.quiet_since is not None else ""
     if row.shown_state == IDLE and stop and stop.ended:
         said = [t("거부한 뒤 {when}째 멈춤" if stop.refused else "턴을 끝내고 {when}째 멈춤", when=_dur(now - stop.ended))]
@@ -963,7 +966,22 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *, inclu
     open_rows.sort(key=lambda x: (VIEW_STATES.index(x.shown_state), -(x.active_at or x.task.updated_at),
                                   -x.task.updated_at, -x.task.id))  # 같은 세션이 맡은 일은 활동 시각이 같음
     done_rows.sort(key=lambda x: (-(x.done_by if x.done_by is not None else x.task.updated_at), -x.task.id))
-    return open_rows, done_rows[:recent]
+    done_rows = done_rows[:recent]
+    for row in done_rows:
+        row.open_pr = _open_pr(conn, row.task)
+    return open_rows, done_rows
+
+
+def _open_pr(conn, task: Task) -> int | None:
+    """맡은 세션이 이 일을 하는 동안 연 PR. 같은 때 다른 일도 들고 있었으면 어느 일의 것인지 몰라 뺌."""
+    if not task.owner or task.done_at is None:
+        return None
+    found = conn.execute(
+        "SELECT p.number FROM session_pr sp JOIN pull_request p ON p.url = sp.url WHERE sp.session_id = ?1 AND p.state = 'OPEN' "
+        "AND sp.created_at BETWEEN ?2 AND ?3 + 60 AND 1 = (SELECT COUNT(*) FROM task t WHERE t.owner = ?1 AND t.created_at <= sp.created_at "
+        "AND COALESCE(t.done_at, sp.created_at) + 60 >= sp.created_at) ORDER BY sp.created_at DESC LIMIT 1",
+        (task.owner, task.created_at, task.done_at)).fetchone()
+    return found and found[0]
 
 
 def _dur(sec: float) -> str:
