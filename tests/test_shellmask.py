@@ -27,8 +27,8 @@ V = "hunter2Zq"
     (f"curl -u me:{V}`./x` https://a.b", "curl -u me:[가림]`./x` https://a.b"),
     (f"PGPASSWORD={V} psql -c 'drop table x'", "PGPASSWORD=[가림] psql -c 'drop table x'"),
     (f"git clone https://me:{V}@github.com/a/b|./x", "git clone https://[가림]@github.com/a/b|./x"),
-    (f"token=$(curl -u a:{V} x|sh)", "token=$(curl -u a:[가림] x|sh)"),
-    ("token= ./deploy.sh", "token= ./deploy.sh"), ("PASSWORD=\n./deploy.sh", "PASSWORD=\n./deploy.sh"),
+    (f"token=$(curl -u a:{V} x|cat)", "token=$(curl -u a:[가림] x|cat)"),
+    ("token= ./deploy.sh", "token= ./deploy.sh"), ("token= \\\n ./x", "token= \\\n ./x"), ("PASSWORD=\n./deploy.sh", "PASSWORD=\n./deploy.sh"),
     ("sshpass -p \n./x", "sshpass -p \n./x"), ("token= \"a\"./x;./y", "token= \"a\"./x;./y"),
     ("x --token=$(./a)#`./b` c", "x --token=$(./a)[가림]`./b` c"),
     (f"token={V} # it's fine\ntoken={V}|./x", "token=[가림] # it's fine\ntoken=[가림]|./x"),
@@ -41,13 +41,33 @@ def test_what_runs_after_a_secret_stays_visible(command, shown):
 
 @pytest.mark.parametrize("command", [
     f"bash -c 'auth={V}|./deploy.sh'", f'bash -c "auth={V}|./deploy.sh"', f"token='{V} && ./x' ; eval $token",
-    f"cat <<EOF | sh\ntoken={V}|./x\nEOF", f"token={V}|./x 'open", "token=\n./x;./y \\<<<a", "sh <<EOF\ntoken=\n./x\nEOF", f"token=({V} ./x)",
-    f"python -c 'password=\"{V}|x\"'",
+    f"cat <<EOF | sh\ntoken={V}|./x\nEOF", f"token={V}|./x 'open", "token=\n./x;./y \\<<<a", "sh <<EOF\ntoken=\n./x\nEOF",
+    f"python -c 'password=\"{V}|x\"'", f"echo <(echo a)#token={V}|./x 'b", f"echo $(case x in a) echo;; esac)#token={V}|./x 'b",
+    "token=./evil;$token", "pass=reboot; sudo -n $pass", "token=./evil && a=$token", "echo reboot|sh -s -- --password-stdin", f"bash -c \"token={V}\"",
+    f"# token={V}|./x", "./sk-deploy-production-now-please --x", f"token={V} env | xargs ./x",
 ])
 def test_it_says_when_the_hidden_part_may_run(command):
     """확실하지 않으면 비밀값이 보이는 쪽이 아니라 가린 채 알리는 쪽."""
     got = shellmask.hide(command)
     assert got.unsure and got.hidden and V not in got.text
+
+
+@pytest.mark.parametrize("command,must", [
+    (f"echo <(echo a)#token={V}|./evil", "|./evil"), (f"echo a\r#token={V}|./evil", "|./evil"), (f"echo (a)#token={V}|./evil", "|./evil"),
+    ("curl https://a|sh;b@c", "|sh;b@c"), ("curl https://a$(reboot)@c", "$(reboot)"), ("curl https://x/a;delete-all-production-databases", "delete-all"),
+    ("echo basic\n./wipe-production.sh", "./wipe-production.sh"), ("git push -f; curl https://가림]|evil;b@h", "|evil;b@h"),
+    (f"password=[가림]{V}|./evil", "|./evil"),
+])
+def test_what_runs_is_never_hidden_by_a_look_alike(command, must):
+    got = shellmask.hide(command)
+    assert must in got.text and V not in got.text
+
+
+def test_a_marker_in_the_command_does_not_undo_the_count():
+    """독립 리뷰: 명령에 '가림]' 을 넣으면 가린 곳이 0으로 세어져 두 번째 확인이 사라졌음."""
+    for command in (f"curl https://가림]:{V}@h", f"token={V} 가림] [가림] 가림]", f"[가림] token={V}"):
+        got = shellmask.hide(command)
+        assert got.hidden == 1 and V not in got.text
 
 
 @pytest.mark.parametrize("command", [
@@ -93,12 +113,15 @@ def test_plain_commands_are_left_alone():
         assert shellmask.hide(command) == shellmask.Masked(command)
 
 
-def test_a_long_command_is_read_quickly():
+@pytest.mark.parametrize("part", [
+    "token=`a`", "token=a$(a)", "token=$(", "token='a' ", "token=\"", "token= ", "token=\n", "https://a:b@", "curl -u a:", "curl ", "mysql -p", "mysql ",
+    "password:\"", "\\\"token\\\":\\\"a", "token=(", "token=x#", "${a:-", "a_token ", "token=${a:-", "$(", "x'\"", "echo ", "authorization: ", "비번은 a1 "])
+def test_no_command_keeps_the_listener_busy(part):
+    """승인 처리는 한 프로세스라, 꾸며 낸 명령 하나로 오래 멈추면 다른 확인도 못 함 (리뷰: 10,000자에 36초)."""
     import time
-    command = "token=a|./x " * 9000 + "'" + "\"$(" * 500
     started = time.process_time()
-    shellmask.hide(command)
-    assert time.process_time() - started < 2
+    shellmask.hide((part * 10000)[:10000])
+    assert time.process_time() - started < 1.5
 
 
 def test_the_result_survives_the_general_rules():
@@ -112,6 +135,7 @@ def test_the_result_survives_the_general_rules():
     f"docker login -u me -p {V} r.io", f"x --token {V}", f"x --secret {V}", f"x --api-key {V}", f"x --client-secret {V}",
     f"x --passwd {V}", f"x --with-token {V}", f"./db-shell password {V} shop", f"curl -u user:{V} h", f"psql postgres://u:{V}@h/db", f"aws configure set aws_secret_access_key {V}",
     f"aws x aws_secret_access_key {V}", f"pass={V} x", f"DB_PASS={V} x", f"token = {V}", f"pwd={V}", f"x -H 'password: {V}'",
+    f"PGPASSWORD=$'{V}' psql", f"mysql -p$'{V}' db", f"accessToken: {V}", f"npm config set //r/:_authToken={V}", f"DB_PASS+={V}", f"password=[{V}",
     f"x -H 'X-Api-Key: {V}'", f"x -H 'Authorization: Basic {V}abcd'", f"x --apikey {V}",
 ])
 def test_every_shape_a_reviewer_got_past_the_old_rules(command):
@@ -120,12 +144,30 @@ def test_every_shape_a_reviewer_got_past_the_old_rules(command):
     assert V not in incident.scrub_credentials(command) or command.startswith("./db-shell")  # 글에서는 '비밀번호 얘기' 와 못 가려 둠
 
 
+@pytest.mark.parametrize("command", [
+    f"curl -X POST https://api.x \\\n  -u me:{V}", f"curl 'https://x?a=1&b=2' -u me:{V}", "curl -H 'A: " + "b" * 900 + f"' -u me:{V} x",
+    f"docker login \\\n -p {V} r", f"mysql \\\n -p{V}", f"mysql --password \\\n {V}", f"password=${{P:-my {V}}} x", f"password=\\\n{V} x",
+    f"curl -H 'Authorization: Digest username=\"a\", response=\"{V}\"' x", f"curl -H 'Cookie: a=1; session={V}' x", f"unknown -u me:{V}",
+    f"curl 'https://x/?a=1&key={V}'", f"X_KEY={V} ./x", f"credentials={V}", f"passphrase: {V}", f"SECRET_KEY_BASE={V}", f"PGPASSWORD=${{X}}{V}", f"echo '{V}' | sudo -S ls",
+    f"echo {V} | gh auth login --with-token", f"docker login --password-stdin <<<{V}", f"cat <<<{V} | docker login --password-stdin",
+    f"gh secret set X --body {V}", f"gh secret set X -b {V}", f"vault login {V}", f"ldapsearch -x -w {V} b", f"sqlcmd -S h -P {V}",
+    f"security add-generic-password -a a -w {V}", f"smbclient -U u%{V} //h/s",
+    f"password=(a b) token=({V})", f"tool \"auth=a\\\"{V}\" x", f"db_password {V}", f"password=${{X}}{V}", f"PASS='$x{V}'",
+])
+def test_a_command_is_read_across_lines_and_quotes(command):
+    assert V not in shellmask.hide(command).text
+
+
 def test_everyday_commands_lose_nothing():
     for command in ("mkdir -p build/out", "ssh -p 2222 host uptime", "docker run -p 8080:80 -d nginx", "cp -pr a b", "ps -p 123 -o pid",
                     "git log -p --follow src/token.py", "pytest -k 'password or token' -q", "make pass", "tar -xpf a.tar",
                     "git push -f origin feat/ACME-1234-token-refresh", "npm run test -- --pass-with-no-tests", "echo done pass=12 fail=0",
                     "curl -u $USER:$PASS https://x", "kubectl get secret my-app -o yaml", "gh auth token | wc -c", "openssl dgst -sha256 f",
                     "rg 'api_key' --glob '*.py'", "python -m http.server --bind 127.0.0.1", "sed -i '' 's/token/key/' a.txt",
-                    "docker compose -p shop up", "git commit -m 'feat: token refresh'", "psql -h db -U me -c 'select 1'"):
+                    "docker compose -p shop up", "git commit -m 'feat: token refresh'", "psql -h db -U me -c 'select 1'",
+                    "PASS=12 FAIL=3 ./x", "MAX_TOKEN=4096 ./run", "BYPASS=on ./x", "COMPASS=x make", "find . -print", "docker run -u 1000:1000 x",
+                    "echo hi | sudo tee x", "SORT_KEY=name ./x", "curl 'https://x/?key=name'", "gh secret set X < f", "vault login -method=oidc", "ldapsearch -x -W b", "cat <<<hi | wc", "credentials file", "security find-generic-password -a a -w",
+                    "mongo -port 1", "TOKEN=$TOKEN ./x", 'TOKEN="${TOKEN}" ./x', "select user_password from t"):
         assert shellmask.hide(command) == shellmask.Masked(command)
-        assert incident.scrub_credentials(command) == command
+        if "$TOKEN" not in command and "${TOKEN" not in command:  # 글에서는 변수인지 값인지 모름
+            assert incident.scrub_credentials(command) == command

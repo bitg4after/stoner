@@ -32,6 +32,7 @@ t = i18n.translator(_EN)
 PREFIX = "rh"
 WINDOW = 60.0
 MAX_OPEN = 100
+MAX_POSTED = 1000
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class _Ask:
 
 _lock = threading.Lock()
 _open: dict[str, _Ask] = {}      # token → 마지막 확인 하나
+_posted: dict[str, str] = {}     # 버튼과 함께 보낸 token → 그때의 요청 (다음에 DB 의 행이 바뀌었는지 봄)
 _settled: dict[str, str] = {}    # 두 번째 버튼으로 끝난 token → 결과. 첫 글의 버튼을 내릴 차례 (remote.flush)
 
 
@@ -53,8 +55,23 @@ def is_button(data: str) -> bool:
 
 
 def _digest(row: dict) -> str:
-    return hashlib.sha256(json.dumps([row.get(k) for k in ("session_id", "tool_name", "summary", "full_summary", "command", "danger", "cwd")]
+    return hashlib.sha256(json.dumps([row.get(k) for k in ("session_id", "tool_name", "summary", "full_summary", "command", "cwd", "wait_key", "mode")]
                                      ).encode()).hexdigest()
+
+
+def posted(row: dict) -> None:
+    """버튼 글을 보낼 때의 요청을 기억. 사용자가 본 것은 이 글이라, 허용할 때 기록이 이와 같아야 함."""
+    with _lock:
+        while len(_posted) >= MAX_POSTED:
+            del _posted[next(iter(_posted))]
+        _posted[row["token"]] = _digest(row)
+
+
+def same_as_posted(row: dict) -> bool:
+    """보낸 뒤 기록이 안 바뀌었는지. listen 이 다시 떠 모르면, 위험 작업은 False (원격 승인 세션도 함께 사라졌음)."""
+    with _lock:
+        seen = _posted.get(row["token"])
+    return hmac.compare_digest(seen, _digest(row)) if seen else not row["danger"]
 
 
 def ask(conn, row: dict, thread_ref: str, author: str, now: float) -> tuple[str, str, list]:
@@ -116,4 +133,5 @@ def settled() -> dict[str, str]:
 def reset() -> None:
     with _lock:
         _open.clear()
+        _posted.clear()
         _settled.clear()

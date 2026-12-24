@@ -84,6 +84,7 @@ _TICKET = re.compile(r"\b(?!(?:UTF|ISO|SHA|RFC|CVE|TLS|HTTP|X|PEP|GPT|EUC|CP)-)[
 # chat_id=123, "chat_id": -100123 꼴 (텔레그램 대화·사용자 ID) + 단독으로 나온 텔레그램 그룹 ID(-100…)
 _CHAT = re.compile(r"((?:chat|user|from|author)_?id[\s\"':=]{1,4})-?\d{5,}", re.I)
 _GROUP_ID = re.compile(r"(?<![\w-])-100\d{8,}\b")
+_DONE = r"(?!\[(?:토큰 |비밀값 )?가림\](?!\w))"   # 이미 가린 자리. 그 글자를 흉내 내고 값을 이어 붙인 것은 아님
 # channels.redact 가 모르는 토큰 모양: GitHub·Anthropic·OpenAI·AWS 키, JWT, Bearer/Basic, key=value 꼴 비밀값
 _TOKENS = (
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "[토큰 가림]"),
@@ -92,17 +93,18 @@ _TOKENS = (
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[토큰 가림]"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}"), r"\1 [가림]"),
     (re.compile(r"(?i)(?<![a-z0-9])((?:secret[_-]?access[_-]?key|access[_-]?key|api[_-]?key|private[_-]?key|password|passwd|"
-                r"pwd|secret|token|authorization|auth)[\"']?\s*[=:]\s*[\"']?)(?!\[)[^\s\"',;&]+"), r"\1[가림]"),
+                r"pwd|secret|token|authorization|auth)[\"']?\s*(?:\+?=|:)\s*[\"']?)" + _DONE + r"(?!(?<=[Tt]oken=)\d{1,4}\b|(?<=TOKEN=)\d{1,4}\b)[^\s\"',;&]+"), r"\1[가림]"),
 )
 # 명령 인자로 준 비밀값. 이름이 비밀번호처럼 생기지 않아 (-p, -u 사용자:값) 위 모양으로는 못 잡음.
 # $변수는 값이 아니라 남김. 앞 토막 길이를 묶어 둔 것은 긴 글에서 느려지지 않게
-_VALUE = r"(?![\"']?[$\[])(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"|;&<>()]+)"
+_VALUE = r"(?!\"?\$(?!'))(?![\"']?\[(?:토큰 |비밀값 )?가림\])(?:\$'(?:[^'\\\n]|\\.)*'|'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"|;&<>()]+)"
+_PLAIN = r"(?!(?:\d{1,4}|true|false|on|off|yes|no|ok|none|null)(?![^\s\"',;&|)]))"  # PASS=12 · MAX_TOKEN=4096 은 비밀값이 아님
 _WITHIN = r"[^|;&\n]{0,400}?\s"
 _ARGS = tuple((re.compile(pattern), r"\1[가림]") for pattern in (
     r"((?<![\w.-])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlsh|mariadb|mariadb-dump|7z|7za)\s(?:" + _WITHIN + r")??-p)" + _VALUE,
     r"((?<![\w.-])sshpass\s(?:" + _WITHIN + r")??-p\s*)" + _VALUE,
     r"((?<![\w.-])(?:docker|podman|nerdctl|oras|crane|skopeo|helm\s+registry)\s+login\s(?:" + _WITHIN + r")??-p[\s=]*)" + _VALUE,
-    r"((?<![\w.-])mongo(?:sh|dump|restore|export|import)?\s(?:" + _WITHIN + r")??-p\s*)" + _VALUE,
+    r"((?<![\w.-])mongo(?:sh|dump|restore|export|import)?\s(?:" + _WITHIN + r")??-p(?!ort\b)\s*)" + _VALUE,
     r"((?<![\w.-])redis-cli\s(?:" + _WITHIN + r")??-a\s*)" + _VALUE,
     r"((?<![\w.-])(?:zip|unzip)\s(?:" + _WITHIN + r")??-P\s*)" + _VALUE,
     r"((?<![\w.-])openssl\s(?:" + _WITHIN + r")??(?:-(?:k|K)\s+|pass:))" + _VALUE,
@@ -115,9 +117,10 @@ _ARGS = tuple((re.compile(pattern), r"\1[가림]") for pattern in (
     r"((?<![\w.-])(?:curl|wget|http|https|xh)\s(?:" + _WITHIN + r")??(?:-[a-zA-Z]{0,8}[uU]|--(?:proxy-)?user|--auth)[\s=]*[^\s:\"'$|;&]+:)(?:'[^'\n]+'|\"[^\"\n]+\")",
     r"((?<![\w-])--(?:[a-z]+-)*(?:password|passwd|passphrase|pass|token|secret|api-?key|access-key|secret-key|private-key)[ \t]+)(?!-)" + _VALUE,
     r"((?<![\w-])--(?:[a-z]+-)*(?:password|passwd|passphrase|pass|token|secret|api-?key|access-key|secret-key|private-key)=)" + _VALUE,
-    r"((?i:(?<![\w-])(?:[a-z0-9]+_)*(?:pass|passphrase))=)(?!(?:\d+|true|false)\b)" + _VALUE,
-    r"((?i:(?<![\w-])(?:[a-z0-9]+_)+(?:secret_access_key|access_key|secret_key|password|secret|token))[ \t]+)(?![-=:])" + _VALUE,
-    r"((?<![\w$])(?:[A-Z0-9]+_)*[A-Z0-9]*(?:PASSWORD|PASSWD|PASSPHRASE|PASS|_PWD|TOKEN|SECRET|APIKEY|API_KEY|ACCESS_KEY|SECRET_KEY)=)" + _VALUE,
+    r"((?i:(?<![\w-])(?:[a-z0-9]+_)*(?:pass|passphrase))\+?=)" + _PLAIN + _VALUE,
+    r"((?<![A-Za-z0-9])[a-z][A-Za-z0-9]{0,40}(?:Token|Secret|Password|Passwd|ApiKey|AccessKey|SecretKey|PrivateKey)[\"']?\s*[=:]\s*[\"']?)" + _PLAIN + _DONE + r"[^\s\"',;&]+",
+    r"((?<![\w$])(?:(?:[A-Z0-9]+_)*(?:PASS|[A-Z0-9]*(?:PASSWORD|PASSWD|PASSPHRASE|TOKEN|SECRET|APIKEY|API_KEY|ACCESS_KEY|SECRET_KEY))|(?:[A-Z0-9]+_)+PWD)\+?=)" + _PLAIN + _VALUE,
+    r"((?i:aws_(?:secret_access_key|session_token))[ \t]+)" + _DONE + r"[!-~]{8,}",
     r"((?i:authorization)[\"']?\s*[=:]\s*[\"']?[A-Za-z][\w-]{0,30}\s+)(?!\[)[^\s\"']+",
     r"((?<![\w.-])(?:echo|printf)\s+(?:-n\s+)?)" + _VALUE + r"(?=\s*\|[^|;&\n]{0,400}--password-stdin)",
     r"(\b[a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^\s:/@\"']{0,200}:)(?![$\[])[^\s@/\"']+(?=@)",

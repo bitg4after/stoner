@@ -14,6 +14,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - Passwords given as command arguments are hidden in channels, the web and reports, and such commands count as risky: `--password …`, `--token …`, `mysql -p…`, `curl -u name:…`, `docker login -p …`, `PGPASSWORD=…`, `scheme://name:…@host` and others. They went to the channel as they were. Also when only the password is quoted, or when a long command is cut in the middle of it.
+- A risky request that no longer matches the message its buttons came with is not allowed. A command that grows when hidden characters are spelled out is posted in full first, never cut above a button. After listen restarts, `/pending` gives new buttons.
 - Characters that nobody can see, or that turn the text around, are spelled out (`\u{202e}`) in the commands sent to a channel.
 
 ## [0.2.23] - 2026-12-24

@@ -119,6 +119,8 @@ _EN = {
     "명령이 길어 버튼 없음 (컴퓨터에서 확인)": "Too long, so no buttons (answer on the computer)",
     "⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)":
         "⚠️ Risky pattern ({kind}) — answered with buttons during the remote approval session (/revoke ends it)",
+    "이 버튼으로는 허용할 수 없음 (보낸 뒤 요청이 바뀌었거나 listen 이 다시 뜸). /pending 으로 새 버튼을 받아 주세요":
+        "This button can no longer allow it (the request changed after the message, or listen restarted). Send /pending for new buttons",
     "🙈 비밀값 {n}군데를 가림. [허용]을 누르면 한 번 더 확인함": "🙈 {n} secret(s) hidden. Allow asks once more",
     "⚠️ 가린 곳 안에서도 명령이 실행될 수 있음": "⚠️ A command may also run inside a hidden part",
     "→ 밖이면 이 봇과의 1:1 대화에 아무 말이나 보낸 뒤 /pending 을 보내면 버튼을 받음":
@@ -1034,7 +1036,7 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         lines.append(t("도구: {tool}", tool=row["tool_name"]))
     is_away = row.get("mode") in ("away", "away-key")
     if row["danger"]:
-        kind = t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]
+        kind = t(row["danger"]) if row["danger"] != "?" else shown(row)[:200]
         lines += ["", t("⚠️ 위험 작업({kind}) — 원격으로 허용하지 않음. 확인 창을 거부로 닫지 못함 — 컴퓨터에서 확인해 주세요", kind=kind)
                   if row.get("denied") is False else
                   t("⚠️ 위험 작업({kind}) — 원격으로 허용하지 않음. 확인 창은 이미 닫혀 있음", kind=kind)
@@ -1050,15 +1052,15 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         return "\n".join(lines), []
     if row.get("waived"):
         lines.append(t("⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)", kind=t(row["waived"])))
-        if (parts := hidden(row)).hidden:
-            lines.append(t("🙈 비밀값 {n}군데를 가림. [허용]을 누르면 한 번 더 확인함", n=parts.hidden))
+    if row["kind"] == "permission" and (parts := hidden(row)).hidden:
+        lines.append(t("🙈 비밀값 {n}군데를 가림. [허용]을 누르면 한 번 더 확인함", n=parts.hidden))
         if parts.unsure:
             lines.append(t("⚠️ 가린 곳 안에서도 명령이 실행될 수 있음"))
     if full_shown:
         lines += ["", t("전체 내용은 바로 위 글(과 그 답글)에 있음 — 확인하고 누를 것")]
     elif not threaded:
         lines += ["", detail(row)]
-    if row.get("truncated") and not full_shown:
+    if too_long(row) and not full_shown:
         return "\n".join(lines + ["", t("명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요")]), []
     buttons: list[list[tuple[str, str]]] = []
     options = json.loads(row["options"]) if row["options"] else []
@@ -1248,20 +1250,36 @@ def hidden(row: dict):
     return shellmask.Masked(shown, int(shown != text), shown != text)
 
 
-def shown(row: dict, full: bool = False) -> str:
-    """채널에 보일 요청 글: 비밀값 글자만 가림. full: 잘리지 않은 전체. 자르기 전에 가려 잘린 비밀값이 규칙을 피하지 않게."""
-    from stoner import incident, runask, shellmask
-    text = (row.get("full_summary") if full or row.get("truncated") else None) or row["summary"] or ""
-    if row["kind"] != "permission" or row["tool_name"] != "Bash":
-        return incident.scrub_credentials(text)
+SHOWN_MAX = 2 * FULL_MAX   # 가리고 풀어 쓴 전문이 이보다 길면 채널에 올리지 않음 → 버튼 없음
+
+
+def _shown_parts(row: dict) -> tuple[str, str]:
+    """(허용하면 실행되는 것, 그 뒤 에이전트가 쓴 설명). 비밀값 글자만 가리고, 안 보이는 문자는 코드로 (줄바꿈·탭은 그대로).
+    자르기 전에 가림: 잘린 비밀값은 규칙에 안 걸림."""
+    from stoner import incident, shellmask, userrun
+    text = (row.get("full_summary") if row.get("truncated") else None) or row["summary"] or ""
     command = (row.get("command") or "").strip()
-    if command and text.startswith(command):
-        body = shellmask.hide(command).text + runask.mask(text[len(command):])  # 뒤는 에이전트가 쓴 설명
+    if row["kind"] != "permission" or row["tool_name"] != "Bash":
+        core, rest = incident.scrub_credentials(text), ""
+    elif command and text.startswith(command):
+        rest = text[len(command):]
+        core, rest = shellmask.hide(command).text, runask.mask(re.sub(r"\S*…$", "…", rest))
     else:  # 전체가 기록에 없는 긴 명령: 끝의 잘린 낱말은 비밀값인지 몰라 뺌
-        body = shellmask.hide(re.sub(r"\S+\s*$", "…", text) if row.get("truncated") else text).text
-    from stoner import userrun  # 안 보이는 문자·글자 순서를 뒤집는 문자는 코드로 (줄바꿈·탭은 그대로)
-    body = re.sub(r"[^\x20-\x7e\n\t]", lambda m: f"\\u{{{ord(m[0]):04x}}}" if userrun.hidden_char(m[0]) else m[0], body)
-    return body if full else _clip(body)
+        core, rest = shellmask.hide(re.sub(r"\S+\s*$", "…", text) if row.get("truncated") else text).text, ""
+    core, rest = (re.sub(r"[^\x20-\x7e\n\t]", lambda m: f"\\u{{{ord(m[0]):04x}}}" if userrun.hidden_char(m[0]) else m[0], x)
+                  for x in (core, rest))
+    return core, rest
+
+
+def too_long(row: dict) -> bool:
+    """허용하면 실행되는 것이 버튼 글 하나에 다 안 들어감 (가리고 풀어 쓰면 길어질 수 있어 보낼 글로 셈)."""
+    return bool(row.get("truncated")) or row["kind"] == "permission" and len(_shown_parts(row)[0]) > SUMMARY_MAX
+
+
+def shown(row: dict, full: bool = False) -> str:
+    """채널에 보일 요청 글. full 이 아니면 SUMMARY_MAX 까지: 잘릴 수 있는 것은 설명뿐이고, 명령이 잘릴 만하면 too_long 이라 버튼이 없음."""
+    core, rest = _shown_parts(row)
+    return core + rest if full else _clip(core + rest)
 
 
 def masks(text: str | None) -> bool:
@@ -1332,7 +1350,7 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
     if not _deny_first(conn, row, now):  # 거부했다고 먼저 알리지 않음
         return
     # hook(작업 세션이 listen 서명 답을 기다림)도 평소처럼 전문을 먼저 올리고 버튼을 담. 자리 비움은 그대로 (잘리면 거부)
-    full = bool(row.get("truncated") and row.get("full_summary") and not row["danger"] and row.get("mode") in (None, HOOK)
+    full = bool(too_long(row) and (row.get("full_summary") or not row.get("truncated")) and not row["danger"] and row.get("mode") in (None, HOOK)
                 and getattr(ch, "send_buttons", None) and _post_full(conn, ch, row, thread_ref, log))
     # Slack 은 질문 전문(표·확인 항목)·명령이 채널·DM 목록에 길게 보이지 않게 머리 글 + 스레드 답글로 나눔
     body = detail(row) if ch.name == "slack" and not full else ""
@@ -1355,6 +1373,9 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
             ch.reply(thread_ref, body, ext)
         except Exception as e:  # 머리 글은 이미 갔으므로 다시 보내지 않음 (답글 라우팅은 머리 글 기준)
             log(f"remote 상세 보내기 실패: {type(e).__name__}: {e}")
+    if actionable and row["kind"] == "permission":
+        from stoner import hiddenask
+        hiddenask.posted(row)
     state = "sent" if actionable else "done"
     with conn:
         conn.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ?, sent_channel = ? "
@@ -1414,6 +1435,8 @@ def _post_full(conn, ch, row: dict, thread_ref: str, log) -> bool:
     """잘린 요청의 전체 내용을 버튼 글보다 먼저 보냄: 머리 글 + 그 답글(Slack 스레드)로 나눠서. 다 보냈으면 True.
     하나라도 실패하면 False → 버튼 없이 보냄 (안 보이는 내용을 승인하지 않게)."""
     full = shown(row, full=True)
+    if len(full) > SHOWN_MAX:
+        return False
     try:
         head = ch.reply(thread_ref, t("📄 {name} 요청 전체 ({n}자) — 아래 답글에 이어짐",
                                       name=_name(conn, row["session_id"]), n=len(full)), None)
@@ -1444,7 +1467,7 @@ def forward_text(conn, row: dict, channel: str) -> str:
                            "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게는 이 안내 문장만 알릴 것", kind=t(row["danger"])))
         else:
             lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게는 이 안내 문장만 알릴 것",
-                           kind=t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]))
+                           kind=t(row["danger"]) if row["danger"] != "?" else shown(row)[:200]))
             from stoner import approval_session
             if row["kind"] == "permission" and not row.get("mode") and approval_session.hours(conn) > 0:
                 lines.append(t("→ 밖이면 이 봇과의 1:1 대화에 아무 말이나 보낸 뒤 /pending 을 보내면 버튼을 받음"))
@@ -1456,7 +1479,7 @@ def forward_text(conn, row: dict, channel: str) -> str:
         if row["options"]:
             lines.append(t("보기: {options}", options=" · ".join(
                 f"{i}. {label}" for i, label in enumerate(json.loads(row["options"]), 1))))
-        if row.get("truncated") and not (row.get("full_summary") and row.get("mode") in (None, HOOK)):
+        if too_long(row) and not ((row.get("full_summary") or not row.get("truncated")) and row.get("mode") in (None, HOOK)):
             lines.append(t("명령이 길어 버튼 없음 (컴퓨터에서 확인)"))
     lines.append("")
     if row["kind"] == "permission":
@@ -2115,6 +2138,9 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
         return t("⌛ 만료 — 작업 세션이 더 기다리지 않음. 탭 확인 창에서 답해 주세요"), None
     if row["state"] != "sent" or row["kind"] == "question":
         return t("이미 처리됐거나 만료됨"), None
+    from stoner import hiddenask
+    if choice == "y" and row["kind"] == "permission" and not hiddenask.same_as_posted(row):
+        return t("이 버튼으로는 허용할 수 없음 (보낸 뒤 요청이 바뀌었거나 listen 이 다시 뜸). /pending 으로 새 버튼을 받아 주세요"), None
     if choice == "y" and hidden(row).hidden:
         raise HiddenParts(row)
     if choice != "g":
@@ -2146,7 +2172,7 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
         _ledger(conn, now, token)
         from stoner import answered
         answered.announce(conn, row["session_id"], source, _answer_label(row, choice), text, now,
-                          what=" ".join(filter(None, (row.get("tool_name"), row.get("command") or row.get("summary")))))
+                          what=" ".join(filter(None, (row.get("tool_name"), shown(row)))))
         return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
     if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 만료 전후 모두 답을 남기지 않음
@@ -2235,7 +2261,7 @@ def _unanswered(conn, row: dict, choice: str, source: str, text: str, now: float
     from stoner import answered
     with conn:
         answered.announce(conn, row["session_id"], source, _answer_label(row, choice), text, now,
-                          what=" ".join(filter(None, (row.get("tool_name"), row.get("command") or row.get("summary")))))
+                          what=" ".join(filter(None, (row.get("tool_name"), shown(row)))))
     return text
 
 
