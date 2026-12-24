@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-from stoner import mailbox, store, tasks
+from stoner import mailbox, news, store, tasks
 from stoner.periodic_check import DAY, FAILED, _command
 
 ALERT_AFTER = 3  # consecutive failures before the dispatcher hears about a source
@@ -93,6 +93,9 @@ def jira(old):
 
 def collect(conn, source, old, now):
     if source == "slack":
+        if news.enabled(conn):
+            allow = set(filter(None, map(str.strip, store.get_setting(conn, "news_dm_allow", "").split(","))))
+            return slack(old, now, allow)
         return slack(old, now)
     removed = {}
     if source == "local":
@@ -104,11 +107,16 @@ def collect(conn, source, old, now):
     if old is None and source != "local":
         return items, []
     lines = []
+    digest_pr = source.startswith("pr:") and news.enabled(conn)
     for key, value in (items | removed).items():
         before = (old or {}).get(key)
         if before != value:
             change = f"{before} → {value}" if before else value
-            lines.append(f"{key} · {change}"[:180])
+            if digest_pr and not re.search(r"\b(APPROVED|CHANGES_REQUESTED|MERGED|CI failed)\b", value):
+                url = f"https://github.com/{source[3:]}/pull/{key}"
+                lines.append((f"{url}:{now}", url, f"PR #{key} · {change}"[:500]))
+            else:
+                lines.append(f"{key} · {change}"[:180])
     return items, lines
 
 
@@ -125,6 +133,10 @@ def poll(conn, source, now, batch, *, automatic=False):
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT snapshot FROM watcher_state WHERE source=?", (source,)).fetchone() != row:
             return  # Another listener already advanced the snapshot.
+        queued = [(*item, now) for item in lines if isinstance(item, tuple)]
+        if queued:
+            conn.executemany("INSERT OR IGNORE INTO watch_news(event_key,url,content,received) VALUES (?,?,?,?)", queued)
+            lines = [item for item in lines if isinstance(item, str)]
         for i in range(0, len(lines), batch):
             mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
                          subject=f"watch · {source} · {int(now)} · {i // batch + 1}", body="\n".join(lines[i:i + batch]), now=now)
@@ -231,6 +243,8 @@ def start(stop, log):
                     log(f"watch discovery: {type(exc).__name__}")
             try:
                 _round(stop, sources + extra, failures, time.time(), seconds, batch, automatic, log, complete)
+                with closing(store.connect()) as conn:
+                    news.refresh(conn, time.time(), log=log)
             except Exception as exc:  # the notice itself could not be stored
                 log(f"watch notice: {type(exc).__name__}")
             stop.wait(seconds)
@@ -248,12 +262,12 @@ def _search(web, query):
         page += 1
 
 
-def slack(old, now):
+def slack(old, now, allow=None):
     from datetime import date
     from urllib.parse import parse_qs, urlsplit
 
     from stoner.channels import ChannelError, keychain
-    from stoner.channels.slack.app import SlackWeb
+    from stoner.channels.slack.app import SlackWeb, bot_token
 
     web = SlackWeb(keychain.get("stoner.slack.user"), pattern=re.compile(r"xoxp-[\w-]+"), label="user")
     auth = web.call("auth.test")
@@ -266,14 +280,34 @@ def slack(old, now):
     after = date.fromtimestamp(since - DAY)
     seen = {k: ts for k, ts in old["seen"].items() if ts >= now - 7 * DAY}
     lines = []
+    bot = None
 
     def record(channel, msg, kind, cutoff):
+        nonlocal bot
         ts = msg["ts"]
         key = f"{channel}:{ts}"
         if msg.get("user") == uid or key in seen or not cutoff < float(ts) <= now:
             return
+        url = f"{auth['url'].rstrip('/')}/archives/{channel}/p{ts.replace('.', '')}"
+        if allow is not None:
+            text = msg.get("text") or ""
+            if kind == "DM" or channel.startswith("D") or msg.get("channel", {}).get("is_im"):
+                if msg.get("bot_id") or msg.get("subtype") == "bot_message":
+                    return
+                if channel not in allow and msg.get("user") not in allow:
+                    return
+                if bot is None:
+                    token = bot_token()
+                    bot = SlackWeb(token).call("auth.test")["user_id"] if token else ""
+                if bot and msg.get("user") == bot:
+                    return
+            if re.search(rf"<@{re.escape(uid)}(?:[|][^>]*)?>", text):
+                kind = "mention"
         seen[key] = float(ts)
-        lines.append(f"{kind} · {auth['url'].rstrip('/')}/archives/{channel}/p{ts.replace('.', '')}")
+        if allow is not None and kind != "mention":
+            lines.append((url, url, f"{kind} · {text[:2000]}"))
+        else:
+            lines.append(f"{kind} · {url}")
 
     for query, kind in (("to:me", "DM"), (f"<@{uid}>", "mention")):
         for msg in _search(web, f"{query} after:{after}"):

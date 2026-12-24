@@ -283,6 +283,9 @@ def cli_status(*, root: str | None = None, ticket: str | None = None, untracked:
             if not tag and (waits := memo.waiting_section(conn, now)):
                 print("\n" + waits)
             if board:
+                from stoner import news
+                if summary := news.work(conn, now, now - 3 * 3600):
+                    print("\n" + summary)
                 return
             print()
         print(status(conn, now, str(Path(root).expanduser()), ticket, show_all, untracked_only=untracked, tag=tag))

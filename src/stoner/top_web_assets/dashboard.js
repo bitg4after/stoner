@@ -1435,6 +1435,26 @@ function renderReport(periods) {
   }));
 }
 
+function renderNews(rows) {
+  const box = element("watch-news");
+  box.hidden = !rows;
+  if (!rows) return box.replaceChildren();
+  const labels = language === "ko" ? ["소식함", "긴급", "업무", "요약 전", "무시"] :
+    ["News", "Urgent", "Work", "Pending", "Ignored"];
+  const groups = ["urgent", "work", "pending", "ignore"].map(category => rows.filter(r => r.category === category));
+  box.replaceChildren(node("summary", labels[0] + " · " + groups.map((g, i) => labels[i + 1] + " " + g.length).join(" · ")));
+  groups.forEach((group, i) => {
+    for (const row of group) {
+      if (!row.url.startsWith("https://")) continue;
+      const link = node("a", labels[i + 1] + " · " + (row.summary || row.url) + " ↗");
+      link.href = row.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      box.append(link);
+    }
+  });
+}
+
 function render() {
   const state = states[active];
   document.documentElement.lang = language;
@@ -1458,6 +1478,7 @@ function render() {
   ui.views.setAttribute("aria-label", words().navigation);
   ui.search.placeholder = personal && active === "sessions" ? (language === "ko" ? "세션 검색" : "Find a session") : words().search;
   ui.search.setAttribute("aria-label", words().search);
+  renderNews(active === "tasks" && state.data?.news);
   const isMessageView = active === "messages";
   const isTaskView = active === "tasks";
   ui.filter.setAttribute("aria-label", isMessageView ? words().delivery : isTaskView ? words().taskTag : words().filter);

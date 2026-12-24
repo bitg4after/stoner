@@ -87,6 +87,9 @@ input, select {
 .task-reason[data-urgent="false"] { color: var(--muted); }
 .task-reason[data-answered] { color: var(--fg); }
 #answered-news { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#watch-news { margin: .8rem 1rem; max-height: 35vh; overflow: auto; }
+#watch-news summary { cursor: pointer; font-weight: 600; }
+#watch-news a { display: block; padding: .4rem 0; overflow-wrap: anywhere; color: inherit; }
 #answered { margin: .85rem 1rem; display: grid; gap: .3rem; }
 #answered button {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: .8rem; width: 100%;
