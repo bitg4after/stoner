@@ -1087,10 +1087,14 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         if not is_away and runask.offered(token):
             lines.append(runask.t("→ 내용·승인 코드는 승인 전용 대화로 보냄 (거기서 /run 코드로 허용·거부)"))
         return "\n".join(lines), []
-    if row.get("waived"):
-        lines.append(t("⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)", kind=t(row["waived"])))
+    if row.get("waived"):  # 위험 표시는 늘 첫 줄 (알림 미리보기에 먼저 보이게)
+        lines.insert(0, t("⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)", kind=t(row["waived"])))
     if line := _act_line(row):
-        lines.append(line)
+        first, _, rest = line.partition("\n")
+        if first.startswith(t("⚠️ 종류: {kinds}", kinds="")):
+            lines.insert(0, first)
+            line = rest
+        lines += [line] if line else []
     if row["kind"] == "permission" and (parts := hidden(row)).hidden:
         lines.append(t("🙈 비밀값 {n}군데를 가림. [허용]을 누르면 한 번 더 확인함", n=parts.hidden))
         if parts.unsure:

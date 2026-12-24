@@ -415,3 +415,19 @@ def test_long_description_does_not_make_a_short_command_long(worker, tmp_path):
     with worker:
         token = remote.record_permission(worker, SID, payload, 1000.0, mode="hook")
     assert worker.execute("SELECT truncated FROM remote_ask WHERE token = ?", (token,)).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("command, first", [("git push --force", "⚠️ 위험 패턴(push·merge)"), ("terraform apply", "⚠️ 종류: 배포·게시"),
+                                            ("terraform apply && ./x.sh", "⚠️ 종류: 배포·게시"), ("pytest -q", "🔐 ")])
+def test_a_waiting_risky_prompt_goes_straight_with_the_risk_on_the_first_line(worker, tmp_path, monkeypatch, command, first):
+    from stoner import approval_session
+    monkeypatch.setattr(approval_session, "active", lambda *_a, **_k: 1e12)
+    with worker:
+        store.set_setting(worker, "telegram_allowed_users", "42")
+        store.set_setting(worker, "telegram_chat", "42")
+        remote.record_permission(worker, SID, bash(command, cwd=str(tmp_path)), 1000.0, mode="hook")
+    ch = Buttons()
+    ingress.remote_flush(worker, ch, 1001.0, log=lambda *_: None)
+    ((text, buttons),) = ch.posts
+    assert text.splitlines()[0].startswith(first) and buttons and command in text
+    assert ("x.sh" in text.split("```")[0]) == ("x.sh" in command)
