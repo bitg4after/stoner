@@ -3190,7 +3190,7 @@ def test_an_answer_never_goes_to_another_agent_than_the_card_shows(dispatcher_pa
     assert delivered == []
     if kind == "question":
         expect(card.locator("textarea")).to_have_value("Oak")
-    page.unroute(board)
+    page.unroute_all(behavior="ignoreErrors")  # one answer may be on its way through _swap
     conn.execute("UPDATE task SET title='Work of b again' WHERE owner='b'")
     conn.commit()
     _refresh(page)
