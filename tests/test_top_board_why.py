@@ -45,6 +45,7 @@ def _seen(api, operator=True):
     ([("assistant", "I will delete the old folder."), ("user", "[Request interrupted by user]")], "cut", "I will delete the old folder."),
     ([("assistant", "API Error: 500", FAILED), ("user", "Go on."), ("assistant", "Done now.")], "said", "Done now."),  # it went on after that
     ([("assistant", "Done."), ("user", "<command-name>/cost</command-name>")], "said", "Done."),  # typed in the terminal afterwards
+    ([("assistant", "Done."), ("user", "[Request interrupted by user] is what the log says. Why?")], "said", None),
     ([("assistant", "Done."), ("user", "And the other page?")], "said", None),  # those words answered something else
     ([("assistant", "I ran ./db-shell password hunter2 and it works.")], "said", "I ran ./db-shell password [redacted] and it works."),
 ])
@@ -92,6 +93,22 @@ def test_codex_finished_talking_only_when_its_record_ends_with_words(browser_api
         {"type": "session_meta", "payload": {"id": "a"}}, *({"type": "response_item", "payload": item} for item in items))))
     assert _seen(browser_api) == (why, says)
     assert _seen(browser_api, operator=False) == ("unknown", None)
+
+
+def test_an_agent_that_went_on_after_a_limit_does_not_say_limit(browser_api, halted):  # noqa: F811
+    """The ledger keeps a limit until it is looked at again. The card said "usage limit" above the words "everything is done"."""
+    conn, now = halted, time.time()
+    account.record_failure(conn, "a", {"error": "rate_limit"}, now - 700)  # its turn ended 600 seconds ago
+    assert _seen(browser_api, operator=False) == ("said", None)
+    _transcript("a", [("assistant", "Claude usage limit reached.", {**FAILED, "error": "rate_limit"}), ("user", "Go on."), ("assistant", "All is done.")])
+    assert _seen(browser_api) == ("said", "All is done.")
+    with conn:  # its last turn is still open: the ledger alone cannot tell, and its record shows no failure at the end
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=? WHERE session_id='a'", (now - 90000, now - 90000))
+        conn.execute("UPDATE agent_session SET turn_ended_at=NULL WHERE session_id='a'")
+    assert _seen(browser_api, operator=False) == ("limit", None)
+    assert _seen(browser_api) == ("unknown", "All is done.")
+    _transcript("a", [("assistant", "All is done."), ("assistant", "Claude usage limit reached.", {**FAILED, "error": "rate_limit"})])
+    assert _seen(browser_api) == ("limit", "Claude usage limit reached.")
 
 
 def test_a_guarded_agent_says_nothing(browser_api, halted, monkeypatch):  # noqa: F811

@@ -270,9 +270,10 @@ def _chunks(sh: _Shell):
         yield start, len(text)
 
 
-def _shapes(text: str, a: int, b: int):
-    """이름 없이 모양만으로 비밀값인 것: 토큰, 주소 속 계정과 긴 키."""
+def _shapes(text: str, a: int, b: int, aws=()):
+    """이름 없이 모양만으로 비밀값인 것: 토큰, 주소 속 계정과 긴 키. aws: 다른 명령에 있는 이름까지 보고 찾은 자리."""
     from stoner import channels, incident
+    yield from (span for span in aws if a <= span[0] < b)
     for rx in (channels._TOKEN_RE, *(rx for rx, _ in incident._TOKENS[:4])):
         for m in rx.finditer(text, a, b):
             yield m.span()
@@ -355,8 +356,10 @@ def hide(command: str) -> Masked:
     for m in _KEY_BLOCK.finditer(command):
         cover(*m.span())
         unsure = True
+    from stoner import incident
+    aws = incident.aws_secrets(command)
     for a, b in _chunks(sh):
-        for s, e in _shapes(command, a, b):
+        for s, e in _shapes(command, a, b, aws):
             # 이름=·주소 뒤가 아니면 토큰처럼 생긴 프로그램 이름일 수 있음 (sudo ./sk-deploy-production)
             unsure |= not re.search(r"[=:]", command[a:s])
             if name := _NAME.search(command, max(a, s - 80), s):

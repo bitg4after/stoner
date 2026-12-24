@@ -123,7 +123,7 @@ def snapshot(conn, now, responses) -> dict:
     task_tags = tags.by_task(conn)
     prs = _open_prs(conn, now, live)
 
-    failing = {sid: kind for kind, sids in conn.execute("SELECT kind, sessions FROM account_issue WHERE kind IN ('login', 'limit') ORDER BY kind = 'login'")
+    failing = {sid: (kind, since) for kind, sids, since in conn.execute("SELECT kind, sessions, since FROM account_issue WHERE kind IN ('login', 'limit') ORDER BY kind = 'login'")
                for sid in account._sessions(sids)}
 
     asks, loose = {}, []
@@ -218,8 +218,12 @@ def snapshot(conn, now, responses) -> dict:
             made["answered"] = "refused" if refused else "silent" if silent else "given"
         if made["status"] == "stopped" and not refused:
             # Why it stands still, as far as the ledger knows. The end of its record may say more (top_history._why_stopped).
-            # Most turns of Codex end without a word, so their end alone does not tell that it finished talking.
-            made["why"] = failing.get(sid) or ("said" if info.get("agent") != "codex" and (info.get("turn_ended") or 0) >= (info.get("prompt") or 0) and info.get("turn_ended") else "unknown")
+            # A failed request leaves no end of its turn. One that ended after the limit began has gone on since, while the ledger
+            # keeps the limit until the next look at it. Most turns of Codex end without a word, so their end alone does not tell
+            # that it finished talking.
+            ended, (kind, since) = info.get("turn_ended") or 0, failing.get(sid, (None, 0))
+            over = 0 < ended >= (info.get("prompt") or 0)
+            made["why"] = kind if kind and not (over and ended > since) else "said" if over and info.get("agent") != "codex" else "unknown"
         if status == "waiting":
             made["note"] = next((web._text(row.task.next_step) for row in rows if row.task.state == "waiting-session"), "")
         return made

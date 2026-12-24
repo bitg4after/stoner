@@ -185,7 +185,7 @@ def _known_path(agent, sid, now):
     return path
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=512)
 def _words(path, agent, sid, inode, length, modified):
     """The agent's own text in this turn, whoever began it. A session that waits does not write, so this is read once."""
     for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES, turn=True)):
@@ -196,22 +196,22 @@ def _words(path, agent, sid, inode, length, modified):
     return ""
 
 
-CUT = "[Request interrupted by user"  # what Claude Code writes when the user stops it with Esc
+CUT = ("[Request interrupted by user]", "[Request interrupted by user for tool use]")  # what Claude Code writes after Esc, and nothing else
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=512)  # more than there are cards: a smaller one is emptied by every look at the board
 def _end(path, agent, sid, inode, length, modified, ended):
     """How the record of an agent that stands still ends: (why, its last words of that turn). why: a kind of account.KINDS or "error"
-    for a failed request, "cut" when the user stopped it, "said" when a turn that is over ends with its words, else None. ended: its turn is over, so what follows is no new turn but a
+    for a failed request, "cut" when the user stopped it, "said" when it ends with its words, else None. ended: its turn is over, so what follows is no new turn but a
     command that was typed in the terminal."""
     from stoner import account
     why, last = None, True
     for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES, turn=True)):
         if row["kind"] == "assistant":
             if last:
-                why = account.KINDS.get(row["error"], "error") if "error" in row else "said" if ended else None
+                why = account.KINDS.get(row["error"], "error") if "error" in row else "said"
             return why, row["text"]
-        if row["mine"] and row["text"].startswith(CUT):
+        if row["mine"] and row["text"] in CUT:
             why = "cut"
         elif row["kind"] == "user" or row["kind"] == "hidden" and not (ended and last):
             break
@@ -266,11 +266,10 @@ def _of_record(conn, card, read, *more):
 
 def _why_stopped(conn, card):
     """Its last words, and the reason when its record knows more than the ledger. For the operator's browser only, too."""
-    ended = card.get("why") == "said" or card["agent"] == "codex" and bool(conn.execute(
-        "SELECT 1 FROM agent_session WHERE session_id=? AND turn_ended_at>=COALESCE(last_prompt_at,0)", (card.get("session"),)).fetchone())
+    ended = bool(conn.execute("SELECT 1 FROM agent_session WHERE session_id=? AND turn_ended_at>=COALESCE(last_prompt_at,0)", (card.get("session"),)).fetchone())
     why, text = _of_record(conn, card, _end, ended) or (None, "")
-    if why == "said" and card.get("why") != "unknown":
-        why = None  # the ledger may know of a limit
+    if why == "said" and not ended:
+        why = "unknown"  # no limit either, whatever the ledger still keeps: a failed request would be the last thing here
     says = _shorten(text) if text else ""
     return {**card, **({"why": why} if why and card.get("why") else {}), **({"says": says} if says else {})}
 

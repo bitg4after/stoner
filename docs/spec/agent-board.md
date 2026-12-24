@@ -65,9 +65,9 @@
 
 | 까닭 | 근거 |
 | --- | --- |
-| 사용 한도, 로그인 만료 | `account_issue`에 그 세션이 있거나, 대화 기록이 그 오류로 끝났다 |
+| 사용 한도, 로그인 만료 | 대화 기록이 그 오류로 끝났거나, `account_issue`에 그 세션이 있다. 장부에 남아 있어도 그 뒤에 턴이 끝났거나 대화 기록이 에이전트의 말로 끝났으면 쓰지 않는다 |
 | 오류 | 대화 기록이 다른 요청 실패(`isApiErrorMessage`)로 끝났다 |
-| 터미널에서 Esc | 대화 기록이 `[Request interrupted by user`로 끝났다 |
+| 터미널에서 Esc | 대화 기록이 `[Request interrupted by user]`나 `[Request interrupted by user for tool use]`로 끝났다 |
 | 말을 마침 | 턴이 끝났다는 기록이 있다. Codex는 말없이 끝나는 턴이 많아, 대화 기록이 에이전트의 말로 끝났을 때만 적는다 |
 | 까닭 모름 | 위의 어느 것도 아니다. 짐작해서 적지 않는다 |
 
