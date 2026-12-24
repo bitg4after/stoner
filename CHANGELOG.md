@@ -22,6 +22,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A tab that was opened to take over a task, but came too late or lost it to the returning owner, is told that it has nothing to do. The dispatcher is told to close it.
 - The **⋯** button of a **Board** card no longer covers the time.
 - In Safari, a **Board** card that a key leads to shows that it has the focus, also after the mouse was used.
+- **Web**: who takes longer than a second to answer the question before leaving is no longer asked again about the same kept text.
+- **Web**: one rule decides in every place whether a permission takes the word `allow`: the buttons, the keys of the tab screen, and the prompts of Codex. It uses the kinds that channels name (deleting, deploying, sending data out, installing and more). A prompt that cannot be read takes the word too. A command that is not recognized says so. In the tab screen of such a request every number and Enter take the word, also the number of a No. To refuse is always one press: **Deny**, below the screen. Before, the key `n` was sent as a letter, which a prompt of Claude ignores. When a request has buttons of its own, the keys are folded under **Choose a key manually**.
+- **Web**: Yes or No pressed in the tab screen of a request on record is an answer to it. The request leaves **Needs you** at once and its result is shown. Before, it looked unanswered while the allowed command ran.
+- **Web**: after a denial the screen is read again. If the prompt is still open, the page says so and the record calls it not delivered, not denied.
+- **Web**: what you answered to a prompt of Codex is in the record of the board, in the chat and in **Needs you**, with the command (secrets masked). Before, a permission given to Codex was missing there, and nothing told what it was for.
+- **Web**: Codex 0.179 names the environment in its prompt. The page did not know that line and showed the raw screen instead of **Allow once** and **Deny**.
+- **Web**: when an agent ends with several questions, the card shows all of them, not only the first one above the answer field.
+- **Web**: when the open question ends by itself, the list says so and takes no press for a moment, so a press meant for the question does not open another one.
+- **Web**: the number beside **Needs you** also counts what you are to do by hand, as the filter of **Tasks** does. The two no longer differ by it.
 
 ## [0.2.28] - 2026-12-25
 

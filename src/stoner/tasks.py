@@ -64,7 +64,7 @@ _EN = {
     "답 읽음": "answer read", "답 읽음 · 다시 시작함": "answer read · working again",
     "{when}째 소식 없음": "no news for {when}", "턴을 안 끝낸 채 {when}째 소식 없음 (오래 도는 명령일 수 있음)":
         "no news for {when} with its turn still open (a command may take long)",
-    "거부한 뒤 {when}째 멈춤": "stopped {when} ago, after you denied it", "턴을 끝내고 {when}째 멈춤": "finished its turn {when} ago",
+    "거부한 뒤 {when}째 멈춤": "stopped {when} ago, after you denied it", "거부해서 멈춤": "stopped after you denied it", "턴을 끝내고 {when}째 멈춤": "finished its turn {when} ago",
     "{when} 전에 회신함 · 완료 표시 없음": "it replied {when} ago · not marked done", "회신 없음": "no reply yet", "PR #{number} 검토·머지 대기": "PR #{number} in review", "PR #{number} 머지됨 · 완료 표시 없음": "PR #{number} merged · not marked done", "⚠ 세션 끝남": "⚠ session ended",
     "세션 끝남 · 확인 필요": "session ended · check",
     "handoff {id} 없음": "handoff {id} not found",
@@ -863,7 +863,7 @@ def quiet_label(row: "Row", now: float) -> str:
         return t("PR #{number} 검토·머지 대기", number=row.open_pr)
     stop, mark = row.stopped, "⚠ " if row.quiet_since is not None else ""
     if row.shown_state == IDLE and stop and stop.ended:
-        said = [t("거부한 뒤 {when}째 멈춤" if stop.refused else "턴을 끝내고 {when}째 멈춤", when=_dur(now - stop.ended))]
+        said = [t(("거부한 뒤 {when}째 멈춤" if now - stop.ended >= 60 else "거부해서 멈춤") if stop.refused else "턴을 끝내고 {when}째 멈춤", when=_dur(now - stop.ended))]
         if stop.merged:
             said.append(t("PR #{number} 머지됨 · 완료 표시 없음", number=stop.merged))
         elif stop.replied:

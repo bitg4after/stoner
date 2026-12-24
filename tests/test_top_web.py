@@ -1277,7 +1277,7 @@ def test_web_answers_risky_permission_after_channel_notice(browser_api, seeded, 
 @pytest.mark.parametrize("command, shown, runs", [
     ("echo auth=x|make production|cat", "echo auth=[가림]|make production|cat", True),
     ("mysql -u root --password hunter2 shop", "mysql -u root --password [가림] shop", True),
-    ("PASSWORD=$(cat /tmp/p) ./deploy.sh", "PASSWORD=$(cat /tmp/p) ./deploy.sh", False),
+    ("PASSWORD=$(cat /tmp/p) ./check.sh", "PASSWORD=$(cat /tmp/p) ./check.sh", False),
 ])
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_a_command_with_a_hidden_part_reads_as_in_the_channels_and_takes_two_steps(browser_api, seeded, monkeypatch, command, shown, runs):
@@ -1984,7 +1984,7 @@ def test_an_answer_that_did_not_arrive_says_so(browser_api, closed_prompt, dispa
 
     keys = []
     monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
-    monkeypatch.setattr(remote, "_screen", lambda *a, **k: (
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "❯ " if keys else (
         "╭────╮\n│ Bash command │\n│   rm -rf build/ && make │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯"))
     monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
     ask.get_by_role("button", name="Deny").click()
@@ -2224,10 +2224,11 @@ def test_web_tab_screen_shows_the_tab_and_types_only_into_the_same_screen(browse
     status, result = press(hash=old, key="1")
     assert status == 200 and result["sent"] is False and result["error"] == "screenChanged" and sent == []
     assert result["hash"] == tabscreen.fingerprint(screen[0]) and "don't ask again" in result["screen"]
-    # 같은 화면이면 넣음: 글자 키는 send --force, 특수 키는 send-key --force
-    assert press(hash=result["hash"], key="1")[1]["sent"] is True
+    # 같은 화면이면 넣음: 글자 키는 send --force, 특수 키는 send-key --force. 무엇을 묻는지 읽을 수 없는 창이라 '허용' 이 필요
+    assert result["danger"] and press(hash=result["hash"], key="1")[1]["error"] == "confirmDanger" and sent == []
+    assert press(hash=result["hash"], key="1", confirm="allow")[1]["sent"] is True
     assert press(hash=result["hash"], key="down")[1]["sent"] is True
-    assert press(hash=result["hash"], key="enter")[1]["sent"] is True
+    assert press(hash=result["hash"], key="enter", confirm="allow")[1]["sent"] is True
     assert sent == [("send", "--force", "--surface", "surface:9", "1"),
                     ("send-key", "--force", "--surface", "surface:9", "down"),
                     ("send-key", "--force", "--surface", "surface:9", "enter")]
@@ -5759,15 +5760,18 @@ def test_web_codex_prompt_keeps_full_wrapped_prefix_only_for_current_permission(
 @pytest.mark.parametrize("key,decision,label", [("1", "y", "Allow"), ("2", "y", "Allow"), ("3", "n", "Deny"), ("down", None, None)])
 def test_a_codex_answer_is_followed_like_any_other(browser_api, seeded, monkeypatch, key, decision, label):
     """Codex 확인창은 답하면 말없이 사라져 답이 들어갔는지 알 수 없었음. 받은 것을 확인하기 전에는 '보냄' 까지만 말함."""
-    from stoner import adapters, tabscreen
+    from stoner import adapters, remote, tabscreen
 
     conn, _ = seeded
     stamp = time.time() - 30
     with conn:
         conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
         conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (stamp,))
+        conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','k',?,?)",
+                     ("env HOME=/tmp/web STONER_HOME=/tmp/isolated python -m pytest tests/test_top.py", stamp + 1))
     monkeypatch.setattr(tabscreen, "_capture", lambda *_: (adapters.Term("cmux", "sandbox"), _wrapped_prompt()))
     monkeypatch.setattr(tabscreen, "_deliver", lambda *_: True)
+    monkeypatch.setattr(remote, "after_key", lambda *_: ("closed", ""))
     path = "/api/sessions/web-sid/screen"
     view = json.loads(browser_api(path)[2])
     status, _, raw = browser_api("/api/sessions/web-sid/keys", method="POST", same_origin=True, payload={"hash": view["hash"], "key": key, "waitSince": stamp})
@@ -5778,9 +5782,10 @@ def test_a_codex_answer_is_followed_like_any_other(browser_api, seeded, monkeypa
         assert followed() == [] and conn.execute("SELECT 1 FROM message WHERE sender='stoner'").fetchone() is None
         return
     item, = followed()
-    assert (item["stage"], item["decision"], item["session"]) == ("sent", decision, "web-sid") and "said" not in item
+    assert (item["stage"], item["decision"], item["session"]) == ("read", decision, "web-sid") and "STONER_HOME=/tmp/isolated" in item["said"]
     assert conn.execute("SELECT body FROM message WHERE sender='stoner'").fetchone()[0].startswith(label + " → ")
-    assert "STONER_HOME" not in "".join(p for p, in conn.execute("SELECT payload FROM event_log WHERE kind='web_screen_key'"))
+    for path in ("/api/responses", "/api/events", "/api/board"):  # what it ran is on record, for the paired browser only
+        assert b"STONER_HOME" not in browser_api(path, operator=False)[2], path
     with conn:
         conn.execute("UPDATE session_wait SET cleared_at=?", (time.time(),))
     assert followed()[0]["stage"] in ("working", "done")

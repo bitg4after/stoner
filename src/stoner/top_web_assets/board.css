@@ -264,7 +264,7 @@ body[data-page="board"] #controls { margin-inline-start: 0; }
   header:has(#board-new:not([hidden])) #show-goals { display: none; }  /* no room for both */
   #board-log summary { padding: .8rem .2rem; }
   #board-log summary span { display: none; }
-  #board-log ul { inset-inline: auto 0; }
+  #board-log ul { position: fixed; inset: auto .6rem auto .6rem; width: auto; }
   #board .name { position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; overflow: hidden; clip-path: inset(50%); }
   #board .column.full .body { margin-inline: -.35rem; }
 }

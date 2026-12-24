@@ -37,7 +37,7 @@ t = i18n.translator({
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
     "분류": "Class", "무엇이 바뀌었나": "What changed", "관련": "Related", "원래 종류": "Raw kind", "정확한 시각": "Exact time",
     "작업 요청": "Operation request", "실행 요청": "Run request", "묶음 승인": "Batch approval",
-    "가드 예외 사용": "Guard exception used", "웹 권한 답": "Web permission answer", "웹 질문 답": "Web answer", "메모 완료": "Memo done",
+    "가드 예외 사용": "Guard exception used", "웹 탭 화면에서 키": "Key from the web tab screen", "웹에서 확인창을 읽음": "Prompt read on the web", "웹 권한 답": "Web permission answer", "웹 질문 답": "Web answer", "메모 완료": "Memo done",
     "메모 완료 해제": "Memo reopened", "Jira 상태 바뀜": "Jira status changed", "PR 새로 열림": "PR opened", "PR 머지됨": "PR merged", "PR 닫힘": "PR closed",
     "PR 상태 바뀜": "PR state changed", "worktree 정리": "Worktree cleaned",
     "웹에서 권한 허용": "Permission allowed on the web", "웹에서 권한 거부": "Permission denied on the web", "전하지 못함": "not delivered", "디스패처 문답 · #{n}": "Dispatcher Q&A · #{n}",
@@ -326,6 +326,9 @@ def _request(row) -> dict:
         ask["summary"] = (core if row["danger"] else core + rest)[:4000]
         if hidden:
             ask["masked"] = "runs" if unsure else True  # not all of it can be read here, so one press does not allow it
+        if not row["danger"]:
+            from stoner import top_risk
+            ask.update(top_risk.of_row(row if isinstance(row, dict) else dict(row)))
     return ask
 
 
@@ -343,6 +346,27 @@ def _hide(kind, tool, summary, full, command, truncated):
     parts = remote.hidden(row)
     core, rest = remote._shown_parts(row)
     return _seen(core), _seen(rest), parts.hidden > 0, parts.unsure
+
+
+def command_text(text: str) -> str:
+    """A command that is on no record (a prompt of Codex), as _shown writes one."""
+    return _hide("permission", "Bash", text, text, text, 0)[0] if text else ""
+
+
+def screen_text(text: str) -> str:
+    """A command as a terminal shows it, for the record. A line may break in the middle of a name or a value, where no rule sees a secret. So it is
+    also read with its lines joined, and when any reading has something to hide, only the kind of the command is kept."""
+    lines = text.split("\n")
+    if len(lines) == 1:
+        return command_text(text)
+    joins = [[""] * (len(lines) - 1), *([("" if i == at else " ") for i in range(len(lines) - 1)] for at in range(len(lines) - 1))]
+    if len(lines) <= 12:
+        readings = [text, *("".join(part.strip() + mark for part, mark in zip(lines, [*marks, ""])) for marks in joins)]
+        from stoner import remote
+        if not any(_hide("permission", "Bash", one, one, one, 0)[2] or remote.SECRET in remote.dangers(one) for one in readings):
+            return command_text(text)
+    from stoner import top_risk
+    return " · ".join(filter(None, (t("비밀값이 있을 수 있어 명령을 가림"), top_risk._wrapped(lines, None).get("danger"))))
 
 
 def unread(row) -> bool:
@@ -532,7 +556,7 @@ def _decided(conn, now) -> list[dict]:
         moved = closed is not None and going if answer == "y" else going and (active or 0) > ts + 2
         task = work and tasks.get(conn, work)
         found.append({"id": f"request:{ref}", "title": _text(" ".join(task.title.split()) if task else name or sid[:8]), "task": str(work) if task else None,
-                      "session": sid, "sentAt": ts, "stage": "ended" if ended else "working" if moved else "done" if closed else "sent" if decision else "read", "decision": answer})
+                      "session": sid, "sentAt": ts, "stage": "ended" if ended else "working" if moved else "done" if closed else "read", "decision": answer})
         if len(found) == 3:
             break
     return found
@@ -860,6 +884,10 @@ _DECISION_HEADING = re.compile(
 )
 
 
+def decision_heading(line: str) -> bool:
+    return bool(_DECISION_HEADING.fullmatch(" ".join(line.strip("#* _:：").casefold().split())))
+
+
 def _decisions(summary: str) -> list[str]:
     """Lift only an explicit, complete numbered section at the end of already screened text."""
     if len(summary) >= 4000 or summary.rstrip().endswith("…"):
@@ -871,13 +899,28 @@ def _decisions(summary: str) -> list[str]:
         if item:
             items.append((int(item[1]), item[2]))
             continue
-        heading = " ".join(line.strip("#* _:：").casefold().split())
-        if _DECISION_HEADING.fullmatch(heading):
+        if decision_heading(line):
             items.reverse()
             if all(number == i for i, (number, _) in enumerate(items, 1)):
                 return [text for _, text in items]
         break
     return []
+
+
+def questions(text: str) -> list[str]:
+    """The questions that stand line by line at the end of a text, when there are several. One answer goes to all of them, so a place that
+    shows only the first would leave the others unanswered."""
+    if len(text) >= 4000 or text.rstrip().endswith("…"):
+        return []
+    lines = [" ".join(line.strip("#*_ ").split()) for line in text.splitlines()]
+    end = max((i for i, line in enumerate(lines) if lanes.QUESTION_END.search(line)), default=-1)
+    found = []
+    for line in reversed(lines[:end + 1]):
+        if line and not lanes.QUESTION_END.search(line):
+            break
+        if line:
+            found.insert(0, re.sub(r"^(?:[-•]|[1-9][0-9]?[.)])\s+", "", line))
+    return found if len(found) > 1 else []
 
 
 def asked_line(text, items=()):
@@ -1174,7 +1217,7 @@ _REQUEST_STATES = {
 }
 _EVENT_KINDS = {
     "operation_request": "작업 요청", "user_run": "실행 요청", "approval_batch": "묶음 승인", "guard_exception": "가드 예외 사용",
-    "web_approval": "웹 권한 답", "web_answer": "웹 질문 답", "memo_done": "메모 완료", "memo_reopen": "메모 완료 해제",
+    "web_screen_key": "웹 탭 화면에서 키", "top_review": "웹에서 확인창을 읽음", "web_approval": "웹 권한 답", "web_answer": "웹 질문 답", "memo_done": "메모 완료", "memo_reopen": "메모 완료 해제",
     "jira_status_changed": "Jira 상태 바뀜", "pr_opened": "PR 새로 열림", "pr_merged": "PR 머지됨", "pr_closed": "PR 닫힘",
     "pr_state_changed": "PR 상태 바뀜", "worktree_removed": "worktree 정리", "worktree_gc": "worktree 정리",
 }
@@ -1189,7 +1232,7 @@ def _event_text(kind, summary, request, ref, answer, memo_id, entered=None):
     if found:
         state = found[2]
         return f"{label} #{found[1]} · {t(_REQUEST_STATES[state]) if state in _REQUEST_STATES else state}"
-    if kind == "web_approval" and answer in ("y", "n"):
+    if kind in ("web_approval", "web_screen_key") and answer in ("y", "n"):
         said = t("웹에서 권한 허용") if answer == "y" else t("웹에서 권한 거부")
         return said if entered in (1, None) else f"⚠ {said} · {t('전하지 못함')}"  # 옛 기록에는 결과가 없음
     ref = memo_id if kind in ("memo_done", "memo_reopen") else ref
@@ -1579,17 +1622,18 @@ def views(conn, view, now, root, processes, *, writable=False):
     with i18n.using_language(lang):
         if view == "dispatcher" and writable:
             from stoner import top_dispatch
+            own = {"ownActions": len(own_actions(conn, now))}
             return {view: {"lang": lang, "palette": palette, **top_dispatch.snapshot(conn, now),
-                           "responseCount": len(_responses(conn, now, root, writable=True)[1])}}
+                           "responseCount": len(_responses(conn, now, root, writable=True)[1]), **own}}
         if view == "report":
             return {view: {"lang": lang, "palette": palette, "periods": _report(conn, now)}}
         if view == "board":
             from stoner import top_board
             columns, rows = _responses(conn, now, root, writable=writable)
             board = top_board.snapshot(conn, now, rows)
-            shared = {"lang": lang, "palette": palette, "responseCount": len(rows)}
+            shared = {"lang": lang, "palette": palette, "responseCount": len(rows), "ownActions": board["ownActions"]}
             return {view: {**shared, **board},
-                    "responses": {**shared, "columns": columns, "rows": rows, "ownActions": board["ownActions"],
+                    "responses": {**shared, "columns": columns, "rows": rows,
                                   "answered": _just_answered(conn, now)}}
         if view in ("sessions", "work"):
             session_columns, sessions, work_columns, work, groups = _session_and_work(conn, now, root, processes, writable=writable)
@@ -1603,10 +1647,10 @@ def views(conn, view, now, root, processes, *, writable=False):
         if view in ("tasks", "sessions", "work"):
             results["responses"] = _responses(conn, now, root, writable=writable)
         answered = _just_answered(conn, now) if "responses" in results else []  # 걸린 시간의 말도 이 언어로
-    badges = {"responseCount": len(results["responses"][1])} if "responses" in results else {}
+    badges = {"responseCount": len(results["responses"][1]), "ownActions": len(own_actions(conn, now))} if "responses" in results else {}
     extras = {}
     if "responses" in results:  # 다른 화면을 읽을 때도 내 응답이 함께 저장됨
-        extras["responses"] = {"ownActions": len(own_actions(conn, now)), "answered": answered}
+        extras["responses"] = {"answered": answered}
     if view == "tasks":
         count, leads = goals.role_summary(conn)
         extras["tasks"] = {"goalCount": count}
