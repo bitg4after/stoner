@@ -1309,6 +1309,32 @@ def test_push_is_not_passed_when_git_cannot_answer(monkeypatch, capsys):
         assert _hook_main(monkeypatch, capsys, push)["permissionDecision"] == "deny", error
 
 
+def test_push_is_not_passed_when_git_dies(monkeypatch, capsys, tmp_path):
+    """저장소 안인데 git 이 죽거나 답하지 못하면 거부. 저장소가 아니면 push 도 되지 않으니 전과 같음."""
+    import subprocess
+    from stoner import guard_bypass
+    (tmp_path / ".git").mkdir()
+    push = {**BYPASS, "cwd": str(tmp_path), "tool_input": {"command": "git push origin HEAD"}}
+    for code in (-9, 128):
+        monkeypatch.setattr(guard_bypass.subprocess, "run",
+                            lambda *a, code=code, **k: subprocess.CompletedProcess(a, code, "", ""))
+        assert _hook_main(monkeypatch, capsys, push)["permissionDecision"] == "deny", code
+
+
+def test_deny_is_printed_whatever_the_reason_or_input(monkeypatch, capsys):
+    """거부 이유를 출력하지 못하거나(짝 없는 surrogate) 입력을 JSON 으로 못 읽어도 권한 생략 세션이면 거부."""
+    import io
+    from stoner import hook
+    odd = {**BYPASS, "tool_input": {"command": "git push origin +x\ud83d"}}
+    assert _hook_main(monkeypatch, capsys, odd)["permissionDecision"] == "deny"
+    for mode, want in (("bypassPermissions", True), ("default", False)):
+        raw = json.dumps({**CALL, "permission_mode": mode})[:-1] + ', "x": '  # 잘린 JSON
+        monkeypatch.setattr("sys.stdin", io.StringIO(raw))
+        with pytest.raises(SystemExit):
+            hook.main("claude")
+        assert ('"deny"' in capsys.readouterr().out) is want, mode
+
+
 def test_shell_directory_words_are_resolved(tmp_path):
     """`~+` 는 지금 폴더, `~-`·`~1` 은 알 수 없는 폴더: 작업 폴더 밖 쓰기를 가리지 못함."""
     work = tmp_path / "work"

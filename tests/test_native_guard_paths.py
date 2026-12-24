@@ -426,8 +426,8 @@ def test_native_hook_denies_unchecked_calls_when_prompts_are_skipped(native_dir,
 
     quiet = {**call, "tool_input": {"command": "cat ../h/app/data/db.sqlite"}}
     failures = {"guard.unchecked": [fake("killedpy", "kill -9 $$")],
-                "guard.failed": [fake("brokenpy", "exit 1"), fake("noisypy", "echo garbage"), fake("listpy", "echo '[1]'"),
-                                 {**env, "STONER_PYTHON": "/nonexistent/python"}]}
+                "guard.failed": [fake("noisypy", "echo garbage"), fake("listpy", "echo '[1]'")],
+                "guard.no_python": [fake("brokenpy", "exit 1"), {**env, "STONER_PYTHON": "/nonexistent/python"}]}
     for key, envs in failures.items():
         for e in envs:
             out = run_hook(hook, e, bypass)
@@ -508,3 +508,55 @@ def test_push_to_default_branch_is_denied_when_git_is_slow(native_dir, box):
     for command in ("touch ~+/../home/z", "rm -rf ~-/z", "echo x > ~1/z"):
         for cmd in ([PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]):
             assert _timed(cmd, env, {**payload, "tool_input": {"command": command}})[0] == "deny", (command, cmd[0])
+
+
+def test_odd_payloads_and_locales_still_get_a_deny(native_dir, box):
+    """serde 가 못 읽는 입력(깊은 중첩·짝 없는 surrogate)과 UTF-8 이 아닌 로캘에서도 권한 생략 세션의 거부가 나감."""
+    tmp, work, env = box
+    broken = tmp / "brokenpy"
+    broken.write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n")
+    broken.chmod(0o755)
+    deep = json.loads("[" * 200 + "]" * 200)
+    base = {**bash("rm -rf ~/x", work), "permission_mode": "bypassPermissions"}
+    odd = [{**base, "extra": deep}, {**base, "extra": "\ud83d"}, bash("git push origin +x\ud83d", work) | {"permission_mode": "bypassPermissions"}]
+    py, rs = [PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]
+    for payload in odd:
+        for cmd, e in ((py, env), (rs, env), (rs, {**env, "STONER_PYTHON": str(broken)})):
+            assert decision(run_hook(cmd, e, payload)) == "deny", (cmd[0], str(payload)[-80:])
+        assert decision(run_hook(rs, {**env, "STONER_PYTHON": str(broken)}, {**payload, "permission_mode": "default"})) is None
+    for cmd in (py, rs):
+        assert decision(run_hook(cmd, {**env, "LC_ALL": "en_US.ISO8859-1", "PYTHONUTF8": "0"}, base)) == "deny", cmd[0]
+
+
+def test_missing_python_during_an_upgrade_says_how_to_recover(native_dir, box):
+    """Homebrew 설치 모양에서 Python 이 없거나(업그레이드 도중·깨진 설치) 링크가 끊겨도 같은 안내로 거부하고, 돌아오면 바로 판정함."""
+    import shutil
+    tmp, work, env = box
+    env = {k: v for k, v in env.items() if k != "STONER_PYTHON"}
+    old, opt = tmp / "Cellar/app/1/libexec", tmp / "opt/app"
+    (old / "bin").mkdir(parents=True)
+    shutil.copy2(native_dir / "stoner-hook", old / "bin/stoner-hook")
+    (old / ".stoner-homebrew").write_text(f"{opt}\n")
+    payload = {**bash("rm -rf ~/x", work), "permission_mode": "bypassPermissions"}
+    hook = [str(old / "bin/stoner-hook")]
+
+    def denied(lang):
+        out = run_hook(hook, {**env, "STONER_LANG": lang}, payload)
+        return decision(out) == "deny" and _reason(out) == shared.STRINGS["guard.no_python"][lang]
+
+    python = old / "bin/python"
+    assert denied("ko") and denied("en")  # opt 링크도 Python 도 없음
+    python.symlink_to(tmp / "opt/python/bin/python3")  # Python 자체를 업그레이드하는 중: 링크가 끊김
+    assert denied("ko")
+    opt.parent.mkdir()
+    opt.symlink_to(tmp / "Cellar/app/2")  # 새 버전 폴더가 아직 없음
+    assert denied("ko")
+    assert run_hook(hook, env, {**payload, "permission_mode": "default"}) == ""
+    python.unlink()
+    python.write_text(f"#!/bin/sh\nexec {PY} \"$@\"\n")
+    python.chmod(0o755)
+    out = run_hook(hook, env, payload)
+    assert decision(out) == "deny" and "작업 폴더 밖" in _reason(out)
+    for lang in ("ko", "en"):
+        assert "stoner setup" in shared.STRINGS["guard.no_python"][lang]
+        assert "brew reinstall bitg4after/tap/stoner" in shared.STRINGS["guard.no_python"][lang]

@@ -2429,7 +2429,7 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
             "Python 을 못 찾음 (stoner setup 다시 실행, 또는 STONER_PYTHON 지정) → 기록 못 함",
         );
         if agent != "codex" && payload.is_some_and(is_pre_tool_use) {
-            answer_unjudged(false);
+            answer_unjudged(NO_PYTHON);
         }
         return;
     };
@@ -2462,8 +2462,9 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
         Err(e) => {
             log_error(agent, &format!("Python 실행 실패: {e}"));
             use std::io::ErrorKind::{NotFound, PermissionDenied};
-            // 파일이 없거나 실행 권한이 없는 것은 설치 문제(다시 해도 같음), 나머지는 프로세스·메모리 부족
-            answer_unjudged(!matches!(e.kind(), NotFound | PermissionDenied));
+            // 파일이 없거나 실행 권한이 없는 것은 설치 문제, 나머지는 프로세스·메모리 부족
+            let install = matches!(e.kind(), NotFound | PermissionDenied);
+            answer_unjudged(if install { NO_PYTHON } else { BUSY });
             return;
         }
     };
@@ -2478,7 +2479,7 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
             log_error(agent, &format!("스레드를 띄우지 못함: {e}"));
             let _ = child.kill();
             let _ = child.wait();
-            answer_unjudged(true);
+            answer_unjudged(BUSY);
             return;
         }
     }
@@ -2493,16 +2494,25 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
         Err(why) => {
             log_error(agent, why);
             use std::os::unix::process::ExitStatusExt;
-            answer_unjudged(status.is_ok_and(|status| status.signal().is_some())); // 메모리 부족 등으로 강제 종료됨
+            let killed = status.is_ok_and(|status| status.signal().is_some()); // 메모리 부족 등으로 강제 종료됨
+            // 출력 없이 스스로 비정상 종료: hook 코드는 오류에도 0 으로 끝나므로 그 전에(모듈 불러오기) 실패한 것
+            let silent = !ok && out.iter().all(u8::is_ascii_whitespace);
+            answer_unjudged(if killed {
+                BUSY
+            } else if silent {
+                NO_PYTHON
+            } else {
+                FAILED
+            });
         }
     }
 }
 
 /// 판정을 받지 못했을 때의 답: 권한 생략 세션이면 거부, 아니면 무응답 (= Claude Code 평소 권한 판정).
-/// busy 는 시간·자원 부족이라 다시 하면 될 일인지 (안내 문구만 다름)
-fn answer_unjudged(busy: bool) {
+/// why 는 안내 문구 (BUSY·FAILED·NO_PYTHON)
+fn answer_unjudged(why: &'static str) {
     let bypass = WATCH.load(std::sync::atomic::Ordering::SeqCst) == WATCHED_BYPASS;
-    let deny = bypass.then(|| refusal(busy));
+    let deny = bypass.then(|| refusal(why));
     answer(deny.as_deref().map(str::as_bytes));
 }
 
@@ -2604,7 +2614,7 @@ fn start_watchdog() {
             }
         }
         if mine && WATCH.load(SeqCst) == WATCHED_BYPASS {
-            let out = format!("{}\n", refusal(true));
+            let out = format!("{}\n", refusal(BUSY));
             // 출력이 처음부터 막혀 있을 수도 있으니 쓰기는 따로 하고 잠깐만 기다림 (끝나든 말든 그다음 종료)
             let (done, wait) = std::sync::mpsc::channel();
             // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
@@ -2635,12 +2645,17 @@ fn start_watchdog() {
     });
 }
 
+/// 거부 이유 (shared/strings.json): 시간·자원 부족이라 다시 하면 될 일 / 판정 중 오류 / Python 이 실행되지 않음(설치·업그레이드 중)
+const BUSY: &str = "guard.unchecked";
+const FAILED: &str = "guard.failed";
+const NO_PYTHON: &str = "guard.no_python";
+
 /// 사건 기록용 (stoner doctor 에서 횟수를 봄)
 const UNJUDGED: &str = "제한 시간 안에 판정하지 못해 거부함 (권한 확인 생략 세션)";
 
 /// 권한 생략 세션의 호출을 판정하지 못했을 때의 거부 (guard.refusal 과 같은 문구).
 /// 언어 설정은 다른 스레드에서 잠깐만 기다려 읽음: DB 가 막혀서 여기 왔을 수 있음
-fn refusal(busy: bool) -> String {
+fn refusal(why: &str) -> String {
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -2654,7 +2669,7 @@ fn refusal(busy: bool) -> String {
     json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
-        "permissionDecisionReason": text::text(if busy { "guard.unchecked" } else { "guard.failed" }, en, &[]),
+        "permissionDecisionReason": text::text(why, en, &[]),
     }})
     .to_string()
 }
@@ -2663,9 +2678,18 @@ fn is_pre_tool_use(payload: &[u8]) -> bool {
     watch_kind(payload) != UNWATCHED
 }
 
+/// serde 가 못 읽는 입력(깊은 중첩·짝 없는 surrogate — Python 은 읽음)에서 권한 생략 세션의 PreToolUse 인지만 글자로 봄
+/// (hook.py _skimmed 와 같음)
+fn skim_bypass(payload: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(payload);
+    [r#""hook_event_name"\s*:\s*"PreToolUse""#, r#""permission_mode"\s*:\s*"bypassPermissions""#]
+        .iter()
+        .all(|p| Regex::new(p).is_ok_and(|re| re.is_match(&text)))
+}
+
 fn watch_kind(payload: &[u8]) -> u8 {
     let Ok(v) = serde_json::from_slice::<Value>(payload) else {
-        return UNWATCHED;
+        return if skim_bypass(payload) { WATCHED_BYPASS } else { UNWATCHED };
     };
     if v.get("hook_event_name").and_then(Value::as_str) != Some("PreToolUse") {
         return UNWATCHED;
@@ -2709,7 +2733,7 @@ fn main() {
         Ok(Err(Fail::Log(msg))) => {
             log_error(agent, &msg);
             // DB 잠금을 끝까지 기다리다 판정하지 못함: 무응답 (stoner 가드 확인창은 0.2.9 에서 뺌), 권한 생략 세션은 거부
-            answer_unjudged(true);
+            answer_unjudged(BUSY);
         }
     }
     if own {

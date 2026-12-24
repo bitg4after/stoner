@@ -95,16 +95,19 @@ def test_risky_or_unparsed_commands_match_python(command, native_dir, box):  # n
     assert run_hook([str(native_dir / "stoner-hook")], env, payload) == py
 
 
+def _judged(cmd, env, payload):
+    """바쁜 맥에서 제한 시간을 넘긴 답은 판정이 아니므로 한 번 더 봄."""
+    out = run_hook(cmd, env, payload)
+    return run_hook(cmd, env, payload) if UNCHECKED in out else out
+
+
 def test_golden_combinations_match_python(native_dir, box):  # noqa: F811
     """쓰기 명령 × 대상 × 앞선 cd 조합 전부: Rust(+필요하면 Python 위임) 결과가 Python 과 같음. 거부도 실제로 섞여 있음."""
     tmp, work, env = _env(box)
     diffs, decisions, native = [], set(), 0
     for command in COMBOS:
         payload = _payload(command, work)
-        py = run_hook([PY, "-m", "stoner.entry", "hook"], env, payload)
-        rs = run_hook([str(native_dir / "stoner-hook")], env, payload)
-        if UNCHECKED in rs:  # 바쁜 맥에서 제한 시간을 넘김: 판정이 다른 것이 아니므로 한 번 더 봄
-            rs = run_hook([str(native_dir / "stoner-hook")], env, payload)
+        py, rs = (_judged(cmd, env, payload) for cmd in ([PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]))
         log = tmp / "h/app/data/hook-errors.log"
         why = log.read_text() if log.exists() else "hook 오류 기록 없음"
         log.unlink(missing_ok=True)

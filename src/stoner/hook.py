@@ -460,6 +460,28 @@ def codex_stop_after_record() -> None:
         adapters.codex_turn_end(conn, session_id, payload, now)
 
 
+def _read_stdin() -> str:
+    buf = getattr(sys.stdin, "buffer", None)  # 로캘과 상관없이 UTF-8 (시험은 StringIO)
+    return buf.read().decode("utf-8", "replace") if buf else sys.stdin.read()
+
+
+def _emit(output: str) -> None:
+    """판정을 표준 출력에 씀. 이유에 든 글자(짝 없는 surrogate)나 로캘 때문에 못 쓰면 ASCII 로 — 못 쓴 거부는 통과가 됨."""
+    try:
+        print(output, flush=True)
+    except UnicodeError:
+        print(json.dumps(json.loads(output.encode("utf-8", "replace"))), flush=True)
+
+
+def _skimmed(raw: str) -> dict:
+    """JSON 으로 못 읽은 입력에서 권한 생략 세션의 PreToolUse 인지만 글자로 봄 (Rust hook 의 skim_bypass 와 같음)."""
+    import re
+    if re.search(r'"hook_event_name"\s*:\s*"PreToolUse"', raw) and \
+            re.search(r'"permission_mode"\s*:\s*"bypassPermissions"', raw):
+        return {"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions"}
+    return {}
+
+
 def _prompts_skipped(agent: str, payload) -> bool:
     """권한 확인 생략(bypassPermissions) 세션의 PreToolUse 인지 (codex 의 PreToolUse 는 메일만 봄)."""
     return (agent != "codex" and isinstance(payload, dict) and payload.get("hook_event_name") == "PreToolUse"
@@ -493,18 +515,23 @@ def main(agent: str) -> None:
     try:
         with timing.capture() as timings:
             with timing.measure("read_payload"):
-                payload = json.loads(sys.stdin.read() or "{}")
+                raw = _read_stdin()
+                try:
+                    payload = json.loads(raw or "{}")
+                except Exception:
+                    payload = _skimmed(raw)  # 못 읽는 입력이라도 권한 생략 세션인지는 알아야 거부함
+                    raise
             output = handle(agent, payload, time.time())
-            answered = True
             if output:
-                print(output, flush=True)
+                _emit(output)
+            answered = True
         if (ms := (time.monotonic() - started) * 1000) >= 200:  # 평소에는 incident 를 불러오지도 않음
             from stoner import incident
             incident.check_slow("hook", ms, {str(payload.get("hook_event_name") or "?"): ms}, timings=timings)
     except Exception as e:  # 판정 실패는 무응답 (= Claude Code 평소 권한 판정). stoner 가드 확인창은 0.2.9 에서 뺌
         refused = not answered and _prompts_skipped(agent, payload)
         if refused:  # 이어받을 판정이 없어 무응답이면 그대로 실행됨 → 거부. 기록보다 먼저 답함
-            print(_refusal(e), flush=True)
+            _emit(_refusal(e))
         import traceback
         from stoner import incident
         from stoner.channels import redact
