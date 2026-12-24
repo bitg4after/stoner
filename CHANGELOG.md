@@ -14,6 +14,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - **Web**: the **Tasks** list and the board count by one rule. **Working** on the board leaves out agents that have stopped and shows them beside it. The list has **Review or merge** and **Backlog**, and a goal lead that waits for its agents is in progress, not stopped. **Sessions** uses the same rule. Before, it called a session that had stopped in the middle of its work **Idle**, like one that has no work.
 - **Web**: an agent that has stopped counts as stopped until it has read your message. Before, it counted as working as soon as you sent one.
 - **Web**: when the dispatcher has answered, the page names the tasks that came of your message, or says that there are none.
+- **Web**: beside **Deny** you can write the reason. It goes to the agent as a message once the prompt is seen to have closed, and is not sent while the prompt is open.
+- **Web**: an agent whose request you denied stays **Stopped: you denied it** until it goes on. Before, it was **Working** for a moment and then stopped for an unknown reason.
+- **Web**: the card of work whose pull request is merged says that it is not marked done. A goal without a lead shows how many of its agents have stopped.
 - **Web**: the **Report** counts the sessions that were seen and those that worked in a worktree. Before, it called the second number **Active sessions**.
 - **Web**: when the tab of a worker is not found, the page says that you can still send it a message. Before, it only said that you cannot answer.
 

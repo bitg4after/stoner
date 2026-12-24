@@ -5,9 +5,16 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import closing
 
 from stoner import adapters, i18n, incident, mailbox, memo, palettes, store, tags, tasks, top_config, top_message
+
+t = i18n.translator({
+    "거부한 까닭: {why}": "Why it was denied: {why}",
+    "까닭도 보냄": "your reason was sent too",
+    "까닭은 보내지 못함. 대화에 써 주세요": "your reason was not sent. Write it in the chat",
+})
 
 MEMO_LIMIT = 4000
 MEMO_TITLE_LIMIT = 240
@@ -147,7 +154,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         return {"id": str(ref), "result": incident.scrub_credentials(result), "answered": bool(answered),
                 **({"unsure": True} if late and not answered else {})}
 
-    if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \
+    if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm", "why"} \
             or not all(isinstance(payload[key], str) for key in payload):
         raise ValueError
     answer = payload["answer"].strip()
@@ -179,6 +186,8 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
             raise Rejected(400, "confirmDanger")
         result = report(remote._answer(conn, row, answer, now, source="web")[0])
         _log_permission(conn, row, answer, result, now, ref, work)
+        if answer == "n" and result["answered"]:
+            _say_why(conn, owner, payload, now, result)
         return result
     if row["danger"]:
         raise Rejected(403, "permissionAtTerminal")
@@ -193,6 +202,22 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'web_answer', '', ?, 'web')",
                      (now, json.dumps({"token": row["token"], "session": row["session_id"], "work": work})))
     return result
+
+
+def _say_why(conn, sid: str, payload: dict, now: float, result: dict) -> None:
+    """What the user wrote beside a denial. It goes out as a message, and only after the prompt has closed: typed into the terminal
+    it could answer the next one. It is a moment later than the denial, which stands before it in the chat. Its first words say what it is, so that no bare "no" is taken for an answer (check_decision)."""
+    why = payload.get("why", "").strip()
+    if not why:
+        return
+    try:
+        _, wake = top_message.send(conn, sid, t("거부한 까닭: {why}", why=why), now + .01, receipt=(str(uuid.uuid4()), None), sure=True)
+    except (top_message.StaleTarget, top_message.DecideInPrompt, ValueError):
+        result.update(why="missed", result=f"{result['result']} · {t('까닭은 보내지 못함. 대화에 써 주세요')}")
+        return
+    result.update(why="sent", result=f"{result['result']} · {t('까닭도 보냄')}")
+    if wake:
+        result["wake"] = sid
 
 
 def _log_permission(conn, row, answer: str, result: dict, now: float, ref, work) -> None:
@@ -355,7 +380,7 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
     dispatcher·보호 중인 세션 탭에는 넣지 않음."""
     from stoner import answered, guard, remote, tabscreen, top_risk, top_web_data
-    if payload.keys() - {"waitSince", "confirm"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in payload.keys() - {"waitSince"}):
+    if payload.keys() - {"waitSince", "confirm", "why"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in payload.keys() - {"waitSince"}):
         raise ValueError
     if "waitSince" in payload and type(payload["waitSince"]) not in (float, int):
         raise ValueError
@@ -407,8 +432,18 @@ def _screen_keys(sid: str, payload: dict) -> dict:
                                   what=" ".join(filter(None, (row["tool_name"], remote.shown(row)))) if row else asked)
             if row:
                 _log_permission(conn, row, result["decision"], {**result, "answered": True}, now, None, tasks.current(conn, sid))
+        if result.get("decision") == "n":
+            with conn, i18n.using_language(top_web_data.language(conn)):
+                _say_why(conn, sid, payload, now, result)
     if prompt:
         _follow(db, event, sid)
+    return _woken(result)
+
+
+def _woken(result: dict) -> dict:
+    """After the commit: the message must be there when the agent looks."""
+    if sid := result.pop("wake", None):
+        adapters.deliver_later(sid)
     return result
 
 
@@ -470,11 +505,10 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
             if not remote.review_wait(conn, session[1], payload["since"], now):
                 raise Rejected(409, "conflict")
             return {"seconds": remote.REVIEW_GRACE}
-        if session:
-            return _session_answer(conn, session.group(1), payload, now)
-        if view == "tasks" and state_route == "/answer":
-            return _task_answer(conn, ref, payload, now)
-        if view == "tasks":
+        answers = session or state_route == "/answer"
+        if answers:
+            saved = _session_answer(conn, session.group(1), payload, now) if session else _task_answer(conn, ref, payload, now)
+        elif view == "tasks":
             saved = _task_state(conn, ref, payload, now) if state_route else _task(conn, ref, payload, now)
         elif dispatch_note:
             from stoner import top_dispatch
@@ -495,6 +529,8 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
             saved, wake = _message(conn, payload, now, request_id)
         else:
             return _setting(conn, payload)
+    if answers:
+        return _woken(saved)
     if view == "dispatcher":
         if wake:
             adapters.deliver_later(payload["target"]["to"])

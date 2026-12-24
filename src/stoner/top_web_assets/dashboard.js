@@ -47,7 +47,7 @@ const labels = {
       run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다."},
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
-    askUnknown: "❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요", responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
+    askUnknown: "❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요", responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", denyWhy: "거부하는 까닭 (선택)", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
     askMasked: runs => "비밀값 같은 부분을 가렸습니다. " + (runs === "runs" ? "가린 곳 안에서도 명령이 실행될 수 있습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요." : "명령을 확인하고 '허용'을 입력하세요."),
     askType: "허용하려면 '허용'을 입력하세요. 거부는 바로 됩니다.", answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 이 컴퓨터의 세션이 보낸 것으로 확인된 글만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
@@ -149,7 +149,7 @@ const labels = {
       run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it."},
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
-    askUnknown: "❔ Kind not recognized: read the command before you press", responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
+    askUnknown: "❔ Kind not recognized: read the command before you press", responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", denyWhy: "Reason to deny (optional)", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
     askMasked: runs => "A part that looks like a secret is hidden. " + (runs === "runs" ? "A command may run inside it. Check the whole command in the tab of that session, then type 'allow'." : "Check the command, then type 'allow'."),
     askType: "To allow it, type 'allow'. You can deny it at once.", answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only text that is confirmed to come from a session on this computer is.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
@@ -2357,6 +2357,28 @@ function typedConsent(changed) {
   return {typed, clear};
 }
 
+// Beside Deny: what to tell the agent with it. It goes out as a message after the prompt has closed (top_web_write._say_why).
+function denialReason() {
+  const why = node("input");
+  why.className = "deny-why";
+  why.maxLength = 1000;
+  why.placeholder = words().denyWhy;
+  why.setAttribute("aria-label", words().denyWhy);
+  why.autocomplete = "off";
+  const row = deny => {
+    const both = node("div");
+    both.className = "deny-row";
+    why.onkeydown = event => {
+      if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      if (!event.repeat) deny.click();
+    };
+    both.append(why, deny);
+    return both;
+  };
+  return {row, given: () => why.value.trim() ? {why: why.value.trim()} : {}, clear: () => { why.value = ""; }};
+}
+
 function askPanel(row) {
   const {ask} = row;
   const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, row.says, row.folder, ask,
@@ -2446,6 +2468,7 @@ function askPanel(row) {
   const status = node("span");
   status.setAttribute("role", "status");
   const controls = () => box.querySelectorAll("button, input");
+  const reason = denialReason();
   let consent = null;  // the box for the word that a risky request asks for
   async function send(answer, confirm = consent?.value.trim().toLowerCase()) {
     if (!box.isConnected || box.getAttribute("aria-busy") === "true") return;
@@ -2457,7 +2480,7 @@ function askPanel(row) {
     status.textContent = words().saving;
     try {
       const {ok, result} = await postWrite(ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer`,
-        {token: ask.token, answer, ...(confirm && answer !== "n" ? {confirm} : {})},
+        {token: ask.token, answer, ...(answer === "n" ? reason.given() : confirm ? {confirm} : {})},
         crypto.randomUUID());
       const missed = !ok || result.answered === false;
       const why = ok ? result.result : words()[result.error] || words().saveFailed;
@@ -2543,7 +2566,7 @@ function askPanel(row) {
     } else {
       allow.addEventListener("click", () => send("y"));
     }
-    actions.append(allow, deny);
+    actions.append(allow, reason.row(deny));
     box.append(actions);
     if (row.managed && ask.repeatable) {
       const review = node("details");
@@ -2628,6 +2651,7 @@ function approvalPanel(ask, answered) {
   box.append(bar, summary, raw, keys, manual, status);
   original.hidden = manual.hidden = raw.hidden = true;
   let view, busy = false;
+  const because = denialReason();
   const {typed, clear} = typedConsent(given => { for (const el of box.querySelectorAll("[data-allows]")) el.disabled = !given; });
   box.withdraw = clear;
   // A risky command takes the same word as anywhere else. The server asks for it too (top_risk).
@@ -2730,7 +2754,7 @@ function approvalPanel(ask, answered) {
     summary.append(reason, heading, command, ...riskNotes(view));
     if (view.danger || view.masked) keys.append(typed);
     keys.append(allowing(button("approval-once", words().allow, () => press("1", true))),
-      button("approval-deny", words().deny, () => press("n", false)));
+      because.row(button("approval-deny", words().deny, () => press("n", false))));
     box.closest(".task-ask")?.screenRead?.();
     if (details.prefix) keys.append(allowing(button("approval-scope", words().reviewScope + " ›", reviewScope)));
     // On a small display sticky choices can sit over the tail. Make that overflow explicit.
@@ -2771,10 +2795,12 @@ function approvalPanel(ask, answered) {
     manual.hidden = true;
     status.textContent = words().saving;
     try {
-      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince, ...(confirm ? {confirm} : {})}, crypto.randomUUID());
+      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince, ...(key === "n" ? because.given() : confirm ? {confirm} : {})}, crypto.randomUUID());
       if (ok && result.sent) {
         const sent = allow === undefined ? tr("키 전달됨", "Key sent") : allow ? tr("✓ 허용 전달됨", "✓ Allow sent") : tr("✕ 거부 전달됨", "✕ Deny sent");
         status.textContent = sent + tr(" · Codex의 처리 결과를 기다립니다.", " · waiting for Codex.");
+        if (result.why === "missed") status.textContent = result.result;
+        else because.clear();
         if (result.decision) answered?.(result);
       } else {
         invalidate();

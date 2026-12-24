@@ -134,7 +134,7 @@ const boardAnswers = (() => {
     changed(card, state);
     try {
       const {ok, status, result} = await postWrite(ask.token ? ask.path : "/api/messages", payload, state.request);
-      if (ok && result.answered !== false) Object.assign(state, {done: Date.now(), body: "", confirm: "", unsure: ""});
+      if (ok && result.answered !== false) Object.assign(state, {done: Date.now(), body: "", confirm: "", reason: "", unsure: "", said: result.why === "missed" ? result.result : said});
       // A server error can follow the key that it could not record.
       else if (status >= 500) Object.assign(state, {error: text().check, unsure: state.unsure || said});
       else Object.assign(state, {signature: null, error: ok ? [result.result, result.unsure && text().check].filter(Boolean).join(". ") : ["conflict", "missingRow", "targetChanged", "maybeDecision"].includes(result.error) ?
@@ -205,7 +205,22 @@ const boardAnswers = (() => {
     const act = (name, label, answer, cls) => button(`${name}:${id}`, label, () => send(row, card, box, label, answer), {class: cls});
     if (cut && ["choice", "question"].includes(what)) return add(box, button("open:" + id, t.openToSee, open, {class: "opens"}));
     if (what === "permission" && ask.unknown) box.append(make("p", {class: "why"}, words().askUnknown));
-    if (what === "permission" && !cut && !ask.masked) return add(box, make("div", {class: "row"}, act("allow", t.allow, "y", "main"), act("deny", t.deny, "n")));
+    // Beside Deny in the chat: what to tell the agent with it. It goes out as a message after the prompt has closed.
+    const refuse = () => {
+      const deny = button("deny:" + id, t.deny, () => send(row, card, box, t.deny, "n", state.reason?.trim() ? {why: state.reason.trim()} : {}));
+      const why = make("input", {class: "deny-why", maxlength: "1000", placeholder: words().denyWhy, "aria-label": words().denyWhy, "data-key": "why:" + id, autocomplete: "off",
+        oninput: () => { state.reason = why.value; }, onkeydown: event => {
+          if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          if (!event.repeat) deny.click();
+        }});
+      why.value = state.reason || "";
+      return make("div", {class: "row deny-row"}, why, deny);
+    };
+    if (what === "permission" && !cut && !ask.masked) {
+      const allow = act("allow", t.allow, "y", "main");
+      return pane ? add(box, make("div", {class: "row"}, allow, refuse())) : add(box, make("div", {class: "row"}, allow, act("deny", t.deny, "n")));
+    }
     if (what === "danger" || what === "permission") {
       if (!pane) return add(box, make("div", {class: "row"}, button("open:" + id, cut && !ask.danger ? t.openWhole : t.openToAllow, open, {class: "opens"}), act("deny", t.deny, "n")));
       const allow = button("allow:" + id, t.allow, () => send(row, card, box, t.allow, "y", {confirm: typed.value.trim().toLowerCase()}));
@@ -220,7 +235,7 @@ const boardAnswers = (() => {
         }});
       typed.value = state.confirm;
       allow.disabled = !["허용", "allow"].includes(typed.value.trim().toLowerCase());
-      return add(box, ask.danger && dangerOf(ask, true), ask.masked && make("p", {class: "risk"}, words().askMasked(ask.masked)), make("div", {class: "row"}, typed, allow, act("deny", t.deny, "n")));
+      return add(box, ask.danger && dangerOf(ask, true), ask.masked && make("p", {class: "risk"}, words().askMasked(ask.masked)), make("div", {class: "row"}, typed, allow, refuse()));
     }
     if (what === "choice") {
       return add(box, ask.options.map((label, i) => add(act("pick" + i, label, String(i + 1), "option"),

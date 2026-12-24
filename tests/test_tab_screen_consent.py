@@ -279,7 +279,7 @@ def test_the_screen_of_a_risky_request_asks_for_the_same_word(phone):
     expect(yes).to_be_disabled()
     expect(panel.get_by_role("button", name="Enter", exact=True)).to_be_disabled()
     expect(panel.get_by_role("button", name="3. No")).to_be_disabled()
-    panel.locator("input").fill("allow")
+    panel.locator("input").first.fill("allow")
     yes.click()
     expect(page.locator("#response-notice")).to_contain_text("Allowed")
     expect(titles).to_have_count(0)  # it is answered, though the command still runs
@@ -317,7 +317,7 @@ def test_the_screen_names_the_risk_when_the_request_cannot(phone):
     yes = panel.get_by_role("button", name="1. Yes", exact=True)
     expect(panel).to_contain_text("Risky action (rm -rf)")
     expect(yes).to_be_disabled()
-    panel.locator("input").fill("allow")
+    panel.locator("input").first.fill("allow")
     yes.click()
     page.wait_for_timeout(200)
     assert keys == ["1"]
@@ -462,7 +462,7 @@ def test_a_codex_prompt_says_its_risk(phone, monkeypatch, command, note):
     if "Risky" in note:
         expect(once).to_be_disabled()
         expect(always).to_be_disabled()
-        panel.locator("input").fill("allow")
+        panel.locator("input").first.fill("allow")
         expect(always).to_be_enabled()
     page.wait_for_timeout(900)
     once.click()

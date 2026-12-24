@@ -494,6 +494,10 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
 #conversation .approval-once { color: var(--bg); background: var(--accent-ink); border-color: var(--accent); }
 #conversation .approval-deny { color: var(--fg); background: var(--surface); }
 #conversation .approval-scope { margin-left: auto; }
+/* A field before each button: the word to allow, and what to say with a denial. One row where there is room, so that Deny stays in view. */
+#conversation .deny-row { display: flex; flex: 1 1 12.5rem; gap: .5rem; align-items: center; }
+#conversation .task-ask-actions .deny-row .deny-why { flex: 1 1 6rem; max-width: 26rem; min-width: 0; }
+#detail.side-pane .task-ask-actions > input, .side-pane .answer .row > input:not(.deny-why) { flex: 0 1 6.6rem; width: 6.6rem; }
 #conversation .approval-once:hover { filter: brightness(1.08); }
 #conversation .ask-compact [role="status"] { color: var(--wait-ink); font-size: .87rem; }
 #approval-review { width: min(42rem, 94vw); padding: 1.35rem 1.55rem; overflow: auto; }
@@ -543,6 +547,9 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
   #conversation .ask-compact > .task-ask-actions:has(input) { flex-wrap: nowrap; gap: .4rem; }
   #conversation .ask-compact > .task-ask-actions:has(input) > * { flex: 1 1 0; min-width: 0; padding-inline: .5rem; }
   #conversation .ask-compact > .task-ask-actions > input { flex-grow: 1.5; }
+  #conversation .task-ask-actions .deny-row { display: contents; }
+  #conversation .task-ask-actions .deny-row .deny-why { display: none; }
+  #conversation .task-ask-actions .deny-row .approval-deny { flex: 1 1 0; min-width: 0; padding-inline: .5rem; }
 }
 
 /* Needs you: the request is the only scrolling area above the answer. */
