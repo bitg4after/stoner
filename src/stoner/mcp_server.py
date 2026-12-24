@@ -255,7 +255,8 @@ def call(name: str, args: dict) -> str:
                                       refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=tag_names,
                                       tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign, lineage=lineage,
                                       choices=args.get("choices"), follow_up=follow_up, scope=scope)
-                remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
+                ask_notes: list[str] = []
+                remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type, notes=ask_notes)
                 if plan:
                     plan = judge()  # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
                     engine_capabilities.record_plan(conn, msg_id, plan)  # L4 가 실행 시점에 이 판정으로 다시 확인
@@ -264,7 +265,7 @@ def call(name: str, args: dict) -> str:
                         engine_capabilities.warn_dispatcher(conn, plan, sender)
                 pushed = [] if local_reply else adapters.push(conn, now)
             return (t("mcp.sent", id=msg_id) + "".join(f"\n  {s[:8]}: {res}" for s, res in pushed)
-                    + (f"\n{r.notice}" if r.notice else "") + warning + _tag_new_notice(conn, args.get("tag_new")))
+                    + "".join(f"\n{x}" for x in ask_notes) + (f"\n{r.notice}" if r.notice else "") + warning + _tag_new_notice(conn, args.get("tag_new")))
         if name == "report":
             import contextlib
             import io

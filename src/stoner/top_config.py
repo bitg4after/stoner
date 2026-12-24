@@ -72,7 +72,7 @@ GROUPS = (
                           "slack_relay_remote", "slack_codex_approval_notices", "slack_relay_guard", "attach_dirs",
                           "incident_notify", "reminders_list", "reminders_title")),
     ("remote", "원격 응답·실행", ("remote_answer", "remote_remind_sec", "remote_answer_ttl_sec", "remote_approval_hours", "remote_hook_wait_sec", "remote_away",
-                              "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "remote_via_dispatcher",
+                              "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "remote_via_dispatcher", "remote_relay_max_sec",
                               "remote_dispatcher_danger_detail",
                               "run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_batch_window_sec",
                               "run_ttl_sec", "run_timeout_sec", "run_buttons", "run_ai_explain", "run_explain_command")),

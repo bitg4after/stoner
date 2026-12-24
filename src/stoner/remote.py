@@ -155,6 +155,13 @@ _EN = {
     "--ask 는 채널로 보내는 글에만": "--ask only works on messages to a channel",
     "없는 token: {token}": "unknown token: {token}",
     "{token}: 이미 채널로 보냈거나 처리됨": "{token}: already sent to the channel or handled",
+    "{token}: 버튼은 stoner 가 이미 보냈거나 곧 보냄 → 이 글에는 붙이지 않음. 사용자가 못 받았다고 하면 --ask 를 한 번 더 쓸 것":
+        "{token}: stoner has sent the buttons or is about to → not attached to this message. If the user did not get them, use --ask once more",
+    "→ 버튼은 stoner 가 사용자에게 이미 보냄. 따로 알리거나 --ask 를 붙이지 말 것. 사용자가 못 받았다고 하면 "
+    "`stoner send --to channel:{channel} --ask {token} \"...\"` 로 새 버튼을 보냄":
+        "→ stoner already sent the buttons to the user. Do not announce it or attach --ask. If the user did not get them, "
+        "`stoner send --to channel:{channel} --ask {token} \"...\"` sends new ones",
+    "⚠️ stoner 가 버튼을 바로 보내려다 실패함 (갔는지 모름)": "⚠️ stoner tried to send the buttons itself and failed (they may have arrived)",
     "권한 확인은 사용자가 버튼으로만 답함 — --ask 로 버튼을 붙일 것":
         "Permission prompts are answered only by the user's button — attach buttons with --ask",
     "--ref 는 질문을 넘긴 뒤 사용자가 채널로 직접 보낸 메시지여야 함":
@@ -201,11 +208,15 @@ SUMMARY_MAX = 1500
 FULL_MAX = 10000                    # 이보다 길면 전체를 채널로 보내지 않음 (글 여러 개로 도배) → 버튼 없음
 FULL_PART = 2500                    # 전체 내용을 나눠 보낼 때 한 글 크기 (Slack section 상한 3000 아래)
 TRANSCRIPT_TAIL = 256 * 1024
-VIA_DISPATCHER = "remote_via_dispatcher"  # off 면 dispatcher 를 거치지 않고 채널로 바로 (권한 확인·질문·알림)
+# on(기본): 살아 있는 dispatcher 를 거침 · buttons: 버튼으로 답하는 권한 확인만 채널로 바로 · off: 모두 바로 (권한 확인·질문·알림)
+VIA_DISPATCHER = "remote_via_dispatcher"
+RELAY_MAX = "remote_relay_max_sec"  # 버튼으로 답하는 권한 확인을 dispatcher 가 이만큼 붙들고 있으면 stoner 가 대신 보냄. 0(기본)이면 끔
+LATE_ASK = 120.0                    # 대신 보낸 뒤 이 안에 처음 온 --ask 는 그것을 모르고 보낸 것으로 봄 → 버튼을 또 만들지 않음
 FORWARD_WAIT = 120.0                # dispatcher 가 넘긴 질문을 이만큼 안 가져가면 채널로 바로 보냄
 # 창이 아직 열려 있으면 버튼을 다시 줄 수 있는 상태. stale(컴퓨터에서 처리됨·다음으로 넘어감으로 닫음)도: 그렇게 닫은
 # 판정이 틀렸고 창이 실제로 열려 있으면(reissue 가 _moved_on·화면을 다시 봄) 답이 안 들어간 채로 남지 않게 다시 물음
-REISSUABLE = ("recorded", "forwarded", "sent", "expired", "stale")
+# failed: 채널이 끊겨 버튼 글을 못 올림(갔는지 모름)
+REISSUABLE = ("recorded", "forwarded", "sent", "expired", "stale", "failed")
 PENDING_WINDOW = 86400.0            # /pending 이 보는 기간
 CODEX_WORKER = "codex-worker"       # status only, including legacy rows created with this mode
 HOOK = "hook"                       # PreToolUse hook 이 답을 기다리는 요청 (hookdecide.MODE)
@@ -1428,6 +1439,12 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
                 _edit(ch, {**row, "thread_ref": thread_ref, "external_id": ext, "sent_text": text, "sent_channel": ch.name},
                       t("명령을 올리지 못해 버튼을 내림 — 컴퓨터에서 확인해 주세요"), log)
                 return
+    if row.get("origin_at"):  # 다시 발급한 것: 앞 글의 버튼을 내림 → 한 창에 쓸 수 있는 버튼 글은 하나
+        for old in _rows(conn, "session_id = ? AND kind = ? AND state = 'reissued' AND COALESCE(origin_at, created_at) = ? "
+                         "AND summary = ? AND wait_key IS ? AND external_id IS NOT NULL AND sent_channel = ? "
+                         "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                         (row["session_id"], row["kind"], row["origin_at"], row["summary"], row.get("wait_key"), ch.name)):
+            _edit(ch, old, t("새 확인 버튼을 보냄"), log)
     if actionable:
         from stoner import hiddenask
         hiddenask.posted(row, ch.name)
@@ -1513,8 +1530,9 @@ def _post_full(conn, ch, row: dict, thread_ref: str, log) -> bool:
 KIND_NAMES = {"permission": "권한 확인", "choice": "질문", "question": "입력 대기"}
 
 
-def forward_text(conn, row: dict, channel: str) -> str:
-    """dispatcher 에 넘길 질문. 위험 작업은 채널 글과 달리 비밀값을 가린 전문·요약을 붙임 (dangerbrief, 설정으로 끔)."""
+def forward_text(conn, row: dict, channel: str, sent: bool | None = None) -> str:
+    """dispatcher 에 넘길 질문. 위험 작업은 채널 글과 달리 비밀값을 가린 전문·요약을 붙임 (dangerbrief, 설정으로 끔).
+    sent: stoner 가 버튼을 바로 보냈으면 True, 보내려다 실패했으면 False."""
     kind = KIND_NAMES.get(row["kind"], row["kind"])
     lines = [t("[원격 질문 · {kind}] {name} · token {token}", kind=t(kind), name=_name(conn, row["session_id"]),
                token=row["token"])]
@@ -1544,6 +1562,12 @@ def forward_text(conn, row: dict, channel: str) -> str:
         if too_long(row) and not ((row.get("full_summary") or not row.get("truncated")) and row.get("mode") in (None, HOOK)):
             lines.append(t("명령이 길어 버튼 없음 (컴퓨터에서 확인)"))
     lines.append("")
+    if sent:
+        lines.append(t("→ 버튼은 stoner 가 사용자에게 이미 보냄. 따로 알리거나 --ask 를 붙이지 말 것. 사용자가 못 받았다고 하면 "
+                       "`stoner send --to channel:{channel} --ask {token} \"...\"` 로 새 버튼을 보냄", channel=channel, token=row["token"]))
+        return "\n".join(lines)
+    if sent is False:
+        lines.append(t("⚠️ stoner 가 버튼을 바로 보내려다 실패함 (갔는지 모름)"))
     if row["kind"] == "permission":
         lines.append(t("→ 사용자에게 짧게 알리고 `stoner send --to channel:{channel} --ask {token} \"...\"` 로 버튼을 붙일 것. "
                        "승인은 사용자가 버튼을 눌러야만 됨", channel=channel, token=row["token"]))
@@ -1557,6 +1581,56 @@ def forward_text(conn, row: dict, channel: str) -> str:
                        "`stoner remote answer {token} <답> --ref <답 메시지 id>`",
                        token=row["token"]))
     return "\n".join(lines)
+
+
+def _buttoned(ch, row: dict) -> bool:
+    """설명 없이도 기록만으로 버튼 글을 만들 수 있는 권한 확인. 위험 작업·버튼 없는 것·질문은 dispatcher 의 설명이 필요함."""
+    return (row["kind"] == "permission" and not row["danger"] and not row.get("mode") and bool(row["tool_name"])
+            and bool(getattr(ch, "send_buttons", None)) and bool(row.get("full_summary") or not too_long(row) or not row.get("truncated")))
+
+
+def relay_max(conn) -> float:
+    try:
+        return max(0.0, float(store.get_setting(conn, RELAY_MAX, "0")))
+    except ValueError:
+        return 0.0
+
+
+def _tell_sent(conn, ch, disp: str, row: dict, now: float) -> None:
+    """바로·대신 보낸 결과를 dispatcher 에 한 번 알림. 갔으면 깨우지 않고(다음 턴에 봄), 못 보냈으면 깨워서 --ask 로 새 버튼을 보내게 함.
+    못 보낸 것은 failed 로 둠: 다시 넘긴 상태로 되돌리면 채널이 막힌 동안 RELAY_MAX 마다 또 보냄."""
+    from stoner import ingress, mailbox
+    state = conn.execute("SELECT state FROM remote_ask WHERE token = ?", (row["token"],)).fetchone()[0]
+    if state not in ("sent", "done", "failed"):
+        return
+    body = forward_text(conn, row, ch.name, sent=state != "failed")
+    with conn:
+        if state != "failed":
+            mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, body=body, now=now, priority="low")
+        else:
+            ingress.tell(conn, disp, body, now)
+
+
+def restore(conn, ch, now: float, log=lambda *_: None) -> None:
+    """listen 이 다시 뜬 뒤: 앞 listen 이 보낸 버튼으로는 허용할 수 없으므로(hiddenask.seen), 창이 아직 화면에 떠 있으면 새 버튼을
+    보낼 차례에 넣음. 창마다 한 번. 상시 실행(listen)만 부름: --once 는 끝나면 그 버튼도 못 써서 부를 때마다 새 글이 됨."""
+    from stoner import hiddenask
+    if not getattr(ch, "send_buttons", None) or not enabled(conn):
+        return
+    screens: dict = {}
+    for row in _rows(conn, "state = 'sent' AND kind = 'permission' AND mode IS NULL AND danger IS NULL AND sent_channel = ? "
+                     "AND created_at > ? ORDER BY created_at", (ch.name, now - ttl(conn))):
+        if hiddenask.seen(row) or 0 <= now - _LOOKED.get(row["token"], 0) < LOOK_SEC:
+            continue
+        _LOOKED[row["token"]] = now  # 화면을 못 읽었으면 LOOK_SEC 뒤에 다시
+        if not _renotify(conn, row, screens):
+            continue
+        try:
+            with conn:
+                new = reissue(conn, row, now)
+        except ValueError:
+            continue
+        log(f"remote: listen 이 다시 떠 새 버튼을 보냄 {row['token']} → {new}")
 
 
 def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, live=None) -> None:
@@ -1574,6 +1648,8 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
     if conn.execute("SELECT 1 FROM remote_ask WHERE state IN ('queued', 'forwarded') "
                     "AND mode IS NOT ? LIMIT 1", (CODEX_WORKER,)).fetchone():
         disp = live_dispatcher(conn, live)
+    longest = relay_max(conn) if disp else 0.0
+    direct = store.get_setting(conn, VIA_DISPATCHER, "on").strip().lower() == "buttons"
     for row in _rows(conn, "state = 'forwarded' AND mode IS NOT ?", (CODEX_WORKER,)):
         if _away_deferred(row):  # 예전 버전이 dispatcher 에 넘긴 것: 답할 길이 없음 → 닫고 넘긴 메시지도 만료
             with conn:
@@ -1596,7 +1672,8 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                         post(conn, ch, row, sent[1], now, log)
             continue
         picked = conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (row["forward_msg"],)).fetchone()
-        if disp and row["session_id"] != disp and (picked or now - row["forwarded_at"] < FORWARD_WAIT):
+        late = 0 < longest <= now - row["forwarded_at"] and _buttoned(ch, _waived(row, ch.name, now))
+        if disp and row["session_id"] != disp and not late and (picked or now - row["forwarded_at"] < FORWARD_WAIT):
             continue
         with conn:  # dispatcher 가 안 가져감·사라짐 → 아래에서 채널로 바로. 넘긴 메시지는 늦게 전달되지 않게 만료
             queued = conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ? AND state = 'forwarded' "
@@ -1628,9 +1705,19 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             continue
         if not _deny_first(conn, row, now):
             continue
+        buttoned = _buttoned(ch, row)
+        if buttoned and _passed(conn, row, screens):  # 보내기 직전에: 그 사이 컴퓨터에서 답했으면 버튼을 보내지 않음
+            with conn:
+                if conn.execute("UPDATE remote_ask SET state = 'stale' WHERE token = ? AND state = 'queued'", (row["token"],)).rowcount:
+                    _ledger(conn, now, row["token"])
+            continue
         # dispatcher 자신의 확인 창은 dispatcher 가 그 창에 멈춰 있어 넘겨도 처리 못 함 → 채널로 바로
         # hook 이 기다리는 요청(mode=hook)은 기다림(기본 90초)이 dispatcher 대기(FORWARD_WAIT)보다 짧아 채널로 바로
         if disp and row["session_id"] != disp and not row["forwarded_at"] and row.get("mode") != HOOK:
+            if direct and buttoned:
+                post(conn, ch, row, target_thread, now, log)
+                _tell_sent(conn, ch, disp, row, now)
+                continue
             from stoner import ingress
             with conn:
                 mid = ingress.tell(conn, disp, forward_text(conn, row, ch.name), now)
@@ -1640,6 +1727,8 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                     _ledger(conn, now, row["token"])
             continue
         post(conn, ch, row, target_thread, now, log)
+        if longest and buttoned and row["forward_msg"]:  # 늦어서 대신 보냄
+            _tell_sent(conn, ch, disp, row, now)
     from stoner import hiddenask
     for token, text in hiddenask.settled().items():  # 두 번째 확인으로 끝난 요청: 첫 글의 버튼을 내림
         for row in _rows(conn, "token = ?", (token,)):
@@ -1669,7 +1758,6 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             except ValueError:
                 continue
             touched.add(token)
-            _edit(ch, row, t("새 확인 버튼을 보냄"), log)
             post(conn, ch, _rows(conn, "token = ?", (token,))[0], thread_ref, now, log)
     for row in _rows(conn, "state IN ('timeout', 'cancelled')"):  # 자리 비움 hook 이 끝낸 것
         timeout = row["state"] == "timeout"
@@ -1767,7 +1855,7 @@ _LOOKED: dict[str, float] = {}  # 토큰 → 본 대화가 넘어간 하위 에�
 def _renotify(conn, row: dict, screens: dict | None = None) -> bool:
     """만료된 버튼의 창이 아직 열려 있어 '/pending 으로 새 버튼' 을 알릴지. 다시 줄 수 없는 것(위험·긴 명령·자리 비움)과
     stoner watchdog 이 곧 자동 거부할 dispatcher 자신의 창(failover_deny_sec)은 알리지 않음."""
-    if row["kind"] == "question" or row.get("mode") or row["danger"] or row.get("truncated"):
+    if row["kind"] == "question" or row.get("mode") or row["danger"] or (row.get("truncated") and not row.get("full_summary")):
         return False
     from stoner import failover, ingress
     role = ingress.get_role(conn)
@@ -2179,7 +2267,7 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
     told = row.get("waived") and row["state"] == "done" and row["answered_at"] is None  # 버튼 없이 알리기만 한 위험 작업
     if row["kind"] not in ("permission", "choice") or row.get("mode") or not (row["state"] in REISSUABLE or recover_post or told):
         raise ValueError(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
-    if row["danger"] or (row.get("truncated") and not (row.get("waived") and row.get("full_summary"))):
+    if row["danger"] or (row.get("truncated") and not row.get("full_summary")):  # 긴 명령은 전체를 먼저 올릴 수 있을 때만 (post)
         raise ValueError(t("{token}: 위험 작업·긴 명령은 원격으로 답할 수 없음 — 컴퓨터에서만", token=token))
     if _passed(conn, row):
         raise Closed(t("{token}: 창이 이미 닫힘 (그 세션이 다음으로 넘어감)", token=token))
@@ -2849,21 +2937,44 @@ def escalate_main(surface: str, note: str | None) -> None:
 
 # ---------- dispatcher 중계 ----------
 
-def attach_asks(conn, message_id: str, tokens, to_type: str, now: float | None = None) -> list[str]:
+def _newest(conn, row: dict) -> dict:
+    """다시 발급한 token 이면 그 창의 마지막 것. dispatcher 는 처음 받은 token 만 앎 (알림·/pending·재시작으로도 새로 발급됨)."""
+    if row["state"] != "reissued":
+        return row
+    later = _rows(conn, "session_id = ? AND kind = ? AND origin_at = ? AND summary = ? AND wait_key IS ? AND state <> 'reissued' "
+                  "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                  (row["session_id"], row["kind"], row.get("origin_at") or row["created_at"], row["summary"], row.get("wait_key")))
+    return later[0] if later else row
+
+
+def attach_asks(conn, message_id: str, tokens, to_type: str, now: float | None = None, notes: list[str] | None = None) -> list[str]:
     """dispatcher 가 채널로 보내는 글(message_id) 아래에 넘겨받은 질문의 실제 내용·버튼을 달게 함 (flush_outbound → post_asks).
     버튼 글은 stoner 가 기록에서 만들므로 dispatcher 가 요약을 바꿔 써도 사용자는 실제 명령을 보고 누름.
-    이미 보낸 버튼이 만료됐어도 그 창이 아직 열려 있으면 새 token 으로 다시 발급해서 붙임 (reissue). 붙인 token 목록."""
+    이미 보낸 버튼이 만료됐어도 그 창이 아직 열려 있으면 새 token 으로 다시 발급해서 붙임 (reissue). 붙인 token 목록.
+    notes: 버튼을 붙이지 않은 이유를 담을 곳."""
     if not tokens:
         return []
     if to_type != "channel":
         raise ValueError(t("--ask 는 채널로 보내는 글에만"))
     attached = []
-    for token in dict.fromkeys(tokens):
+    for asked in dict.fromkeys(tokens):
+        token = asked
         rows = _rows(conn, "token = ?", (token,))
         if not rows:
             raise ValueError(t("없는 token: {token}", token=token))
         if rows[0].get("mode") == CODEX_WORKER:
             raise ValueError(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
+        rows = [_newest(conn, rows[0])]
+        token = rows[0]["token"]
+        late = time.time() if now is None else now
+        if rows[0]["state"] == "queued" or rows[0]["state"] == "sent" and rows[0]["forward_msg"] and not rows[0]["ask_msg"] \
+                and late - rows[0]["sent_at"] < LATE_ASK:  # 한 창에 버튼 글은 하나: 글만 보냄
+            conn.execute("UPDATE remote_ask SET ask_msg = ? WHERE token = ? AND state = 'sent'", (message_id, token))
+            attached.append(asked)
+            if notes is not None:
+                notes.append(t("{token}: 버튼은 stoner 가 이미 보냈거나 곧 보냄 → 이 글에는 붙이지 않음. 사용자가 못 받았다고 하면 --ask 를 한 번 더 쓸 것",
+                               token=asked))
+            continue
         if rows[0]["state"] == "forwarded":
             row = rows[0]
             if _normal_choice(row) and _choice_closed(conn, row):

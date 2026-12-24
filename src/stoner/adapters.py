@@ -67,6 +67,7 @@ _EN = {
 t = i18n.translator(_EN)
 
 POLL_SEC = 3
+DISPATCHER_POLL_SEC = 0.3  # dispatcher 의 대기자만: DB 가 바뀌었는지 이 간격으로 봄 (PRAGMA data_version 하나). 바뀌었으면 바로 메시지를 확인
 # hook timeout(설치값)보다 먼저 스스로 끝내기 위한 여유
 WAIT_MARGIN_SEC = 60
 
@@ -84,6 +85,30 @@ def _batch_delay(conn, session_id, pending, now, deadline):
             return 0
         until = min(until, row[0])
     return until - now if mailbox._dispatcher(conn) == session_id else 0
+
+
+_NEW_MAIL = ("SELECT 1 FROM message WHERE rowid > ? AND to_type <> 'channel' AND NOT (to_type = 'session' AND to_value <> ?) LIMIT 1")
+
+
+def _seen(conn) -> tuple[int, int]:
+    """(DB 가 바뀌었는지 보는 값, 마지막 메시지 행)"""
+    return (conn.execute("PRAGMA data_version").fetchone()[0],
+            conn.execute("SELECT COALESCE(max(rowid), 0) FROM message").fetchone()[0])
+
+
+def _nap(conn, session_id: str, poll: float, seen: tuple[int, int], mail: bool = True) -> None:
+    """다음 확인까지 쉼. dispatcher 는 사용자가 밖에서 기다리는 일을 받으므로 새 메시지가 오면 덜 쉼.
+    mail: False 면 턴 끝 기록을 기다리는 중이라 무엇이든 바뀌면 다시 봄. 남의 메시지·다른 기록으로는 깨지 않음 (전체 확인은 비쌈)."""
+    if mailbox._dispatcher(conn) != session_id:
+        time.sleep(poll)
+        return
+    end = time.monotonic() + poll
+    while (left := end - time.monotonic()) > 0:
+        time.sleep(min(DISPATCHER_POLL_SEC, left))
+        now = _seen(conn)
+        if now[0] != seen[0] and (not mail or now[1] != seen[1] and conn.execute(_NEW_MAIL, (seen[1], session_id)).fetchone()):
+            return
+        seen = now
 
 
 def wait_and_wake(session_id: str, timeout_sec: int, poll: float = POLL_SEC, *, token: str | None = None) -> int:
@@ -104,13 +129,14 @@ def wait_and_wake(session_id: str, timeout_sec: int, poll: float = POLL_SEC, *, 
                 return 0
             deadline = min(deadline, row[0])
         while time.time() < deadline:
+            seen = _seen(conn)  # 확인하기 전 값: 확인하는 사이의 커밋을 놓치지 않게
             row = conn.execute("SELECT waiter_token, claude_stop_pending FROM agent_session WHERE session_id = ?",
                                (session_id,)).fetchone()
             if not row or row[0] != token:
                 return 0
             # Claude runs the Stop hooks in parallel. Wait for the turn boundary to commit.
             if not row[1]:
-                time.sleep(poll)
+                _nap(conn, session_id, poll, seen, mail=False)
                 continue
             now = time.time()
             pending = [m for m in mailbox.pending_for(conn, session_id, now) if mailbox.wake_eligible(m)]
@@ -140,7 +166,7 @@ def wait_and_wake(session_id: str, timeout_sec: int, poll: float = POLL_SEC, *, 
                 health.record_wake(conn, session_id, "claude", ["claude-rewake"], "delivered", None, now,
                                    source="wait", event_id=f"claude-rewake:{session_id}:{pending[0].id}")
                 return 2
-            time.sleep(poll)
+            _nap(conn, session_id, poll, seen)
         return 0
     finally:
         # 시간이 다 돼 끝나도 자기 표시를 지움. 안 지우면 아무도 안 깨우는데 "대기 중" 으로 보임
