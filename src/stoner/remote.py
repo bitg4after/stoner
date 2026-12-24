@@ -1366,7 +1366,8 @@ def _post_worker_notice(conn, ch, row: dict, now: float, thread_ref: str | None,
 def _post_full(conn, ch, row: dict, thread_ref: str, log) -> bool:
     """잘린 요청의 전체 내용을 버튼 글보다 먼저 보냄: 머리 글 + 그 답글(Slack 스레드)로 나눠서. 다 보냈으면 True.
     하나라도 실패하면 False → 버튼 없이 보냄 (안 보이는 내용을 승인하지 않게)."""
-    full = row["full_summary"]
+    from stoner import incident
+    full = incident.scrub_credentials(row["full_summary"])  # 버튼 글(detail)과 같이 비밀값 모양은 가림
     try:
         head = ch.reply(thread_ref, t("📄 {name} 요청 전체 ({n}자) — 아래 답글에 이어짐",
                                       name=_name(conn, row["session_id"]), n=len(full)), None)

@@ -2640,6 +2640,25 @@ def test_remote_approval_session_gives_risky_prompts_plain_buttons(env):
     assert ch.buttons == [] and "origin main" not in ch.sent[0] and state(conn, token2) != "sent"
 
 
+@pytest.mark.parametrize("command", ["git push -f token=hunter2SECRET", "rm -rf build && token=hunter2SECRET ./deploy.sh " + "--flag value " * 200,
+                                     "git push -f " + "x " * 1500 + "token=hunter2SECRET " + "y " * 3000])
+def test_approval_session_masks_secrets_in_every_post_and_keeps_buttons(env, command):
+    """원격 승인 세션 중 위험 명령: 버튼은 붙고, 길어서 전문을 따로 올릴 때도 비밀값 글자는 어느 글에도 없음."""
+    from stoner import approval_session
+    conn, calls = env
+    with conn:
+        store.set_setting(conn, approval_session.SETTING, "8")
+    approval_session.touch(conn, "telegram", OWNER, 50.0)
+    ch, calls["screen"] = ButtonChannel(), dialog(command)
+    token = perm(conn, 100.0, data={"command": command})
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    assert ch.buttons and ch.buttons[0][0][0][1] == f"ra:{token}:y" and state(conn, token) == "sent"
+    posts = "".join(ch.sent)
+    assert "hunter2SECRET" not in posts and "token=" in posts
+    assert (len(ch.sent) > 1) == (len(command) > 1000)
+
+
 def test_remote_approval_session_expires_and_is_off_at_zero(env):
     from stoner import approval_session
 
