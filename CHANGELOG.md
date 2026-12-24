@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Replies to your channel and new run requests go out as soon as they are stored. They used to wait up to 3 seconds for the next round of `stoner listen`. When the channel is down or limits the rate, they are tried again as seldom as before.
+
 ## [0.2.26] - 2026-12-24
 
 Permission buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones with `/pending`. Run requests that still have 10 minutes are posted again on their own; for the others use `/run again` in the approval chat.

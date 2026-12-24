@@ -64,7 +64,7 @@ flowchart LR
 | search.db | 파일 | `stoner search` | stoner.db 옆의 대화 검색 색인. 캐시라 지워도 다시 만듦 (`search_index.py`) |
 | 주기 sync | 600초마다 | launchd (macOS) | hook 이 읽는 "업데이트 있음" 결과도 여기서 씀 |
 | 스캐너 | sync·status·top 때 | Python `git_scan` | 없거나 옛 소스로 빌드된 것(지문 다름)이면 건너뜀 |
-| listen | 상시, launchd 가 다시 띄움 | `stoner install-listen`, `channel link` | 3초 주기 관리 루프 |
+| listen | 상시, launchd 가 다시 띄움 | `stoner install-listen`, `channel link` | 3초 주기 관리 루프. 새 채널 글·실행 요청은 회차 사이에 바로 보냄 |
 | failover 감시 | 60초마다 | launchd | DB 리스를 잡은 하나만 판정 |
 | stoner.db | 파일 | — | `~/.stoner/data/stoner.db` (`STONER_DB` 로 바꿈). 스키마 버전은 스키마의 CRC, 다르면 Rust 가 Python 에 넘김 |
 | Slack relay | 서버 | 관리자 | 연결한 PC 와 같은 신뢰 수준으로 운영해야 함 ([relay v1](spec/relay-v1.md)) |
