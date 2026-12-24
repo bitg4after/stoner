@@ -207,6 +207,7 @@ def _assets(interval: int, lang: str, writable: bool):
         "/side-pane.js": ("application/javascript; charset=utf-8", (ASSETS / "side-pane.js").read_bytes()),
         "/side-pane.css": ("text/css; charset=utf-8", (ASSETS / "side-pane.css").read_bytes()),
         "/board-answer.js": ("application/javascript; charset=utf-8", (ASSETS / "board-answer.js").read_bytes()),
+        "/board-move.js": ("application/javascript; charset=utf-8", (ASSETS / "board-move.js").read_bytes()),
         "/board.js": ("application/javascript; charset=utf-8", (ASSETS / "board.js").read_bytes()),
         "/board.css": ("text/css; charset=utf-8", (ASSETS / "board.css").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
@@ -421,6 +422,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, result)
                 return
             payload = json.loads(body)
+            # Taking the work from its agent is a decision of the user, unlike the other changes of a task (TOKEN_POSTS).
+            if self.path.startswith("/api/tasks/") and isinstance(payload, dict) and "release" in payload and not self._connected():
+                self._json(403, {"error": "operatorRequired"})
+                return
             if report_publish:
                 result = getattr(server, report_publish).start(payload)
             elif self.path == "/api/codex" and server.codex:

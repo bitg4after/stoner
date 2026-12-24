@@ -939,6 +939,35 @@ def test_weekly_report_summary_uses_an_approved_command(seeded, monkeypatch):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_finished_work_goes_back_without_an_owner_or_a_lease(browser_api, seeded):
+    """Reopened with its old owner, the work would get a new assignment that runs out and may be started again by itself."""
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id, agent, started_at, last_seen_at, ended_at) VALUES ('gone', 'claude', ?, ?, ?)",
+                     (now - 90, now - 60, now - 50))
+        conn.execute("INSERT INTO message(id, kind, sender, to_type, to_value, body, state, created_at) "
+                     "VALUES ('h-gone', 'handoff', 'disp', 'session', 'gone', 'work', 'accepted', ?)", (now - 80,))
+        task = tasks.add(conn, "Handed out before", now - 90, owner="gone")
+        task_id = getattr(task, "id", task)
+        tasks.update(conn, task_id, now - 80, handoff="h-gone")
+    path = f"/api/tasks/{task_id}/state"
+    version = lambda: tasks.get(conn, task_id).updated_at
+    rows = lambda: conn.execute("SELECT epoch, ended_at IS NULL FROM assignment WHERE task_id = ?", (task_id,)).fetchall()
+    release = {"state": "working", "release": True}
+    write = lambda payload: browser_api(path, method="POST", payload={"version": version(), **payload}, same_origin=True)[0]
+    assert write(release) == 409  # still open: an agent has it
+    assert write({"state": "done"}) == 200
+    for wrong in ({"state": "done", "release": True}, {"state": "working", "release": False}, {"state": "working", "release": "yes"}):
+        assert write(wrong) == 400
+    assert write({**release, "version": version() - 1}) == 409
+    assert write(release) == 200
+    task = tasks.get(conn, task_id)
+    assert (task.state, task.owner) == ("working", None)
+    assert [tuple(row) for row in rows()] == [(1, 0)]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_state_edit_records_waiting_details_and_completion(browser_api, seeded):
     conn, task_id = seeded
     path = f"/api/tasks/{task_id}/state"
@@ -5403,7 +5432,7 @@ def test_browser_can_queue_dashboard_assets_for_two_tabs():
     from contextlib import ExitStack
 
     paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-inbox.js",
-             "/dispatch-history.js", "/conversation.js", "/clean.js", "/side-pane.js", "/side-pane.css", "/board-answer.js", "/board.js", "/board.css"]
+             "/dispatch-history.js", "/conversation.js", "/clean.js", "/side-pane.js", "/side-pane.css", "/board-answer.js", "/board-move.js", "/board.js", "/board.css"]
     with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
         clients = []
         for path in paths * 2:
