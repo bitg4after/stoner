@@ -12,7 +12,7 @@ from stoner import adapters, i18n, incident
 
 _EN = {
     "세션 터미널을 모름": "The session's terminal is unknown",
-    "방금 다른 곳에서 키를 넣음 — 잠시 뒤 화면을 다시 확인하고 누르세요": "A key was just sent from elsewhere — check the screen again in a moment",
+    "방금 키를 넣음 — 잠시 뒤 화면을 다시 확인하고 누르세요": "A key was just sent — check the screen again in a moment",
     "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요": "The screen changed — check the new screen and press again",
     "키 입력 실패": "Key input failed",
     "보냄: {key}": "Sent: {key}",
@@ -133,7 +133,7 @@ def press(conn, sid: str, expected: str, key: str) -> dict:
     from stoner import remote
     held = remote.claim_screen(conn, sid)
     if held is None:
-        return {"sent": False, "error": "answering", "result": t("방금 다른 곳에서 키를 넣음 — 잠시 뒤 화면을 다시 확인하고 누르세요")}
+        return {"sent": False, "error": "answering", "result": t("방금 키를 넣음 — 잠시 뒤 화면을 다시 확인하고 누르세요")}
     result = {}
     try:
         result = _press(conn, sid, expected, key, lambda: all(remote._still_mine(conn, row) for row in held))

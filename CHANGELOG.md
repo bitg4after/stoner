@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- An answer key that you press twice in the terminal view of the web goes in once for a recorded permission request. The second press could allow the prompt that comes next. The arrow keys still repeat.
+
 ## [0.2.25] - 2026-12-24
 
 Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.
