@@ -25,7 +25,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - The web hides only the characters of a secret in a command, as the channels do. It used to hide what runs behind the secret as well. A command with a hidden part takes a typed "allow" on every page.
 - A bare "allow", "yes", "ok" or "1" typed into the message box while a session waits for a permission is no longer sent as a message. It never answered the prompt, but the agent read it afterwards, even when the prompt had been denied. The web, `stoner top` and Telegram (`/to …` and direct links) now say to answer in the prompt. In the web and `stoner top` the text stays in the box, also when the prompt closes while you write. Ordinary sentences are sent as before.
 - The list of tasks says "Denied" or "Allowed" after such an answer. It kept showing the last message, so a denied task could read "You → worker · allow".
-- Telegram says that nothing was allowed when you reply "allow" or "ok" to a permission or approval message, and asks for the buttons. It said "received → dispatcher", as if the reply had worked. A longer reply still goes to the dispatcher, with the same note. A bare "yes" to the dispatcher says how many prompts still wait.
+- The channels say that nothing was allowed when you reply "allow" or "ok" to a permission or approval message that still waits, and ask for the buttons. They said "received → dispatcher", as if the reply had worked. A longer reply still goes to the dispatcher, with the same note. A prompt that is over says whether it was allowed or denied. A bare "yes" to the dispatcher says how many prompts still wait.
 - The web says which answer it sent to a Codex prompt. Allow and deny showed the same line.
 
 ## [0.2.24] - 2026-12-24

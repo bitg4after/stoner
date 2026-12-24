@@ -91,11 +91,13 @@ _EN = {
     "메모 #{id} 남김": "memo #{id} saved",
     "열린 메모 없음": "no open memos",
     "#{id} → {to}": "#{id} → {to}",
-    "허용·거부되지 않음 — 답장이 아니라 그 글의 버튼으로 답해 주세요 (버튼 다시 받기: /pending). 다른 할 말이면 새 글로 보내 주세요":
-        "Nothing was allowed or denied: use the buttons of that message, not a reply (get them again: /pending). "
-        "To say something else, send a new message",
-    "이 답장으로는 허용·거부되지 않음 — 그 글의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
-        "This reply allows or denies nothing: use the buttons of that message (get them again: /pending)",
+    "이 답장으로는 허용·거부되지 않음 — 그 글의 버튼이나 컴퓨터에서 답해 주세요 (버튼 다시 받기: /pending)":
+        "This reply allows or denies nothing: use the buttons of that message, or the computer (get the buttons again: /pending)",
+    "이미 허용한 확인임": "That prompt was already allowed",
+    "이미 거부한 확인임": "That prompt was already denied",
+    "이미 끝난 확인임 — 이 답장으로는 허용·거부되지 않음 (열린 확인 보기: /pending)":
+        "That prompt is over: this reply allows or denies nothing (see the open ones: /pending)",
+    "보내지 않음 — {why}. 다른 할 말이면 새 글로 보내 주세요": "Not sent. {why}. To say something else, send a new message",
     "열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
         "{n} open prompt(s) still wait: answer with the buttons (get them again: /pending)",
     "보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
@@ -751,29 +753,39 @@ def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float) 
     return msg_id
 
 
-def _approval_card(conn, m: Inbound) -> bool:
-    """허용·거부 버튼이 있는(있던) 글에 단 답장인지: 권한 확인, 실행·작업 승인, 묶음 승인."""
+def _approval_card(conn, m: Inbound) -> tuple[bool, str]:
+    """허용·거부 버튼이 있는(있던) 글에 단 답장이면 (아직 기다리는지, 사용자에게 할 안내): 권한 확인, 실행·작업 승인, 묶음 승인. 아니면 안내가 빈 글."""
     if not m.reply_to_ext:
-        return False
+        return False, ""
     from stoner import batch
-    chat = m.thread_ref.partition(":")[0]
-    card = batch._card
-    return bool(card and card.external_id == m.reply_to_ext and card.channel == m.channel and card.thread_ref in (m.thread_ref, chat)) or conn.execute(
-        "SELECT 1 FROM remote_ask WHERE kind = 'permission' AND external_id = ?1 AND thread_ref IN (?2, ?3) "
-        "UNION ALL SELECT 1 FROM user_run WHERE external_id = ?1 AND thread_ref IN (?2, ?3) "
-        "UNION ALL SELECT 1 FROM operation_request WHERE external_id = ?1 AND thread_ref IN (?2, ?3)",
-        (m.reply_to_ext, m.thread_ref, chat)).fetchone() is not None
+    chat, card = m.thread_ref.partition(":")[0], batch._card
+    row = conn.execute(
+        "SELECT state = 'done' AND answered_at IS NOT NULL, answer, closed_at IS NOT NULL OR state IN ('stale', 'expired') FROM remote_ask "
+        "WHERE kind = 'permission' AND external_id = ? AND thread_ref IN (?, ?) ORDER BY created_at DESC",
+        (m.reply_to_ext, m.thread_ref, chat)).fetchone()
+    if row and row[0] and row[1] in ("y", "n"):
+        return False, t("이미 허용한 확인임") if row[1] == "y" else t("이미 거부한 확인임")
+    if row and row[2]:
+        return False, t("이미 끝난 확인임 — 이 답장으로는 허용·거부되지 않음 (열린 확인 보기: /pending)")
+    if row or card and card.external_id == m.reply_to_ext and card.channel == m.channel and card.thread_ref in (m.thread_ref, chat) or conn.execute(
+            "SELECT 1 FROM user_run WHERE external_id = ?1 AND thread_ref IN (?2, ?3) "
+            "UNION ALL SELECT 1 FROM operation_request WHERE external_id = ?1 AND thread_ref IN (?2, ?3)",
+            (m.reply_to_ext, m.thread_ref, chat)).fetchone():
+        return True, t("이 답장으로는 허용·거부되지 않음 — 그 글의 버튼이나 컴퓨터에서 답해 주세요 (버튼 다시 받기: /pending)")
+    return False, ""
 
 
 def _still_open(conn, m: Inbound, text: str) -> str:
-    """글로는 아무것도 허용되지 않는다는 안내. 확인 글에 단 답장이거나, 확인창이 떠 있는데 '허용'·'응' 이라고만 썼을 때.
-    디스패처가 묻는 것의 답일 수 있어 글은 그대로 보내고 함께 알림."""
+    """디스패처나 세션에 그대로 보낸 글에 붙일 안내: 확인 글에 단 답장이거나, 확인창이 떠 있는데 '허용'·'응' 이라고만 썼을 때.
+    디스패처의 글에 단 답장은 그 물음의 답이라 빼고, Slack 은 스레드의 모든 글이 답장이라 끝난 확인에는 '허용' 같은 글에만."""
     from stoner import top_message
     if m.forwarded:
         return ""
-    if _approval_card(conn, m):
-        return "\n" + t("이 답장으로는 허용·거부되지 않음 — 그 글의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")
-    if top_message.decides(text) and (n := sum(top_message.at_prompt(conn, sid) for sid, in conn.execute(
+    bare = top_message.decides(text)
+    waits, said = _approval_card(conn, m)
+    if said:
+        return "\n" + said if bare or waits else ""
+    if bare and not m.reply_to_ext and (n := sum(top_message.at_prompt(conn, sid) for sid, in conn.execute(
             "SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL").fetchall())):
         return "\n" + t("열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)", n=n)
     return ""
@@ -781,13 +793,15 @@ def _still_open(conn, m: Inbound, text: str) -> str:
 
 def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) -> str | None:
     """권한 확인창 앞에서 쓴 '허용'·'응' 은 메시지로 보내지 않음: 답이 되지 않고, 거부한 뒤에도 허락으로 읽힐 수 있음.
-    확인 글에 단 답장이면 디스패처에게도. 답장이 아닌 글은 디스패처로 그대로 감 (디스패처가 묻는 것에 하는 답)."""
+    열린 확인 글에 단 답장이면 디스패처에게도. 다른 글은 디스패처로 그대로 감 (디스패처가 묻는 것에 하는 답)."""
     from stoner import top_message
     if m.forwarded or not top_message.decides(text):
         return None
-    if _approval_card(conn, m):
-        return t("허용·거부되지 않음 — 답장이 아니라 그 글의 버튼으로 답해 주세요 (버튼 다시 받기: /pending). 다른 할 말이면 새 글로 보내 주세요")
-    if (to_type, to_value) == ("role", ROLE):
+    desk = (to_type, to_value) == ("role", ROLE)
+    waits, said = _approval_card(conn, m)
+    if said and (waits or not desk):
+        return t("보내지 않음 — {why}. 다른 할 말이면 새 글로 보내 주세요", why=said)
+    if desk:
         return None
     waiting = [sid for sid, in conn.execute("SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL")
                if top_message.at_prompt(conn, sid)]
