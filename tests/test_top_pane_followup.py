@@ -1,4 +1,5 @@
 """What a new user stumbled over in the pane of the lists."""
+import re
 import time
 
 import pytest
@@ -240,7 +241,8 @@ def test_a_question_for_the_dispatcher_opens_where_it_was_left(filled, seeded):
 def test_a_memo_shows_when_it_was_written(filled, width):
     page, expect, pane, titles = filled("memos", width)
     titles.filter(has_text="Note 3").first.click()
-    expect(pane.locator(".message-route")).to_contain_text(time.strftime("%H:%M", time.localtime(time.time() - 3)))
+    minutes = {time.strftime("%H:%M", time.localtime(time.time() - ago)) for ago in (0, 30, 60)}  # the clock may turn during the test
+    expect(pane.locator(".message-route")).to_contain_text(re.compile("|".join(minutes)))
 
 
 def test_what_was_just_answered_is_not_called_stopped(filled, seeded):
@@ -361,6 +363,30 @@ def test_a_page_that_is_hidden_after_the_user_stayed_was_not_left(filled, touche
     page.evaluate("setTimeout(() => location.reload())")
     page.wait_for_timeout(300)
     assert asked == ["beforeunload"] * 2
+
+
+def test_who_reads_the_question_before_leaving_is_not_asked_again(filled):
+    page, expect, pane, titles = filled("memos")
+    asked = []
+
+    def slowly(dialog):
+        asked.append(dialog.type)
+        time.sleep(1.5)
+        dialog.accept()
+
+    page.on("dialog", slowly)
+    titles.filter(has_text="Note 3").first.click()
+    pane.locator("#edit-item").click()
+    page.locator('#edit-fields [name="body"]').fill("A long thought")
+    page.keyboard.press("Escape")
+    for _ in range(2):
+        with page.expect_navigation():
+            page.evaluate("setTimeout(() => location.reload())")
+        expect(titles.first).to_be_visible()
+        page.mouse.click(5, 5)
+    assert asked == ["beforeunload"]
+    pane.locator("#edit-item").click()  # the row is still open
+    expect(page.locator('#edit-fields [name="body"]')).to_have_value("A long thought")
 
 
 def test_an_empty_list_of_sessions_does_not_say_that_one_has_ended(filled):

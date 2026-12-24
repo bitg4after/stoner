@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- **Web**: who takes longer than a second to answer the question before leaving is no longer asked again about the same kept text.
+
 ## [0.2.28] - 2026-12-25
 
 ### Added

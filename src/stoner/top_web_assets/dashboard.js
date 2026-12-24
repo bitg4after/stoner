@@ -323,7 +323,8 @@ addEventListener("beforeunload", event => {
   // A page that nobody touched yet shows no question.
   if (navigator.userActivation?.hasBeenActive !== false) agreed = texts;
   // Nothing tells that the user stays, but then the page lives on. A page that goes is gone before this. When it is slow, it asks once more.
-  setTimeout(() => { agreed = []; }, 1000);
+  // The page stands still while the question is open. The first timer runs when it is answered, and the second starts only then.
+  setTimeout(() => setTimeout(() => { agreed = []; }, 1000));
 });
 for (const kind of ["pointerdown", "keydown"]) addEventListener(kind, () => { agreed = []; }, true);
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".
