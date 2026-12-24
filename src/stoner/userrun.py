@@ -839,7 +839,7 @@ def request(conn: sqlite3.Connection, path: str, summary: str, requester: str, n
 
 
 def cancel(conn: sqlite3.Connection, run_id: str, now: float, why: str | None = None, tell: bool = False,
-           source: str = "listen", refused: bool = False, told: str | None = None) -> bool:
+           source: str = "listen", refused: bool = False, told: str | None = None, wake: bool = True) -> bool:
     """열린 요청을 닫음 (누구나: 줄이는 쪽이라 안전). 커밋은 부른 쪽.
     listen 안에서 부르면 그 코드를 바로 버리고, 다른 프로세스(CLI)에서 부르면 listen 이 다음 회차에 버림.
     tell: 등록한 세션에 알림. refused: 사용자가 이 요청을 거부·취소함 (아니면 사용자 뜻이 아님을 적음). told: 알릴 글을 직접 정함."""
@@ -858,7 +858,7 @@ def cancel(conn: sqlite3.Connection, run_id: str, now: float, why: str | None = 
         row = conn.execute("SELECT requester FROM user_run WHERE id = ?", (run_id,)).fetchone()
         told = told or (t("사용자가 거부·취소함: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것", why=why)
                         if refused else t("실행 안 됨 — 취소: {why} (이 요청을 거부한 것은 아님) → 다시 등록하기 전에 사용자에게 물을 것", why=why))
-        _tell(conn, row[0], run_id, told, now, wake=True)  # 결과를 기다리며 쉬는 세션이 멈춰 있지 않게
+        _tell(conn, row[0], run_id, told, now, wake=wake)  # 깨움: 결과를 기다리며 쉬는 세션이 멈춰 있지 않게
     return done
 
 

@@ -77,14 +77,15 @@ _EN = {
         "{name} — not posted again: it was withdrawn as no longer needed (by {who})",
     "거둔 요청 (다시 받을 수 없음):": "Withdrawn (cannot be got again):",
     "· `{name}` — 거둔 쪽: {who}": "· `{name}` — by {who}",
-    "등록한 세션": "the session that registered it", "터미널": "a terminal", "사용자": "you",
-    "다른 세션 {name}": "another session, {name}",
+    "사용자": "you", "알 수 없음 (이름을 적지 않음)": "unknown (no name given)", "알 수 없음 (스스로 적은 값: {said})": "unknown (self-reported: {said})",
     "… 그 밖에 {n}건 (오래됨, 하나씩 `/run again <ID>`): {ids}": "… and {n} more old ones (one at a time, `/run again <ID>`): {ids}",
     "세션·CLI 에서 거둠": "withdrawn from a session or the CLI",
     "세션·CLI 에서 거둠 (거둔 쪽이 적은 이유: {why})": "withdrawn from a session or the CLI (reason given by whoever withdrew it: {why})",
     "만료된 이 요청을 거둠: {why} → 사용자가 다시 받을 수 없음. 기다리지 말 것, 아직 필요하면 다시 등록하기 전에 사용자에게 물을 것":
         "this expired request was withdrawn: {why} → the user can no longer get it again. Do not wait for it. If it is still needed, "
         "ask the user before registering it again",
+    "이 세션 이름으로 거둠: {why} → 직접 거뒀으면 할 일 없음 (새로 등록한 요청은 그대로). 거둔 적이 없으면 사용자에게 알릴 것":
+        "withdrawn in this session's name: {why} → nothing to do if you did it (a newly registered request stays open). If you did not, tell the user",
     "사용자가 거둠: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것":
         "withdrawn by the user: {why} → do not register the same script again; find another way or ask the user",
     "사용자가 {when} 에 만든 이 요청을 다시 받으려 함 → 이미 끝났거나 새 요청으로 바뀌었으면 바로 거두기: `stoner run cancel {id}`. 아직 필요하면 그대로 둠":
@@ -292,10 +293,6 @@ def origin_lines(conn, row: dict, now: float) -> list[str]:
     return out + [t("⚠️ 그 뒤에 상황이 바뀌었을 수 있음 — 아직 필요한지 확인")] if now - first > OLD_SEC else out
 
 
-def _same(conn, requester: str | None, by: str) -> bool:
-    return requester is not None and by in (requester, store.resolve_session(conn, requester))
-
-
 def drop(conn, run_id: str, now: float, by: str, why: str | None = None, source: str = "cli", refused: bool = False) -> list[str]:
     """더는 필요 없는 요청을 거둠 (누구나: 줄이는 쪽이라 안전). 열려 있으면 취소하고, 실행되지 않고 끝났으면 다시 받을 수 없게 함.
     사용자가 이미 다시 받았으면 그 새 요청도. 거둔 ID 들 (없으면 빈 목록). 커밋은 부른 쪽."""
@@ -311,36 +308,41 @@ def drop(conn, run_id: str, now: float, by: str, why: str | None = None, source:
             continue
         seen.add(rid)
         todo += [r[0] for r in conn.execute("SELECT ref FROM watchdog WHERE kind = ? AND tried LIKE ?", (ORIGIN_KIND, f"%:{rid}"))]
-        # 등록한 세션을 이어받은 세션이 거둔 것도 자기 것
         who = again.get(rid) or next((r["requester"] for r in userrun._rows(conn, "id = ?", (rid,))), None)
-        if userrun.cancel(conn, rid, now, why, tell=not _same(conn, who, by), source=source, refused=refused):
+        # 등록한 세션(이어받은 세션도)이 거뒀다고 적혀 있으면: 확인된 값이 아니라 알리기는 하되, 새로 등록한 것까지 취소된 줄 알거나 사용자에게
+        # 묻게 하지 않고 깨우지도 않음
+        own = None if refused or who is None or by not in (who, store.resolve_session(conn, who)) else t(
+            "이 세션 이름으로 거둠: {why} → 직접 거뒀으면 할 일 없음 (새로 등록한 요청은 그대로). 거둔 적이 없으면 사용자에게 알릴 것", why=why)
+        if userrun.cancel(conn, rid, now, why, tell=True, source=source, refused=refused, told=own, wake=own is None):
             out.append(rid)
         elif rid in again:
             _unplan(conn, [rid])
             conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, alerted_at, tried) VALUES (?, ?, ?, 0, ?, ?)",
                          (SKIP_KIND, rid, now, now, f"{DROPPED}{'user' if refused else 'terminal' if by == 'user' else by}"))
             userrun._event(conn, now, rid, "withdrawn", source=source, by=by, why=why)
-            if not _same(conn, who, by):  # '사용자가 다시 받을 수 있으니 기다리라' 고 알려 둔 세션이 계속 기다리지 않게
-                userrun._tell(conn, who, rid, t("사용자가 거둠: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것", why=why)
-                              if refused else t("만료된 이 요청을 거둠: {why} → 사용자가 다시 받을 수 없음. 기다리지 말 것, 아직 필요하면 다시 등록하기 전에 사용자에게 물을 것", why=why),
-                              now, wake=True)
+            if who:  # '사용자가 다시 받을 수 있으니 기다리라' 고 알려 둔 세션이 계속 기다리지 않게. 거둔 쪽이 자기라고 적혀 있어도 확인된 값이 아니므로 늘 알림
+                userrun._tell(conn, who, rid, own or (t("사용자가 거둠: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것", why=why)
+                              if refused else t("만료된 이 요청을 거둠: {why} → 사용자가 다시 받을 수 없음. 기다리지 말 것, 아직 필요하면 다시 등록하기 전에 사용자에게 물을 것", why=why)),
+                              now, wake=own is None)
             out.append(rid)
     return out
 
 
 def _dropped(conn, run_id: str) -> str | None:
-    """거둔 쪽 (세션 ID·terminal·user, 스스로 적은 값). 거두지 않았으면 None."""
+    """거둔 쪽: user(승인 대화에서 거둠, 확인됨) · 그 밖은 명령에 스스로 적은 값 (안 적었으면 terminal). 거두지 않았으면 None."""
     got = conn.execute("SELECT tried FROM watchdog WHERE kind = ? AND ref = ? AND tried LIKE ?", (SKIP_KIND, run_id, f"{DROPPED}%")).fetchone()
     return got[0][len(DROPPED):] if got and isinstance(got[0], str) else None
 
 
-def _who(conn, by: str, requester: str) -> str:
+def _who(conn, by: str) -> str:
     from stoner import ingress, userrun
-    if by in ("user", "terminal"):
-        return t("사용자") if by == "user" else t("터미널")
-    if _same(conn, requester, by):
-        return t("등록한 세션")
-    return t("다른 세션 {name}", name=userrun._plain(userrun._clean(ingress._sender_label(conn, by), 60)))
+    if by == "user":  # 승인 대화에서 온 것만 (drop 의 refused)
+        return t("사용자")
+    # 나머지는 명령에 스스로 적은 값이라 누구인지 단정하지 않음 (다른 세션이 등록한 세션이나 사용자인 척할 수 있음)
+    if by == "terminal":
+        return t("알 수 없음 (이름을 적지 않음)")
+    said = userrun._plain(userrun._clean(ingress._sender_label(conn, by), 60))
+    return t("알 수 없음 (스스로 적은 값: {said})", said=said)
 
 
 def _drop_note(conn, run_id: str) -> str | None:
@@ -348,7 +350,7 @@ def _drop_note(conn, run_id: str) -> str | None:
     from stoner import userrun
     rows = userrun._rows(conn, "id = ?", (run_id,)) if (by := _dropped(conn, run_id)) is not None else []
     return t("{name} — 더는 필요 없다고 거둔 요청이라 다시 올리지 않음 (거둔 쪽: {who})", name=_name(rows[0]),
-             who=_who(conn, by, rows[0]["requester"])) if rows else None
+             who=_who(conn, by)) if rows else None
 
 
 def _withdrawn_lines(conn, now: float) -> list[str]:
@@ -358,7 +360,7 @@ def _withdrawn_lines(conn, now: float) -> list[str]:
     for (ref,) in conn.execute("SELECT ref FROM watchdog WHERE kind = ? AND tried LIKE ? AND tried != ? AND since > ? ORDER BY since DESC LIMIT 5",
                                (SKIP_KIND, f"{DROPPED}%", f"{DROPPED}user", now - WINDOW)).fetchall():
         for r in userrun._rows(conn, "id = ?", (ref,)):
-            out.append(t("· `{name}` — 거둔 쪽: {who}", name=_name(r)[:50], who=_who(conn, _dropped(conn, ref) or "", r["requester"])))
+            out.append(t("· `{name}` — 거둔 쪽: {who}", name=_name(r)[:50], who=_who(conn, _dropped(conn, ref) or "")))
     return [t("거둔 요청 (다시 받을 수 없음):"), *out] if out else []
 
 

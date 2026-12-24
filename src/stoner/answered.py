@@ -18,17 +18,12 @@ TTL = 6 * 3600   # 알림이라 오래 둘 필요 없음
 WHAT_MAX = 160
 
 
-def _name(conn, sid: str) -> str:
-    row = conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
-    return f"{row[0]} ({sid[:8]})" if row and row[0] else sid[:8]
-
-
 def announce(conn, sid: str, source: str, answer: str, result: str, now: float, what: str = "") -> list[str]:
     """그 세션과 (살아 있고 답한 쪽이 아니면) dispatcher 에 결과 event. 보낸 메시지 ID 목록 (실패하면 빈 목록)."""
     try:
-        from stoner import remote
+        from stoner import remote  # 제목은 채널 글과 같은 규칙으로 가림: 이 글은 dispatcher 가 채널로 옮길 수 있음
         body = t("{who} 에서 {name} 의 확인창에 답함: {answer} → {result}", who=t(SOURCES.get(source, source)),
-                 name=_name(conn, sid), answer=answer, result=result)
+                 name=remote._name(conn, sid), answer=answer, result=result)
         what = " ".join((what or "").split())
         if what:
             body += "\n" + incident.scrub_credentials(what)[:WHAT_MAX]

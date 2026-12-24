@@ -41,7 +41,7 @@ const labels = {
     reviewScope: "반복 허용 범위 보기", grantScope: "같은 조회만 허용",
     scopeHint: "이 작업에서 위 폴더와 명령이 같을 때만 이번을 포함해 최대 3회, 15분 동안 허용합니다. 언제든 철회할 수 있습니다.",
     recommend: "추천", expiresAt: "응답 기한", allowOnce: "한 번 허용", cancelTurn: "거부하고 작업 중단",
-    askNotes: {connect: "이 브라우저는 연결되지 않아 답할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요. 그 창이 없으면 터미널에서 stoner top --web-stop 뒤 stoner top 을 실행하세요.", tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", tabMany: "이 탭에 확인창이 더 있을 수 있음 — 아래 '탭 화면 보기' 로 지금 뜬 명령을 확인하고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "답변을 기다리고 있습니다.",
+    askNotes: {cut: "명령이 너무 길어 끝까지 보여 줄 수 없습니다. 그 세션의 탭에서 확인하고 답하세요.", connect: "이 브라우저는 연결되지 않아 답할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요. 그 창이 없으면 터미널에서 stoner top --web-stop 뒤 stoner top 을 실행하세요.", tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", tabMany: "이 탭에 확인창이 더 있을 수 있음 — 아래 '탭 화면 보기' 로 지금 뜬 명령을 확인하고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "답변을 기다리고 있습니다.",
       replyMissing: "원래 질문을 찾을 수 없습니다. 대화 열기에서 확인하세요.",
       action: "답할 질문은 없음 — 위 일을 하고 나면 메시지로 알려 주세요", actionMissing: "답할 질문도, 적어 둔 할 일도 없음 — 맡은 세션에 메시지로 무엇이 필요한지 물어보세요",
       run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다."},
@@ -49,6 +49,7 @@ const labels = {
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
     askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
+    askMasked: runs => "비밀값 같은 부분을 가렸습니다. " + (runs === "runs" ? "가린 곳 안에서도 명령이 실행될 수 있습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요." : "명령을 확인하고 '허용'을 입력하세요."),
     askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
     screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "연결된 탭을 찾지 못했습니다. 원래 세션에서 확인하거나 메모를 남기세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
@@ -67,7 +68,8 @@ const labels = {
     noWaitingNote: "대기 대상 미기록",
     availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
     recommendedSessions: "추천 세션", recentActivity: "최근 활동 순", searchResults: "검색 결과",
-    invalid: "입력값을 확인해 주세요.", conflict: "다른 곳에서 수정된 항목. 닫은 뒤 다시 열어 주세요.",
+    invalid: "입력값을 확인해 주세요.", decideInPrompt: "보내지 않았습니다. 허용과 거부는 메시지가 아니라 확인창에서 답하세요.",
+    promptClosed: "확인창이 닫혀 보내지 않았습니다. 다시 보내면 메시지로 갑니다.", conflict: "다른 곳에서 수정된 항목. 닫은 뒤 다시 열어 주세요.",
     missingRow: "해당 항목을 찾을 수 없음.", protected: "보호된 항목은 웹에서 편집할 수 없음.",
     writeDenied: "서버에 DB 쓰기 권한이 없어 저장하지 못함.",
     writeBusy: "DB를 다른 작업에서 사용 중. 잠시 후 다시 시도해 주세요.",
@@ -140,7 +142,7 @@ const labels = {
     reviewScope: "Review repeat approval", grantScope: "Allow identical checks",
     scopeHint: "This turn, directory and command only. Up to 3 uses including this one, for 15 minutes. Revoke at any time.",
     recommend: "Recommended", expiresAt: "Respond by", allowOnce: "Allow once", cancelTurn: "Deny and stop turn",
-    askNotes: {connect: "This browser is not connected, so it cannot answer. In the browser that opened first, use More → Connect another browser. If it is gone, run stoner top --web-stop and then stoner top in a terminal.", tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", tabMany: "This tab may have more than one prompt — open 'Show tab screen' below and check the command before you answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply.",
+    askNotes: {cut: "This command is too long to show in full. Check it and answer in the tab of that session.", connect: "This browser is not connected, so it cannot answer. In the browser that opened first, use More → Connect another browser. If it is gone, run stoner top --web-stop and then stoner top in a terminal.", tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", tabMany: "This tab may have more than one prompt — open 'Show tab screen' below and check the command before you answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply.",
       replyMissing: "The original question is unavailable. Open the chat to check.",
       action: "No question to answer — do the above, then tell the session with a message", actionMissing: "No question and no recorded action — message the session to ask what it needs",
       run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it."},
@@ -148,6 +150,7 @@ const labels = {
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
     askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
+    askMasked: runs => "A part that looks like a secret is hidden. " + (runs === "runs" ? "A command may run inside it. Check the whole command in the tab of that session, then type 'allow'." : "Check the command, then type 'allow'."),
     askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
     openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", focusSession: "⇥ Go to session tab", focusFailed: "Could not focus", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
     screenChanged: "The screen changed — check the new screen and press again", noTerminal: "No terminal found. Check the original session or leave a note.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
@@ -166,7 +169,8 @@ const labels = {
     noWaitingNote: "Waiting session not recorded",
     availableTags: "Available tags", noTagMatch: "No matching tags",
     recommendedSessions: "Suggested sessions", recentActivity: "By recent activity", searchResults: "Search results",
-    invalid: "Check the entered values.", conflict: "This item changed elsewhere. Close and reopen the editor.",
+    invalid: "Check the entered values.", decideInPrompt: "Not sent. Allow or deny in the prompt, not in a message.",
+    promptClosed: "Not sent: the prompt has closed. Send again to send it as a message.", conflict: "This item changed elsewhere. Close and reopen the editor.",
     missingRow: "This item is unavailable.", protected: "This item is protected from web edits.",
     writeDenied: "The server does not have permission to write to the database.",
     writeBusy: "The database is busy. Try again in a moment.",
@@ -252,7 +256,7 @@ function apiHeaders(privateView = false) {
 const pageId = crypto.randomUUID();
 let replaced = false, leaving = false, told = "";
 const stranded = () => personal ? dispatchInbox.stranded() : [];
-const unsent = () => conversation.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open ||
+const unsent = () => conversation.unsent() || board.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open ||
   [...document.querySelectorAll("input.setting-input")].some(input => input.value !== input.defaultValue);
 // sendable: the server can still save what this page sends.
 function serverNotice(sendable) {
@@ -273,6 +277,35 @@ function pageState() {
 function tellServer(state = pageState()) {
   return fetch("/api/dashboard-instance", {headers: {"X-Stoner-Token": token, "X-Stoner-Page": state}, keepalive: true}).catch(() => null);
 }
+// Answers and messages that were being written stay in this tab, also when a phone drops the page or it is reloaded. They are gone when
+// the tab closes. The dispatcher keeps its own draft.
+const draftKey = "stoner-top-unsent";
+function keepDrafts() {
+  if (!personal) return;
+  try {
+    const kept = {board: board.store(), talk: conversation.keep(), lost: board.lost()};
+    if (Object.values(kept).some(list => list.length)) sessionStorage.setItem(draftKey, JSON.stringify(kept));
+    else sessionStorage.removeItem(draftKey);
+  } catch { /* no storage: leaving still asks */ }
+}
+function takeDrafts() {  // the page has them now: a copy of this tab must not send them once more
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(draftKey) || "{}");
+    sessionStorage.removeItem(draftKey);
+    return kept;
+  } catch {
+    return {};
+  }
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) keepDrafts(); else takeDrafts(); });
+addEventListener("pagehide", keepDrafts);
+if (personal) try {
+  const kept = takeDrafts();
+  board.restore(kept.board || []);
+  conversation.restore(kept.talk || []);
+  board.relog(kept.lost || []);
+} catch { /* written by another version */ }
+addEventListener("beforeunload", event => { if (conversation.unsent() || board.unsent()) event.preventDefault(); });
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".
 addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });
 addEventListener("pageshow", () => { leaving = false; });
@@ -484,7 +517,9 @@ function refreshTaskSummaries() {
       const person = latest === worker ? row.cells[3] : words().dispatcherRole;
       const by = latest.mine ? (language === "ko" ? "나" : "You") + " → " + person : person;
       const openDesk = latest === desk.last;
-      const snippet = node(openDesk ? "button" : "span", by + " · " + latest.text.replace(/\s+/g, " ").slice(0, 121));
+      const snippet = node(openDesk ? "button" : "span", latest.decision ? (language === "ko" ? "나 → " + person + " · " + (latest.decision === "allow" ? "✓ 허용함" : "✕ 거부함") :
+        "You → " + person + " · " + (latest.decision === "allow" ? "✓ Allowed" : "✕ Denied")) :
+        by + " · " + latest.text.replace(/\s+/g, " ").slice(0, 121));
       snippet.className = "task-snippet";
       if (openDesk) {
         snippet.type = "button";
@@ -537,7 +572,7 @@ async function postWrite(path, payload, requestId) {
     headers: {...apiHeaders(true), "X-Stoner-Request": requestId, "Content-Type": "application/json"},
     body: JSON.stringify(payload)
   });
-  return {ok: response.ok, result: await response.json()};
+  return {ok: response.ok, status: response.status, result: await response.json()};
 }
 
 function settingControl(row) {
@@ -1438,6 +1473,7 @@ function renderReport(periods) {
 function render() {
   const state = states[active];
   document.documentElement.lang = language;
+  document.title = (responseCount ? `(${responseCount}) ` : "") + "stoner top";
   renderSectionToggle();
   // 정리(AI) 는 할 일·작업·세션 화면의 도구 (버튼 하나·백그라운드 작업 하나를 같이 씀)
   const clean = element("clean-open");
@@ -1504,7 +1540,7 @@ function render() {
     dispatcher.bind(null);
     document.body.classList.remove("worker-open", "task-open");
     ui.detail.hidden = true;
-    conversation.render();
+    if (!board.chatting()) conversation.render();
     placeDetail();
     if (isReport) renderReport(state.data?.periods || []);
     else ui.audience.hidden = ui.filter.hidden = true;
@@ -1566,7 +1602,7 @@ async function poll() {
       }
       return;
     }
-    if (response.status === 204 && personal && ["sessions","tasks"].includes(view)) conversation.refresh();
+    if (response.status === 204 && personal && ["sessions","tasks","board"].includes(view)) (view === "board" ? board : conversation).refresh();
     if (response.status !== 204) {
       const data = await response.json();
       if (request.signal.aborted) return;
@@ -2220,6 +2256,7 @@ function askPanel(row) {
     if (ask.danger) {
       box.append(dangerNote(words().askDanger(ask.danger)));
     }
+    if (ask.masked) box.append(dangerNote(words().askMasked(ask.masked)));
     const actions = node("div");
     actions.className = "task-ask-actions";
     const allow = node("button", "✓ " + (row.managed ? words().allowOnce : words().allow));
@@ -2227,7 +2264,7 @@ function askPanel(row) {
     allow.type = deny.type = "button";
     allow.className = "task-ask-allow";
     deny.addEventListener("click", () => send("n"));
-    if (ask.danger) {
+    if (ask.danger || ask.masked) {
       const typed = node("input");
       typed.placeholder = words().typeAllow;
       typed.setAttribute("aria-label", words().typeAllow);
@@ -2348,7 +2385,7 @@ function approvalPanel(ask) {
       if (!review.open || !consent.checked || confirm.disabled) return;
       confirm.disabled = true;
       review.close();
-      if (view === before && usable()) press("2");
+      if (view === before && usable()) press("2", true);
     };
     review.onclose = () => {
       if (review.open) return;
@@ -2398,8 +2435,8 @@ function approvalPanel(ask) {
     const command = node("pre", details.command);
     command.dir = "ltr";
     summary.append(reason, heading, command);
-    keys.append(button("approval-once", words().allowOnce, () => press("1")),
-      button("approval-deny", words().deny, () => press(details.deny)));
+    keys.append(button("approval-once", words().allowOnce, () => press("1", true)),
+      button("approval-deny", words().deny, () => press(details.deny, false)));
     if (details.prefix) keys.append(button("approval-scope", words().reviewScope + " ›", reviewScope));
     // On a small display sticky choices can sit over the tail. Make that overflow explicit.
     requestAnimationFrame(() => {
@@ -2431,7 +2468,7 @@ function approvalPanel(ask) {
       status.textContent = words().offline;
     } finally { busy = refresh.disabled = false; }
   }
-  async function press(key) {
+  async function press(key, allow) {
     if (!usable()) return;
     const {hash, waitSince} = view;
     busy = refresh.disabled = true;
@@ -2441,7 +2478,8 @@ function approvalPanel(ask) {
     try {
       const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince}, crypto.randomUUID());
       if (ok && result.sent) {
-        status.textContent = tr("키 전달됨 · Codex의 처리 결과를 기다립니다.", "Key sent · waiting for Codex.");
+        const sent = allow === undefined ? tr("키 전달됨", "Key sent") : allow ? tr("✓ 허용 전달됨", "✓ Allow sent") : tr("✕ 거부 전달됨", "✕ Deny sent");
+        status.textContent = sent + tr(" · Codex의 처리 결과를 기다립니다.", " · waiting for Codex.");
       } else {
         invalidate();
         status.textContent = (words()[result.error] || result.result || words().saveFailed) + " " +
@@ -2478,13 +2516,15 @@ function screenPanel(ask) {
   keys.className = "task-ask-actions";
   const status = node("span");
   status.setAttribute("role", "status");
-  let hash = "", waitSince;
+  let hash = "", waitSince, quiet = 0;
   const checked = node("small");
   const controls = () => box.querySelectorAll("button, input");
   function show(view) {
     hash = view.hash;
     waitSince = view.waitSince ?? waitSince;
     checked.textContent = [view.terminal, new Date().toLocaleTimeString(language)].filter(Boolean).join(" · ");
+    // The second click of a double click was meant for the prompt before this one.
+    if (pre.textContent && pre.textContent !== view.screen) quiet = performance.now() + 500;
     pre.textContent = view.screen;
     keys.replaceChildren();
     if (!ask.keys || !view.screen?.trim() || (ask.note === "codex" && !waitSince)) return;
@@ -2502,7 +2542,7 @@ function screenPanel(ask) {
   function keyButton(label, value) {
     const button = node("button", label);
     button.type = "button";
-    button.addEventListener("click", () => press(value));
+    button.addEventListener("click", () => { if (performance.now() >= quiet) press(value); });
     return button;
   }
   async function load() {
@@ -3094,6 +3134,7 @@ ui["receipt-publish"].addEventListener("click", async () => {
 
 function closeDetail() {
   const id = states[active].selected;
+  if (board.backFrom(active, id)) return;
   chooseRow(null);
   focusRow(id);
   if (compact.matches) document.activeElement.scrollIntoView({block:"nearest"});
