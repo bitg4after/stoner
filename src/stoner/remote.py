@@ -208,8 +208,10 @@ SUMMARY_MAX = 1500
 FULL_MAX = 10000                    # 이보다 길면 전체를 채널로 보내지 않음 (글 여러 개로 도배) → 버튼 없음
 FULL_PART = 2500                    # 전체 내용을 나눠 보낼 때 한 글 크기 (Slack section 상한 3000 아래)
 TRANSCRIPT_TAIL = 256 * 1024
-# on(기본): 살아 있는 dispatcher 를 거침 · buttons: 버튼으로 답하는 권한 확인만 채널로 바로 · off: 모두 바로 (권한 확인·질문·알림)
+# buttons(기본, 2026-12-24 사용자 결정): 버튼으로 답하는 권한 확인만 채널로 바로, 나머지는 살아 있는 dispatcher 를 거침
+# on: 모두 거침 (전의 기본) · off: 모두 바로 (권한 확인·질문·알림)
 VIA_DISPATCHER = "remote_via_dispatcher"
+VIA_DEFAULT = "buttons"
 RELAY_MAX = "remote_relay_max_sec"  # 버튼으로 답하는 권한 확인을 dispatcher 가 이만큼 붙들고 있으면 stoner 가 대신 보냄. 0(기본)이면 끔
 LATE_ASK = 120.0                    # 대신 보낸 뒤 이 안에 처음 온 --ask 는 그것을 모르고 보낸 것으로 봄 → 버튼을 또 만들지 않음
 FORWARD_WAIT = 120.0                # dispatcher 가 넘긴 질문을 이만큼 안 가져가면 채널로 바로 보냄
@@ -478,7 +480,7 @@ def ttl(conn) -> float:
 def live_dispatcher(conn, live=None) -> str | None:
     """권한 확인·질문·알림을 먼저 받을 dispatcher 세션. 설정 off·없음·죽음이면 None.
     Claude dispatcher 는 Claude 계정이 막혀 있으면 None."""
-    if store.get_setting(conn, VIA_DISPATCHER, "on").strip().lower() in ("off", "0", "false", "no"):
+    if store.get_setting(conn, VIA_DISPATCHER, VIA_DEFAULT).strip().lower() in ("off", "0", "false", "no"):
         return None
     from stoner import account, ingress
     role = ingress.get_role(conn)
@@ -1649,7 +1651,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                     "AND mode IS NOT ? LIMIT 1", (CODEX_WORKER,)).fetchone():
         disp = live_dispatcher(conn, live)
     longest = relay_max(conn) if disp else 0.0
-    direct = store.get_setting(conn, VIA_DISPATCHER, "on").strip().lower() == "buttons"
+    direct = store.get_setting(conn, VIA_DISPATCHER, VIA_DEFAULT).strip().lower() == "buttons"
     for row in _rows(conn, "state = 'forwarded' AND mode IS NOT ?", (CODEX_WORKER,)):
         if _away_deferred(row):  # 예전 버전이 dispatcher 에 넘긴 것: 답할 길이 없음 → 닫고 넘긴 메시지도 만료
             with conn:

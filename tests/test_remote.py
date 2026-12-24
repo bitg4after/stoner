@@ -1842,6 +1842,14 @@ def disp(env, monkeypatch):
     return conn, calls
 
 
+@pytest.fixture
+def relay(disp):
+    """버튼으로 답하는 권한 확인도 dispatcher 를 거치는 설정 (전의 기본)."""
+    with disp[0] as conn:
+        store.set_setting(conn, remote.VIA_DISPATCHER, "on")
+    return disp
+
+
 def forwarded(conn):
     return [r[0] for r in conn.execute("SELECT body FROM message WHERE sender = 'stoner' AND to_value = 'disp' "
                                        "ORDER BY created_at")]
@@ -1860,9 +1868,9 @@ def user_says(conn, n, text, now, forwarded_=False, author=OWNER, *, chat=CHAT, 
     return ingress.ingest(conn, [m], str(n), "telegram", now)[0][1].message_id
 
 
-def test_ask_goes_to_dispatcher_and_ask_attaches_real_buttons(disp, monkeypatch, capsys):
+def test_ask_goes_to_dispatcher_and_ask_attaches_real_buttons(relay, monkeypatch, capsys):
     import time
-    conn, calls = disp
+    conn, calls = relay
     ch = ButtonChannel()
     token = perm(conn, 100.0)
     notify(106.0)
@@ -1887,9 +1895,9 @@ def test_ask_goes_to_dispatcher_and_ask_attaches_real_buttons(disp, monkeypatch,
         disp_cli(monkeypatch, "send", "x", "--to", "channel:telegram", "--ask", token)
 
 
-def test_ask_long_command_sends_full_text_after_dispatcher_text_before_buttons(disp, monkeypatch, capsys):
+def test_ask_long_command_sends_full_text_after_dispatcher_text_before_buttons(relay, monkeypatch, capsys):
     import time
-    conn, _ = disp
+    conn, _ = relay
     ch = ButtonChannel()
     token = perm(conn, 100.0, data={"command": LONG})
     notify(106.0)
@@ -1926,9 +1934,9 @@ def test_ask_refused_for_unknown_token_or_non_channel(disp, monkeypatch):
     assert conn.execute("SELECT ask_msg FROM remote_ask WHERE token = ?", (token,)).fetchone()[0] is None
 
 
-def test_mcp_send_asks(disp):
+def test_mcp_send_asks(relay):
     from stoner import mcp_server
-    conn, _ = disp
+    conn, _ = relay
     token = perm(conn, 100.0)
     notify(106.0)
     remote.flush(conn, ButtonChannel(), 107.0, CHAT)
@@ -1939,8 +1947,8 @@ def test_mcp_send_asks(disp):
     assert conn.execute("SELECT ask_msg FROM remote_ask WHERE token = ?", (token,)).fetchone()[0] == mid
 
 
-def test_falls_back_to_channel_when_dispatcher_does_not_pick_up(disp):
-    conn, _ = disp
+def test_falls_back_to_channel_when_dispatcher_does_not_pick_up(relay):
+    conn, _ = relay
     ch = ButtonChannel()
     token = perm(conn, 100.0)
     notify(106.0)
@@ -1957,9 +1965,9 @@ def mailbox_pending(conn):
     return [m.body for m in mailbox.pending_for(conn, "disp", 400.0)]
 
 
-def test_no_fallback_once_dispatcher_picked_it_up(disp):
+def test_no_fallback_once_dispatcher_picked_it_up(relay):
     from stoner import mailbox
-    conn, _ = disp
+    conn, _ = relay
     ch = ButtonChannel()
     token = perm(conn, 100.0)
     notify(106.0)
@@ -2026,8 +2034,8 @@ def test_dispatcher_dies_after_forwarding_falls_back(disp):
     assert state(conn, token) == "sent" and ch.buttons
 
 
-def test_remote_answer_never_answers_permission(disp):
-    conn, calls = disp
+def test_remote_answer_never_answers_permission(relay):
+    conn, calls = relay
     token = perm(conn, 100.0)
     notify(106.0)
     remote.flush(conn, ButtonChannel(), 107.0, CHAT)
@@ -2455,9 +2463,9 @@ def test_pending_without_terminal_says_computer_only(env):
     assert "세션 터미널을 몰라" in reply and state(conn, old) == "sent"
 
 
-def test_ask_reissues_expired_token_while_prompt_is_open(disp, monkeypatch, capsys):
+def test_ask_reissues_expired_token_while_prompt_is_open(relay, monkeypatch, capsys):
     import time
-    conn, calls = disp
+    conn, calls = relay
     ch = ButtonChannel()
     now = time.time()
     old = perm(conn, now - remote.TTL - 60)

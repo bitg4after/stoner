@@ -30,22 +30,14 @@ def ask(conn, ch, now=100.0, **kw):
     return token
 
 
-@pytest.fixture
-def direct(disp):  # noqa: F811
-    """dispatcher 가 살아 있지만 버튼은 바로 보내는 설정."""
-    with disp[0] as conn:
-        store.set_setting(conn, remote.VIA_DISPATCHER, "buttons")
-    return disp
-
-
 def restart():
     """listen 메모리가 비는 것."""
     hiddenask.reset()
     remote._LOOKED.clear()
 
 
-def test_buttons_go_out_at_once_and_the_dispatcher_only_hears_of_it(direct):  # noqa: F811
-    conn, calls = direct
+def test_buttons_go_out_at_once_and_the_dispatcher_only_hears_of_it(disp):  # noqa: F811
+    conn, calls = disp
     ch = ButtonChannel()
     token = ask(conn, ch)
     assert state(conn, token) == "sent" and len(ch.sent) == 1 and "uv run pytest -q" in ch.sent[0]
@@ -60,8 +52,8 @@ def test_buttons_go_out_at_once_and_the_dispatcher_only_hears_of_it(direct):  # 
     assert ch.answers == ["✅ 허용함"] and calls["keys"] == [("send", "--force", "--surface", "SURF", "1")]
 
 
-def test_a_prompt_answered_before_the_post_gets_no_buttons(direct):  # noqa: F811
-    conn, _ = direct
+def test_a_prompt_answered_before_the_post_gets_no_buttons(disp):  # noqa: F811
+    conn, _ = disp
     ch = ButtonChannel()
     token = perm(conn, 100.0)
     notify(106.0)
@@ -71,15 +63,15 @@ def test_a_prompt_answered_before_the_post_gets_no_buttons(direct):  # noqa: F81
 
 
 @pytest.mark.parametrize("data", [{"command": "git push origin main"}])
-def test_a_risky_prompt_still_goes_to_the_dispatcher(direct, data):  # noqa: F811
-    conn, _ = direct
+def test_a_risky_prompt_still_goes_to_the_dispatcher(disp, data):  # noqa: F811
+    conn, _ = disp
     ch = ButtonChannel()
     token = ask(conn, ch, data=data)
     assert state(conn, token) == "forwarded" and ch.buttons == [] and "이미 보냄" not in forwarded(conn)[0]
 
 
-def test_a_failed_post_goes_to_the_dispatcher_who_can_send_it_again(direct, monkeypatch, capsys):  # noqa: F811
-    conn, _ = direct
+def test_a_failed_post_goes_to_the_dispatcher_who_can_send_it_again(disp, monkeypatch, capsys):  # noqa: F811
+    conn, _ = disp
     ch = ButtonChannel()
     send, ch.send_buttons = ch.send_buttons, lambda *_a, **_k: (_ for _ in ()).throw(OSError("reset"))
     now = time.time()
@@ -106,8 +98,8 @@ def test_a_post_that_failed_without_a_dispatcher_comes_back_with_pending(env):  
     assert len(ch.buttons) == 1 and sent_token(conn) != token
 
 
-def test_the_dispatcher_can_send_buttons_that_did_not_expire_again_and_again(direct, monkeypatch, capsys):  # noqa: F811
-    conn, calls = direct
+def test_the_dispatcher_can_send_buttons_that_did_not_expire_again_and_again(disp, monkeypatch, capsys):  # noqa: F811
+    conn, calls = disp
     ch = ButtonChannel()
     first = ask(conn, ch, time.time() - 20)
     posts = [ch_ext(ch)]
@@ -128,8 +120,8 @@ def test_the_dispatcher_can_send_buttons_that_did_not_expire_again_and_again(dir
         disp_cli(monkeypatch, "send", "또", "--to", "channel:telegram", "--ask", first)
 
 
-def test_buttons_are_not_sent_again_when_another_prompt_is_on_the_screen(direct, monkeypatch):  # noqa: F811
-    conn, calls = direct
+def test_buttons_are_not_sent_again_when_another_prompt_is_on_the_screen(disp, monkeypatch):  # noqa: F811
+    conn, calls = disp
     ch = ButtonChannel()
     token = ask(conn, ch, time.time() - 20)
     calls["screen"] = dialog("git commit -m x")
@@ -141,8 +133,8 @@ def test_buttons_are_not_sent_again_when_another_prompt_is_on_the_screen(direct,
     assert len(ch.buttons) == 1 and state(conn, token) == "sent"
 
 
-def test_after_a_restart_an_open_prompt_gets_new_buttons_once(direct):  # noqa: F811
-    conn, calls = direct
+def test_after_a_restart_an_open_prompt_gets_new_buttons_once(disp):  # noqa: F811
+    conn, calls = disp
     ch = ButtonChannel()
     old = ask(conn, ch)
     old_post = ch_ext(ch)
@@ -191,8 +183,8 @@ def test_a_prompt_that_closed_during_the_restart_gets_no_new_buttons(env):  # no
     assert state(conn, token) == "reissued"
 
 
-def test_a_new_prompt_does_not_wait_for_the_round(direct):  # noqa: F811
-    conn, _ = direct
+def test_a_new_prompt_does_not_wait_for_the_round(disp):  # noqa: F811
+    conn, _ = disp
     ch = ButtonChannel()
     quick = quicksend.QuickSend(conn, ch, quiet)
     quick.rest(threading.Event(), 0.01)
@@ -225,8 +217,9 @@ def test_the_quick_path_looks_at_a_prompt_that_stays_queued_only_once(env, monke
 
 
 def relayed(conn, ch, now, wait="20"):
-    """기본 설정: dispatcher 에 넘어간 권한 확인."""
+    """옛 설정: dispatcher 에 넘어간 권한 확인."""
     with conn:
+        store.set_setting(conn, remote.VIA_DISPATCHER, "on")
         store.set_setting(conn, remote.RELAY_MAX, wait)
     token = ask(conn, ch, now)
     assert state(conn, token) == "forwarded" and ch.sent == []
@@ -239,9 +232,11 @@ def picked_up(conn, token, now):
         mailbox.mark_delivered(conn, [mid], "disp", "hook-inject", now)
 
 
-def test_by_default_the_dispatcher_keeps_a_prompt_as_long_as_it_wants(disp):  # noqa: F811
+def test_with_the_old_setting_the_dispatcher_keeps_a_prompt_as_long_as_it_wants(disp):  # noqa: F811
     conn, _ = disp
     ch = ButtonChannel()
+    with conn:
+        store.set_setting(conn, remote.VIA_DISPATCHER, "on")
     token = ask(conn, ch)
     picked_up(conn, token, 110.0)
     remote.flush(conn, ch, 400.0, CHAT)
@@ -334,8 +329,6 @@ def test_late_buttons_that_keep_failing_are_not_posted_over_and_over(disp):  # n
 def test_after_a_restart_buttons_come_straight_with_any_setting(disp, setting):  # noqa: F811
     conn, _ = disp
     ch = ButtonChannel()
-    with conn:
-        store.set_setting(conn, remote.VIA_DISPATCHER, "buttons")
     ask(conn, ch)
     with conn:
         store.set_setting(conn, remote.VIA_DISPATCHER, setting)
@@ -344,3 +337,24 @@ def test_after_a_restart_buttons_come_straight_with_any_setting(disp, setting): 
     remote.restore(conn, ch, 120.0, quiet)
     remote.flush(conn, ch, 120.0, CHAT)
     assert len(ch.buttons) == 2 and len(forwarded(conn)) == before
+
+
+def test_with_default_settings_one_prompt_gives_one_button_post(disp, monkeypatch, capsys):  # noqa: F811
+    """설정을 하나도 안 바꾼 채: dispatcher 가 알림을 읽고도 버릇대로 --ask 를 붙여도 쓸 수 있는 버튼은 하나."""
+    conn, calls = disp
+    assert conn.execute("SELECT COUNT(*) FROM setting WHERE key IN (?, ?)", (remote.VIA_DISPATCHER, remote.RELAY_MAX)).fetchone()[0] == 0
+    ch = ButtonChannel()
+    now = time.time()
+    token = ask(conn, ch, now - 200)
+    for later in (-190.0, -60.0, 0.0):                                   # 여러 회차·FORWARD_WAIT 가 지나도
+        remote.restore(conn, ch, now + later, quiet)
+        remote.flush(conn, ch, now + later, CHAT)
+        ingress.flush_outbound(conn, ch, now + later, log=quiet)
+    assert len(ch.sent) == len(ch.buttons) == 1 and len(forwarded(conn)) == 1
+    disp_cli(monkeypatch, "send", "설명", "--to", "channel:telegram", "--ask", token)
+    capsys.readouterr()
+    ingress.flush_outbound(conn, ch, time.time(), log=quiet)
+    live = conn.execute("SELECT COUNT(*) FROM remote_ask WHERE state = 'sent'").fetchone()[0]
+    assert live == 1 and len(ch.buttons) - len(ch.edits) == 1
+    press(conn, ch, f"ra:{sent_token(conn)}:y", ch_ext(ch), time.time())
+    assert ch.answers[-1] == "✅ 허용함" and len(calls["keys"]) == 1

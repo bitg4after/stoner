@@ -186,7 +186,7 @@ The marker identifies a channel record matched by the sender-supplied reference.
 
 ## 알림 경로
 
-살아 있는 dispatcher 가 있으면(설정 `remote_via_dispatcher` on, 계정 막힘 아님) 급하지 않은 알림은 채널 대신 dispatcher 에 stoner 메시지(`[stoner 알림 · 관련 #id]`, wake)로 보내 dispatcher 가 요약해 전하게 함. 없으면 지금처럼 채널로 바로.
+살아 있는 dispatcher 가 있으면(설정 `remote_via_dispatcher` 가 `off` 아님, 계정 막힘 아님) 급하지 않은 알림은 채널 대신 dispatcher 에 stoner 메시지(`[stoner 알림 · 관련 #id]`, wake)로 보내 dispatcher 가 요약해 전하게 함. 없으면 지금처럼 채널로 바로.
 
 | 알림 | 경로 |
 |---|---|

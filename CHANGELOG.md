@@ -8,12 +8,12 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
-- `remote_via_dispatcher buttons` sends permission prompts that have buttons straight to the channel. Questions and risky commands still go through the dispatcher. The default stays the dispatcher.
-- `remote_relay_max_sec` sends such a prompt for the dispatcher when it takes longer than this. It is off by default.
+- `remote_relay_max_sec` sends a permission prompt that has buttons for the dispatcher when it takes longer than this. It only matters with `remote_via_dispatcher on`, and is off by default.
 
 ### Changed
 
-- Permission prompts reach the dispatcher sooner, and an idle dispatcher wakes in about 0.2 seconds instead of up to 3.
+- Permission prompts that have buttons now go straight to the channel instead of waiting for the dispatcher, which is only told that they were sent. Risky commands, questions and notices still go through the dispatcher. `stoner config set remote_via_dispatcher on` brings back the old way.
+- Prompts that go through the dispatcher reach it sooner, and an idle dispatcher wakes in about 0.2 seconds instead of up to 3.
 - When `stoner listen` restarts, a permission prompt that is still open gets new buttons on its own. The old ones could no longer allow it, and you had to send `/pending`. Risky commands with buttons from a remote approval session still need `/pending`.
 - A long command whose full text was recorded can get new buttons too.
 

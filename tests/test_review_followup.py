@@ -105,8 +105,12 @@ def test_old_token_cannot_select_new_identical_question(env, via, new_at):
     assert len(calls["keys"]) == 1 and state(conn, new) == "done"
 
 
-def test_open_permission_attachment_recovers_when_listener_stops_after_summary(disp, monkeypatch):
+@pytest.mark.parametrize("via", ["on", None])
+def test_open_permission_attachment_recovers_when_listener_stops_after_summary(disp, monkeypatch, via):
     conn, _ = disp
+    if via:  # None: 기본값 — 첫 버튼은 바로 가고, --ask 는 새 token 으로 다시 붙임
+        with conn:
+            store.set_setting(conn, remote.VIA_DISPATCHER, via)
     request = user_says(conn, 1, "original request", 95.0)
     token = perm(conn, 100.0)
     notify(106.0)
@@ -128,7 +132,9 @@ def test_open_permission_attachment_recovers_when_listener_stops_after_summary(d
         assert ingress.flush_outbound(restarted, channel, 110.0, log=lambda *_: None) == 0
         remote.flush(restarted, channel, 110.0, CHAT)
         remote.flush(restarted, channel, 111.0, CHAT)
-        assert state(restarted, token) == "sent"
+        assert state(restarted, token) == ("sent" if via else "reissued")
+        assert restarted.execute("SELECT COUNT(*) FROM remote_ask WHERE state = 'sent'").fetchone()[0] == 1
     finally:
         restarted.close()
-    assert len(channel.sent) == 2 and len(channel.buttons) == 1
+    direct = 0 if via else 1
+    assert len(channel.sent) == 2 + direct and len(channel.buttons) == 1 + direct and len(channel.edits) == direct
