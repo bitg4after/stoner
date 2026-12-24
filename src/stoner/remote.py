@@ -1087,14 +1087,11 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         if not is_away and runask.offered(token):
             lines.append(runask.t("→ 내용·승인 코드는 승인 전용 대화로 보냄 (거기서 /run 코드로 허용·거부)"))
         return "\n".join(lines), []
-    if row.get("waived"):  # 위험 표시는 늘 첫 줄 (알림 미리보기에 먼저 보이게)
-        lines.insert(0, t("⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)", kind=t(row["waived"])))
-    if line := _act_line(row):
-        first, _, rest = line.partition("\n")
-        if first.startswith(t("⚠️ 종류: {kinds}", kinds="")):
-            lines.insert(0, first)
-            line = rest
-        lines += [line] if line else []
+    risk = _risk_line(row)
+    if risk:  # 위험 표시는 늘 첫 줄 (알림 미리보기에 먼저 보이게)
+        lines.insert(0, risk)
+    if line := (_act_line(row) or "").removeprefix(risk or "").strip():
+        lines.append(line)
     if row["kind"] == "permission" and (parts := hidden(row)).hidden:
         lines.append(t("🙈 비밀값 {n}군데를 가림. [허용]을 누르면 한 번 더 확인함", n=parts.hidden))
         if parts.unsure:
@@ -1529,8 +1526,8 @@ def _post_full(conn, ch, row: dict, thread_ref: str, log) -> bool:
     if len(full) > SHOWN_MAX or _oversize(row):
         return False
     try:
-        head = ch.reply(thread_ref, t("📄 {name} 요청 전체 ({n}자) — 아래 답글에 이어짐",
-                                      name=_name(conn, row["session_id"]), n=len(full)), None)
+        title = t("📄 {name} 요청 전체 ({n}자) — 아래 답글에 이어짐", name=_name(conn, row["session_id"]), n=len(full))
+        head = ch.reply(thread_ref, "\n".join(filter(None, [_risk_line(row), title])), None)
         for part in split_text(full, FULL_PART):
             ch.reply(thread_ref, _fence(part) if row["kind"] == "permission" else part, head)
     except Exception as e:
@@ -1598,7 +1595,7 @@ def forward_text(conn, row: dict, channel: str, sent: bool | None = None) -> str
 
 
 def act(row: dict) -> actkind.Verdict | None:
-    """권한 확인이 무슨 종류의 일인지 (actkind). 판정하다 오류가 나면 None → 바로 보내지 않고 dispatcher 를 거침."""
+    """권한 확인이 무슨 종류의 일인지 (actkind). 판정하다 오류가 나면 None, 상한을 넘으면 over → 바로 보내지 않고 dispatcher 를 거침."""
     try:
         from stoner import confine
         cwd = row.get("cwd")
@@ -1606,6 +1603,14 @@ def act(row: dict) -> actkind.Verdict | None:
         return actkind.judge(row["tool_name"] or "", _asked(row), cwd, [root or cwd] if cwd else None)
     except Exception:  # 판정은 글자를 읽는 것뿐이라 어떤 명령이 와도 확인 창을 보내는 일이 멈추면 안 됨
         return None
+
+
+def _risk_line(row: dict) -> str | None:
+    """위험한 일이면 글의 첫 줄에 둘 표시."""
+    if row.get("waived"):
+        return t("⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)", kind=t(row["waived"]))
+    found = act(row) if row["kind"] == "permission" and not row["danger"] else None
+    return t("⚠️ 종류: {kinds}", kinds=" · ".join(t(k) for k in found.kinds)) if found and found.kinds else None
 
 
 ACT_NAMES, ACT_NAME_MAX = 3, 80  # 글에 적는 스크립트 수 · 이름 길이
@@ -1616,7 +1621,7 @@ def _act_line(row: dict) -> str | None:
     if row["kind"] != "permission" or row["danger"] or row.get("waived"):  # 위험 분류 줄이 따로 있음
         return None
     found = act(row)
-    lines = [t("⚠️ 종류: {kinds}", kinds=" · ".join(t(k) for k in found.kinds))] if found and found.kinds else []
+    lines = [line] if (line := _risk_line(row)) else []
     for where in dict.fromkeys(w for w, _ in found.runs) if found else ():
         names = [_one_line(name)[-ACT_NAME_MAX:] for w, name in found.runs if w == where]
         more = f" +{len(names) - ACT_NAMES}" if len(names) > ACT_NAMES else ""
@@ -1632,7 +1637,7 @@ def _buttoned(ch, row: dict) -> bool:
     if row["kind"] != "permission" or row["danger"] or row.get("waived") or _oversize(row):
         return False
     found = act(row)
-    return (found is not None and not found.kinds and not row.get("mode") and bool(row["tool_name"])
+    return (found is not None and not found.over and not found.kinds and not row.get("mode") and bool(row["tool_name"])
             and bool(getattr(ch, "send_buttons", None)) and bool(row.get("full_summary") or not too_long(row) or not row.get("truncated")))
 
 

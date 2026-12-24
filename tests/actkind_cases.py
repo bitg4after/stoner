@@ -43,7 +43,6 @@ REVIEW = {
     ],
     '보통': [
         "sed -i '' 's/a/b/' *.py",
-        'make',
         'pytest',
         'ls -la',
         'git status',
@@ -161,6 +160,9 @@ REVIEW = {
     ],
     '스크립트 script.py': [
         'uv run script.py',
+    ],
+    '스크립트 make': [
+        'make',
     ],
     '설정·자동 실행 파일': [
         'echo hi > /Users/me/.zshrc',

@@ -8,7 +8,10 @@ DANGER 에 걸리면 내용을 가리고 버튼도 달지 않지만, 여기서 �
 - known: 모든 부분을 표에서 찾음. False 면 '알아보지 못함' 이라고 적음 — 안전하다는 말이 아님
 표에 없는 것을 안전으로 보지 않음. 모르는 명령은 이름·인자의 낱말(deploy·order …)만 한 번 더 봄.
 - runs: 스크립트·코드 실행. 무엇을 실행하는지만 말함 (그 안의 동작은 보지 않으므로 안전하다는 말이 아님)
-완전한 판정이 아님: 스크립트 파일 안의 동작은 보지 않음."""
+- over: 겹침이나 단계 수가 상한을 넘어 끝까지 보지 못함 → 부르는 쪽이 dispatcher 를 거치게 함. 명령은 작업 세션이 쓰는 글이고
+  판정은 listen 관리 스레드에서 돌므로, 어떤 글이 와도 정한 만큼만 일함
+완전한 판정이 아님: 스크립트 파일 안의 동작, 별칭·PATH 로 바꿔치기한 이름은 보지 않음."""
+import fnmatch
 import os
 import re
 from dataclasses import dataclass, field
@@ -27,7 +30,13 @@ INSIDE, OUTSIDE, CODE, FILE = "스크립트 실행: {names}", "⚠️ 작업 폴
 EN |= {INSIDE: "Runs a script: {names}", OUTSIDE: "⚠️ Runs a script outside the work folder: {names}", CODE: "Runs code written in the command: {names}",
        FILE: "⚠️ Writes a file outside the work folder: {names}"}
 OK, UNKNOWN = "ok", "?"  # 표의 값: 알려진 보통 일 · 모름
-MAX_DEPTH = 5
+MAX_DEPTH = 5       # 명령 속의 명령 (bash -c · xargs · find -exec …)
+MAX_STEPS = 20_000  # 명령 하나에 쓰는 일의 양: 낱말 하나·읽은 글 50자·스크립트 경로 확인 1/10 마다 하나
+FILL_MAX = 4_000    # 변수를 채운 낱말의 길이 (a=$a$a 를 되풀이하면 끝없이 커짐)
+
+
+class _TooMuch(Exception):
+    pass
 
 
 @dataclass
@@ -35,6 +44,13 @@ class Verdict:
     kinds: list = field(default_factory=list)
     known: bool = True
     runs: list = field(default_factory=list)  # (INSIDE·OUTSIDE·CODE·FILE, 이름)
+    over: bool = False
+    steps: int = 0
+
+    def spend(self, steps: int) -> None:
+        self.steps += steps
+        if self.steps > MAX_STEPS:
+            raise _TooMuch
 
     def ran(self, where: str, name: str) -> None:
         if (where, name) not in self.runs:
@@ -147,9 +163,6 @@ _MONEY_WORDS = {"order", "orders", "buy", "sell", "trade", "trades", "trading", 
                 "결제", "환불"}
 _DELETE_WORDS = {"delete", "purge", "wipe", "drop", "flushall", "flushdb", "삭제"}
 _SEND_WORDS = {"upload", "send", "tweet", "notify", "webhook", "전송", "발송"}
-_BUILD_WORDS = set("test tests build builds lint typecheck type types tsc check checks format fmt fix dev start serve watch preview coverage cov unit e2e "
-                   "integration compile bundle codegen generate gen docs doc storybook analyze validate verify ci all bench quality style static "
-                   "clean help install deps setup debug run app all web".split())
 
 
 def _words(text: str) -> list[str]:
@@ -168,13 +181,10 @@ def _named(args: list[str]) -> list[str]:
     return [a for a in args[:4] if len(a) < 40 and not re.search(r"[\s/$=]", a)]
 
 
-def _script(name: str) -> list[str]:
-    """프로젝트가 이름 붙인 일 (make 대상·npm run 이름)."""
-    risky = _by_words([name])
-    if risky:
-        return risky
-    words = _words(name)
-    return [OK] if words and all(w in _BUILD_WORDS or w.isdigit() for w in words[:1]) else [UNKNOWN]
+def _task(tool: str, name: str, ctx) -> list[str]:
+    """프로젝트가 이름 붙인 일 (make 대상·npm run 이름): 이름을 말함. 이름으로 위험한 것은 그 종류."""
+    ctx.verdict.ran(INSIDE, f"{tool} {name}")
+    return _by_words([name]) or [OK]
 
 
 # ---------- 하위 명령이 있는 프로그램: (값을 받는 앞 옵션, 하위 명령 표, 표에 없는 하위 명령) ----------
@@ -314,8 +324,13 @@ def _sub(name: str, args: list[str]) -> list[str]:
 def _git(args: list[str], ctx) -> list[str]:
     out, i = [], 0
     while i < len(args) and args[i].startswith("-") and args[i] not in ("--version", "--help"):
-        if args[i] == "-c" and i + 1 < len(args) and not re.match(r"(?i)(?:user|color|advice|diff|log|init|core\.(?:quotepath|abbrev))\b", args[i + 1]):
-            out.append(UNKNOWN)  # 설정으로 다른 프로그램을 실행하게 할 수 있음 (core.sshCommand·alias)
+        if args[i] == "-c" and i + 1 < len(args) and not re.match(r"(?i)(?:user\.|color\.|advice\.|log\.|init\.|core\.(?:quotepath|abbrev)|commit\.gpgsign)", args[i + 1]):
+            out.append(CONFIG)  # 설정으로 다른 프로그램을 실행하게 할 수 있음 (core.sshCommand·core.hooksPath)
+            value = args[i + 1].partition("=")[2]
+            if args[i + 1].lower().startswith("alias.") and value.startswith("!"):
+                ctx.nested(value[1:])
+        if args[i].startswith(("--config-env", "--exec-path=")):
+            out.append(CONFIG)
         i += 2 if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
     if i >= len(args):
         return out + [OK]
@@ -593,7 +608,7 @@ def _npm(name: str, args: list[str], ctx) -> list[str]:
     if sub == "workspace" and len(rest) > 1:
         return _npm(name, rest[1:], ctx)
     if sub in ("run", "run-script"):
-        return _script(rest[0]) if rest else [OK]
+        return _task(f"{name} run", rest[0], ctx) if rest else [OK]
     if sub in ("install", "i", "add"):
         named = [w for w in rest if not w.startswith((".", "/"))]
         return [INSTALL if named or set(opts) & {"-g", "--global"} else OK]
@@ -602,9 +617,9 @@ def _npm(name: str, args: list[str], ctx) -> list[str]:
     if name != "npm" and sub not in SUBS["npm"][1]:
         if name == "bun" and _SCRIPT_FILE.search(sub):
             return [*ctx.script(sub), *_by_words([sub])]
-        return [OK] if sub in DEV else _script(sub)  # yarn build · pnpm lint
-    if sub == "start" or sub == "restart" or sub == "stop":
-        return [OK]
+        return [OK] if sub in DEV else _task(name, sub, ctx)  # yarn build · pnpm lint
+    if sub in ("start", "restart", "stop", "test", "t"):
+        return _task(name, sub, ctx)
     return _sub("npm", args)
 
 
@@ -617,16 +632,20 @@ def _npx(args: list[str], ctx) -> list[str]:
     return [INSTALL, *_by_words(words[:3])]
 
 
-def _make(args: list[str], ctx) -> list[str]:
+def _make(name: str, args: list[str], ctx) -> list[str]:
     words, opts = _split([a for a in args if not re.match(r"\w+=", a)], "-C -f -j -d --directory --justfile")
-    if set(opts) & {"-n", "--dry-run", "--version", "--list", "-l"} or not words:
+    if set(opts) & {"-n", "--dry-run", "--version", "--list", "-l"}:
         return [OK]
-    return [k for w in words for k in _script(w)]
+    if not words:
+        ctx.verdict.ran(INSIDE, name)
+    return [k for w in words for k in _task(name, w, ctx)] or [OK]
 
 
 def _find(args: list[str], ctx) -> list[str]:
-    out = [DELETE] if "-delete" in args else []
+    out, end = [DELETE] if "-delete" in args else [], 0
     for i, a in enumerate(args):
+        if i < end:
+            continue  # 앞의 -exec 에 준 명령의 낱말 (그 명령을 볼 때 봄)
         if a in ("-exec", "-execdir", "-ok", "-okdir"):
             end = next((n for n in range(i + 1, len(args)) if args[n] in (";", "+", "\\;")), len(args))
             ctx.argv(args[i + 1:end])
@@ -749,7 +768,7 @@ def _nc(args: list[str], ctx) -> list[str]:
 
 def _gradle(args: list[str], ctx) -> list[str]:
     words, _ = _split(args, "-p")
-    return [k for w in words for k in ([OK] if re.match(r":?(?:\w+:)*(?:assemble|build|test|check|compile|clean|lint|tasks|dependencies)", w) else _script(w))] or [OK]
+    return [k for w in words for k in ([OK] if re.match(r":?(?:\w+:)*(?:assemble|build|test|check|compile|clean|lint|tasks|dependencies)", w) else _task("gradle", w, ctx))] or [OK]
 
 
 def _xargs(args: list[str], ctx) -> list[str]:
@@ -777,6 +796,20 @@ def _swift(args: list[str], ctx) -> list[str]:
     return [OK] if args[:1] in (["build"], ["test"], ["--version"], ["package"]) else _lang("swift", args, ctx)
 
 
+def _kubectl(args: list[str], ctx) -> list[str]:
+    words, _ = _split(args, _K8S_OPTS + " -o --output -l --selector")
+    if words[:1] in (["get"], ["describe"]) and any(re.match(r"(?:.*,)?secrets?(?:[/,.]|$)", w) for w in words[1:]):
+        return [SECRET]
+    return _sub("kubectl", args)
+
+
+def _go(args: list[str], ctx) -> list[str]:
+    words, _ = _split(args, SUBS["go"][0])
+    if words[:1] == ["run"] and len(words) > 1 and ("@" in words[1] or re.match(r"[\w-]+(?:\.[\w-]+)+/", words[1])):
+        return [FETCHED]
+    return _sub("go", args)
+
+
 def _gh(args: list[str], ctx) -> list[str]:
     words, _ = _split(args, SUBS["gh"][0])
     if words[:1] != ["api"]:
@@ -793,11 +826,12 @@ def _kill(args: list[str], ctx) -> list[str]:
 FUNCS = {
     "kill": _kill, "gpg": _gpg, "swift": _swift, "gh": _gh,
     "git": _git, "curl": _curl, "wget": _wget, "http": _httpie, "https": _httpie, "xh": _httpie, "scp": _copy_remote, "rsync": _copy_remote, "aws": _aws, "gcloud": _cloud,
-    "az": _cloud, "bq": _cloud, "sqlite3": _sql, "psql": _sql, "mysql": _sql, "duckdb": _sql, "mariadb": _sql, "snowsql": _sql, "pip": _pip, "make": _make, "gmake": _make,
-    "just": _make, "rake": _make, "task": _make, "npx": _npx, "uvx": _npx, "bunx": _npx, "find": _find, "sed": _sed, "gsed": _sed, "awk": _awk, "gawk": _awk, "dd": _dd,
+    "az": _cloud, "bq": _cloud, "sqlite3": _sql, "psql": _sql, "mysql": _sql, "duckdb": _sql, "mariadb": _sql, "snowsql": _sql, "pip": _pip,
+    "kubectl": _kubectl, "go": _go, "npx": _npx, "uvx": _npx, "bunx": _npx, "find": _find, "sed": _sed, "gsed": _sed, "awk": _awk, "gawk": _awk, "dd": _dd,
     "open": _open, "env": _env, "printenv": _printenv, "uv": _uv, "poetry": _runner("poetry"), "docker": _docker, "set": _set, "export": _export, "ssh": _ssh, "nc": _nc,
     "ncat": _nc, "gradlew": _gradle, "xargs": _xargs, "ansible-playbook": _playbook, "cloudflared": _tunnel,
 }
+TASKS = {"make", "gmake", "just", "rake", "task"}
 WRITERS = {"cp", "mv", "ln", "install", "ditto", "tee", "touch", "mkdir", "truncate"}
 # 뒤에 오는 명령을 그대로 실행하는 것: 값을 받는 옵션 · 옵션 뒤 버릴 낱말 수
 WRAPPERS = {"nohup": ("", 0), "time": ("", 0), "command": ("", 0), "builtin": ("", 0), "exec": ("-a", 0), "nice": ("-n", 0), "timeout": ("-k -s", 1), "gtimeout": ("-k -s", 1),
@@ -828,6 +862,7 @@ class _Scan:
         if path is None:
             return [UNKNOWN]
         inside = lambda folders: any(path == d or path.startswith(d.rstrip("/") + "/") for d in folders)  # noqa: E731
+        self.verdict.spend(10)
         if inside(self.got):
             return [FETCHED]
         home = os.path.realpath(os.path.expanduser("~"))
@@ -837,8 +872,7 @@ class _Scan:
     def nested(self, command: str) -> None:
         """글로 들어온 셸 명령 (bash -c '…')."""
         if self.depth >= MAX_DEPTH:
-            self.verdict.known = False
-            return
+            raise _TooMuch
         inner = _Scan(self.cwd, self.depth + 1, self.verdict)
         inner.vars, inner.roots, inner.got = dict(self.vars), self.roots, self.got
         inner.run(command)
@@ -866,8 +900,9 @@ class _Scan:
         try:
             while pending:
                 text, depth = pending.pop(0)
+                self.verdict.spend(1 + len(text) // 50)
                 if depth > MAX_DEPTH:
-                    raise shellscan.Unparsed("depth")
+                    raise _TooMuch
                 simples, subs = shellscan.lex(text)
                 out += [shellscan._command(x) for x in simples]
                 pending += [(x, depth + 1) for x in subs]
@@ -897,7 +932,19 @@ class _Scan:
         return argv
 
     def _fill(self, word: str) -> str:
-        return re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: self.vars.get(m[1] or m[2], m[0]), word) if self.vars and "$" in word else word
+        if not self.vars or "$" not in word:
+            return word
+        size = 0
+
+        def value(m) -> str:
+            nonlocal size
+            got = self.vars.get(m[1] or m[2], m[0])
+            size += len(got)
+            if size > FILL_MAX:
+                raise _TooMuch
+            return got
+        self.verdict.spend(1 + len(word) // 50)
+        return re.sub(r"\$(?:\{(\w+)\}|(\w+))", value, word)
 
     def _command(self, c, defined: set[str]) -> None:
         if any(a.split("=", 1)[0] in _RUNS_CODE for a in c.assigns):
@@ -930,15 +977,18 @@ class _Scan:
 
     def argv(self, argv: list[str]) -> None:
         """낱말로 나뉜 명령 하나."""
+        self.verdict.spend(1 + len(argv))
         argv = self._unwrap(argv)
         if not argv:
             return
         if self.depth >= MAX_DEPTH:
-            self.verdict.known = False
-            return
+            raise _TooMuch
         name, args, verdict = os.path.basename(argv[0]), argv[1:], self.verdict
         if "$" in argv[0]:
             verdict.add(UNKNOWN, *(_by_words([name]) if "$" not in name else []))
+            return
+        if len(name) < 64 and re.search(r"[*?\[]", name) and name not in ("[", "[["):  # /bin/r? 처럼 이름을 모양으로 씀
+            verdict.add(UNKNOWN, *{kind for word, kind in SIMPLE.items() if kind != OK and fnmatch.fnmatchcase(word, name)})
             return
         if any(_SECRET_VAR.search(a) for a in argv):
             verdict.add(SECRET)
@@ -961,6 +1011,8 @@ class _Scan:
             name = SAME.get(name, name)
             if name in ("npm", "pnpm", "yarn", "bun"):
                 return _npm(name, args, self)
+            if name in TASKS:
+                return _make(name, args, self)
             if name in FUNCS:
                 return FUNCS[name](args, self)
             if name in WRITERS:
@@ -995,7 +1047,10 @@ def command(text: str, cwd: str | None = None, roots=None) -> Verdict:
     """Bash 명령 하나. roots: 작업 폴더 (없으면 cwd)."""
     scan = _Scan(_path(cwd, None) if cwd else None)
     scan.roots = _folders(cwd, roots)
-    scan.run(text)
+    try:
+        scan.run(text)
+    except (_TooMuch, RecursionError):  # 그때까지 찾은 종류는 남김
+        scan.verdict.over, scan.verdict.known = True, False
     return scan.verdict
 
 

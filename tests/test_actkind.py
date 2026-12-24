@@ -1,5 +1,6 @@
 """명령을 낱말로 나눠 종류를 정하는 표 (actkind) 와, 그 종류로 dispatcher 를 거칠지 정하는 길 (remote._buttoned)."""
 import random
+import shlex
 import time
 
 import pytest
@@ -37,7 +38,8 @@ def test_the_review_list_is_complete():
 
 @pytest.mark.parametrize("command", ORDINARY)
 def test_ordinary_commands_are_not_called_risky(command):
-    assert label(actkind.command(command, CWD)) == "보통"
+    found = actkind.command(command, CWD)
+    assert not found.kinds and found.known and not {w for w, _ in found.runs} - {actkind.INSIDE}
 
 
 @pytest.mark.parametrize("command", RISKY)
@@ -57,16 +59,62 @@ def test_variables_and_folders_of_the_same_command_are_followed():
     assert label(actkind.command("cp a $DEST", CWD)) == "모름"
 
 
-def test_strange_text_never_breaks_the_check_and_stays_fast():
+def test_strange_text_never_breaks_the_check():
     rnd = random.Random(3)
     bits = ["'", '"', "$(", ")", "`", "<<EOF\n", "EOF", "\\", "|", "&&", ";", ">", "<(", "{", "}", "$X", "-c", "bash", "curl", "git", "rm", " ", "\n", "=", "가", "xargs",
-            "find", "-exec", "env", "python3", "eval", "timeout", "npx", "uv", "run", "--", "-", "sed", "docker", "aws", "s3", "cp", "kubectl", "npm", "make", "-C"]
+            "find", "-exec", "env", "python3", "eval", "timeout", "npx", "uv", "run", "--", "-", "sed", "docker", "aws", "s3", "cp", "kubectl", "npm", "make", "-C", "X=$X$X"]
     for _ in range(3000):
         actkind.command(" ".join(rnd.choices(bits, k=rnd.randint(1, 14))), CWD)
-    for text in ("a " * 5000, "$(" * 4000, "eval " * 2000, "bash -c '" * 1000, "a=" + "b" * 9990, "x;" * 5000, "git -c " * 1400, "sudo " * 2000, "'\"" * 5000):
-        start = time.perf_counter()
-        actkind.command(text[:remote.FULL_MAX], CWD)
-        assert time.perf_counter() - start < 1.0, text[:20]
+    for text in ("a " * 5000, "$(" * 4000, "eval " * 2000, "bash -c '" * 1000, "a=" + "b" * 9990, "x;" * 5000, "git -c " * 1400, "sudo " * 2000, "'\"" * 5000, "./x;" * 2500):
+        assert actkind.command(text[:remote.FULL_MAX], CWD).steps <= actkind.MAX_STEPS + remote.FULL_MAX
+
+
+def bash_c(n: int) -> str:
+    command = "rm x"
+    for _ in range(n):
+        command = f"bash -c {shlex.quote(command)}"
+    return command
+
+
+NESTED = {
+    "find": lambda n: "find . -exec " * n + "rm {} ;", "find closed": lambda n: "find . -exec " * n + "rm {} " + "\\; " * n, "xargs": lambda n: "xargs " * n + "rm",
+    "$()": lambda n: "echo " + "$(echo " * n + "rm x" + ")" * n, "eval": lambda n: "eval " * n + "rm x", "uv run": lambda n: "uv run " * n + "rm x",
+    "bisect": lambda n: "git bisect run " * n + "rm x", "foreach": lambda n: "git submodule foreach " * n + "rm x", "<()": lambda n: "cat " + "<(cat " * n + "x" + ")" * n,
+    "doubling": lambda n: "a=bb;" + "a=$a$a;" * n + " echo $a",
+}
+
+
+@pytest.mark.parametrize("name", NESTED)
+def test_deep_nesting_stops_after_a_bounded_amount_of_work(name):
+    """시간이 아니라 단계 수로: 겹침이 두 배가 되어도 일은 글 길이만큼만 늘어남 (전에는 find 가 겹침의 5제곱)."""
+    small, big = (actkind.command(NESTED[name](n), CWD) for n in (50, 100))
+    assert small.over and big.over and not big.known and big.steps <= 2.2 * small.steps + 5 and big.steps < 2500
+
+
+def test_nested_shells_stop_at_the_depth_limit():
+    assert label(actkind.command(bash_c(2), CWD)) == actkind.DELETE
+    assert actkind.command(bash_c(7), CWD).over
+
+
+def test_an_ordinary_find_still_sees_every_exec():
+    assert label(actkind.command("find . -exec grep x {} \\; -exec rm {} +", CWD)) == actkind.DELETE
+    assert label(actkind.command("find . -exec grep -l -exec {} \\; -print", CWD)) == "보통"
+
+
+def test_what_was_found_before_the_limit_is_kept():
+    found = actkind.command("terraform apply; " + NESTED["find"](50), CWD)
+    assert found.over and actkind.DEPLOY in found.kinds
+
+
+@pytest.mark.parametrize("command, want", [
+    ("/bin/r? -rf build", actkind.DELETE), ("/bin/r[m] x", actkind.DELETE), ("/usr/bin/su?o x", actkind.SYSTEM), ("[ -f x ] && ls *.py", "보통"),
+    ("git -c alias.x='!rm -rf build' x", f"{actkind.DELETE} · {actkind.CONFIG}"), ("git -c core.hooksPath=/tmp/h commit -m x", actkind.CONFIG),
+    ("git -c user.name=a commit -m x", "보통"), ("kubectl get secret x -o yaml", actkind.SECRET), ("kubectl -n prod describe secrets/x", actkind.SECRET),
+    ("kubectl get pods,secrets", actkind.SECRET), ("kubectl get pods secret-app-1", "보통"), ("go run github.com/x/y@latest", actkind.FETCHED), ("go run ./cmd/app", "보통"),
+    ("make clean-all", "스크립트 make clean-all"), ("npm run clean", "스크립트 npm run clean"), ("yarn build", "스크립트 yarn build"), ("npm test", "스크립트 npm test"),
+    ("make -C sub", "스크립트 make"), ("just whatever", "스크립트 just whatever"), ("make deploy", actkind.DEPLOY)])
+def test_the_leaks_of_the_second_review(command, want):
+    assert label(actkind.command(command, CWD)) == want
 
 
 # ---------- 보내는 길 ----------
@@ -178,3 +226,20 @@ def test_ask_does_not_claim_that_buttons_come_for_a_queued_question_or_risky_pro
     with pytest.raises(ValueError):
         remote.attach_asks(conn, "m1", [token], "channel", notes=notes)
     assert notes == []
+
+
+def test_a_command_that_is_too_deep_goes_through_the_dispatcher(disp):  # noqa: F811
+    conn, _ = disp
+    ch = ButtonChannel()
+    token = ask(conn, ch, data={"command": "find . -exec " * 100 + "true {} ;"})
+    assert ch.sent == [] and state(conn, token) == "forwarded" and "종류를 알아보지 못함" in forwarded(conn)[0]
+
+
+def test_the_full_text_of_a_long_risky_command_also_starts_with_the_risk(env):  # noqa: F811
+    conn, calls = env
+    command = "echo " + "x" * 2000 + " && terraform apply"
+    calls["screen"] = dialog(command)
+    ch = ButtonChannel()
+    ask(conn, ch, data={"command": command})
+    heads = [text.splitlines()[0] for text in (ch.sent[0], ch.sent[-1])]
+    assert heads == ["⚠️ 종류: 배포·게시"] * 2 and "요청 전체" in ch.sent[0] and len(ch.buttons) == 1
