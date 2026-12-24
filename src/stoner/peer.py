@@ -95,11 +95,13 @@ def recipient_label(to: str, user_id: str | None, name: str | None) -> str:
 
 
 def legacy_approved_body(name: str, uid: str, text: str, body: str) -> bool:
-    """Reconstruct either stored locale, including the mailbox length limit."""
+    """Reconstruct either stored locale, with the old mailbox length limit or the full text."""
     for template in (APPROVED_HEADER, _EN[APPROVED_HEADER]):
-        head = template.format(name=name or uid, uid=uid)
-        if any(body == (head + "\n" + raw)[:mailbox.BODY_LIMIT] for raw in (text, text.strip())):
-            return True
+        for shown in (name or uid, one_line(name or uid)):
+            for raw in (text, text.strip()):
+                full = template.format(name=shown, uid=uid) + "\n" + raw
+                if body in (full, full[:mailbox.BODY_LIMIT]):
+                    return True
     return False
 
 
