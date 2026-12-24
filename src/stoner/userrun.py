@@ -97,9 +97,9 @@ _EN = {
     "listen 이 다시 시작돼 코드가 사라짐 → 다시 받기 `/run again`": "listen restarted and the code is gone → get it again with `/run again`",
     "승인했지만 앞 실행이 길어 차례 전에 만료": "approved, but it expired before its turn because an earlier run took long",
     "실행 안 됨 — 사용자가 승인했지만 앞 실행이 길어 차례 전에 만료됨. 사용자가 `/run again` 으로 다시 받을 수 있음 → 다시 등록하지 말 것": "not run — approved, but it expired before its turn because an earlier run took long. The user can get it again with `/run again` → do not register it again",
-    "listen 이 다시 시작돼 코드가 사라짐 → stoner 가 곧 새 ID 로 다시 올리고 알려 줌. 다시 등록하지 말 것":
-        "listen restarted and the code is gone → stoner posts it again under a new ID soon and tells you. Do not register it again",
-    "listen 이 다시 시작돼 무효 → 아래에 새로 올림": "void: listen restarted → posted again below",
+    "listen 이 다시 시작돼 코드가 사라짐 → stoner 가 곧 새 ID 로 다시 올림. 올렸는지 못 올렸는지 알려 줄 때까지 다시 등록하지 말 것":
+        "listen restarted and the code is gone → stoner posts it again under a new ID soon. Do not register it again until you hear whether that worked",
+    "listen 이 다시 시작됨 → 새로 올릴 수 있으면 아래에 올림": "listen restarted → posted again below if possible",
     "실행 안 됨 — listen 이 다시 시작돼 코드가 사라짐 → 다시 등록 (사용자가 먼저 `/run again` 으로 받으면 안 해도 됨)":
         "not run — listen restarted and the code is gone → register again (not needed if the user gets it again with `/run again` first)",
     "사용자가 거부·취소함: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것":
@@ -1063,8 +1063,8 @@ def _retire(ch, thread_ref: str | None, external_id: str | None, run_id: str, wh
 
 
 def _close(conn: sqlite3.Connection, ch, row: dict, state: str, why: str, told: str, now: float, log,
-           wake: bool = False, post: str | None = None) -> bool:
-    """열린 요청을 닫음: 상태·기록·코드 버림·코드 글 고침·등록한 세션에 알림. post: 코드 글에 남길 말 (없으면 why)."""
+           wake: bool = False, post: str | None = None, repost: bool = False) -> bool:
+    """열린 요청을 닫음: 상태·기록·코드 버림·코드 글 고침·등록한 세션에 알림. post: 코드 글에 남길 말 (없으면 why). repost: 새 ID 로 다시 올릴 계획도 적음."""
     marks = ",".join("?" * len(OPEN))
     with conn:
         n = conn.execute(f"UPDATE user_run SET state = ?, finished_at = ?, error = ? WHERE id = ? AND state IN ({marks})",
@@ -1072,6 +1072,9 @@ def _close(conn: sqlite3.Connection, ch, row: dict, state: str, why: str, told: 
         if n == 1:
             _event(conn, now, row["id"], state, why=why)
             _tell(conn, row["requester"], row["id"], told, now, wake)
+            if repost:
+                from stoner import rerun
+                rerun.plan(conn, row["id"], now)
     with _lock:
         pin = _pins.pop(row["id"], None)
     if n != 1:
@@ -1381,9 +1384,8 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
         elif pin is None and row["state"] == "announced":
             gone_why = t(GONE)
             if rerun.can_repost(conn, row, now):  # 사용자가 누르지 않아도 새 ID 로 다시 올림 (파일이 그대로일 때만)
-                if _close(conn, ch, row, "canceled", gone_why, t("listen 이 다시 시작돼 코드가 사라짐 → stoner 가 곧 새 ID 로 다시 올리고 알려 줌. 다시 등록하지 말 것"),
-                          now, log, post=t("listen 이 다시 시작돼 무효 → 아래에 새로 올림")):
-                    rerun.repost_run(row)
+                _close(conn, ch, row, "canceled", gone_why, t("listen 이 다시 시작돼 코드가 사라짐 → stoner 가 곧 새 ID 로 다시 올림. 올렸는지 못 올렸는지 알려 줄 때까지 다시 등록하지 말 것"),
+                       now, log, post=t("listen 이 다시 시작됨 → 새로 올릴 수 있으면 아래에 올림"), repost=True)
             else:
                 _close(conn, ch, row, "canceled", gone_why, t("실행 안 됨 — listen 이 다시 시작돼 코드가 사라짐 → 다시 등록 "
                                                              "(사용자가 먼저 `/run again` 으로 받으면 안 해도 됨)"), now, log, wake=True)
@@ -1785,7 +1787,8 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
     with _lock:
         pin = None if deny else next((p for p in _pins.values() if hmac.compare_digest(p.code, code)), None)
         if pin is None and (why := runask.restart_grace(now)):  # 재시작으로 사라진 옛 위험 확인 코드일 수 있음
-            return _refuse(why, m)
+            from stoner import rerun
+            return _refuse("\n".join(filter(None, (why, rerun.code_hint(conn)))), m)
         if pin is None:
             return _failed(conn, m, now)
         return _start(conn, m, cfg, pin, now)
@@ -1805,7 +1808,8 @@ def _failed(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
         runask.cancel_all(t("코드 {n}번 틀림", n=n))
         oprequest.revoke_all(conn, t("코드 {n}번 틀림", n=n), now)
         return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 받기 `/run again`", n=n), m)
-    return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), m)
+    from stoner import rerun
+    return _refuse("\n".join(filter(None, (t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), rerun.code_hint(conn)))), m)
 
 
 def _start(conn: sqlite3.Connection, m: Inbound, cfg: Config, pin: Pin, now: float) -> Hit:
