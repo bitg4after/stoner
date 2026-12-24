@@ -202,6 +202,9 @@ def _assets(interval: int, lang: str, writable: bool):
         "/dispatcher.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatcher.js").read_bytes()),
         "/dispatch-inbox.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-inbox.js").read_bytes()),
         "/dispatch-history.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-history.js").read_bytes()),
+        "/side-pane.js": ("application/javascript; charset=utf-8", (ASSETS / "side-pane.js").read_bytes()),
+        "/side-pane.css": ("text/css; charset=utf-8", (ASSETS / "side-pane.css").read_bytes()),
+        "/board-answer.js": ("application/javascript; charset=utf-8", (ASSETS / "board-answer.js").read_bytes()),
         "/board.js": ("application/javascript; charset=utf-8", (ASSETS / "board.js").read_bytes()),
         "/board.css": ("text/css; charset=utf-8", (ASSETS / "board.css").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
@@ -405,7 +408,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == TABS_CLOSE:  # 끝난 탭 닫기 (운영자만): 닫기 직전에 기준을 다시 확인, saved_writes 에 안 남김
                 self._json(200, finished_tabs_close(json.loads(body)))
                 return
-            fingerprint = (self.path, hashlib.sha256(body).digest()) if request_id else None
+            # Whether a prompt was in view is not part of the message (top_message.check_decision): a retry may differ in it.
+            fingerprint = (self.path, hashlib.sha256(body.replace(b',"prompted":true', b"")).digest()) if request_id else None
             previous = server.saved_writes.get(request_id)
             if previous is not None:
                 saved_fingerprint, result = previous
@@ -617,7 +621,8 @@ class Handler(BaseHTTPRequestHandler):
             snapshot = server.snapshot(view, since)
             if view == "board" and snapshot is not None and self._operator_key():
                 from stoner import top_history
-                snapshot = {**snapshot, "cards": top_history.with_board_questions(server.dashboard._connection(), snapshot["cards"])}
+                conn = server.dashboard._connection()
+                snapshot = {**snapshot, "cards": top_history.with_board_questions(conn, snapshot["cards"]), "given": top_history.given(conn, time.time())}
             elif view in ("tasks", "responses") and snapshot is not None and self._operator_key():
                 # Never mutate the cached rows shared with token-only clients.
                 from stoner import top_history

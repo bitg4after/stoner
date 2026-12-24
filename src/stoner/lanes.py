@@ -210,14 +210,14 @@ def handed_over(conn, sid: str) -> bool:
     if not moved:
         return False
     still_open = conn.execute(
-        f"SELECT id FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ? "
-        f"AND state IN ({','.join('?' * len(OPEN_STATES))})", (sid, *OPEN_STATES)).fetchall()
+        f"SELECT id FROM message WHERE to_type || ':' || to_value = ? AND kind = 'handoff' "
+        f"AND state IN ({','.join('?' * len(OPEN_STATES))})", ("session:" + sid, *OPEN_STATES)).fetchall()
     return all(mid in moved for (mid,) in still_open)
 
 
 def _handoff(conn, sid: str) -> str | None:
     states = [r[0] for r in conn.execute(
-        "SELECT state FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ?", (sid,))]
+        "SELECT state FROM message WHERE to_type || ':' || to_value = ? AND kind = 'handoff'", ("session:" + sid,))]  # idx_message_addr
     if not states:
         return None
     if handed_over(conn, sid):

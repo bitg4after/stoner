@@ -391,6 +391,6 @@ def test_ordinary_sentence_is_not_masked(text):
 @pytest.mark.parametrize("text", ["비번" + " " * 50_000, "토큰" + " " * 50_000, "비번은" * 20_000, "비번은 " + "a" * 50_000, "pw " * 20_000,
                                   "비번 " + "a/" * 25_000])
 def test_masking_long_text_is_fast(text):
-    start = time.perf_counter()
+    start = time.process_time()  # 벽시계는 맥이 바쁘면 몇 배로 늘어남
     runask.mask(text)
-    assert time.perf_counter() - start < 1
+    assert time.process_time() - start < 1

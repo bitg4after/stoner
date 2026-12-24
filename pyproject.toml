@@ -1,6 +1,6 @@
 [project]
 name = "stoner"
-version = "0.2.24"
+version = "0.2.25"
 description = "개인용 에이전트 작업 현황 관제"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -29,6 +29,10 @@ dev = [
     "ruff>=0.17.6",
 ]
 
+[tool.pytest.ini_options]
+# 통과한 시험의 임시 폴더는 바로 지움 (시험마다 DB 가 0.6MB 라 전체 시험 한 번에 수 GB 가 남았음). 실패한 시험의 폴더는 남김
+tmp_path_retention_policy = "failed"
+
 [tool.ruff]
 line-length = 140  # E501 은 아직 켜지 않음 (기존 긴 줄이 많음). select 에 넣을 때 기준
 
@@ -40,6 +44,7 @@ select = ["F"]
 # test_remote 의 pytest fixture(env)를 import 해서 인자로 받는 패턴
 "tests/test_fewer_prompts.py" = ["F811"]
 "tests/test_top_board.py" = ["F811"]  # test_top_web 의 browser_api·seeded fixture 를 씀
+"tests/test_top_board_answers.py" = ["F811"]  # test_top_web 의 dispatcher_page fixture 를 씀
 "tests/test_top_board_page.py" = ["F811"]  # test_top_web 의 dispatcher_page fixture 를 씀
 "tests/test_goals.py" = ["F811"]  # test_tags 의 conn fixture 를 씀
 "tests/test_run_profile.py" = ["F811"]  # test_userrun 의 env fixture 를 씀

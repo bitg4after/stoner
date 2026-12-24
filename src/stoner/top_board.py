@@ -10,9 +10,10 @@ session and response lists already show. The operator-only question text is adde
 import re
 from dataclasses import dataclass
 
-from stoner import answers, assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web
+from stoner import answers, assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
 
 BACKLOG, WORK, MINE, REVIEW, DONE = COLUMNS = ("backlog", "work", "mine", "review", "done")
+UNREAD = 600  # a message that is not read for longer than this needs the user again
 _GOAL_PREFIX = re.compile(r"^\s*\[(?:goal|목표)\s+#[^\]]*\]\s*", re.IGNORECASE)
 
 
@@ -158,8 +159,11 @@ def snapshot(conn, now, responses) -> dict:
         rows, info, waits = held.get(sid, []), live.get(sid) or _named(conn, sid), asks.get(sid, [])
         chores = [chore(row) for row in rows if row.task.id in own]
         links = prs.get(sid, [])
-        lane, began = lanes.view_state(conn, sid, now), info.get("prompt")
-        if lane != lanes.RUNNING and answers.woken(conn, sid, now):  # a message woke it: no prompt hook, so the lane says idle
+        # An answered prompt keeps its wait until the tool ends. Allowed: it runs. Refused with Esc: the agent stopped there.
+        done = None if waits else waittab.answered(conn, sid)
+        answered, refused = (done["at"], done["refused"]) if done else (None, False)
+        lane, began = lanes.view_state(conn, sid, now) if not done else lanes.IDLE if refused else lanes.RUNNING, answered or info.get("prompt")
+        if not done and lane != lanes.RUNNING and answers.woken(conn, sid, now):  # a message woke it: no prompt hook, so the lane says idle
             lane = lanes.RUNNING
             began = conn.execute("SELECT MIN(delivered_at) FROM delivery WHERE session_id = ? AND adapter = 'claude-rewake' "
                                  "AND status = 'delivered' AND delivered_at > ?", (sid, info.get("turn_ended") or 0)).fetchone()[0]
@@ -175,7 +179,7 @@ def snapshot(conn, now, responses) -> dict:
         past = _past_task(conn, sid, links[-1][1]) if not rows and links and sid not in leads else ()
         since = {"ask": min((row["openedAt"] or now for row in waits), default=now),
                  "chore": min((item["since"] for item in chores), default=now),
-                 "running": began, "review": links[-1][1] if links else info.get("turn_ended")}.get(status)
+                 "running": began, "stopped": answered, "review": links[-1][1] if links else info.get("turn_ended")}.get(status)
         made = card(f"session:{sid}", column, status, since or info.get("turn_ended") or info.get("seen") or
                     (rows[0].task.updated_at if rows else now), session=sid, agent=web._text(info.get("agent")),
                     repo=_repo(conn, sid), goals=goals_of([row.task.id for row in rows] if rows else past[:1], sid))
@@ -193,12 +197,22 @@ def snapshot(conn, now, responses) -> dict:
             made["lead"] = web._text(leads[sid])
         if waits:
             made["requests"] = waits
+            if via := next((_channel(conn, row["id"]) for row in waits if row["ask"]["kind"] == "run"), ""):
+                made["via"] = via
         if chores:
             made["chores"] = chores
         if links:
             made["prs"] = web._related_urls([url for url, _ in links], [], "")
         if crew and crew["total"]:
             made["crew"] = crew
+        if status in ("stopped", "chore", "running") and (sent := _sent(
+                conn, sid, now, chores[0]["since"] if status == "chore" else max(answered or info.get("turn_ended") or 0, now - 3600 if status == "running" else 0))):
+            made["sent"] = sent
+            if status == "stopped" and not sent["read"] and now - sent["at"] < UNREAD:
+                made.update(status="unread", since=sent["at"])
+        if answered and status in ("running", "stopped"):
+            silent = now - answered >= UNREAD and (info.get("seen") or 0) <= answered + UNREAD / 10
+            made["answered"] = "refused" if refused else "silent" if silent else "given"
         if status == "waiting":
             made["note"] = next((web._text(row.task.next_step) for row in rows if row.task.state == "waiting-session"), "")
         return made
@@ -259,6 +273,23 @@ def snapshot(conn, now, responses) -> dict:
         "goals": [web._text(group["name"]) for group in groups],
         "ownActions": len(own), "resting": len(resting),
     }
+
+
+def _channel(conn, request) -> str:
+    """The channel that holds the approval of a registered run."""
+    row = conn.execute("SELECT channel FROM user_run WHERE id = ?", (request.partition(":")[2],)).fetchone()
+    return web._text(row[0]).capitalize() if row and row[0] else ""
+
+
+def _sent(conn, sid, now, since):
+    """The user's last message to the agent after that time, and whether it reached the agent. Without it, an agent
+    that has just been answered or nudged looks as if nobody had done anything."""
+    row = conn.execute(
+        "SELECT m.created_at, d.delivered_at, m.expires_at, d.adapter, d.acked_at, (SELECT last_prompt_at FROM agent_session WHERE session_id = ?1) "
+        "FROM message m LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = ?1 AND d.status = 'delivered' "
+        "WHERE m.to_type || ':' || m.to_value = ?2 AND m.sender = 'user' AND m.created_at > ?3 ORDER BY m.created_at DESC LIMIT 1",
+        (sid, "session:" + sid, since)).fetchone()
+    return {"at": row[0], "read": answers.was_read(row[1], *row[3:])} if row and (row[1] or not row[2] or row[2] > now) else None
 
 
 def _past_task(conn, sid, at):

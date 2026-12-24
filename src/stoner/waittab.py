@@ -92,6 +92,27 @@ def codex_approval_wait(conn, session_id: str) -> bool:
     ).fetchone() is not None
 
 
+def answered(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
+    """The answer to the open wait (at, refused: the agent stopped there), when it came from outside its tab.
+    The wait stays open until the tool ends, which can take long: without this, an allowed command looks like a new question.
+    An answer to another prompt of the same turn does not count, and another prompt that may still be open keeps the wait. That includes
+    one that was closed as stale: a press that came before its dialog was drawn closes the request, and the dialog appears afterwards."""
+    from stoner import remote
+    row = conn.execute(
+        "SELECT r.answered_at, r.answer, r.mode, r.kind, w.reason FROM session_wait w JOIN remote_ask r ON r.session_id = w.session_id "
+        "WHERE w.session_id = ? AND w.cleared_at IS NULL AND w.reason IN ('permission', 'question') AND r.state = 'done' "
+        "AND r.kind IN ('permission', 'choice') AND r.answered_at >= w.since "
+        "AND CASE WHEN w.tool_use_id IS NULL OR r.wait_key IS NULL THEN r.created_at >= w.since - ? ELSE r.wait_key = w.tool_use_id END "
+        "AND NOT EXISTS (SELECT 1 FROM remote_ask o WHERE o.session_id = w.session_id AND o.kind IN ('permission', 'choice') "
+        "AND o.closed_at IS NULL AND o.state NOT IN ('reissued', 'skipped') AND NOT (o.state = 'done' AND (o.answered_at IS NOT NULL OR o.danger IS NULL)) AND o.created_at >= w.since - ?) "
+        "ORDER BY r.answered_at DESC LIMIT 1", (session_id, remote.STALE_SLACK, remote.STALE_SLACK)).fetchone()
+    if not row:
+        return None
+    at, answer, mode, kind, reason = row
+    # Esc ends the turn. A hook hands the decision to the agent, which goes on.
+    return {"at": at, "reason": reason, "refused": kind == "permission" and answer == "n" and mode not in (remote.HOOK, "away")}
+
+
 # ---------- 기록·풂 ----------
 
 LATE_SEC = 10        # 푼 뒤 이 안에 온 Notification 은 이미 답한 창의 늦은 알림으로 봄 (async hook 순서 경쟁)
@@ -134,8 +155,13 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
         elif tool_use_id and tool_use_id != waited_tool:
             # 열린 대기에 새 확인 창(PermissionRequest, 다른 도구 키)이 옴: 앞 창의 대기가 정리 hook 누락으로 남은 것 →
             # 새 창이 대기를 이어받음 (since·탭 옮긴 기록은 그대로). Notification 은 tool_use_id 가 없어 여기에 안 옴
-            conn.execute("UPDATE session_wait SET tool_use_id = ?, reply_id = NULL WHERE session_id = ? AND cleared_at IS NULL",
-                         (tool_use_id, session_id))
+            conn.execute("UPDATE session_wait SET tool_use_id = ?, reason = ?, reply_id = NULL WHERE session_id = ? AND cleared_at IS NULL",
+                         (tool_use_id, reason, session_id))
+        elif move and not tool_use_id and dispatcher_key is None and (given := answered(conn, session_id)) \
+                and (reason != given["reason"] or now - given["at"] >= LATE_SEC):
+            # 답한 도구가 도는 동안 뜬 다른 창 (MCP 입력 요청 등). 답한 창의 늦은 알림이 아니면 새 대기
+            conn.execute("UPDATE session_wait SET since = ?, reason = ?, tool_use_id = NULL, reply_id = NULL "
+                         "WHERE session_id = ? AND cleared_at IS NULL", (now, reason, session_id))
         claimed = move and enabled(conn) and conn.execute(
             "UPDATE session_wait SET mode = 'pending' WHERE session_id = ? AND mode IS NULL AND cleared_at IS NULL",
             (session_id,)).rowcount
@@ -214,6 +240,21 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
         # The mover may have finished while the database update was being written.
         _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, retry_only=True, input_key=input_key), wait=0)
     return row is not None
+
+
+def reopen(conn, session_id: str, since: float, key: str, instead: str | None = None) -> bool:
+    """본 대화의 활동으로 풀린 하위 에이전트 확인 창의 대기를 다시 엶 (remote.keep_subagent_waits). 그사이 다른 창의 대기가
+    열렸거나 탭을 되돌리는 중이면 안 엶. 탭은 옮기지 않음: 본 대화가 계속 쓰는 탭임.
+    이미 연 대기는 지금 앞에 떠 있는 다른 하위 에이전트의 창으로 바꿈 (instead: 지금 대기의 키)."""
+    with conn:
+        if instead:
+            return conn.execute("UPDATE session_wait SET since = ?, tool_use_id = ? WHERE session_id = ? AND cleared_at IS NULL "
+                                "AND tool_use_id = ?", (since, key, session_id, instead)).rowcount > 0
+        return conn.execute(
+            "UPDATE session_wait SET since = ?, reason = 'permission', tool_use_id = ?, reply_id = NULL, cleared_at = NULL, "
+            "dispatcher_wait_key = NULL, dispatcher_wait_since = NULL, mode = NULL, target = NULL, origin = NULL, "
+            "origin_index = NULL, old_title = NULL, restore_failures = 0 WHERE session_id = ? AND cleared_at IS NOT NULL AND restore_failures NOT BETWEEN 1 AND 2",
+            (since, key, session_id)).rowcount > 0
 
 
 def retry_restores(conn, now: float, live: dict[str, int]) -> None:
