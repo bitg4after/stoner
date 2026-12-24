@@ -30,7 +30,7 @@ const boardAnswers = (() => {
       elsewhere: "이 요청이 있는 화면 열기", retry: "전달됐는지 알 수 없습니다. 같은 답을 다시 보내도 두 번 전달되지 않습니다.",
       check: "이미 전달됐을 수 있습니다. 대화를 확인한 뒤 다시 답해 주세요.",
       still: "답을 보냈지만 에이전트가 아직 기다리고 있습니다.", closed: "질문이 그사이 닫히거나 바뀌었습니다.",
-      unsent: asked => `보내기 전에 닫힌 질문: "${asked}"`, inChat: "대화에서 보내기", discard: "지우기", about: (asked, body) => asked ? `"${asked}" 질문에 대한 내 답입니다: ${body}` : body,
+      unsent: asked => `보내기 전에 닫힌 질문: "${asked}"`, elsewhereSaid: (asked, said) => `다른 창에서 이미 답한 질문: "${asked}" 보낸 답: ${said}`, wrote: said => `보낸 말: ${said}`, inChat: "대화에서 보내기", discard: "지우기", about: (asked, body) => asked ? `"${asked}" 질문에 대한 내 답입니다: ${body}` : body,
       missed: (said, why) => `전달되지 않은 답: ${said}. ${why}`,
       unsure: said => `전달됐는지 확인하지 못한 답: ${said}. 대화에서 확인해 주세요.`},
     en: {hint: "Type your answer", to: name => `Answer ${name}`, send: "Send answer", sending: said => `Sending: ${said}`,
@@ -38,7 +38,7 @@ const boardAnswers = (() => {
       elsewhere: "Open the page with this request", retry: "It is unknown whether this arrived. Sending the same answer again delivers it only once.",
       check: "It may have arrived. Check the chat before you answer again.",
       still: "Your answer was sent, but the agent is still waiting.", closed: "The question closed or changed in the meantime.",
-      unsent: asked => `The question closed before you sent this: "${asked}"`, inChat: "Send in the chat", discard: "Discard", about: (asked, body) => asked ? `My answer to "${asked}": ${body}` : body,
+      unsent: asked => `The question closed before you sent this: "${asked}"`, elsewhereSaid: (asked, said) => `You answered this question in another window: "${asked}" You answered: ${said}`, wrote: said => `You wrote: ${said}`, inChat: "Send in the chat", discard: "Discard", about: (asked, body) => asked ? `My answer to "${asked}": ${body}` : body,
       missed: (said, why) => `Not delivered: ${said}. ${why}`,
       unsure: said => `It is unknown whether this arrived: ${said}. Check the chat.`},
   };
@@ -291,7 +291,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {key, kind, unconnected, left, remains, drop, store, restore, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
+  return {key, kind, unconnected, left, remains, drop, store, restore, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), wrote: said => text().wrote(said), answeredElsewhere: (asked, said) => text().elsewhereSaid(asked, said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
     missed: state => state.unsure ? text().unsure(state.unsure) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();

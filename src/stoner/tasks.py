@@ -808,6 +808,13 @@ def answer_label(row: "Row", now: float) -> str:
 RUN_WAIT = "run"  # wait_reason: 이 세션이 낸 실행·작업 요청이 사용자 승인을 기다림
 
 
+def current(conn, sid: str) -> int | None:
+    """세션이 지금 하는 일: 마지막에 바뀐 열린 할 일 (웹에서 보낸 답·말의 기록에 적는 이름)."""
+    return next(iter(conn.execute(
+        f"SELECT id FROM task WHERE owner = ? AND state IN ({','.join('?' * len(OPEN_STATES))}) ORDER BY updated_at DESC, id DESC LIMIT 1",
+        (sid, *OPEN_STATES)).fetchone() or ()), None)
+
+
 def question_since(conn, sid, now: float) -> float | None:
     """채널에 올린 글 질문이 아직 답을 기다리면 그 시각 (웹 '내 응답' 과 같은 조건, top_web_data._open_asks)."""
     from stoner import remote

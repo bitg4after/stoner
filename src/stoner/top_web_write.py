@@ -143,9 +143,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger and not hook_wait:
         raise Rejected(409, "conflict")
     # The page of a session names no task. The record says which work it was for (top_history.given).
-    work = ref if isinstance(ref, int) else next(iter(conn.execute(
-        f"SELECT id FROM task WHERE owner = ? AND state IN ({','.join('?' * len(tasks.OPEN_STATES))}) ORDER BY updated_at DESC, id DESC LIMIT 1",
-        (owner, *tasks.OPEN_STATES)).fetchone() or ()), None)
+    work = ref if isinstance(ref, int) else tasks.current(conn, owner)
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError

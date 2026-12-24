@@ -37,7 +37,7 @@ const board = (() => {
       close: "대화 닫기", next: title => `다음 질문: ${title}`, fresh: n => `새 질문 ${n}개 보기`, few: n => `새 질문 ${n}개`, gone: "이 카드는 보드에서 내려갔습니다.",
       noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 세션이 끝나 쓰던 말을 보내지 않음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
       other: "다르게 하라고 쓰기", otherText: "그 명령은 실행하지 말고 다른 방법으로 이어서 해 주세요.",
-      sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
+      after: "그 뒤에 말을 더 보냈습니다.", unread: "보낸 말을 아직 읽지 않았습니다.", sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
       result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
         silent: "답한 뒤 소식이 없습니다. 오래 걸리는 명령이거나, 터미널에 확인 창이 남아 있을 수 있습니다."},
       log: "기록", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
@@ -73,7 +73,7 @@ const board = (() => {
       gone: "This card has left the board.", noTalk: "The chat of this session cannot be opened here.",
       unsaid: (title, body) => `${title}: the session ended, so your message was not sent. "${body}"`, nudge: "Ask it to continue",
       nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
-      sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
+      after: "You wrote to it after that.", unread: "It has not read your message yet.", sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
       result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
         silent: "Nothing has happened since your answer. The command may take long, or the prompt may still be open in the terminal."},
       log: "History", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
@@ -534,7 +534,8 @@ const board = (() => {
   // Text for a question that closed stays on the card, where it was being written, until it is sent in the chat or thrown away.
   function strand(state, why = "") {
     if (!state.card) return note(text().lost(state.title, state.body.trim()));
-    Object.assign(state, {closed: Date.now(), why});
+    const given = !why && knownAnswers().find(item => item.card === state.card.id && item.asked && item.kind !== "said" && Date.now() / 1000 - item.at < 60 && state.asked.startsWith(item.asked.slice(0, 200)));
+    Object.assign(state, {closed: Date.now(), why: given ? answers.answeredElsewhere(state.asked, given.said) : why});
     if (!rank.has(state.card.id)) rank.set(state.card.id, state.card.since || 0);
     answered = false;
   }
@@ -628,6 +629,8 @@ const board = (() => {
   const head = make("header"), asks = make("div", {class: "requests"});
   pane.append(head, asks);
   const last = id => picked || gave.get(id);
+  // What was written to the agent after that answer may have taken it back.
+  const wroteAfter = id => last(id) && (data?.given || []).some(item => item.kind === "said" && item.card === id && item.at > last(id)[3]);
   function show(id, answer = null) {  // answer: an earlier one from the history, which can be corrected too
     if (open !== id || answer) {
       open = id;
@@ -730,7 +733,8 @@ const board = (() => {
     make("div", {class: "foot"}, [...shown.goals.map(goal => make("span", {}, "#" + goal)), shown.agent && make("span", {}, agents[shown.agent] || shown.agent),
       shown.repo && make("span", {}, shown.repo), ...(shown.prs || []).map(([pr, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "pane:" + href}, pr + " ↗")), task]),
     (shown.chores || []).map(item => make("p", {class: "chore"}, item.text || words.ask.chore)),
-    now?.answered && !(now.answered === "refused" && now.sent) && make("p", {class: "now"}, words.result[now.answered]), shown.sent && make("p", {class: "now"}, words.sent[shown.sent.read]),
+    now?.answered && !shown.sent && make("p", {class: "now"}, words.result[now.answered]),
+    shown.sent && make("p", {class: "now"}, now?.status === "running" && !shown.sent.read ? words.unread : words.sent[shown.sent.read]),
     make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : quick("nudge", words.nudge, words.nudgeText)),
       shown.chores?.length && quick("did", words.did, () => words.didText(shown.chores[0].title)),
       last(open) && quick("change", words.change, () => words.changeText(...last(open)))),
@@ -760,8 +764,9 @@ const board = (() => {
       return was.find(el => el.dataset.sign === sign) || make("section", {class: "request", "data-sign": sign}, answers.remains(state, carrier(shown.id)));
     }));
     if (told) {
-      blocks.unshift(was.find(el => el.dataset.sign === told) ||
-        make("p", {class: "said", role: "status", tabindex: "-1", "data-key": "state:" + shown.id, "data-sign": told}, told));
+      const line = told + (wroteAfter(open) ? " " + words.after : "");
+      blocks.unshift(was.find(el => el.dataset.sign === line) ||
+        make("p", {class: "said", role: "status", tabindex: "-1", "data-key": "state:" + shown.id, "data-sign": line}, line));
     }
     // Where the answer was: the hand is there. It takes a press like an answer does, so a double click does not go on.
     if (next) {
@@ -852,7 +857,8 @@ const board = (() => {
   function answersGiven() {
     const known = knownAnswers();
     const mine = log.filter(([at, , kind, card, said]) => kind !== "answer" || !known.some(item => item.card === card && item.said.slice(0, 60) === said.slice(0, 60) && Math.abs(item.at - at) < 120));
-    return [...mine, ...known.map(({at, card, title, asked, said}) => [at, text().gave(title, asked, answers.saidText({said})), "answer", card, said, [asked, answers.saidText({said}), said]])].sort((a, b) => b[0] - a[0]);
+    return [...mine, ...known.map(({at, card, title, asked, said, kind}) => kind === "said" ? [at, `${title}: ${answers.wrote(said)}`, "said", card] :
+      [at, text().gave(title, asked, answers.saidText({said})), "answer", card, said, [asked, answers.saidText({said}), said, at]])].sort((a, b) => b[0] - a[0]);
   }
   function paintLog() {
     const lines = answersGiven();
@@ -885,7 +891,7 @@ const board = (() => {
     for (const card of next.cards) if (data && arrived.has(card.id) && places.has(card.id) && !kept(card.id)) note(text().moved(name(card), text().columns[card.column]), "move");
     places = now;
     data = next;
-    for (const {card, asked, said, at} of knownAnswers()) if (Date.now() / 1000 - at < RECENT) learn(card, asked, said, at);
+    for (const {card, asked, said, at, kind} of knownAnswers()) if (kind !== "said" && Date.now() / 1000 - at < RECENT) learn(card, asked, said, at);
     if (before) for (const key of keys) if (!before.has(key)) unseen.add(key);
     for (const key of unseen) if (!keys.has(key)) unseen.delete(key);
     answers.reconcile(next.cards.flatMap(card => card.requests || []), state => state.error ? miss(state) : strand(state));

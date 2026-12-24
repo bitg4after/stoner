@@ -2588,3 +2588,68 @@ def test_a_conversation_holds_every_answer_once_and_whole(browser_api, seeded):
     said = [row["text"] for row in rows if row["kind"] == "answer"]
     assert said == ["first"]  # the other one stands there as what the user typed
     assert sum((row.get("text") or "").split() == long.split() for row in rows) == 1
+
+
+def test_a_message_that_takes_an_answer_back_is_in_the_record(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, summary="git push")
+    _open(page, 1280, 800)
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:a").locator(".open").click()
+    pane = page.locator("#board-pane")
+    expect(pane.locator(".said[data-sign]")).to_have_text("git push You answered: Allow")
+    page.locator("#reply-body").fill("Do not push yet")
+    page.locator("#reply-send").click()
+    expect(pane.locator(".said[data-sign]")).to_have_text("git push You answered: Allow You wrote to it after that.")
+    expect(pane).to_contain_text("It has not read your message yet.")  # it works, and that says nothing about the message
+    with conn:
+        conn.execute("INSERT INTO delivery(message_id,session_id,adapter,status,delivered_at,acked_at) SELECT id,'a','hook-inject','delivered',?,? "
+                     "FROM message WHERE sender='user'", (time.time(), time.time()))
+    _refresh(page)
+    expect(pane).to_contain_text("It has read your message.")
+    lines = page.locator("#board-log li")
+    page.locator("#board-log summary").click()
+    expect(lines.first).to_contain_text("Work of a: You wrote: Do not push yet")
+    expect(lines.nth(1)).to_contain_text('Work of a: "git push" You answered: Allow')
+
+
+@pytest.mark.parametrize("size", [(1280, 800), (1440, 1000), (390, 844)])
+def test_the_newest_message_is_in_view(dispatcher_page, seeded, delivered, size):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90)
+    _transcript("a", [("assistant", f"Step {n} of the work, with a few words about what was done and why") for n in range(30)])
+    _open(page, *size)
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:a").locator(".open").click()
+    page.locator("#reply-body").fill("The very last word")
+    page.locator("#reply-send").click()
+    newest = page.locator("#board-pane #reply-history article", has_text="The very last word")
+    expect(newest).to_be_in_viewport(ratio=.9)
+    box, pane = newest.bounding_box(), page.locator("#board-pane").bounding_box()
+    assert box["y"] + box["height"] <= pane["y"] + pane["height"]
+
+
+def test_text_beside_an_answer_from_another_window_says_so(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    _ask(conn, "a", "a-1", kind="question", summary="Which name?")
+    _open(page)
+    _card(page, "session:a").locator("textarea").fill("Oak")
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answer='Forest', answered_at=? WHERE token='a-1'", (now,))
+        conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source) VALUES(?,'web_answer','x',?,'top')",
+                     (now, json.dumps({"token": "a-1", "session": "a", "work": None})))
+        _turn(conn, "a", now)
+    _refresh(page)
+    left = _card(page, "session:a").locator(".left")
+    expect(left).to_contain_text('You answered this question in another window: "Which name?" You answered: Forest')
+    expect(left.locator("textarea")).to_have_value("Oak")

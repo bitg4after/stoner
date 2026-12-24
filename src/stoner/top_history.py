@@ -342,7 +342,8 @@ def with_board_questions(conn, cards):
 
 
 def given(conn, now, sid=None):
-    """What the user answered on the web in the last day, newest first. The page shows it again after a reload.
+    """What the user answered and wrote to agents on the web in the last day, newest first (kind "said": a message, for example one
+    that takes an answer back). The page shows it again after a reload.
     sid: all of it to one session, also before it went on under this ID."""
     from stoner import remote, top_board
     found = []
@@ -353,13 +354,14 @@ def given(conn, now, sid=None):
     events = conn.execute(
         "SELECT e.ts, e.payload, m.to_value FROM event_log e LEFT JOIN message m ON e.kind = 'top_message' AND m.id = json_extract(e.payload, '$.id') "
         "WHERE e.ts > ? AND (e.kind = 'web_answer' OR e.kind = 'web_approval' AND json_extract(e.payload, '$.answered') "
-        "OR e.kind = 'top_message' AND json_extract(e.payload, '$.answered.since') IS NOT NULL) " + mine + "ORDER BY e.ts DESC LIMIT 60",
+        "OR e.kind = 'top_message' AND m.to_type = 'session') " + mine + "ORDER BY e.ts DESC LIMIT 100",
         (now - 86400, *ids)).fetchall()
     whole = bool(sid)
     for at, payload, sid in events:
         payload = json.loads(payload)
-        token, mid, task = payload.get("token"), payload.get("id"), payload.get("work") if "token" in payload else payload["answered"]["task"]
-        asked = kind = ""
+        token, mid, answered = payload.get("token"), payload.get("id"), payload.get("answered")
+        task = payload.get("work")
+        asked, kind = "", "" if token or answered and answered.get("since") is not None else "said"
         if token:
             row = next(iter(remote._rows(conn, "token = ?", (token,))), None)
             if not row:
@@ -370,7 +372,7 @@ def given(conn, now, sid=None):
                 said = ask["options"][int(said) - 1]
         else:
             row = conn.execute(f"SELECT text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE sid = ? AND id = ?", (sid, mid)).fetchone()
-            if not row:
+            if not row or kind == "said" and mailbox.is_dispatcher(conn, sid):
                 continue
             said = row[0]
         name = conn.execute("SELECT COALESCE((SELECT title FROM task WHERE id = ?), (SELECT title FROM agent_session WHERE session_id = ?))",
@@ -417,7 +419,7 @@ def timeline(conn, sid, now, *, task=None):
     terminal = _terminal(session[0], sid)
     # The answers to its questions. One that was typed into the terminal stands there as the user's own words.
     for item in given(conn, now, sid):
-        if item["kind"] and not any(
+        if item["kind"] not in ("", "said") and not any(
                 row["mine"] and row.get("text", "").split() == item["said"].split() and abs(row["time"] - item["at"]) < 120 for row in terminal):
             history.append({"id": f"answer-{item['at']}", "time": item["at"], "mine": True, "kind": "answer", "source": "top", "stage": "", "parent": None,
                             "canQuote": False, "text": item["said"], "asked": item["asked"], "ask": item["kind"],

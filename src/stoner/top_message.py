@@ -215,6 +215,7 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     payload = {"id": mid, "digest": digest}
     if wait_since is not None:  # what this message answered (answers.recent)
         payload["answered"] = {"since": wait_since, "task": bound["task"] if bound else None}
+    payload["work"] = bound["task"] if bound else tasks.current(conn, sid)  # its name in the record (top_history.given)
     if dispatch is not None:
         payload["dispatch"] = {**dispatch, "to": sid, "topic": dispatch["topic"] or "d:" + mid}
     conn.execute(

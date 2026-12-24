@@ -160,7 +160,7 @@ const conversation = (() => {
     hint.dataset.shortcuts = String(hint.textContent === text().shortcuts);
     info.textContent = !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
       live?.closed ? text().disconnected : stale ? (live ? text().turnChanged : text().changed) :
-        live?.busy ? text().waiting : sentBeside(current) ? "" : draft.feedback;
+        live?.busy ? text().waiting : sentBeside(current) || (row.apart && draft.savedId && !draft.error) ? "" : draft.feedback;  // the board says whether it was read
     info.dataset.warn = String(Boolean(stale || draft.error));
     showQuote();
   }
@@ -215,7 +215,7 @@ const conversation = (() => {
     (page() === "sessions" && row?.session && row.session.role !== "dispatcher") ||
     (page() === "tasks" && row?.message?.to && row.canNote)
   );
-  let atEnd = true;
+  let atEnd = true, room = "";
   function jumpToEnd() {
     atEnd = true;
     latest.hidden = true;
@@ -224,6 +224,10 @@ const conversation = (() => {
   latest.onclick = jumpToEnd;
   history.onscroll = () => {
     if (!history.clientHeight) return;
+    // The list or its room changed since the last look: that was not the user, who goes on seeing the end.
+    const was = room;
+    room = [history.clientHeight, history.scrollHeight].join();
+    if (atEnd && room !== was) return jumpToEnd();
     atEnd = history.scrollHeight - history.clientHeight - history.scrollTop < 24;
     if (atEnd) latest.hidden = true;
   };
