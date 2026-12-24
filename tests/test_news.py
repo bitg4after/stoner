@@ -40,19 +40,24 @@ def test_rules_dm_mentions_and_overlap(db, monkeypatch):
         if method == "conversations.replies":
             return {"messages": [dict(ts="19", user="other", text="thread")]}
         hits = {"from:me": [("C", "me", "1")], "to:me": [("D", "friend", "11"), ("D", "bot", "12"),
-                ("D", "other", "13"), ("D-allowed", "unknown", "14")], "<@me>": [("C", "other", "15")]}
+                ("D", "other", "13"), ("D-second", "unknown", "14")], "<@me>": [("C", "other", "15")]}
         return {"messages": {"matches": [dict(channel={"id": c}, user=u, ts=t, text="private")
                                          for c, u, t in hits[params["query"].split()[0]]]}}
 
     monkeypatch.setattr(app.SlackWeb, "call", call)
     watcher.poll(db, "slack", 10, 10)
-    assert len(watcher.slack(json.loads(db.execute("SELECT snapshot FROM watcher_state").fetchone()[0]), 20, set())[1]) == 2
-    with db:
-        store.set_setting(db, "news_dm_allow", "friend, D-allowed")
     for now in (20, 21):
         watcher.poll(db, "slack", now, 10)
     assert messages(db) == ["mention · https://example.org/archives/C/p15"]
-    assert {r["url"].split("/")[-1] for r in news.inbox(db)} == {"p11", "p14", "p19"}
+    assert {r["url"].split("/")[-1] for r in news.inbox(db)} == {"p11", "p13", "p14", "p19"}
+    monkeypatch.setattr(news.worklog, "run_summarizer", lambda *a, **kw: answer("work", "ignore", "urgent", "ignore"))
+    news.refresh(db, 22, force=True)
+    watcher.poll(db, "slack", 23, 10)
+    assert [r["category"] for r in news.inbox(db)] == ["ignore", "urgent", "work"]
+    assert len(messages(db)) == 2 and "/p14" in messages(db)[1]
+    assert not db.execute("SELECT 1 FROM watch_news WHERE content!='' OR url LIKE '%/p13'").fetchone()
+    assert "D:13" not in db.execute("SELECT snapshot FROM watcher_state WHERE source='slack'").fetchone()[0]
+    assert news.inbox(db)[0]["url"].endswith("/p19")
 
 
 def test_pr_rules(db, monkeypatch):
@@ -195,10 +200,9 @@ def test_config_persists_and_cannot_enable_tools(db, monkeypatch):
     configure("news_digest", "off")
     assert not news.enabled(db)
     configure("news_digest", "on")
-    configure("news_dm_allow", "friend")
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
     configure("news_summarizer", "claude -p --model haiku")
-    assert news.enabled(db) and store.get_setting(db, "news_dm_allow", "") == "friend"
+    assert news.enabled(db)
     assert "haiku" in news._command(db)
 
 
@@ -252,3 +256,22 @@ def test_board_access(db, monkeypatch, caller, verified, human, allowed, capsys)
     assert ("work update" in text) == allowed
     assert ("https://example.org/0" in text) == allowed
     assert (news.inbox(db)[0]["category"] == "work") == allowed
+
+
+@pytest.mark.parametrize("enabled", ["on", "off"])
+def test_dm_expiry_during_failed_summary_preserves_only_link(db, monkeypatch, enabled):
+    queue(db, 2)
+    with db:
+        db.execute("UPDATE watch_news SET is_dm=1 WHERE id=1")
+    monkeypatch.setattr(news.worklog, "run_summarizer", lambda *a, **kw: "")
+    news.refresh(db, 1810)
+    with db:
+        store.set_setting(db, "news_digest", enabled)
+    news.refresh(db, 9 + news.DM_TTL)
+    assert db.execute("SELECT content FROM watch_news WHERE id=1").fetchone()[0]
+    news.refresh(db, 10 + news.DM_TTL)
+    assert db.execute("SELECT category,content,summary,url FROM watch_news WHERE id=1").fetchone() == (
+        "failed", "", None, "https://example.org/0")
+    assert db.execute("SELECT content FROM watch_news WHERE id=2").fetchone()[0]
+    if enabled == "on":
+        assert news.inbox(db)[-1]["category"] == "failed"

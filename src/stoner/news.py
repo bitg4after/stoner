@@ -8,6 +8,7 @@ from stoner import i18n, mailbox, store, worklog
 INTERVAL = 30 * 60
 TIMEOUT = 90
 RETRY_DELAY = 300
+DM_TTL = 24 * 3600
 ALERT_AFTER = 2
 DEFAULT = "claude -p --model sonnet"
 COMMAND = re.compile(r"(?:/[\w./-]+/)?claude -p --model [\w][\w.:-]*")
@@ -66,7 +67,14 @@ def classify(command, data):
 
 
 def refresh(conn, now, *, force=False, log=lambda _: None):
-    if not enabled(conn) or conn.in_transaction:
+    if conn.in_transaction:
+        return
+    # Expire even if the operator switched the digest off while messages were pending.
+    expired = "category IS NULL AND is_dm=1 AND received<=?"
+    if conn.execute(f"SELECT 1 FROM watch_news WHERE {expired} LIMIT 1", (now - DM_TTL,)).fetchone():
+        with conn:
+            conn.execute(f"UPDATE watch_news SET category='failed',content='' WHERE {expired}", (now - DM_TTL,))
+    if not enabled(conn):
         return
     first = conn.execute("SELECT received FROM watch_news WHERE category IS NULL ORDER BY id LIMIT 1").fetchone()
     if not first:
@@ -80,13 +88,13 @@ def refresh(conn, now, *, force=False, log=lambda _: None):
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT snapshot FROM watcher_state WHERE source='news'").fetchone() != state:
             return
-        rows = conn.execute("SELECT id,content,url FROM watch_news WHERE category IS NULL ORDER BY id LIMIT 100").fetchall()
+        rows = conn.execute("SELECT id,content,url,is_dm FROM watch_news WHERE category IS NULL ORDER BY id LIMIT 100").fetchall()
         if not rows:
             return
         claim = json.dumps([now, now + TIMEOUT + 30, failures])
         conn.execute("INSERT OR REPLACE INTO watcher_state VALUES ('news',?)", (claim,))
     command = _command(conn)
-    result = classify(command, {str(key): content for key, content, _ in rows}) if command else {}
+    result = classify(command, {str(key): content for key, content, _, _ in rows}) if command else {}
     failures = failures + 1 if len(result) < len(rows) else 0
     retry = now + RETRY_DELAY if failures else 0
     with conn:
@@ -101,11 +109,16 @@ def refresh(conn, now, *, force=False, log=lambda _: None):
             mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
                          subject="watch · news", priority="wake", now=now,
                          body="소식함 요약 연속 실패 · news_summarizer 승인·명령·출력 확인 필요. 미분류 건은 다음 주기에 재시도.")
-        for key, _, url in rows:
+        for key, _, url, dm in rows:
             if not (item := result.get(str(key))):
                 continue
-            conn.execute("UPDATE watch_news SET category=?,summary=?,classified=?,content='' WHERE id=?",
-                         (item["category"], item["summary"], now, key))
+            if dm and item["category"] == "ignore":
+                # Only the opaque overlap marker in the Slack snapshot survives.
+                conn.execute("DELETE FROM watch_news WHERE id=? AND category IS NULL", (key,))
+                continue
+            if not conn.execute("UPDATE watch_news SET category=?,summary=?,classified=?,content='' WHERE id=? AND category IS NULL",
+                                (item["category"], item["summary"], now, key)).rowcount:
+                continue
             if item["category"] == "urgent":
                 mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
                              subject=f"watch · urgent #{key}", priority="wake", now=now,
