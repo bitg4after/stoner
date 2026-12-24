@@ -5,7 +5,7 @@
 const board = (() => {
   const {add, make, button} = boardParts, answers = boardAnswers;
   const root = document.getElementById("board"), stage = document.getElementById("board-stage");
-  const pane = document.getElementById("board-pane"), scrim = document.getElementById("board-scrim");
+  const pane = document.getElementById("board-pane");
   const skip = document.getElementById("board-skip"), news = document.getElementById("board-new"), heard = document.getElementById("board-heard"), history = document.getElementById("board-log");
   const talk = document.getElementById("conversation"), talkHome = talk.previousElementSibling;
   const layout = document.getElementById("task-layout");
@@ -99,7 +99,7 @@ const board = (() => {
     if (!(gave.get(id)?.[3] > at)) gave.set(id, [asked, answers.saidText({said}), said, at]);
   }
   let open = null, shown = null, told = "", picked = null, answeredIn = false, coming = null, asking = 0;  // the chat next to the board; told: what became of the last answer, coming: the card that "next question" opens
-  let talking = null, missed = false, stacked = false;  // the session whose conversation is shown; whether Back closes the chat
+  let talking = null, missed = false;  // the session whose conversation is shown
 
   // A command keeps its own scroll position, like a column.
   const code = (key, command) => make("code", {"data-scroll": "code:" + key, id: "board-code-" + key}, command);
@@ -594,7 +594,7 @@ const board = (() => {
     if (calm(cardsOf("mine"))) return idle >= 1500 ? ids : [];
     const at = document.activeElement, typing = at.matches("textarea, input") && at.value && at.closest(".column.mine");
     const aims = pointer && document.elementFromPoint(...pointer)?.closest(".column.mine") || at.matches(":focus-visible") && at.closest(".column.mine");
-    const stays = body && !layered() && (touch || typing || aims);  // a finger does not show where it aims
+    const stays = body && !side.covers() && (touch || typing || aims);  // a finger does not show where it aims
     if (!stays && idle >= SETTLE) return ids;
     if (!body || idle < 1000) return [];
     const box = body.getBoundingClientRect(), top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
@@ -619,18 +619,8 @@ const board = (() => {
   }, 500);
 
   /* The chat next to the board: the card's requests, and the conversation that the other pages use (conversation.js). */
-  const layered = () => !pane.hidden && getComputedStyle(pane).position === "fixed";
-  function shade() {
-    const on = layered();
-    scrim.hidden = !on;
-    for (const el of [root, skip, document.querySelector(".shell"), document.querySelector("main > header"), document.getElementById("views"),
-      document.getElementById("desk")]) el.inert = on;
-    if (!open) return;
-    // Where the chat covers the board, Back closes it. The window may also become narrow while the chat is open.
-    const chat = window.history.state?.chat;
-    if (on && chat !== open) window.history[chat ? "replaceState" : "pushState"]({...window.history.state, chat: open}, "");
-    stacked = Boolean(window.history.state?.chat);
-  }
+  const side = sidePane(pane, {state: "chat", shown: () => active === "board" ? open : null, behind: () => [root, skip], close: () => hide(),
+    home: id => root.querySelector(`[data-key="${CSS.escape("card:" + id)}"]`) || root.querySelector("h2, .tabs button")});
   const head = make("header"), asks = make("div", {class: "requests"});
   pane.append(head, asks);
   const last = id => picked || gave.get(id);
@@ -648,12 +638,11 @@ const board = (() => {
       answers.forget();
     }
     passed.add(id);
-    pane.hidden = false;
     if (talk.parentElement !== pane) {
       pane.append(talk);
       document.getElementById("reply-latest").after(asks);  // the keyboard goes through the chat in the order that it is seen
     }
-    shade();
+    side.open();
     paint(true);
     load();
     (asks.querySelector(".ask") || head.querySelector("h2")).focus({preventScroll: true});
@@ -669,16 +658,9 @@ const board = (() => {
     conversation.render();
     head.after(asks);
     talkHome.after(talk);
-    shade();
-    if (stacked && active === "board" && window.history.state?.chat) window.history.back();
-    stacked = false;
+    if (back) paint(true);
+    side.closed(back ? id : null, active === "board");
     unsaid();
-    if (!back) return;
-    paint(true);
-    const card = root.querySelector(`[data-key="${CSS.escape("card:" + id)}"]`);
-    const at = card || root.querySelector("h2, .tabs button");
-    at?.focus({preventScroll: true});
-    at?.scrollIntoView({block: "nearest"});  // the board may have moved on below the chat
   }
   // What was written to an agent that has left the board, or has gone on under another ID, goes into the log: from there it can be copied.
   function unsaid(gone = null) {
@@ -737,7 +719,7 @@ const board = (() => {
     const quick = (key, label, says) => button("quick:" + key, label, () => conversation.suggest(typeof says === "string" ? says : says()), {class: "quick", hidden: true});
     const task = shown.task && button("task", words.task(shown.task), () => openView("tasks", String(shown.task)), {class: "link"});
     const view = [make("div", {class: "top"}, make("h2", {id: "board-pane-title", tabindex: "-1"}, name(shown)),
-      layered() && button("fresh", words.few(Math.max(unseen.size, 1)), reveal, {class: unseen.size ? "news" : "news idle"}),  // its place is kept: nothing moves when one comes
+      side.covers() && button("fresh", words.few(Math.max(unseen.size, 1)), reveal, {class: unseen.size ? "news" : "news idle"}),  // its place is kept: nothing moves when one comes
       button("close", "×", () => hide(), {class: "x", "aria-label": words.close})),
     make("div", {class: "line"}, make("span", {class: mark}, label), time),
     shown.crew ? make("p", {class: "now"}, words.crew(shown.crew)) : shown.note && make("p", {class: "now"}, shown.note),
@@ -799,19 +781,12 @@ const board = (() => {
     (same || pane.querySelector(`[data-key="${CSS.escape("state:" + shown.id)}"]`) || asks.querySelector(".ask") || head.querySelector("h2")).focus({preventScroll: true});
     if (same && caret) same.setSelectionRange?.(...caret);
   }
-  scrim.addEventListener("click", () => hide());
-  document.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || !open || active !== "board" || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
-    if (document.getElementById("desk").contains(event.target)) return;
-    event.preventDefault();
-    hide();
-  });
 
   /* New questions and moves are listed in the page header. Nothing pops up over an answer. */
   const requestsOf = cards => cards.flatMap(card => (card.requests || []).map(row => [answers.key(row), card]));
   function seen() {
     const list = root.querySelector(".column.mine .body");
-    if (unseen.size && list && !document.hidden && !layered()) {
+    if (unseen.size && list && !document.hidden && !side.covers()) {
       const box = list.getBoundingClientRect(), bottom = Math.min(box.bottom, innerHeight);
       for (const [key, card] of requestsOf(data.cards)) {
         const at = unseen.has(key) && list.querySelector(`[data-card="${CSS.escape(card.id)}"]`)?.getBoundingClientRect();
@@ -825,7 +800,7 @@ const board = (() => {
   }
   function reveal() {
     const [key, card] = requestsOf(data.cards).find(([key]) => unseen.has(key)) || [];
-    if (layered()) hide(false);
+    if (side.covers()) hide(false);
     if (!card) return paint(true);
     unseen.delete(key);
     if (limit === 1) tab = "mine";
@@ -924,7 +899,7 @@ const board = (() => {
   }
   new ResizeObserver(() => {
     if (!data || root.hidden) return;
-    shade();
+    side.fit();
     if (fit() !== limit) requestAnimationFrame(() => paint());
   }).observe(root);
 
@@ -960,7 +935,7 @@ const board = (() => {
     stage.hidden = root.hidden = !here;
     if (!here) {
       hide(false);
-      scrim.hidden = news.hidden = history.hidden = skip.hidden = true;
+      news.hidden = history.hidden = skip.hidden = true;
       return;
     }
     if (remembered() !== "board") remember("board");  // opened from a link: "Tasks" comes back here as well
@@ -976,7 +951,7 @@ const board = (() => {
     paintLog();
     // On a phone the chat covers the board, and Back closes it.
     const chat = window.history.state?.chat, there = back && !open && chat && data.cards.find(card => card.id === chat);
-    if (open && stacked && !chat) hide();
+    if (side.left()) hide();
     else if (there && chats(there)) show(chat);
     else if (open) load();
     if (!back || !left) return;
