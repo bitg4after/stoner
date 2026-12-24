@@ -3,9 +3,9 @@ import time
 
 import pytest
 
-from stoner import direct, hook, ingress, mailbox, remote, store
+from stoner import direct, hook, ingress, mailbox, remote, store, waittab
 from stoner.channels import Inbound
-from tests.test_remote import CHAT, OWNER, ButtonChannel, ch_ext, env, notify, perm, press  # noqa: F401  (fixture)
+from tests.test_remote import CHAT, OWNER, SUBAGENT_BASH, ButtonChannel, _request, ch_ext, env, notify, perm, press  # noqa: F401  (fixture)
 
 # ruff: noqa: F811  (fixtures)
 
@@ -136,3 +136,71 @@ def test_the_prompt_of_a_session_that_ended_is_not_counted(chat):
     with conn:
         conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = 's1'", (t0 + 30,))
     assert "확인창" not in say(conn, "네", t0 + 40).reply
+
+
+def test_a_reply_to_an_answered_prompt_names_the_one_that_waits_now(chat):
+    conn, _, ch, t0 = chat
+    token, card = posted(chat)
+    press(conn, ch, f"ra:{token}:y", ch_ext(ch), t0 + 10)
+    assert "열려 있는" not in say(conn, "응", t0 + 12, card).reply
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id, agent, started_at, last_seen_at) VALUES('s2', 'claude', 1, ?)", (t0 + 20,))
+        conn.execute("INSERT INTO session_wait(session_id, reason, since) VALUES('s2', 'permission', ?)", (t0 + 20,))
+    said = say(conn, "허용", t0 + 30, card).reply
+    assert "이미 허용한 확인임" in said and "확인창 1개는 그대로임" in said
+
+
+@pytest.mark.parametrize("mode", ["away", "away-key"])
+def test_stoner_denied_it_because_nobody_answered(chat, mode):
+    conn, calls, ch, t0 = chat
+    token, card = posted(chat)
+    with conn:
+        conn.execute("UPDATE remote_ask SET mode = ?, state = ? WHERE token = ?", (mode, "timeout" if mode == "away" else "sent", token))
+    now = t0 + remote.ttl(conn) + 200
+    remote.flush(conn, ch, now, CHAT)
+    assert "답이 없어 거부함" in ch.edits[-1][1]
+    calls["screen"] = "❯ \n"
+    routed = say(conn, "허용", now + 20, card)
+    assert routed.status == "routed" and NOTHING in routed.reply and WAITS not in routed.reply and "열려 있는" not in routed.reply
+    assert "확인창" not in say(conn, "네", now + 30).reply
+
+
+def test_away_mode_could_not_deny_it(chat, monkeypatch):
+    conn, _, ch, t0 = chat
+    token, card = posted(chat)
+    with conn:
+        conn.execute("UPDATE remote_ask SET mode = 'away-key' WHERE token = ?", (token,))
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda *a: False)
+    now = t0 + remote.ttl(conn) + 200
+    remote.flush(conn, ch, now, CHAT)
+    assert WAITS in say(conn, "허용", now + 20, card).reply
+
+
+def test_the_thread_is_linked_to_another_session(chat, monkeypatch):
+    """The buttons of s1 are in a thread that now talks to s2. A yes to s2 goes to s2."""
+    conn, _, ch, t0 = chat
+    ch.name = "slack"
+    _, card = posted(chat, "D1")
+    with conn:
+        conn.execute("UPDATE remote_ask SET thread_ref = ?", (card,))
+        conn.execute("INSERT INTO agent_session(session_id, agent, started_at, last_seen_at) VALUES('s2', 'claude', 1, ?)", (t0,))
+        direct.link(conn, "slack", card, "s2", t0 + 10)
+    monkeypatch.setattr(direct, "alive", lambda *a: True)
+    assert say(conn, "네", t0 + 20, "D1:1.1", "slack", card).status == "routed"
+    assert conn.execute("SELECT to_value FROM message WHERE sender = 'external:slack'").fetchall() == [("s2",)]
+
+
+def test_a_subagent_that_stoner_denied_needs_nobody(chat):
+    conn, calls, ch, t0 = chat
+    token = _request(t0, "Bash", {"command": "touch one.txt"}, agent="a1")
+    calls["screen"] = SUBAGENT_BASH
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'queued', mode = 'away-key' WHERE token = ?", (token,))
+    remote.flush(conn, ch, t0 + 1, CHAT)
+    now = t0 + remote.ttl(conn) + 200
+    remote.flush(conn, ch, now, CHAT)
+    assert "답이 없어 거부함" in ch.edits[-1][1]
+    calls["screen"] = "❯ \n"
+    for minute in range(1, 4):
+        remote.flush(conn, ch, now + minute * 60, CHAT)
+    assert not waittab.waiting(conn, "s1")

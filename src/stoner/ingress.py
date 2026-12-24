@@ -797,13 +797,15 @@ def _still_open(conn, m: Inbound, text: str) -> str:
         return ""
     bare = top_message.decides(text)
     _, waits, said = _replied_ask(conn, m)
-    if said:
-        return "\n" + said if bare or waits else ""
-    if bare and not m.reply_to_ext and (n := sum(top_message.at_prompt(conn, sid) for sid, in conn.execute(
-            "SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL "
-            "AND session_id NOT IN (SELECT session_id FROM agent_session WHERE ended_at IS NOT NULL OR continued_in IS NOT NULL)").fetchall())):
-        return "\n" + t("열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)", n=n)
-    return ""
+    if waits:
+        return "\n" + said
+    if not bare or m.reply_to_ext and not said:
+        return ""
+    open_now = sum(top_message.at_prompt(conn, sid) for sid, in conn.execute(
+        "SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL "
+        "AND session_id NOT IN (SELECT session_id FROM agent_session WHERE ended_at IS NOT NULL OR continued_in IS NOT NULL)").fetchall())
+    return "".join("\n" + line for line in (said, open_now and t(
+        "열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)", n=open_now)) if line)
 
 
 def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) -> str | None:
@@ -814,7 +816,7 @@ def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) 
         return None
     desk = (to_type, to_value) == ("role", ROLE)
     card, waits, said = _replied_ask(conn, m)
-    if said and (card and waits or not desk):
+    if card and (waits or not desk):  # 스레드에 있는 다른 세션의 확인은 직접 연결된 세션에 하는 답을 막지 않음
         return t("보내지 않음. {why}. 다른 할 말이면 새 글로 보내 주세요", why=said)
     if desk:
         return None
