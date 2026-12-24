@@ -5759,7 +5759,7 @@ def test_web_codex_prompt_keeps_full_wrapped_prefix_only_for_current_permission(
 @pytest.mark.parametrize("key,decision,label", [("1", "y", "Allow"), ("2", "y", "Allow"), ("3", "n", "Deny"), ("down", None, None)])
 def test_a_codex_answer_is_followed_like_any_other(browser_api, seeded, monkeypatch, key, decision, label):
     """Codex 확인창은 답하면 말없이 사라져 답이 들어갔는지 알 수 없었음. 받은 것을 확인하기 전에는 '보냄' 까지만 말함."""
-    from stoner import adapters, tabscreen
+    from stoner import adapters, remote, tabscreen
 
     conn, _ = seeded
     stamp = time.time() - 30
@@ -5770,6 +5770,7 @@ def test_a_codex_answer_is_followed_like_any_other(browser_api, seeded, monkeypa
                      ("env HOME=/tmp/web STONER_HOME=/tmp/isolated python -m pytest tests/test_top.py", stamp + 1))
     monkeypatch.setattr(tabscreen, "_capture", lambda *_: (adapters.Term("cmux", "sandbox"), _wrapped_prompt()))
     monkeypatch.setattr(tabscreen, "_deliver", lambda *_: True)
+    monkeypatch.setattr(remote, "after_key", lambda *_: ("closed", ""))
     path = "/api/sessions/web-sid/screen"
     view = json.loads(browser_api(path)[2])
     status, _, raw = browser_api("/api/sessions/web-sid/keys", method="POST", same_origin=True, payload={"hash": view["hash"], "key": key, "waitSince": stamp})
@@ -5780,7 +5781,7 @@ def test_a_codex_answer_is_followed_like_any_other(browser_api, seeded, monkeypa
         assert followed() == [] and conn.execute("SELECT 1 FROM message WHERE sender='stoner'").fetchone() is None
         return
     item, = followed()
-    assert (item["stage"], item["decision"], item["session"]) == ("sent", decision, "web-sid") and "STONER_HOME=/tmp/isolated" in item["said"]
+    assert (item["stage"], item["decision"], item["session"]) == ("read", decision, "web-sid") and "STONER_HOME=/tmp/isolated" in item["said"]
     assert conn.execute("SELECT body FROM message WHERE sender='stoner'").fetchone()[0].startswith(label + " → ")
     for path in ("/api/responses", "/api/events", "/api/board"):  # what it ran is on record, for the paired browser only
         assert b"STONER_HOME" not in browser_api(path, operator=False)[2], path

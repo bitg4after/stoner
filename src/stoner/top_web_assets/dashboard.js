@@ -2379,7 +2379,8 @@ function askPanel(row) {
   box.setAttribute("aria-label", words().askKinds[ask.kind] || ask.kind);
   if (writable && ask.kind === "permission" && ask.note === "codex" && ask.screen) {
     box.classList.add("codex-request");
-    const approval = approvalPanel(ask);
+    // The request leaves the list when its prompt has closed, and this panel with it.
+    const approval = approvalPanel(ask, result => { if (active === "responses") responseNotice(rowTitle(row) + " · " + result.result); });
     box.withdraw = approval.withdraw;
     box.append(approval);
     askPanels.clear();
@@ -2574,7 +2575,7 @@ const reviewedScreens = new Map();
 
 // Show semantic choices only for a complete Codex run prompt identified by the server.
 // A tap still submits one existing numeric key, with the original hash and wait timestamp.
-function approvalPanel(ask) {
+function approvalPanel(ask, answered) {
   const tr = (ko, en) => language === "ko" ? ko : en;
   const box = node("div"), bar = node("div"), summary = node("div"), keys = node("div");
   const status = node("div"), raw = node("pre"), stamp = node("small"), manual = node("details");
@@ -2755,6 +2756,7 @@ function approvalPanel(ask) {
       if (ok && result.sent) {
         const sent = allow === undefined ? tr("키 전달됨", "Key sent") : allow ? tr("✓ 허용 전달됨", "✓ Allow sent") : tr("✕ 거부 전달됨", "✕ Deny sent");
         status.textContent = sent + tr(" · Codex의 처리 결과를 기다립니다.", " · waiting for Codex.");
+        if (result.decision) answered?.(result);
       } else {
         invalidate();
         status.textContent = (words()[result.error] || result.result || words().saveFailed) + " " +

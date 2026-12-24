@@ -18,8 +18,8 @@ _EN = {
     "보냄: {key}": "Sent: {key}",
     "거부를 보냄": "Denial sent",
     "허용을 보냄": "Permission sent",
-    "허용을 보냈지만 확인창이 아직 열려 있거나 화면을 읽지 못함 — 탭에서 확인하세요":
-        "The permission was sent, but the prompt is still open or the screen could not be read. Check the tab",
+    "답을 보냈지만 확인창이 아직 열려 있거나 화면을 읽지 못함 — 탭에서 확인하세요":
+        "The answer was sent, but the prompt is still open or the screen could not be read. Check the tab",
     "'허용' 을 입력해야 함": "Type 'allow' first",
 }
 t = i18n.translator(_EN)
@@ -221,8 +221,8 @@ def _press(conn, sid: str, expected: str, key: str, held: list[dict], confirmed:
         decision = "n"
     elif approval:
         decision = {"y": "y", "1": "y", "2": "y", approval["deny"]: "n"}.get(key)
-    if approval and decision == "y" and remote.after_key(term, screen, LINES)[0] != "closed":  # it would leave "Needs you" while it waits
-        return {"sent": False, "error": "stillOpen", "result": t("허용을 보냈지만 확인창이 아직 열려 있거나 화면을 읽지 못함 — 탭에서 확인하세요"), "tried": "y", "asked": asked, **view(conn, sid)}
+    if approval and decision and not refusing and remote.after_key(term, screen, LINES)[0] != "closed":  # it would leave "Needs you" while it waits
+        return {"sent": False, "error": "stillOpen", "result": t("답을 보냈지만 확인창이 아직 열려 있거나 화면을 읽지 못함 — 탭에서 확인하세요"), "tried": decision, "asked": asked, **view(conn, sid)}
     if row and remote.keyed(conn, row, decision):
         return {"sent": True, "result": remote.t("✅ 허용함") if decision == "y" else remote.t("🚫 거부함"), "decision": decision, "row": row}
     if not decision or not (approval or refusing):

@@ -540,7 +540,7 @@ def _decided(conn, now) -> list[dict]:
         moved = closed is not None and going if answer == "y" else going and (active or 0) > ts + 2
         task = work and tasks.get(conn, work)
         found.append({"id": f"request:{ref}", "title": _text(" ".join(task.title.split()) if task else name or sid[:8]), "task": str(work) if task else None,
-                      "session": sid, "sentAt": ts, "stage": "ended" if ended else "working" if moved else "done" if closed else "sent" if decision else "read", "decision": answer})
+                      "session": sid, "sentAt": ts, "stage": "ended" if ended else "working" if moved else "done" if closed else "read", "decision": answer})
         if len(found) == 3:
             break
     return found

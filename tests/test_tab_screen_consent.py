@@ -464,7 +464,10 @@ def test_a_codex_prompt_says_its_risk(phone, monkeypatch, command, note):
         expect(always).to_be_enabled()
     page.wait_for_timeout(900)
     once.click()
-    expect(panel.locator("[role=status]")).to_contain_text("Allow sent")
+    expect(page.locator("#response-notice")).to_contain_text("Permission sent")  # it has left the list, and its panel with it
+    expect(page.locator("#answered")).to_contain_text("Allowed. The command is running")
+    expect(page.locator("#answered q")).to_contain_text(command)
+    expect(titles).to_have_count(0)
     assert keys == ["1"]
 
 
