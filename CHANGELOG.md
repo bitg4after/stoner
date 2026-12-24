@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- `stoner listen` now runs at the same CPU priority as apps, so replies and approval buttons should be held up less when the Mac is busy. macOS ran it at a lower priority before. To apply this to an existing registration right after upgrading, run `stoner install-listen --channel <your channel>`; otherwise the next Homebrew `stoner update` after that applies it.
+
 ## [0.2.23] - 2026-12-24
 
 ### Added

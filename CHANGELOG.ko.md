@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 변경
+
+- `stoner listen` 이 앱과 같은 CPU 우선순위로 돎. 맥이 바쁠 때 회신과 승인 버튼이 덜 밀릴 것으로 봄. 전에는 macOS 가 더 낮은 우선순위로 돌렸음. 이미 등록해 둔 listen 에 업그레이드 직후 적용하려면 `stoner install-listen --channel <쓰는 채널>` 을 실행. 그러지 않으면 그다음 Homebrew `stoner update` 때 적용됨.
+
 ## [0.2.23] - 2026-12-24
 
 ### 추가
