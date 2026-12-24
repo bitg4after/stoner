@@ -5776,3 +5776,28 @@ def test_text_colors_are_readable_in_every_palette():
     assert palettes.inks(palettes.PALETTES[1][3], True)["wait-ink"] == "#fab387"
     css = top_web._assets(5, "en", True)["/dashboard.css"][1].decode()
     assert css.count("--wait-ink:") == len(palettes.PALETTES) + 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_cleanup_says_what_it_does_before_the_ai_starts(dispatcher_page):
+    """처음 쓰는 사람: 무엇인지 궁금해 눌렀는데 AI 가 바로 돌기 시작했음."""
+    page, expect = dispatcher_page
+    started = []
+
+    def start(route):
+        started.append(1)
+        route.fulfill(status=200, content_type="application/json", body='{"ok": true}')
+
+    page.route("**/api/clean/start", start)
+    page.route("**/api/clean", lambda route: route.fulfill(
+        status=200, content_type="application/json", body='{"state": "running", "started_at": 1}' if started else "{}"))
+    page.reload()
+    page.locator("#clean-open").click()
+    dialog = page.locator("#clean-dialog")
+    expect(dialog).to_be_visible()
+    expect(dialog.locator("#clean-status")).to_contain_text("적용하기 전에는 아무것도 지우지 않습니다")
+    expect(dialog.locator("#clean-apply")).to_be_hidden()
+    assert started == []
+    dialog.get_by_role("button", name="살펴보기 시작").click()
+    expect(dialog.locator("#clean-status")).to_contain_text("판정 중")
+    assert started == [1]

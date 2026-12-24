@@ -21,6 +21,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
 - The web no longer allows a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `<U+202E>`.
 - A finished task whose pull request is still open says so in the list ("PR #18 in review"). The board already showed that work under review, so the two seemed to disagree.
+- **Cleanup (AI)** in the web opens with what it does and starts only when you press **Start looking**. The button used to start the AI at once.
 
 ### Fixed
 
