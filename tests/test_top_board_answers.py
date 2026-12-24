@@ -2988,3 +2988,136 @@ def test_a_message_that_was_refused_is_never_written_over(dispatcher_page, seede
     field.press("Enter")
     expect(field).to_have_value("First message")  # refused, and on the screen again
     assert [body for body, in conn.execute("SELECT body FROM message WHERE sender='user'")] == ["Second message"]
+
+
+def test_unsent_words_in_the_log_survive_a_reload(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 60)
+    _open(page)
+    _card(page, "session:a").locator(".open").click()
+    page.locator("#reply-body").fill("Keep the old table. 한글 🙂")
+    page.locator("#board-pane .x").click()
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='a'", (time.time(),))
+        conn.execute("UPDATE task SET state='done', done_at=? WHERE owner='a'", (time.time(),))
+    _refresh(page)
+    log = page.locator("#board-log")
+    expect(log).to_contain_text("Keep the old table. 한글 🙂")
+    page.reload()
+    page.locator("#board .column").first.wait_for()
+    expect(log).to_contain_text("Keep the old table. 한글 🙂")
+    expect(log).to_have_class("lost")  # marked until it is read
+
+
+@pytest.mark.parametrize("late", ["slow", "failed"])
+def test_a_chat_that_opens_late_takes_no_keys_from_another_field(dispatcher_page, seeded, delivered, late):
+    """"Send in the chat" of A, then an answer for B: the rest of B's answer went to A."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, kind="question", summary="Which name?")
+    _ask(conn, "b", "b-1", 60, kind="question", summary="Which database?")
+    _open(page)
+    _card(page, "session:a").locator("textarea").fill("first words")
+    _close(conn, "a-1")
+    with conn:
+        _turn(conn, "a", time.time() - 900, time.time() - 800)
+    _refresh(page)
+    held = []
+    page.route("**/api/linked/sessions/a", lambda route: held.append(route))
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a").locator(".left"), "Send in the chat").click()
+    field = _card(page, "session:b").locator("textarea")
+    page.wait_for_timeout(QUIET)
+    field.click()
+    page.keyboard.type("Not the ")
+    held[0].continue_() if late == "slow" else held[0].fulfill(status=503, body="{}")
+    page.unroute("**/api/linked/sessions/a")
+    _refresh(page)
+    expect(page.locator("#conversation")).to_be_visible()
+    page.keyboard.type("production one")
+    expect(field).to_have_value("Not the production one")
+    expect(page.locator("#reply-body")).to_have_value("")
+    left = page.locator("#board-pane .left")  # where it was, with its button
+    expect(left.locator("textarea")).to_have_value("first words")
+    page.wait_for_timeout(QUIET)
+    _button(left, "Send in the chat").click()
+    expect(page.locator("#reply-body")).to_have_value(re.compile("first words"))
+
+
+@pytest.mark.parametrize("change", ["none", "job", "question"])
+def test_a_message_sent_again_counts_once(dispatcher_page, seeded, change):
+    """The server has it, but its answer was lost. The page says so and asks to send it again."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    root = _job(conn, tid)
+    now = time.time()
+    with conn:
+        _turn(conn, "web-sid", now - 200, now - 80)
+        _pr(conn, "web-sid", 7, now)
+    _open(page)
+    page.locator('#board [data-card="session:web-sid"] .open').click()
+    page.route("**/api/messages", lambda route: (route.fetch(), route.abort()))
+    field = page.locator("#reply-body")
+    field.fill("Add one more row to the table")
+    field.press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text("Save not confirmed")
+    with conn:
+        if change == "job":
+            tasks.update(conn, conn.execute("SELECT id FROM task WHERE handoff_id=?", (root,)).fetchone()[0], time.time(), state="done")
+    if change == "question":
+        with conn:
+            reply = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=root, body="Shall I go on?", sender_verified=True, now=time.time())
+        waittab.mark(conn, "web-sid", lanes.REPLY_REASON, time.time(), move=False, reply_id=reply)
+    _refresh(page)
+    page.unroute("**/api/messages")
+    expect(field).to_have_value("Add one more row to the table")
+    field.press("Enter")
+    expect(field).to_have_value("")
+    assert conn.execute("SELECT body FROM message WHERE sender='user'").fetchall() == [("Add one more row to the table",)]
+
+
+def test_the_log_does_not_call_a_message_unsent_that_may_have_arrived(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 60)
+    _open(page)
+    _card(page, "session:a").locator(".open").click()
+    page.route("**/api/messages", lambda route: (route.fetch(), route.abort()))
+    page.locator("#reply-body").fill("Please push it")
+    page.locator("#reply-body").press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text("Save not confirmed")
+    page.locator("#board-pane .x").click()
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='a'", (time.time(),))
+        conn.execute("UPDATE task SET state='done', done_at=? WHERE owner='a'", (time.time(),))
+    _refresh(page)
+    log = page.locator("#board-log")
+    expect(log).to_contain_text('it is unknown whether your last message arrived. "Please push it"')
+    expect(log).not_to_contain_text("was not sent")
+
+
+def test_a_reply_to_a_message_of_ended_work_can_still_be_sent(dispatcher_page, seeded):
+    """On the session page. The server refuses the old thread; the words stay, and one press sends them without it."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    root = _job(conn, tid)
+    with conn:
+        mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=root, body="Report number 2", sender_verified=True, now=time.time() - 30)
+    job, = conn.execute("SELECT id FROM task WHERE handoff_id=?", (root,)).fetchone()
+    page.evaluate("openView('sessions', 'web-sid')")
+    field = page.locator("#reply-body")
+    page.locator("#reply-history article", has_text="Report number 2").get_by_role("button", name="Reply").click()
+    page.keyboard.type("Please stop before")
+    with conn:
+        tasks.update(conn, job, time.time(), state="done")
+    _job(conn, tid, "Something else")
+    _refresh(page)
+    page.wait_for_timeout(700)
+    page.keyboard.type(" you delete the table")
+    field.press("Enter")
+    page.locator("#reply-move").click()
+    expect(field).to_have_value("Please stop before you delete the table")
+    field.press("Enter")
+    expect(field).to_have_value("")
+    assert [body for body, in conn.execute("SELECT body FROM message WHERE sender='user'")] == ["Please stop before you delete the table"]

@@ -35,7 +35,7 @@ const board = (() => {
         codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "답을 기다립니다. 질문은 대화에 있습니다.",
         run: via => via ? `${via}에서 실행 승인을 기다립니다.` : "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
       close: "대화 닫기", next: title => `다음 질문: ${title}`, fresh: n => `새 질문 ${n}개 보기`, few: n => `새 질문 ${n}개`, gone: "이 카드는 보드에서 내려갔습니다.",
-      noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 에이전트가 보드에서 사라져 쓰던 말을 보내지 않음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
+      noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 에이전트가 보드에서 사라져 쓰던 말을 보내지 않음. "${body}"`, unsure: (title, body) => `${title}: 에이전트가 보드에서 사라져, 마지막 말이 갔는지 알 수 없음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
       other: "다르게 하라고 쓰기", otherText: "그 명령은 실행하지 말고 다른 방법으로 이어서 해 주세요.",
       after: "그 뒤에 말을 더 보냈습니다.", unread: "보낸 말을 아직 읽지 않았습니다.", sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
       result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
@@ -71,7 +71,7 @@ const board = (() => {
         decisions: n => `${n} decision${n > 1 ? "s" : ""} to make.`, chore: "It did not say what you need to do."},
       close: "Close chat", next: title => `Next question: ${title}`, fresh: n => `Show ${n} new question${n > 1 ? "s" : ""}`, few: n => `${n} new question${n > 1 ? "s" : ""}`,
       gone: "This card has left the board.", noTalk: "The chat of this session cannot be opened here.",
-      unsaid: (title, body) => `${title}: the agent left the board, so your message was not sent. "${body}"`, nudge: "Ask it to continue",
+      unsaid: (title, body) => `${title}: the agent left the board, so your message was not sent. "${body}"`, unsure: (title, body) => `${title}: the agent left the board, and it is unknown whether your last message arrived. "${body}"`, nudge: "Ask it to continue",
       nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
       after: "You wrote to it after that.", unread: "It has not read your message yet.", sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
       result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
@@ -547,7 +547,11 @@ const board = (() => {
     handOver();
   });
   function handOver() {
-    if (!carried || !talking || carried[0] !== open || !conversation.suggest(carried[1](), true)) return;
+    if (!carried || !talking || carried[0] !== open) return;
+    // The chat opened late, and meanwhile the user writes elsewhere or has thrown the text away: no key goes into another field.
+    const at = document.activeElement;
+    if (!answers.left(open).includes(carried[2]) || at.matches("textarea, input") && at.id !== "reply-body") carried = null;
+    if (!carried || !conversation.suggest(carried[1](), true)) return;
     answers.drop(carried[2]);
     carried = null;
     paint(true);
@@ -635,7 +639,7 @@ const board = (() => {
   function show(id, answer = null) {  // answer: an earlier one from the history, which can be corrected too
     if (open !== id || answer) {
       open = id;
-      shown = null;
+      shown = carried = null;
       picked = answer;
       told = last(id)?.slice(0, 2).filter(Boolean).join(" ") || "";
       answeredIn = false;
@@ -681,7 +685,7 @@ const board = (() => {
     if (!data) return;
     const here = new Set([...data.cards.filter(chats).map(card => card.session), talking]);
     here.delete(gone);
-    const lines = conversation.strays(here).map(([title, body]) => text().unsaid(title, body));
+    const lines = conversation.strays(here).map(([title, body, unsure]) => text()[unsure ? "unsure" : "unsaid"](title, body));
     for (const line of lines) note(line);
     if (lines.length) paintLog();
   }
@@ -839,6 +843,12 @@ const board = (() => {
     if (old) log.splice(log.indexOf(old), 1);
     if (kind === "lost") history.classList.add("lost");
   }
+  // Unsent words that are only in the log stay in this tab like those in a field.
+  const lost = () => log.filter(([at, , kind]) => kind === "lost" && Date.now() / 1000 - at < 86400).slice(0, 30);
+  function relog(entries) {
+    log.push(...entries);
+    if (entries.length) history.classList.add("lost");
+  }
   history.addEventListener("keydown", event => {
     if (event.key !== "Escape" || !history.open) return;
     event.preventDefault();
@@ -968,5 +978,5 @@ const board = (() => {
     if (at === document.body || !at.getClientRects().length) root.querySelector(`[data-key="${CSS.escape(left)}"]`)?.focus({preventScroll: true});
     left = null;
   }
-  return {render, backFrom, home: remembered, unsent: answers.unsent, store: answers.store, restore: answers.restore, chatting: () => Boolean(open), refresh: () => missed && open ? load() : conversation.refresh()};
+  return {render, backFrom, home: remembered, unsent: answers.unsent, store: answers.store, restore: answers.restore, lost, relog, chatting: () => Boolean(open), refresh: () => missed && open ? load() : conversation.refresh()};
 })();

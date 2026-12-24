@@ -17,7 +17,7 @@ const conversation = (() => {
       write: "바로 답장을 입력하세요", to: "받는 세션", message: "메시지", reply: "답장", send: "보내기",
       note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 닫기",
       noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 권한을 바꾸지 않습니다. 위 확인창에서 결정하세요.",
-      changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기",
+      changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기", tooLong: (now, most) => `지금 ${now}자입니다. ${most}자까지 보낼 수 있습니다.`,
       taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "저장됨 · 수신 미확인",
       history: "최근 대화 · 공개 제목, 이 탭에서 보낸 글과 Top에 온 회신", me: "나", quote: "인용 답장", unquote: "인용 해제",
       pending: "전달 대기", delivered: "전달 기록 있음", acknowledged: "수신 확인", answered: "회신 도착",
@@ -42,7 +42,7 @@ const conversation = (() => {
       write: "Type a reply", to: "Recipient", message: "Message", reply: "Reply", send: "Send",
       note: "Note for later", leave: "Leave note", shortcuts: "Enter send · Shift+Enter new line · Esc close",
       noteHint: "Available at the session’s next activity without waking it.", blocked: "Messages cannot grant permission. Use the controls above.",
-      changed: "The assignment or question changed. Your draft is safe.", move: "Move draft to new target",
+      changed: "The assignment or question changed. Your draft is safe.", move: "Move draft to new target", tooLong: (now, most) => `${now} characters. At most ${most} can be sent.`,
       taskEnded: "This task has ended. Open the session for a new request.", saved: "Saved · awaiting receipt",
       history: "Recent conversation · public subjects, messages sent here and local replies", me: "Me", quote: "Quote", unquote: "Clear quote",
       pending: "Queued", delivered: "Delivery recorded", acknowledged: "Acknowledged", answered: "Reply received",
@@ -136,6 +136,7 @@ const conversation = (() => {
       clear.setAttribute("aria-label", text().unquote);
       clear.onclick = () => {
         draft.quote = null;
+        draft.rejected = false;
         update();
         field.focus();
       };
@@ -158,12 +159,13 @@ const conversation = (() => {
     submit.disabled = !enabled || Boolean(blocked) || !field.value.trim() || field.value.length > field.maxLength;
     submit.textContent = draft.sending ? words().saving : answering ? words().answer :
       draft.mode === "queue" ? text().queue : note ? text().leave : text().send;
-    move.hidden = answering || !stale || live?.closed || draft.sending || !row.message?.to || draft.address === identity(row);
+    move.hidden = answering || !stale || live?.closed || draft.sending || !row.message?.to ||
+      (draft.address === identity(row) && !(draft.rejected && draft.quote));  // the message replied to belongs to work that has ended
     hint.textContent = draft.mode === "queue" ? text().queueHint :
       row.ask?.kind === "permission" ? text().blocked : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
         note ? text().noteHint : text().shortcuts;
     hint.dataset.shortcuts = String(hint.textContent === text().shortcuts);
-    info.textContent = !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
+    info.textContent = enabled && field.value.length > field.maxLength ? text().tooLong(field.value.length, field.maxLength) : !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
       live?.closed ? text().disconnected : stale ? (live ? text().turnChanged : text().changed) :
         live?.busy ? text().waiting : sentBeside(current) || (row.apart && draft.savedId && !draft.error) ? "" : draft.feedback;  // the board says whether it was read
     info.dataset.warn = String(Boolean(stale || draft.error));
@@ -591,11 +593,15 @@ const conversation = (() => {
     if (draft.address !== identity(row) || draft.sending) return;
     const responding = current.view === "responses";
     const direct = draft.mode === "answer" && webQuestion(row);
-    const payload = direct ? {token: row.ask.token, answer: field.value.trim()} :
+    let payload = direct ? {token: row.ask.token, answer: field.value.trim()} :
       draft.mode === "answer" ? {token: row.ask.token, text: field.value.trim()} :
       {...row.message, mode: draft.mode, body:field.value.trim()};
     if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""}, row.apart && {aside: true});
     if (!direct && draft.quote) payload.quote = draft.quote.id;
+    // Nobody knows whether the last try arrived. The same words go out as the same message, whatever changed since, and count once.
+    const again = !direct && Boolean(payload.body) && draft.uncertain && draft.payload?.body === payload.body && draft.payload.to === payload.to;
+    if (again) payload = draft.payload;
+    else draft.payload = payload;
     const signature = JSON.stringify(payload);
     const retry = signature === draft.signature;
     if (!retry) {
@@ -607,7 +613,8 @@ const conversation = (() => {
     try {
       const path = direct ? row.ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer` :
         row.managed ? "/api/codex" : "/api/messages";
-      const {ok, result} = await postWrite(path, payload, draft.request);
+      const {ok, status, result} = await postWrite(path, payload, draft.request);
+      if (!direct) draft.uncertain = status >= 500;
       draft.error = !ok || (direct && !result.answered);
       if (direct) {
         draft.feedback = ok ? result.result : words()[result.error] || words().saveFailed;
@@ -637,7 +644,7 @@ const conversation = (() => {
         }
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {
-        draft.rejected = !row.apart && (result.error === "targetChanged" || result.error === "missingRow");  // the board sends it again to the same agent
+        draft.rejected = !row.apart && !again && (result.error === "targetChanged" || result.error === "missingRow");  // the board sends it again to the same agent
         draft.feedback = words()[result.error] || words().saveFailed;
       }
     } catch {
@@ -670,6 +677,6 @@ const conversation = (() => {
   const restore = kept => { for (const [key, draft] of kept) if (!drafts.has(key)) drafts.set(key, draft); };
   // Words for agents that are not here any more, which nobody can send. The caller shows them; here they would stay hidden.
   const strays = here => [...drafts].filter(([, draft]) => draft.agent && draft.body.trim() && !draft.sending && !here.has(draft.agent.id))
-    .map(([key, draft]) => (drafts.delete(key), [draft.agent.title, draft.body.trim()]));
+    .map(([key, draft]) => (drafts.delete(key), [draft.agent.title, draft.body.trim(), draft.uncertain && draft.payload?.body === draft.body.trim()]));
   return {render, focus, suggest, strays, refresh, catchingUp, reconcileResponses, hasDraft, unsent, keep, restore};
 })();
