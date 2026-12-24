@@ -13,11 +13,11 @@ DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
 # Words that only make sense as an answer to a permission prompt. A message cannot give that answer, and an agent that is
 # refused afterwards would still read "allow" from the user.
 _DECISION = re.compile(
-    r"(?:(?:네|넵|넹|예|응|어|ㅇ|ㅇㅇ|ㅇㅋ|ㄱㄱ|ㄴㄴ|오케이|그래요?|좋아요?|아니(?:요|오)?|안\s?돼(?:요)?|하지\s?마(?:요|세요)?|취소|한\s?번만?|항상"
-    r"|(?:허용|허락|승인|거부|거절|진행|실행|계속)(?:하세요|해도\s?돼요?|한다|해|함|합니다|할게요?)?(?:\s?(?:줘|줘요|요|주세요))?|해\s?(?:줘|줘요|주세요)"
-    r"|ok|okay|yes|yep|yeah|sure|y|no|nope|n|please|it|do|once|always|allow(?:ed)?|approved?|deny|denied|reject(?:ed)?|proceed|go|ahead"
+    r"(?:(?:네|넵|넹|예|응|어|ㅇ|ㅇㅇ|ㅇㅋ|ㄱㄱ|ㄴㄴ|오케이|그래요?|좋아요?|아니(?:요|오)?|안\s?돼(?:요)?|괜찮아(?:요)?|하지\s?마(?:요|세요)?|취소|한\s?번만?|항상"
+    r"|(?:허용|허락|승인|거부|거절|진행|실행|계속)(?:하세요|하시죠|해도\s?돼요?|한다|해|함|합니다|할게요?)?(?:\s?(?:줘|줘요|요|주세요))?|해\s?(?:줘|줘요|주세요)"
+    r"|ok|okay|yes|yep|yeah|sure|y|no|nope|n|please|it|do|once|always|allow(?:ed)?|approved?|deny|denied|reject(?:ed)?|proceed|go|ahead|stop"
     r"|[123]번?|[👍👌✅❌])(?:\s+|$))+", re.I)
-_REPEATED = re.compile(r"\b(네|예|응|넵)\1+\b")
+_REPEATED = re.compile(r"\b(네|예|응|넵|ㅇㅋ)\1+\b")
 
 
 class DecideInPrompt(Exception):

@@ -289,6 +289,26 @@ def test_the_terminal_dashboard_keeps_the_draft(terminal):
     assert mail(conn) == ["y"]
 
 
+def test_the_notice_of_one_prompt_does_not_cover_the_next(terminal):
+    conn, app, _ = terminal
+    prompt(conn)
+    app.message_session("web-sid")
+    app.compose_key("y")
+    close(conn)
+    app.compose_key("\n")
+    assert "closed" in app.message
+    app.told_closed = ("y", time.time() - 2)
+    prompt(conn, token="p2", now=time.time() - 1)
+    close(conn, token="p2")
+    app.compose_key("\n")
+    assert "closed" in app.message and not mail(conn)
+    for _ in range(3):  # a key that is held
+        app.told_closed = ("y", time.time() - .9)
+        app.compose_key("\n")
+        assert time.time() - app.told_closed[1] < .5
+    assert not mail(conn)
+
+
 def test_the_terminal_dashboard_sends_ok_while_the_allowed_command_runs(terminal):
     conn, app, _ = terminal
     prompt(conn)

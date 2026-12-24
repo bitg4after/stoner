@@ -2839,14 +2839,18 @@ class App:
             c["text"] += raw
 
     def prompted(self, conn, sid: str, text: str) -> bool:
-        """Whether a permission prompt was open while this was written, unless the notice about it was already shown for these words."""
-        return text != self.told_closed[0] and top_message.prompted_since(conn, sid, self.writing_since)
+        """Whether a permission prompt was open while this was written, unless the notice about it was already shown for these words
+        and no other prompt came since."""
+        told, at = self.told_closed
+        return (text != told or conn.execute("SELECT 1 FROM remote_ask WHERE session_id=? AND kind='permission' AND created_at>?", (sid, at)).fetchone()
+                is not None) and top_message.prompted_since(conn, sid, self.writing_since)
 
     def send_compose(self) -> None:
         c = self.compose
         text = c["text"].strip()
         if text and text == self.told_closed[0] and time.time() - self.told_closed[1] < 1:
-            return  # a double press is not a second thought
+            self.told_closed = (text, time.time())  # a double press is not a second thought, nor is a key that is held
+            return
         if c["mode"] == "memo_search":
             self.memo_query, self.compose = text, None
             self.cursor[self.active] = 0
@@ -2896,6 +2900,7 @@ class App:
                 self.message = t("확인창이 닫혀 보내지 않음 · 다시 보내면 메시지로 감 · 초안 유지")
                 return
             except top_message.DecideInPrompt:
+                self.told_closed = ("", 0.0)
                 self.message = t("허용·거부는 메시지로 보낼 수 없음 · 확인창에서 답하세요 · 초안 유지")
                 return
             except top_message.StaleTarget:
