@@ -961,13 +961,13 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
         return refuse(t("같은 일({ref})을 이미 할 일 #{task} 로 세션 {sid} 가 맡고 있음 (중복 기동 안 함)",
                         ref="#" + taken[0], task=taken[1], sid=taken[2][:8]))
     try:
-        msg_id, _ = ingress.handoff_new(conn, pin.requester, pin.subject, p.get("body") or "", now, subject=p.get("subject"),
-                                        ticket_key=p.get("ticket_key"), refs=tuple(p.get("refs") or ()),
-                                        priority=p.get("priority") or "normal", engine=p.get("engine") or "claude",
-                                        model=p.get("model"), effort=p.get("effort"), tags=tuple(p.get("tags") or ()), approved_dir=pin.subject,
-                                        approved_profile=p.get("profile_in_card") is True,
-                                        # Earlier requests recorded only a matching environment claim.
-                                        sender_verified=p.get("sender_process_verified") is True)
+        msg_id, report = ingress.handoff_new(conn, pin.requester, pin.subject, p.get("body") or "", now, subject=p.get("subject"),
+                                             ticket_key=p.get("ticket_key"), refs=tuple(p.get("refs") or ()),
+                                             priority=p.get("priority") or "normal", engine=p.get("engine") or "claude",
+                                             model=p.get("model"), effort=p.get("effort"), tags=tuple(p.get("tags") or ()), approved_dir=pin.subject,
+                                             approved_profile=p.get("profile_in_card") is True,
+                                             # Earlier requests recorded only a matching environment claim.
+                                             sender_verified=p.get("sender_process_verified") is True)
     except ValueError as e:
         return refuse(str(e))
     sid = conn.execute("SELECT to_value FROM message WHERE id = ?", (msg_id,)).fetchone()
@@ -979,6 +979,11 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
             say(t("📌 #{id} 이 폴더를 항상 허용: {path}", id=pin.id, path=pin.subject))
         except ValueError as e:
             say(t("⚠️ #{id} 항상 허용 안 함: {why}", id=pin.id, why=e))
+    if isinstance(report, ingress.NoTab):  # 승인대로 넘겼지만 받을 세션이 뜨지 않음: 띄웠다고 하지 않음
+        _set(conn, pin.id, "approved", now, only=("approved",), result_ref=msg_id, tell=report)
+        why = report.splitlines()[0]
+        log(f"operation #{pin.id} 탭을 만들지 못함: {why}")
+        return say(f"#{pin.id} {why}")
     _set(conn, pin.id, "approved", now, only=("approved",), result_ref=msg_id,
          tell=t("🚀 #{id} 새 작업 세션 띄움: {sid}", id=pin.id, sid=sid[0] if sid else "-"))
     log(f"operation #{pin.id} 띄움: {pin.subject}")
