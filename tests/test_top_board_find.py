@@ -1,17 +1,15 @@
 """Finding cards on the board (board-find.js). The rules are in docs/spec/agent-board.md, "카드 찾기"."""
-import json
 import re
 import time
 
 import pytest
 
-from stoner import tasks
-from tests.test_top_board import _pr
-from tests.test_top_board_answers import _ask, _boxes, _button, _close, delivered  # noqa: F401  (fixture)
+from stoner import remote, tasks
+from tests.test_top_board_answers import _ask, _button, _close, delivered  # noqa: F401  (fixture)
 from tests.test_top_board_move import WAIT, _drag, _state, board  # noqa: F401  (fixture)
 from tests.test_top_board_order import _names, _pick, _saved, _until, backlog  # noqa: F401  (fixture)
 from tests.test_top_board_page import _card, _open, _refresh
-from tests.test_top_web import _claude_session, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
+from tests.test_top_web import _claude_session, _closed_prompt, _open_wait, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.parametrize("browser_api", [True], indirect=True)
 QUIET = 800
@@ -68,7 +66,7 @@ def test_cards_are_found_by_what_is_on_them_and_behind_them(named):  # noqa: F81
     everything = _shown(page)
     a, b, c = (f"session:{sid}" for sid in "abc")
     for words, found in (("alpha WORK", [a]), ("ls", [b]), ("PR #7", [c]), ("shop#8", []), ("7 charlie", [c]), ("new", [f"task:{ids['new']}"]),
-                         (f"#{ids['b']}", [b]), ("quiet", [a]), (".*", []), ("<b>", []), ("stopped work", [a])):
+                         (f"#{ids['b']}", [b]), ("quiet", [a]), (".*", []), ("<b>", []), ("repo", []), ("next", []), ("stopped work", [a])):
         _find(page, words)
         assert _shown(page) == sorted(found), words
     _find(page, "quiet")  # not on the card: it says what it was found by
@@ -105,6 +103,23 @@ def korean(named):
     field.focus()
     yield page, field, lambda: [text.strip() for text in page.locator("#board [data-column=backlog] h3").all_inner_texts()]
     assert page.evaluate("window.disturbed === 0 && document.activeElement === document.getElementById('find-words')")
+
+
+def test_a_hidden_command_cannot_be_guessed(dispatcher_page, seeded):  # noqa: F811
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now, command = time.time(), "source .env; ./db-shell hunter2 shop"
+    with conn:
+        _claude_session(conn, "tab-sid", now - 60, "Closed prompt")
+        _open_wait(conn, "tab-sid", now - 60)
+        conn.execute("UPDATE session_wait SET tool_use_id = 'key1' WHERE session_id = 'tab-sid'")
+        _closed_prompt(conn, now, command=command, danger=remote.dangers(command, command)[0], state="sent", created_at=now - 60)
+    _open(page)
+    _find(page, "secret")  # what the card says instead
+    assert _shown(page) == ["session:tab-sid"]
+    for guess in ("hunt", "hunter2", "db-shell"):
+        _find(page, f"closed {guess}")
+        assert _shown(page) == [], guess
 
 
 def test_a_korean_word_narrows_at_every_key(korean):
@@ -426,6 +441,11 @@ def test_the_field_of_a_phone_takes_the_line_and_gives_it_back(named, width):  #
     expect(page.locator("#board-new")).to_be_visible()
     wide = page.evaluate("[document.documentElement.scrollWidth, innerWidth]")
     assert wide[0] <= wide[1]
+    page.locator("#find-close").click()  # with the history, all that this line can hold
+    page.evaluate("""() => { const log = document.getElementById("board-log"); log.hidden = false; if (!log.innerText.trim()) log.querySelector("summary").innerHTML = "<b>History</b>"; }""")
+    assert page.evaluate("[...document.querySelectorAll('main > header > *')].every(el => el.getBoundingClientRect().right <= innerWidth)")
+    glass.click()
+    page.keyboard.type("new work")
     assert page.locator("#board .tabs").bounding_box()["y"] == top  # the cards below do not move
     page.get_by_role("button", name="1 in Backlog").click()
     assert _shown(page) == [f"task:{ids['new']}"]
