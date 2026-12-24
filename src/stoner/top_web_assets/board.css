@@ -169,6 +169,8 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 .write textarea, .answer input { box-sizing: border-box; min-width: 0; min-height: 2.35rem; padding: .4rem .65rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: inherit; font: inherit; }
 .write textarea { flex: 1; resize: none; field-sizing: content; max-height: 9rem; line-height: 1.5; }
 .answer input { width: 8rem; }
+.answer .deny-row { flex: 1 1 12.5rem; flex-wrap: nowrap; }
+.answer .deny-row .deny-why { flex: 1 1 6rem; max-width: 26rem; }
 .answer.left { padding: .6rem .7rem; border: 1px dashed var(--wait); border-radius: .4rem; }
 .answer.left .refused { border: 0; padding: 0; color: var(--ink); overflow-wrap: anywhere; }
 #board .answer.left + .ask { margin-top: .8rem; }

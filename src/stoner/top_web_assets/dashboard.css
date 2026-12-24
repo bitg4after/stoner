@@ -151,7 +151,7 @@ td button:hover { text-decoration-color: var(--accent); }
 td[data-tone="ok"] {
   border-inline-start: 3px solid var(--done);
 }
-td[data-tone="warn"] { border-inline-start: 3px solid var(--wait); }
+td:is([data-tone="warn"], [data-tone="halt"]) { border-inline-start: 3px solid var(--wait); }
 td[data-tone="accent"] { border-inline-start: 3px solid var(--accent); }
 #count { margin: 0; padding: .5rem .75rem; color: var(--muted); font-size: .82rem; }
 #report { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr)); gap: .8rem; }
@@ -444,6 +444,7 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .task-ask-allow { border: 1px solid var(--accent); background: var(--sunken); font-weight: 650; }
 /* --wait is too weak for text in most light palettes (1.9:1 at worst), so a bar carries the colour. */
 .task-ask-danger { color: var(--fg); font-weight: 650; border-inline-start: 4px solid var(--wait); padding-inline-start: .5rem; }
+.task-ask-danger span { display: block; font-size: .92em; font-weight: 450; line-height: 1.5; margin-top: .2rem; word-break: keep-all; }
 .task-ask [role="status"] { color: var(--muted); font-size: .85rem; }
 .task-ask [role="status"][data-missed="true"] { padding: .5rem .7rem; border-inline-start: 4px solid var(--wait); background: color-mix(in srgb, var(--wait) 10%, var(--surface)); color: var(--fg); font-size: 1rem; font-weight: 650; }
 .task-ask blockquote { margin: 0; padding-inline-start: .7rem; border-inline-start: 3px solid var(--line); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -672,7 +673,7 @@ fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: v
 #conversation .task-ask code { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--sunken); padding: .6rem; }
 #conversation .task-ask summary { cursor: pointer; color: var(--accent-ink); }
 #conversation .task-ask details p { margin-block: .45rem; }
-#conversation .task-ask .task-ask-allow { font-weight: 650; color: var(--accent-ink); border-color: var(--accent); }
+#conversation .task-ask .task-ask-allow:not(.approval-once) { font-weight: 650; color: var(--accent-ink); border-color: var(--accent); }
 #conversation .tab-screen { min-width: 0; }
 #conversation .tab-screen pre {
   min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: min(30vh, 22rem); border-radius: .3rem;

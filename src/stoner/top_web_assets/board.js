@@ -66,15 +66,15 @@ const board = (() => {
   const holds = card => card.status !== "free";  // an open agent without work is on the board, but nothing that is finished
   // A card answered here still stands in "needs you", but it counts where its agent is now: the numbers move with each answer.
   const back = (column, all = true) => data.cards.filter(card => card.column === column && holds(card) && kept(card.id) && (all || find.has(card.id))).length;
-  const tally = (column, cards, all) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.filter(holds).length + back(column, all);
-  // [as it is written, as it is read out, the number]. While something is looked for: how many of all. What only the user can do counts then as
-  // well, though it has a number of its own beside it: "1/6" over two cards looks wrong.
+  const tally = (column, cards, all) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.filter(holds).length - haltedIn(column, cards) + back(column, all);
+  // [as it is written, as it is read out, the number]. While something is looked for: how many of all. What only the user can do, and
+  // who stands still, count then as well, though it has a number of its own beside it: "1/6" over two cards looks wrong.
   function counts(column) {
     if (!find.on()) {
       const all = tally(column, cardsOf(column));
       return [String(all), String(all), all];
     }
-    const [n, all] = [[inView(column), false], [cardsOf(column), true]].map(([cards, whole]) => tally(column, cards, whole) + choresIn(column, cards));
+    const [n, all] = [[inView(column), false], [cardsOf(column), true]].map(([cards, whole]) => tally(column, cards, whole) + choresIn(column, cards) + haltedIn(column, cards));
     return [`${n}/${all}`, text().part(n, all), n];
   }
   const name = card => card.dispatcher ? text().dispatcher : card.title;
@@ -127,11 +127,12 @@ const board = (() => {
     if (!holds(card)) return card.busy ? ["live", names.busy] : ["", names.free, clock(during, card.since)];
     if (card.column === "backlog") return ["", names[card.status], clock(ago, card.since)];
     // Why it stands still is the first thing one wants to know of it. Its last words follow on the card.
-    return [{running: "live", stopped: "halt"}[card.status] || "", names[card.status] + (card.why ? ": " + text().why[card.why] : ""), clock(during, card.since)];
+    return [{running: "live", stopped: "halt", unread: "halt"}[card.status] || "", names[card.status] + (card.why ? ": " + text().why[card.why] : ""), clock(during, card.since)];
   }
 
   const rested = card => Boolean(said.get(card.id)?.sent) && !(isNow(card) && waiting(card).length);
-  const haltedIn = (column, cards) => column === "work" ? cards.filter(card => card.status === "stopped").length : 0;
+  const still = card => card.status === "stopped" || card.status === "unread";  // a message starts nothing until it is read
+  const haltedIn = (column, cards) => column === "work" ? cards.filter(still).length : 0;
   // What a card can be found by: the words on it, and by name what is only behind it. A command that may hold a secret counts as the card shows it.
   function saysOf(card) {
     const words = text(), rows = waiting(card).map(row => [...question(row, card.via), ...(row.decisions || [])].filter(Boolean));
@@ -202,10 +203,10 @@ const board = (() => {
     }
     const [mark, label, time] = status(card);
     const says = card.crew ? words.crew(card.crew) : card.note || (card.results && [words.results(card.results),
-      card.workers && words.workers(card.workers)].filter(Boolean).join(", "));
+      card.workers && words.workers(card.workers, card.halted)].filter(Boolean).join(", "));
     add(el, make("div", {class: "line", id}, make("span", {class: mark}, label), time), title,
       says && make("p", {class: "now"}, says), card.answered && !(card.answered === "refused" && card.sent) && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]),
-      card.says && make("p", {class: "says"}, card.says));
+      card.merged && make("p", {class: "now"}, words.merged(card.merged)), card.says && make("p", {class: "says"}, card.says));
     if (card.status === "goal") about[0] = "";
     foot(...about, ...(card.prs || []).map(([name, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": `pr:${card.id}:${href}`}, name + " ↗")));
     add(el, moves.line(card.id), moves.handle(card));
@@ -223,7 +224,7 @@ const board = (() => {
     if (column === "review") return [["", [...cards].reverse(), LIMIT]];
     if (column === "work") {
       const old = card => card.status === "stopped" && card.since != null && Date.now() / 1000 - card.since > STALE;
-      const stopped = is("stopped").filter(card => !old(card)).sort((a, b) => (a.since ?? 0) - (b.since ?? 0)), waits = is("unread", "waiting", "crew");
+      const stopped = cards.filter(card => still(card) && !old(card)).sort((a, b) => (a.since ?? 0) - (b.since ?? 0)), waits = is("waiting", "crew");
       return [[words.stopped, stopped, 6], [stopped.length || waits.length ? words.going : "", is("running", "starting"), LIMIT],
         [words.waits, waits, 5], [words.stale, cards.filter(old), 0]];
     }
@@ -292,7 +293,7 @@ const board = (() => {
   const inView = column => cardsOf(column).filter(card => find.has(card.id) || kept(card.id) || moves.pending(card.id));
 
   function section(column, cards) {
-    const words = text(), chores = choresIn(column, cards), risky = riskyIn(column, cards), all = cardsOf(column);
+    const words = text(), chores = choresIn(column, cards), halted = haltedIn(column, cards), risky = riskyIn(column, cards), all = cardsOf(column);
     // A count alone does not say where: this may be the ninth card, out of sight.
     const lead = (key, label, wanted) => button("find:" + key, label, () => {
       const card = inView("mine").find(card => isNow(card) && wanted(card));
@@ -304,6 +305,7 @@ const board = (() => {
       "aria-labelledby": "board-name-" + column},
       make("div", {class: "name"}, make("h2", {id: "board-name-" + column, tabindex: "-1"}, words.columns[column]),
         make("span", {}, counts(column)[0]),
+        halted > 0 && make("small", {}, words.halted(halted)),
         risky > 0 && lead("risky", words.risky(risky), card => waiting(card).some(row => row.ask.danger)),
         chores > 0 && lead("chores", words.chores(chores), card => card.chores?.length)),
       column === "mine" && all.some(card => waiting(card).some(answers.unconnected)) && make("p", {class: "connect"}, howToConnect()),
@@ -702,9 +704,10 @@ const board = (() => {
     make("div", {class: "foot"}, [...shown.goals.map(goal => make("span", {}, "#" + goal)), shown.agent && make("span", {}, agents[shown.agent] || shown.agent),
       shown.repo && make("span", {}, shown.repo), ...(shown.prs || []).map(([pr, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "pane:" + href}, pr + " ↗")), task]),
     (shown.chores || []).map(item => make("p", {class: "chore"}, item.text || words.ask.chore)),
+    now?.merged && make("p", {class: "now"}, words.merged(now.merged)),
     now?.answered && !shown.sent && make("p", {class: "now"}, words.result[now.answered]),
     shown.sent && make("p", {class: "now"}, now?.status === "running" && !shown.sent.read ? words.unread : words.sent[shown.sent.read]),
-    make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : quick("nudge", words.nudge, words.nudgeText)),
+    make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : now.merged ? quick("finish", words.finish, words.finishText) : quick("nudge", words.nudge, words.nudgeText)),
       shown.chores?.length && quick("did", words.did, () => words.didText(shown.chores[0].title)),
       last(open) && quick("change", words.change, () => words.changeText(...last(open))), now && moves.handle(now, "pane:")),
     moves.line(open),
@@ -722,11 +725,12 @@ const board = (() => {
       const sign = JSON.stringify([language, answers.look(row), row.ask, row.question, row.message, row.binding]);
       const old = was.find(el => el.dataset.sign === sign);
       if (old) return old;
-      const [says, command, detail] = question(row, shown.via, true);
+      const [says, given, detail] = question(row, shown.via, true);
+      const command = row.ask.note === "codex" && answers.kind(row) === "screen" ? "" : given;  // its own panel below shows it, as the screen has it
       const full = row.question || says, box = answers.controls(row, shown, {pane: true, asked: says}), about = "board-asked-" + ++serial;
       box.setAttribute("aria-describedby", command ? `${about} ${about}-code` : about);
       return make("section", {class: "request", "data-sign": sign}, make("p", {class: "ask", id: about, tabindex: "-1", "data-key": "ask:" + answers.key(row)}, full),
-        row.decisions && make("ol", {}, row.decisions.map(item => make("li", {}, item))), command && make("code", {id: about + "-code"}, command),
+        row.decisions && !row.decisions.every(item => full.includes(item)) && make("ol", {}, row.decisions.map(item => make("li", {}, item))), command && make("code", {id: about + "-code"}, command),
         detail && make("p", {class: "now"}, detail), !row.question && row.says && make("p", {class: "says"}, row.says),
         box);
     });

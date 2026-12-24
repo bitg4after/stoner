@@ -63,6 +63,13 @@
 :is(.side-pane, #_) .requests .request :is(strong, [role="status"]) { color: var(--ink); }
 :is(.side-pane, #_) .tab-screen { display: flex; flex-flow: row wrap; align-items: center; gap: .45rem .7rem; }
 :is(.side-pane, #_) .tab-screen > :is(pre, .task-ask-actions, [role="status"], .approval-summary, .approval-head, details) { flex: 1 1 100%; min-width: 0; margin: 0; box-sizing: border-box; }
+/* The pane scrolls as a whole, so the answer follows what is to be read and does not lie over it. */
+:is(.side-pane, #_) #conversation .ask-compact > .task-ask-actions:not(:empty) { position: static; box-shadow: none; background: none; margin-top: .2rem; padding-top: 0; }
+:is(.side-pane, #_) .request .ask-compact .approval-summary { margin-bottom: 0; }
+:is(.side-pane, #_) #conversation .ask-compact .approval-summary p { margin: .15rem 0 .45rem; }
+:is(.side-pane, #_) .ask-compact .approval-head > span { display: none; }
+:is(.side-pane, #_) .ask-compact .approval-head { gap: .35rem .5rem; }
+:is(.side-pane, #_) .request .ask-compact .approval-head button { min-height: 0; padding: .2rem .4rem; border-color: transparent; background: none; }
 :is(.side-pane, #_) .request .tab-screen button { min-height: 2.3rem; padding: .3rem .8rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }
 :is(.side-pane, #_) #reply-filters { display: none; }  /* where a message came from is on the page of the session */
 :is(.side-pane, #_) #history-tools { flex: none; padding: .35rem 1.2rem 0; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .45rem; }

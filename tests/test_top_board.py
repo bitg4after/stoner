@@ -187,6 +187,68 @@ def test_backlog_holds_only_work_without_an_agent(browser_api, seeded):
     assert card["column"] == MINE and card["dispatcher"] is True
 
 
+def test_the_list_counts_by_the_rule_of_the_board(browser_api, seeded):
+    """The list said "stopped" of a lead whose agents were at work, "in progress" of work that nobody had, and the numbers of the two pages differed."""
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        for sid in ("lead", "runs", "stands", "reviews", "asks"):
+            _claude_session(conn, sid, now, sid)
+            _turn(conn, sid, now - 900, None if sid == "runs" else now - 800)
+        ids = {sid: tasks.add(conn, f"Work of {sid}", now, owner=sid) for sid in ("lead", "runs", "stands", "reviews", "asks")}
+        ids["second"] = tasks.add(conn, "More work of runs", now, owner="runs")
+        ids["nobody"] = tasks.add(conn, "Work that nobody has", now)
+        ids["chore"] = tasks.add(conn, "Save the key", now, state="waiting-user", next_step="Save it")
+        tasks.update(conn, tid, now, state="done")
+        goals.add(conn, "ship", "Ship it", "2099-06-09", ["Ready"], now)
+        goals.register_orchestrator(conn, "ship", "lead", now)
+        for name in ("lead", "runs"):
+            tags.add_task(conn, ids[name], ["ship"], now, "manual")
+        _pr(conn, "reviews", 7, now - 700)
+        _open_wait(conn, "asks", now)
+    rows = {row["id"]: row for row in json.loads(browser_api("/api/tasks")[2])["rows"]}
+    _, cards = _board(browser_api)
+    place = {name: rows[str(task)].get("place") for name, task in ids.items()}
+    assert place == {"lead": "working", "runs": "working", "second": "working", "stands": "idle", "reviews": "to-review", "asks": "waiting-user",
+                     "nobody": "backlog", "chore": "waiting-user"}
+    names = {(MINE, "ask"): "waiting-user", (MINE, "chore"): "waiting-user", (WORK, "stopped"): "idle", (REVIEW, "review"): "to-review", (BACKLOG, "unassigned"): "backlog"}
+    for card in cards.values():
+        if card.get("task") and card["column"] != DONE:
+            assert rows[str(card["task"])]["place"] == names.get((card["column"], card["status"]), "working")
+    lead = rows[str(ids["lead"])]
+    assert "stopped" not in lead["reason"].lower() and "Waiting for the results of 1" in lead["reason"] and lead["cells"][0] == rows[str(ids["runs"])]["cells"][0]
+    assert not any("halted" in row for row in rows.values())
+    # and the page of sessions
+    def label_of(row):
+        return row["filters"][-1]
+    said = {row["id"]: (row["cells"][4], row["tone"], label_of(row)) for row in json.loads(browser_api("/api/sessions")[2])["rows"]}
+    word = top_board.web._text(top_board.tasks.t("멈춤"))
+    assert said["stands"] == (word, "halt", word)
+    assert said["lead"] == said["runs"] and said["runs"][1] == "ok" and said["reviews"][0] == top_board.web.t("검토·머지 대기")
+    assert said["asks"][1] == "warn"
+
+
+def test_a_message_that_nobody_has_read_starts_no_work(browser_api, seeded):
+    """A word to one that stood still for six hours turned it green at once, and the numbers of all pages with it."""
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "stands", now, "stands")
+        _turn(conn, "stands", now - 900, now - 800)
+        task = tasks.add(conn, "Work", now, owner="stands")
+        mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value="stands", body="Go on", now=now - 5)
+
+    def seen():
+        row = next(row for row in json.loads(browser_api("/api/tasks")[2])["rows"] if row["id"] == str(task))
+        session = next(row for row in json.loads(browser_api("/api/sessions")[2])["rows"] if row["id"] == "stands")
+        return row["place"], session["tone"]
+    assert seen() == ("idle", "halt")
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "stands", "hook-inject", time.time())
+        _turn(conn, "stands", time.time(), None)
+    assert seen() == ("working", "ok")
+
+
 def test_a_goal_lead_sums_up_its_agents(browser_api, seeded):
     conn, tid = seeded
     now = time.time()
