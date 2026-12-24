@@ -141,7 +141,7 @@ In `stoner top`, Messages shows delivery status and uses the first nonempty body
 
 You can also just ask an agent things like "what am I working on", "make a note of this" or "make the weekly report"; the skill and MCP tools run the commands above.
 
-### Choices on waiting tasks
+### Choices on tasks that need you
 
 When handing a decision back to the dispatcher, end the reply with a question and attach the options in order.
 
@@ -155,7 +155,7 @@ When relaying to Slack, reply in the original request thread and pass the same `
 
 ### Live dashboard in the browser
 
-Run `stoner top` (or `stoner top --web`) to start the dashboard in the background, print its local URL, and open your default browser. Running it again reuses the dashboard for the same database, access mode and stoner checkout (a source worktree gets its own dashboard); `stoner top --web-stop` stops all of them for the database. Use `stoner top --tui` for the terminal view. Set the refresh interval when starting either view with `-n` / `--interval` (default 5 seconds).
+Run `stoner top` (or `stoner top --web`) to start the dashboard in the background, print its local URL, and open your default browser. Running it again reuses the dashboard for the same database, access mode and stoner checkout (a source worktree gets its own dashboard); `stoner top --web-stop` stops all of them for the database. When you open it again in the same mode after a Homebrew upgrade, the dashboard from the earlier version waits until you send any text you were writing, then stops on its own. Use `stoner top --tui` for the terminal view. Set the refresh interval when starting either view with `-n` / `--interval` (default 5 seconds).
 
 The top line of `stoner top --tui` shows today’s merged and opened PRs, sessions worked and handoffs. Press **R** to open today’s status report. **Tab** switches between daily and weekly reports. **[** shows yesterday or last week and **]** returns to the current period. Press **r** for a fresh snapshot, **PgUp/PgDn** to jump between sections, and **R** or **Esc** to return. The panel uses `stoner report --view status` data without exporting or posting it.
 

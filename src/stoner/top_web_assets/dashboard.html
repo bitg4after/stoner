@@ -8,10 +8,12 @@
   <link rel="stylesheet" href="/dashboard.css">
   <link rel="stylesheet" href="/clean.css">
   <link rel="stylesheet" href="/dispatcher.css">
+  <link rel="stylesheet" href="/board.css">
   <script src="/dispatch-inbox.js" defer></script>
   <script src="/dispatcher.js" defer></script>
   <script src="/dispatch-history.js" defer></script>
   <script src="/conversation.js" defer></script>
+  <script src="/board.js" defer></script>
   <script src="/dashboard.js" defer></script>
   <script src="/clean.js" defer></script>
 </head>
@@ -26,6 +28,7 @@
     <time id="updated"></time>
     <button id="pair-browser" type="button" aria-haspopup="dialog" hidden></button>
   </header>
+  <div id="server-notice" role="status" hidden></div>
   <div id="weekly-progress" hidden>
     <span id="weekly-spinner" aria-hidden="true" hidden></span>
     <p id="weekly-status" role="status"></p>
@@ -37,6 +40,7 @@
     <main>
       <header class="section-head">
         <h1 id="heading">할 일</h1>
+        <div id="task-layout" role="group" hidden><button type="button" data-layout="tasks"></button><button type="button" data-layout="board"></button></div>
         <button id="show-goals" type="button" hidden></button>
         <div id="controls" class="controls">
           <input type="search" id="search" aria-label="검색" placeholder="검색">
@@ -83,6 +87,8 @@
       <div id="results" class="results">
         <section id="list" aria-labelledby="heading">
           <div id="response-notice" role="status" hidden></div>
+          <section id="answered" hidden></section>
+          <p id="answered-news" role="status"></p>
           <p id="count" hidden></p>
           <div class="table-wrap">
             <table>
@@ -90,7 +96,9 @@
               <tbody id="rows"></tbody>
             </table>
           </div>
-          <p id="empty" hidden>항목 없음</p>
+          <div id="empty" hidden></div>
+          <p id="empty-news" role="status"></p>
+          <button id="own-actions" type="button" hidden></button>
         </section>
         <aside id="detail" aria-labelledby="detail-title" hidden>
           <header>
@@ -145,6 +153,7 @@
           <div id="links"></div>
         </aside>
       </div>
+      <section id="board" hidden></section>
       <p id="report-now-label" class="report-group" hidden></p>
       <section id="report" aria-labelledby="heading" hidden></section>
       <section id="pr-panel" hidden aria-labelledby="pr-title">

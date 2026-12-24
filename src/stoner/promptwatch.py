@@ -13,10 +13,13 @@ hook 길(remote.py: PermissionRequest·Notification → 채널 버튼)은 여러
 - 그 대기를 이미 채널 글(버튼·위험 안내·Codex 승인 대기 안내)로 올렸으면 따로 안 보냄. dispatcher 자신의 창은 예외
   (채널 요청이 다 밀리므로 늘 알림) — 단 stoner watchdog(failover)이 그 창을 이미 알렸으면 안 보냄
 - 알림은 dispatcher 를 거치지 않고 채널로 바로 (ingress.notify): dispatcher 가 바로 그 창에 멈췄을 수 있음
-- 화면은 조용한 세션(턴이 열린 채 hook 활동이 SCREEN_QUIET 넘게 없음)만, 세션마다 SCREEN_EVERY 초에 한 번 읽음"""
+- 화면은 조용한 세션(턴이 열린 채 hook 활동이 SCREEN_QUIET 넘게 없음)만, 세션마다 SCREEN_EVERY 초에 한 번 읽음
+- 한 회차에 화면 읽기는 READ_BUDGET 초까지만 시작하고 남은 세션은 다음 회차로 넘김 (_Reads, 순서는 _read_order). 이 감시는 채널 회신·승인 버튼을
+  보내는 스레드에서 돌아서, 세션이 많을 때 한꺼번에 읽으면 그만큼 회신이 밀림 (2026-12-23: 세션 27개에 약 8초)"""
 import sqlite3
+import time
 
-from stoner import i18n, store
+from stoner import adapters, i18n, store
 
 _EN = {
     "🛑 디스패처 {name} 가 확인 창에 {ago}째 멈춤 ({what}) — 답할 때까지 채널 요청이 처리되지 않음. 컴퓨터에서 확인해 주세요":
@@ -35,6 +38,9 @@ KIND = "prompt-wait"     # watchdog 표 기록 종류
 SETTING = "watchdog_prompt_sec"
 SCREEN_QUIET = 60.0      # 턴이 열린 채 hook 활동이 이만큼 없을 때만 화면을 읽음 (작업 중인 세션은 안 읽음)
 SCREEN_EVERY = 60.0      # 같은 세션 화면은 이 간격으로만 다시 읽음 (cmux·herdr·Orca 호출을 아낌)
+READ_BUDGET = 0.5        # 한 회차에 화면 읽기를 새로 시작할 수 있는 시간 (초). 적어도 하나는 읽음
+WAITING_FIRST = 600.0    # 읽는 순서: 디스패처·확인 창이 떠 있다고 아는 세션은 이만큼 더 미뤄진 것처럼 앞에 둠
+MOVED_FIRST = 300.0      # 마지막으로 읽은 뒤 움직인(또는 한 번도 안 읽은) 세션
 WAIT_LEAD = 15.0         # 대기 시작보다 이만큼 먼저 만든 채널 글까지 그 대기의 글로 봄 (PermissionRequest 기록 → 대기 순서 차이)
 WAIT_REASONS = ("permission", "question")
 
@@ -42,6 +48,51 @@ SCREEN_MISSES = 3         # 화면으로만 본 대기는 새로 읽은 화면�
 FAILOVER_MARGIN = 180.0  # stoner watchdog(failover)이 디스패처 창을 먼저 알릴 여유 (감시기는 1분마다)
 
 _screens: dict[str, tuple[float, float, str]] = {}  # 세션 → (읽은 시각, 그때 last_seen_at, 화면 상태)
+_postponed: dict[str, float] = {}  # 세션 → 읽을 차례인데 처음 넘긴 시각 (읽으면 지움)
+
+
+class _Later(Exception):
+    """이번 회차의 화면 읽기 시간을 다 씀 → 이 세션은 다음 회차에 판정."""
+
+
+class _Reads:
+    """한 회차의 화면 읽기: cmux 탭 목록은 한 번만 읽어 나눠 쓰고, READ_BUDGET 이 지나면 더 읽지 않음."""
+
+    def __init__(self, budget: float | None = READ_BUDGET):
+        self.budget, self.started, self.tabs = budget, None, []
+
+    def surfaces(self) -> list[dict]:
+        self.tabs = self.tabs or adapters.cmux_surfaces()  # 못 읽었으면(빈 목록) 다음 세션 때 다시 읽음
+        return self.tabs
+
+    def read(self, conn: sqlite3.Connection, sid: str) -> str:
+        from stoner import remote
+        if self.started is None:
+            self.started = time.monotonic()
+        elif self.budget is not None and time.monotonic() - self.started >= self.budget:
+            raise _Later
+        row = conn.execute("SELECT pid FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+        term = adapters.terminal_of(row[0] if row else None, sid, surfaces=self.surfaces)
+        return remote._screen(term) if term else ""
+
+
+def _read_order(conn: sqlite3.Connection, ids, disp: set[str], now: float) -> list[str]:
+    """화면을 읽을 순서: 미뤄진 시간 + 우선 가산이 큰 순. 가산이 정해져 있어 우선이 아닌 세션도 오래 미뤄지면 앞으로 옴."""
+    seen = dict(conn.execute("SELECT session_id, last_seen_at FROM agent_session WHERE ended_at IS NULL"))
+    waits = {sid for (sid,) in conn.execute(
+        f"SELECT session_id FROM session_wait WHERE cleared_at IS NULL AND reason IN ({','.join('?' * len(WAIT_REASONS))})",
+        WAIT_REASONS)}
+
+    def key(sid: str) -> tuple[float, float]:
+        cached = _screens.get(sid)
+        first = 0.0
+        if sid in disp or sid in waits or (cached and cached[2] in DIALOG_STATES):
+            first = WAITING_FIRST
+        elif not cached or cached[1] != seen.get(sid):
+            first = MOVED_FIRST
+        return -(now - _postponed.get(sid, now) + first), cached[0] if cached else 0.0
+
+    return sorted(ids, key=key)
 
 
 def _watched(conn: sqlite3.Connection, sid: str) -> bool:
@@ -70,21 +121,22 @@ def screen_state(screen: str | None) -> str:
     return "other"
 
 
-def _screen(conn: sqlite3.Connection, sid: str, seen: float, now: float, screen=None) -> str:
-    """그 세션 화면 상태 (SCREEN_EVERY 동안은 지난 결과). screen: 터미널을 읽는 대신 쓸 글 (테스트용)."""
-    from stoner import remote
+def _screen(conn: sqlite3.Connection, sid: str, seen: float, now: float, screen=None, reads: _Reads | None = None) -> str:
+    """그 세션 화면 상태 (SCREEN_EVERY 동안은 지난 결과). screen: 터미널을 읽는 대신 쓸 글 (테스트용).
+    이번 회차에 더 읽을 수 없으면 _Later."""
     cached = _screens.get(sid)
     if cached and cached[1] == seen and now - cached[0] < SCREEN_EVERY:
         return cached[2]
     if screen is None:
-        term = remote._surface(conn, sid)
-        screen = remote._screen(term) if term else ""
+        screen = (reads or _Reads()).read(conn, sid)
     state = screen_state(screen)
     _screens[sid] = (now, seen, state)
+    _postponed.pop(sid, None)
     return state
 
 
-def waiting(conn: sqlite3.Connection, sid: str, now: float, wait_sec: float, screen=None) -> tuple[float, bool] | None:
+def waiting(conn: sqlite3.Connection, sid: str, now: float, wait_sec: float, screen=None,
+            reads: _Reads | None = None) -> tuple[float, bool] | None:
     """(대기 시작, 화면으로만 봤는지) 또는 None. hook 기록이 먼저, 없으면 조용한 세션 화면.
     hook 기록은 PostToolUse 에만 풀려서 터미널에서 허용한 뒤 도구가 오래 돌면 계속 열려 있음 → 알릴 때가 됐는데 화면이
     작업 중(확인 창 없음)이면 대기로 보지 않음."""
@@ -96,12 +148,12 @@ def waiting(conn: sqlite3.Connection, sid: str, now: float, wait_sec: float, scr
         f"SELECT since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL "
         f"AND reason IN ({','.join('?' * len(WAIT_REASONS))})", (sid, *WAIT_REASONS)).fetchone()
     if wait and not (ended and ended > wait[0]):  # 대기 뒤 턴이 끝났으면 정리 hook 이 빠져 남은 기록
-        if now - wait[0] >= wait_sec and _screen(conn, sid, seen, now, screen) == "busy":
+        if now - wait[0] >= wait_sec and _screen(conn, sid, seen, now, screen, reads) == "busy":
             return None
         return wait[0], False
     if now - seen < SCREEN_QUIET:
         return None
-    state = _screen(conn, sid, seen, now, screen)
+    state = _screen(conn, sid, seen, now, screen, reads)
     if ended and ended >= seen:  # 마지막 hook 이 Stop: 예전 형식 창은 없음. auto mode 거부 카드는 턴이 끝난 뒤에 뜸 (12-20 실측)
         return (seen, True) if state == "card" else None
     return (seen, True) if state in DIALOG_STATES else None
@@ -166,8 +218,10 @@ def _forget(conn: sqlite3.Connection, prior: dict, gone: list[str], ids: dict) -
             conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(KIND, ref) for ref in drop])
 
 
-def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, screens: dict | None = None) -> list[str]:
-    """한 회차. 채널로 보낼 알림 글 목록. screens: 세션 → 화면 글 (테스트용, 주면 터미널을 읽지 않음)."""
+def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, screens: dict | None = None,
+          budget: float | None = READ_BUDGET) -> list[str]:
+    """한 회차. 채널로 보낼 알림 글 목록. screens: 세션 → 화면 글 (테스트용, 주면 터미널을 읽지 않음).
+    budget: 화면 읽기를 새로 시작할 수 있는 시간 (None 이면 끝까지 읽음: 한 회차만 도는 listen --once)."""
     from stoner import account, ingress, watchdog
     wait_sec = watchdog.setting(conn, SETTING)
     if wait_sec <= 0:
@@ -183,14 +237,20 @@ def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, 
              in conn.execute("SELECT ref, since, alerted_at, tried, attempts, attempt_at FROM watchdog WHERE kind = ?", (KIND,))}
     waits: set[str] = set()
     out: list[str] = []
-    for sid in ids:
+    reads = _Reads(budget)
+    for sid in _read_order(conn, ids, disp, now):
         s = watchdog.load_session(conn, sid)
         if not s or s.continued_in or (blocked and s.agent == "claude"):
             continue
         is_disp = sid in disp
         if not is_disp and not _watched(conn, sid):
             continue
-        found = waiting(conn, sid, now, wait_sec, None if screens is None else screens.get(sid, ""))
+        try:
+            found = waiting(conn, sid, now, wait_sec, None if screens is None else screens.get(sid, ""), reads)
+        except _Later:
+            _postponed.setdefault(sid, now)
+            waits.add(sid)  # 아직 모름: 이미 알린 기록을 지우지 않고 다음 회차에 다시 봄
+            continue
         if not found or now - found[0] > watchdog.WINDOW:
             continue
         since, screen_only = found
@@ -226,6 +286,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, log=lambda *_: None, 
                          name=s.name, ago=ago, what=what))
     if gone := [ref for ref in prior if ref not in waits]:
         _forget(conn, prior, gone, ids)
-    for sid in [k for k in _screens if k not in ids]:
-        _screens.pop(sid, None)
+    for known in (_screens, _postponed):
+        for sid in [k for k in known if k not in ids]:
+            known.pop(sid, None)
     return out

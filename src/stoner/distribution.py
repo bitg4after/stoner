@@ -17,6 +17,23 @@ def brew_prefix() -> Path | None:
     return prefix if prefix.is_absolute() else None
 
 
+_after_upgrade: Path | None = None
+
+
+def remember_python() -> None:
+    """Call in a long-lived process: an upgrade deletes this install's interpreter and marker file with its folder."""
+    global _after_upgrade
+    if prefix := brew_prefix():
+        _after_upgrade = prefix / "libexec/bin/python"
+
+
+def python() -> str:
+    """This interpreter, or the current install's once an upgrade has deleted this one."""
+    if _after_upgrade is not None and not Path(sys.executable).exists():
+        return str(_after_upgrade)
+    return sys.executable
+
+
 def brew_command(prefix: Path | None) -> str | None:
     if prefix and (brew := shutil.which(str(prefix.parent.parent / "bin/brew"))):
         return brew

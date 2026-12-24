@@ -312,6 +312,52 @@ class FakeScreen:
         return "".join(t for (r, _), t in sorted(self.cells.items()) if r == y)
 
 
+def test_empty_screens_say_what_belongs_there(monkeypatch, tmp_path):
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "empty.db"))
+    app = top.App("/r", 5)
+    app.reload()
+    said = "\n".join(item.text for section in app.sections for item in section.items)
+    for text in ("dispatcher 나 세션에", "claude 나 codex", "stoner doctor", "worktree 에서 일하면", "세션끼리 보낸 메시지"):
+        assert text in said
+
+
+def test_an_empty_filter_names_the_key_that_changes_it(db):
+    conn, now = db[0], time.time()
+    assert "t 로 태그" in top.task_section(conn, now, None, "nope").items[0].text
+    both = top.task_section(conn, now, "review", "nope").items[0].text
+    assert "t 로 태그" in both and "f 로 상태" in both
+    assert "f 로 상태" in top.memo_section(conn, now, "/r/", 50, "done", "").items[-1].text
+    both = top.memo_section(conn, now, "/r/", 50, "done", "", "agent").items[-1].text
+    assert "Tab" in both and "f 로 상태" in both
+
+
+def test_keys_that_do_nothing_say_so(db):
+    app = top.App("/r", 5)
+    app.reload()
+    app.handle(ord("/"), 40)
+    assert "stoner search" in app.message
+    for tabs, said in (False, "이 화면에서 안 쓰는 키"), (True, "→ 로 목록에 들어간 뒤"):
+        app.on_tabs, app.message = tabs, ""
+        app.handle(ord("?"), 40)
+        scr = FakeScreen(20, 80)
+        app.draw(scr)
+        assert said in scr.line(19)
+    app.on_tabs, app.message = False, ""
+    app.handle(ord("j"), 40)
+    assert app.message == ""
+
+
+def test_a_new_version_notice_does_not_hide_the_keys(db, monkeypatch):
+    app = top.App("/r", 5)
+    app.reload()
+    monkeypatch.setattr(top.stale, "code_mtime", lambda: app.code_time + 10)
+    app.last_input = time.time()
+    assert not app.restart_due(time.time()) and "새 버전" in app.message
+    scr = FakeScreen(20, 80)
+    app.draw(scr)
+    assert "상세" in scr.line(19)
+
+
 def test_draw_left_tabs(db):
     app = top.App("/r", 5)
     app.reload()
@@ -1295,12 +1341,12 @@ def test_task_board_tab_filter_focus_and_detail(db, monkeypatch):
     assert app.active == 1 and sec.tab == "할 일 2" and sec.meta["waiting"] == 2
     rows = [(it.cells[0][0], it.cells[1][0], it.cells[2][0]) for it in sec.items]
     # 주인 세션에 권한 창이 떠 있으면 둘 다 응답 대기로 묶이고, 묶음 첫 줄에만 상태 이름
-    assert rows[0][0] == "선택 대기 2" and rows[1][0] == "" and rows[2] == ("최근 완료 1", f"✓ #{c}", "끝난 일")
+    assert rows[0][0] == "내 답 필요 2" and rows[1][0] == "" and rows[2] == ("최근 완료 1", f"✓ #{c}", "끝난 일")
     assert "권한 확인 대기 2분" in sec.items[0].text and "할 일 담당" in sec.items[0].text
-    assert "할 일 진행 2 · 선택 대기 2 · 유휴 0" in app.sections[0].items[0].text
-    # f: 상태 거르기 (전체 → 선택 대기 → 세션 끝남 → 유휴 → 진행 중 …)
+    assert "할 일 진행 2 · 내 답 필요 2 · 유휴 0" in app.sections[0].items[0].text
+    # f: 상태 거르기 (전체 → 내 답 필요 → 세션 끝남 → 유휴 → 진행 중 …)
     app.handle(ord("f"), 40)
-    assert app.task_filter == "waiting-user" and "거름: 선택 대기" in app.sections[1].title
+    assert app.task_filter == "waiting-user" and "거름: 내 답 필요" in app.sections[1].title
     app.handle(ord("f"), 40)
     assert app.task_filter == top.tasks.OWNER_ENDED and "거름: 세션 끝남 · 확인 필요" in app.sections[1].title
     app.handle(ord("f"), 40)
@@ -2480,6 +2526,216 @@ def test_docs_tab_follows_language(db, tmp_path, monkeypatch):
     assert top_docs.path("docs/tour").name == "tour.md"
     assert top_docs.sections(top_docs.read("README")) == [
         ("(intro)", "# stoner\nintro"), ("Install", "```\n## not a heading\n```")]
+
+
+def test_refresh_keeps_the_chosen_event_task_and_work(db):
+    conn, _ = db
+    now = time.time()
+
+    def event(text, at):
+        return conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source,work_unit_id) VALUES(?,'x',?,'{}','sync','DP-1')",
+                            (at, text)).lastrowid
+    with conn:
+        ids = [event(f"이벤트 {i}", now + i) for i in range(3)]
+        tids = [top.tasks.add(conn, f"할 일 {i}", now - i, state="waiting-user") for i in range(3)]
+    app = top.App("/r", 5)
+    app.reload()
+    board = next(i for i, sec in enumerate(app.sections) if sec.meta.get("board"))
+    app.cursor[board] = next(i for i, x in enumerate(app.sections[board].items) if x.ref == str(tids[1]))
+    app.open_detail("unit", "DP-1")
+    app.dcursor = next(i for i, x in enumerate(app.detail[1]) if getattr(x, "ref", None) == str(ids[1]))
+    app.scroll = 1
+    row = app.dcursor
+    with conn:
+        event("새 이벤트", now + 9)
+        top.tasks.add(conn, "새 할 일", now + 9, state="waiting-user")
+    app.reload()
+    assert app.detail[1][app.dcursor].ref == str(ids[1]) and (app.dcursor, app.scroll) == (row + 1, 2)
+    assert app.sections[board].items[app.cursor[board]].ref == str(tids[1])
+    app.handle(10, 40)
+    with conn:
+        event("또 새 이벤트", now + 10)
+    app.handle(27, 40)
+    assert app.detail[1][app.dcursor].ref == str(ids[1])  # 읽고 돌아와도 같은 이벤트
+
+
+def test_terminal_answer_ends_the_wait_and_shows_when_it_is_read(db, monkeypatch):
+    """터미널에서 회신 질문에 답하면 '선택 대기'가 바로 풀리고, 목록이 보냄 → 읽음 → 다시 시작을 보여 줌."""
+    from stoner import lanes
+    conn, _ = db
+    now = time.time()
+    monkeypatch.setattr(top.adapters, "push", lambda *a: None)
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value="sess-1", subject="파티션", body="정하기", now=now - 3000)
+        tid = top.tasks.add(conn, "파티션 수 정하기", now - 3000, owner="sess-1", handoff_id=hid)
+        asked = mailbox.send(conn, kind="reply", sender="sess-1", to_type="session", to_value="boss", reply_to=hid, body="24개로 할까요?", now=now - 2400)
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=? WHERE session_id='sess-1'", (now - 2500, now - 2400))
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,reply_id) VALUES('sess-1',?,?,?)", (now - 2400, lanes.REPLY_REASON, asked))
+
+    def shown(at=None):
+        row = top.tasks.detail(conn, tid, at or time.time())
+        return row.shown_state, row.quiet_since is not None, top.tasks.answer_label(row, at or time.time())
+
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 1
+    app.cursor[1] = next(i for i, it in enumerate(app.sections[1].items) if it.ref == str(tid))
+    assert shown()[0] == "waiting-user"
+    app.handle(ord("m"), 40)
+    app.compose["text"] = "네, 24개로 해 주세요"
+    app.send_compose()
+    assert app.message.startswith("답 보냄")
+    mid, parent = conn.execute("SELECT id, reply_to FROM message WHERE sender='user'").fetchone()
+    assert parent == hid and conn.execute("SELECT cleared_at IS NOT NULL FROM session_wait").fetchone() == (1,)
+    assert shown()[1:] == (False, "답 보냄 · 읽기를 기다리는 중")
+    app.reload()
+    app.draw(screen := FakeScreen(40, 132))
+    assert any("답 보냄" in screen.line(y) for y in range(40))
+    assert shown(time.time() + 600)[1:] == (False, "⚠ 답을 10분째 안 읽음")
+    with conn:  # 읽은 것만으로는 다시 일한다고 하지 않음
+        mailbox.mark_delivered(conn, [mid], "sess-1", "hook-inject", time.time())
+        conn.execute("UPDATE agent_session SET turn_ended_at=? WHERE session_id='sess-1'", (now - 2400,))
+    assert shown() == ("idle", False, "답 읽음")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=?, turn_ended_at=NULL WHERE session_id='sess-1'", (time.time(), time.time()))
+    assert shown() == ("working", False, "답 읽음 · 다시 시작함")
+    assert shown(time.time() + 3600)[2] == ""
+
+
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_reply_question_is_shown_only_on_its_own_task(db, cols):
+    from stoner import lanes
+    conn, _ = db
+    now = time.time()
+    with conn:
+        asked = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value="sess-1", subject="파티션", body="정하기", now=now - 60)
+        other = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value="sess-1", subject="다른 일", body="하기", now=now - 50)
+        for mid, title in ((asked, "파티션 수 정하기"), (other, "다른 일")):
+            tid = top.tasks.add(conn, title, now - 40, owner="sess-1")
+            conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (mid, tid))
+        body = "비교했습니다.\n\n24개로 할까요? token=abc_credential_that_must_be_masked 로 확인했습니다. 진행할까요?"
+        reply = mailbox.send(conn, kind="reply", sender="sess-1", to_type="session", to_value="boss", reply_to=asked, body=body, now=now - 30)
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,reply_id) VALUES('sess-1',?,?,?)",
+                     (now - 1200, lanes.REPLY_REASON, reply))
+    app = top.App("/r", 5)
+    app.reload()
+    screen = FakeScreen(40, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(40)]
+    mine = next(i for i, line in enumerate(lines) if "파티션 수" in line)
+    assert "24개로" in lines[mine] + lines[mine + 1]
+    assert sum("24개로" in line for line in lines) == 1  # 같은 세션의 다른 할 일에는 안 붙음
+    app.active = 2
+    app.draw(screen := FakeScreen(40, cols))
+    assert any("회신 질문 대기 20분 · 24개로" in screen.line(y) for y in range(40))
+    detail = top.detail(conn, "session", "sess-1", now, "/r", cols=60)[1]
+    texts = [getattr(x, "text", x) for x in detail]
+    asking = "".join(texts[next(i for i, x in enumerate(texts) if "회신 질문 대기" in x) + 1:][:3])
+    assert "24개로 할까요?" in asking and "abc_credential" not in asking and ("message", reply) in [(getattr(x, "kind", None), getattr(x, "ref", None)) for x in detail]
+    text = top.once("/r", 200)
+    assert "회신 질문 대기 20분" in text and "24개로" not in text
+    links = {}
+    for tid, in conn.execute("SELECT id FROM task WHERE handoff_id IN (?, ?) ORDER BY id", (asked, other)).fetchall():
+        links[tid] = [x.ref for x in top.detail(conn, "task", str(tid), now, "/r", cols=60)[1] if getattr(x, "ref", None) == reply]
+    assert [bool(found) for found in links.values()] == [True, False]  # 다른 할 일 상세에는 그 회신을 붙이지 않음
+    # 묻는 말을 찾지 못하면 다음 할 일을 그대로 둠
+    with conn:
+        conn.execute("UPDATE message SET body='정리했습니다.' WHERE id=?", (reply,))
+        conn.execute("UPDATE task SET next_step='리뷰 반영하기' WHERE handoff_id=?", (asked,))
+    app.active = 1
+    app.reload()
+    app.draw(screen := FakeScreen(40, cols))
+    body = "".join(screen.line(y) for y in range(40))
+    assert ("리뷰 반영" if cols >= 80 else "다음:") in body and "정리했습니다" not in body
+
+
+@pytest.mark.parametrize("style", ["badge", "panel", "table"])
+@pytest.mark.parametrize("cols", [48, 60, 80, 100, 132, 145, 170])
+def test_message_list_always_has_the_time(db, cols, style, monkeypatch):
+    conn, _ = db
+    now = time.time()
+    noon = time.mktime((*time.localtime(now)[:3], 12, 34, 0, 0, 0, -1))
+    with conn:
+        store.set_setting(conn, "tui_style", style)
+        conn.execute("DELETE FROM message")
+        for subject, at in (("오늘 온 긴 제목의 메시지입니다", noon), ("그저께 메시지", noon - 2 * 86400)):
+            mailbox.send(conn, kind="event", sender="sess-1", to_type="session", to_value="sess-1", subject=subject, body="x", now=at)
+        local = mailbox.send(conn, kind="event", sender="sess-1", to_type="session", to_value="sess-1", body="로컬 저장", now=noon)
+        conn.execute("UPDATE message SET to_type='top' WHERE id=?", (local,))  # 가장 긴 상태 글 (Saved locally)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, sec in enumerate(app.sections) if sec.meta.get("messages"))
+    screen = FakeScreen(30, cols)
+    app.draw(screen)
+    lines = [screen.line(y) for y in range(30)]
+    if style == "badge":  # 상태 글이 긴 영어 48열에서도
+        monkeypatch.setenv("STONER_LANG", "en")
+        app.reload()
+        app.draw(english := FakeScreen(30, cols))
+        assert any("12:34" in english.line(y) for y in range(30))
+    # 넓은 화면은 옆 미리보기에도 제목이 나옴 → 시각이 붙은 목록 줄을 찾음
+    day = time.strftime("%m-%d", time.localtime(noon - 2 * 86400))
+    today = next(line for line in lines if "오늘 온" in line and "12:34" in line)
+    assert any("그저께" in line and day in line for line in lines)
+    if cols >= 100:
+        assert "→" in today.split("12:34")[0]  # 보낸 쪽 → 받는 쪽이 들어가던 폭에서는 그대로
+    if cols <= 80:
+        assert today.rstrip(" │").endswith("12:34")  # 좁은 폭에서는 마지막 열
+
+
+def test_same_row_handles_repeats_and_missing_rows():
+    a, b = top.Item("a", "session", "1"), top.Item("b", "session", "2")
+    assert top.same_row(["x", a, b, a], 3, ["x", "y", a, b, a]) == 4  # 두 번째 a
+    assert top.same_row([a, b], 1, [a]) == 0 and top.same_row(["x", "y"], 1, ["x", "y", "z"]) == 1
+    assert top.same_row([], 0, []) == 0 and top.same_row([a], 0, []) == 0
+
+
+def test_details_open_linked_work_task_and_session(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES('boss-session','claude',?,?,?,?)",
+                     (os.getpid(), now, now, "아주 긴 제목의 담당 세션 " * 5))
+        mid = mailbox.send(conn, kind="handoff", sender="boss-session", to_type="session", to_value="sess-1", subject="묶음",
+                           body="본문", now=now)
+        tid = top.tasks.add(conn, "연결된 할 일", now, owner="sess-1")
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (mid, tid))
+        conn.execute("UPDATE message SET ticket_key='DP-1' WHERE id=?", (mid,))
+        noted = top.memo.add(conn, "연결된 메모", now=now, ticket="DP-1", notify=False)
+        loose = top.memo.add(conn, "혼자 있는 메모", now=now, notify=False)
+        gone = mailbox.send(conn, kind="event", sender="missing-session", to_type="session", to_value="sess-1", body="x", now=now)
+
+        conn.execute("UPDATE message SET ticket_key='NOPE-9' WHERE id=?", (gone,))
+
+    def links(kind, ref):
+        return [(line.kind, line.ref) for line in top.detail(conn, kind, str(ref), now, "/r")[1]
+                if isinstance(line, top.Item) and str(line.kind).startswith("open_")]
+
+    assert links("message", mid) == [("open_session", "boss-session"), ("open_session", "sess-1"),
+                                     ("open_task", str(tid)), ("open_unit", "DP-1")]
+    texts = [getattr(line, "text", line) for line in top.detail(conn, "message", mid, now, "/r")[1]]
+    assert texts[1].startswith("보낸 쪽     boss-ses  아주 긴 제목") and texts[2].startswith("받는 쪽     sess-1  ")
+    assert any("missing-session" in getattr(line, "text", line) or "missing-" in getattr(line, "text", line)
+               for line in top.detail(conn, "message", gone, now, "/r")[1][:3])
+    assert links("memo", noted) == [("open_unit", "DP-1")]
+    assert links("memo", loose) == []  # 연결된 작업이 없으면 이동하지 않음
+    assert ("open_unit", "NOPE-9") not in links("message", gone)  # 기록에 없는 티켓은 글자로만
+    with conn:
+        eid = conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source,work_unit_id) VALUES(?,'jira_status',?,'{}','sync','DP-1')",
+                           (now + 5, "아주 긴 이벤트 " * 12 + "끝")).lastrowid
+    event = next(line for line in top.detail(conn, "unit", "DP-1", now, "/r")[1] if getattr(line, "kind", None) == "event")
+    assert event.ref == str(eid)
+    assert "끝" in "".join(getattr(x, "text", x) for x in top.detail(conn, "event", event.ref, now, "/r", cols=40)[1])
+    assert links("event", eid) == [("open_unit", "DP-1")]
+    app = top.App("/r", 5)
+    app.reload()
+    app.open_detail("message", mid)
+    for kind, expected in (("open_task", "task"), ("open_unit", "unit"), ("open_session", "session")):
+        app.dcursor = here = next(i for i, line in enumerate(app.detail[1]) if getattr(line, "kind", None) == kind)
+        app.handle(10, 40)
+        assert app.detail[2] == expected
+        app.handle(27, 40)
+        assert app.detail[2:] == ("message", mid) and app.dcursor == here
 
 
 def test_docs_render_markdown_for_the_terminal():

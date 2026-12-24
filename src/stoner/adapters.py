@@ -310,8 +310,21 @@ def cmux_message(surface: str, notice: str) -> bool:
                env=_cmux_env()) is not None
 
 
-def cmux_surface_of(pid: int | None) -> str | None:
+def cmux_surfaces() -> list[dict]:
+    """모든 cmux 탭(surface). cmux 가 없거나 못 읽으면 빈 목록."""
+    exe = cmux_cli()
+    out = run([exe, "--json", "--id-format", "both", "tree", "--all"], timeout=5, env=_cmux_env()) if exe else None
+    try:
+        data = json.loads(out) if out else {}
+    except ValueError:
+        return []
+    return [surface for win in data.get("windows") or [] for ws in win.get("workspaces") or []
+            for pane in ws.get("panes") or [] for surface in pane.get("surfaces") or []]
+
+
+def cmux_surface_of(pid: int | None, surfaces=None) -> str | None:
     """에이전트 프로세스의 tty 와 같은 cmux surface (cmux tree --json 의 tty). 못 찾으면 None.
+    surfaces: 탭 목록을 주는 함수 (여러 세션을 한 번에 볼 때 목록을 한 번만 읽게). 없으면 새로 읽음.
     hook 이 기록한 CMUX_SURFACE_ID 는 알림 대상으로 믿지 않음: herdr 안 세션은 바깥 cmux 탭 값을 물려받고,
     실제로 dispatcher 세션에 다른 탭 값이 기록돼 재촉이 엉뚱한 탭으로 간 일이 있음."""
     exe = cmux_cli()
@@ -320,23 +333,39 @@ def cmux_surface_of(pid: int | None) -> str | None:
     tty = (run(["ps", "-o", "tty=", "-p", str(pid)], timeout=5) or "").strip()
     if not tty or tty.startswith("?"):
         return None
-    out = run([exe, "--json", "--id-format", "both", "tree", "--all"], timeout=5, env=_cmux_env())
-    try:
-        data = json.loads(out) if out else {}
-    except ValueError:
-        return None
-    surfaces = [surface for win in data.get("windows") or [] for ws in win.get("workspaces") or []
-                for pane in ws.get("panes") or [] for surface in pane.get("surfaces") or []]
-    for surface in surfaces:
+    tabs = (surfaces or cmux_surfaces)()
+    for surface in tabs:
         if surface.get("tty") == tty and surface.get("id"):
             return surface["id"]
-    # `cmux new-workspace --command` 로 띄운 탭(dispatcher 등)은 cmux tree 에 tty 가 없음.
-    # 그때만 프로세스 환경의 CMUX_SURFACE_ID 를 씀. tty 가 있는 탭이면 쓰지 않음 — herdr 안 세션은
-    # 바깥 탭(셸이라 tty 있음)의 값을 물려받기 때문
+    return cmux_surface_by_env(pid, tabs)
+
+
+def cmux_surface_by_env(pid: int, tabs: list[dict]) -> str | None:
+    """`cmux new-workspace --command` 로 띄운 탭(stoner 가 띄운 작업 세션·dispatcher)은 cmux tree 에 tty 가 없음.
+    그때만 프로세스 환경의 CMUX_SURFACE_ID 를 씀. tty 가 있는 탭이면 쓰지 않음 — herdr 안 세션은
+    바깥 탭(셸이라 tty 있음)의 값을 물려받기 때문. 그 탭 안의 tmux·script 등에서 뜬 세션도 값을 물려받으므로, cmux 가 그 탭에
+    직접 띄운 터미널에서 도는 프로세스일 때만 씀 (남의 탭에 글을 넣지 않게)."""
     env_surface = _process_env(pid).get("CMUX_SURFACE_ID")
-    if env_surface and any(x.get("id") == env_surface and not x.get("tty") for x in surfaces):
+    if env_surface and any(x.get("id") == env_surface and not x.get("tty") for x in tabs) and _started_by_cmux(pid):
         return env_surface
     return None
+
+
+def _started_by_cmux(pid: int) -> bool:
+    """조상을 거슬러 갈 때 같은 tty 가 이어지다 바로 cmux 앱이 나오는지 (실측: claude ← zsh ← login ← cmux).
+    중간에 tmux 서버나 다른 tty 가 끼면 그 탭의 터미널이 아님. 확인하지 못하면 False.
+    하나씩 읽음: 전체 목록은 한 번에 200ms, 하나는 4ms (실측)."""
+    tty = None
+    for _ in range(12):
+        parts = (run(["ps", "-o", "ppid=,tty=,comm=", "-p", str(pid)], timeout=2) or "").split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            return False
+        if tty is None:
+            tty = parts[1]
+        elif parts[1] != tty:
+            return "?" in parts[1] and os.path.basename(parts[2].strip()).startswith("cmux")
+        pid = int(parts[0])
+    return False
 
 
 def _process_env(pid: int) -> dict[str, str]:
@@ -387,12 +416,13 @@ def herdr_terminal(session_id: str) -> Term | None:
     return Term("herdr", panes[0]) if len(panes) == 1 else None
 
 
-def terminal_of(pid: int | None, session_id: str, pick=None) -> Term | None:
+def terminal_of(pid: int | None, session_id: str, pick=None, surfaces=None) -> Term | None:
     """세션이 도는 터미널. 프로세스 tty 로 cmux 탭 → herdr pane (herdr 안 세션은 tty 가 herdr pane 것이라
     cmux 탭과 안 맞음) → Orca 터미널 순. herdr 를 Orca 보다 먼저 보는 건 Orca 안에서 띄운 herdr 의 세션이
     Orca 터미널 handle 을 물려받기 때문. 모두 못 찾으면 None.
-    herdr pane 후보가 여럿이고 pick(Term → bool)을 주면 pick 이 맞다는 pane 하나만 (못 고르면 None)."""
-    surface = cmux_surface_of(pid)
+    herdr pane 후보가 여럿이고 pick(Term → bool)을 주면 pick 이 맞다는 pane 하나만 (못 고르면 None).
+    surfaces: cmux 탭 목록을 주는 함수 (cmux_surface_of 참고)."""
+    surface = cmux_surface_of(pid, surfaces) if surfaces else cmux_surface_of(pid)
     if surface:
         return Term("cmux", surface)
     terms = [Term("herdr", pane) for pane in herdr_panes(session_id)]
@@ -507,8 +537,9 @@ def deliver_later(session: str | None = None) -> None:
     """`stoner deliver` 를 떼어 놓고 실행 (hook 을 기다리게 하지 않음). Codex 턴이 끝날 때(Stop) 쓰는 깨우기 대기자를
     hook 이 커밋한 뒤에 push 가 보게 하려고 따로 띄움. 실패는 무시 (watchdog·다음 send 가 다시 시도)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "CLAUDE_CODE_"))}
+    from stoner import distribution
     try:
-        command = [sys.executable, "-m", "stoner.entry", "deliver"]
+        command = [distribution.python(), "-m", "stoner.entry", "deliver"]
         if session:
             command.append(f"--session={session}")
         subprocess.Popen(command, stdin=subprocess.DEVNULL,

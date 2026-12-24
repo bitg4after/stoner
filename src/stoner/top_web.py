@@ -20,6 +20,10 @@ t = i18n.translator({
         "The write-mode web can't be opened from an agent session ({names}) — run it in your own terminal, or use --read-only",
     "웹 열기: {url}": "Open dashboard: {url}",
     "종료: stoner top --web-stop": "Stop with stoner top --web-stop",
+    "업데이트 전 대시보드 {n}개는 쓰던 글이 없으면 곧 스스로 꺼짐. 다른 브라우저는 새 창의 더보기 → 다른 브라우저 연결에서 다시 연결":
+        "{n} dashboard(s) from before the update will stop on their own once no page holds unsent text. To use another browser again, choose More → Connect browser in the new window",
+    "어느 코드로 열었는지 알 수 없는 대시보드 {n}개가 떠 있음. 필요 없으면 stoner top --web-stop 뒤 다시 열기 (이 DB 의 대시보드가 모두 꺼짐)":
+        "{n} running dashboard(s) did not record which code opened them. If you do not need them, run stoner top --web-stop and open again (stops every dashboard for this DB)",
     "웹 대시보드 종료": "Dashboard stopped",
     "실행 중인 웹 대시보드 없음": "No dashboard is running",
     "웹 대시보드에 연결할 수 없음": "Could not reach the dashboard",
@@ -66,8 +70,17 @@ INSTANCE = "/api/dashboard-instance"
 # 다른 브라우저 연결: 운영자 브라우저가 1회용 코드를 받고(pair), 다른 브라우저가 그 코드로 자기 운영자 키를 받음(claim).
 # 키·코드는 daemon 메모리에만 있어서 daemon 이 끝나면 전부 폐기됨.
 OPERATOR_POSTS = ("/api/operator/pair", "/api/operator/claim", "/api/operator/browsers", "/api/operator/revoke")
+# token 은 제어 파일에 있어 같은 계정의 작업 세션도 읽을 수 있음 → 사용자로서 하는 일(확인창 답·탭 키 입력·메시지·설정·정리 적용)은
+# 운영자 키가 있어야 받음. 여기 있는 것만 token 으로 됨: 세션이 stoner 명령으로도 할 수 있거나 아무것도 정하지 않는 쓰기.
+TOKEN_POSTS = re.compile(r"/api/(?:memos(?:/[0-9]+)?|tasks/[0-9]+(?:/state)?|sessions/[A-Za-z0-9_-]+/focus"
+                         r"|report/(?:weekly|receipt)/publish|clean/start|operator/claim|dashboard-instance)")
 PAIR_TTL = 60.0
 PAIR_MAX = 8  # 동시에 살아 있는 연결 코드 상한
+# 업데이트로 바뀐 대시보드의 마무리 (Server.retire): 열려 있는 화면이 끝날 때까지 기다렸다가 스스로 끝남
+PAGE = re.compile(r"([A-Za-z0-9-]{1,64})(?:;(draft|closed))?")
+PAGE_KEEP = 60.0  # 화면의 마지막 요청 뒤 기다리는 시간. 갱신 주기가 더 길면 그 주기보다 길게 (Server.page_keep)
+DRAFT_KEEP = 24 * 3600.0  # 보내지 않은 글이 있는 화면은 가려져 있어도 이만큼
+RETIRE_CHECK = 5.0
 
 
 def startup_language() -> str:
@@ -189,6 +202,8 @@ def _assets(interval: int, lang: str, writable: bool):
         "/dispatcher.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatcher.js").read_bytes()),
         "/dispatch-inbox.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-inbox.js").read_bytes()),
         "/dispatch-history.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-history.js").read_bytes()),
+        "/board.js": ("application/javascript; charset=utf-8", (ASSETS / "board.js").read_bytes()),
+        "/board.css": ("text/css; charset=utf-8", (ASSETS / "board.css").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
         "/dashboard.js": ("application/javascript; charset=utf-8", (ASSETS / "dashboard.js").read_bytes()),
         "/clean.js": ("application/javascript; charset=utf-8", (ASSETS / "clean.js").read_bytes()),
@@ -208,6 +223,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        if self.server.retiring:
+            self.send_header("X-Stoner-Retired", "1")
         # mermaid 가 그린 SVG 는 안에 <style> 을 넣어서 인라인 스타일만 허용 (img·font·connect 는 그대로 막혀
         # 스타일로 밖에 내보낼 길은 없음). 스크립트는 여전히 'self' 만
         # img-src data: 는 팔레트 색 돌 파비콘 (data: SVG) 용
@@ -234,13 +251,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def _has_token(self):
         tokens = self.headers.get_all("X-Stoner-Token") or []
-        return len(tokens) == 1 and tokens[0].isascii() and secrets.compare_digest(tokens[0], self.server.token)
+        if len(tokens) != 1 or not tokens[0].isascii() or not secrets.compare_digest(tokens[0], self.server.token):
+            return False
+        self.server.seen(self.headers.get("X-Stoner-Page"))
+        return True
 
     def _operator_key(self) -> str | None:
         keys = self.headers.get_all("X-Stoner-Operator") or []
         if len(keys) != 1 or not keys[0].isascii():
             return None
         return next((k for k in self.server.operators if secrets.compare_digest(keys[0], k)), None)
+
+    def _connected(self) -> bool:
+        """사용자로서 답할 수 있는 브라우저인지. 임시 Codex 창의 token 은 파일에 남지 않고 그 창에만 있음."""
+        return bool(self.server.codex or self._operator_key())
 
     def _operator(self):
         # The token in the daemon's address file is not proof of an operator launch.
@@ -292,10 +316,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._send(401)
             return
-        if stop:
+        if stop and self.headers.get("X-Stoner-Retire") == "1":
+            server.retire()
+        elif stop:
             server.stopping = True
             # Close the listening socket before acknowledging stop; the accepted request stays open.
             server.socket.close()
+        elif self.headers.get("X-Stoner-Retire") == "0":
+            server.resume()
         self.send_response(204)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Stoner-Instance", "1")
@@ -314,6 +342,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest", TABS_CLOSE) and not self._operator():
             return
         if self.path in OPERATOR_POSTS and self.path != "/api/operator/claim" and not self._operator():
+            return
+        if not server.codex and not TOKEN_POSTS.fullmatch(self.path) and not self._operator():
             return
         if self.path == INSTANCE:
             self._instance(stop=True)
@@ -427,6 +457,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not server.dashboard.writable:
             self._send(405)
+            return
+        if not self._connected():  # 가림 규칙이 못 잡는 비밀값도 화면에는 그대로 있음
+            self._json(403, {"error": "operatorRequired"})
             return
         try:
             # 화면 읽기는 터미널 조회 표(세션 pid 등)를 봄 → 화면용 연결(읽기 표 제한)이 아니라 따로 읽기 전용 연결
@@ -573,7 +606,7 @@ class Handler(BaseHTTPRequestHandler):
                 if row is None:
                     self._send(404)
                 else:
-                    self._json(200, row)
+                    self._json(200, row if self._connected() else top_web_data.unanswerable(row))
             return
         try:
             since = parse_qs(url.query, max_num_fields=1).get("since", [""])[0]
@@ -582,7 +615,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             snapshot = server.snapshot(view, since)
-            if view in ("tasks", "responses") and snapshot is not None and self._operator_key():
+            if view == "board" and snapshot is not None and self._operator_key():
+                from stoner import top_history
+                snapshot = {**snapshot, "cards": top_history.with_board_questions(server.dashboard._connection(), snapshot["cards"])}
+            elif view in ("tasks", "responses") and snapshot is not None and self._operator_key():
                 # Never mutate the cached rows shared with token-only clients.
                 from stoner import top_history
                 conn, rows = server.dashboard._connection(), snapshot["rows"]
@@ -600,7 +636,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Scope this tab's drafts to its paired browser, outside the shared dashboard cache.
                 self._json(200, {**snapshot, "browserId": server.operators[self._operator_key()]["id"]})
             else:
-                self._json(200, snapshot)
+                self._json(200, snapshot if self._connected() else top_web_data.unanswerable(snapshot))
 
 
 class Server(HTTPServer):
@@ -639,21 +675,60 @@ class Server(HTTPServer):
         self.pairings: dict[str, float] = {}
         self.saved_writes = {}
         self.codex = None
-        self.managed = self.stopping = False
+        self.managed = self.stopping = self.retiring = False
+        self.pages: dict[str, float] = {}  # 화면 → 이때까지 기다림 (monotonic)
+        self.page_keep = max(PAGE_KEEP, interval + PAGE_KEEP / 2)
         self.weekly_report = top_web_report.WeeklyReport(store.data_dir() / "reports" / "web-weekly")
         self.receipt_report = top_web_report.ReceiptReport(store.data_dir() / "reports" / "web-receipt")
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"
 
+    def seen(self, page: str | None) -> None:
+        """요청을 보낸 화면. draft: 보내지 않은 글이 있음, closed: 닫히거나 새로 고치는 중 (다시 읽을 동안은 기다림)."""
+        if not (found := PAGE.fullmatch(page or "")):
+            return
+        name, state = found.groups()
+        self.pages[name] = time.monotonic() + (DRAFT_KEEP if state == "draft" else
+                                               PAGE_KEEP if state == "closed" else self.page_keep)
+        if len(self.pages) > 100:
+            del self.pages[min(self.pages, key=self.pages.get)]
+
+    def retire(self) -> None:
+        """새 버전이 떴음: 새 화면을 쓰라고 알리고, 쓰던 글과 만들던 리포트가 끝나면 스스로 끝남."""
+        if not self.retiring:
+            self.retiring, self.timeout = True, RETIRE_CHECK
+            self.retire_after = time.monotonic() + self.page_keep
+
+    def resume(self) -> None:
+        """같은 버전을 다시 열었음 (이전 버전으로 되돌린 경우): 계속 씀."""
+        self.retiring, self.timeout = False, None
+
+    def finished(self) -> bool:
+        if self.stopping or not self.retiring:
+            return self.stopping
+        now = time.monotonic()
+        working = self.pr_result.get("pending") or any(
+            job.future is not None and not job.future.done() for job in (self.weekly_report, self.receipt_report))
+        return not working and now >= self.retire_after and all(until <= now for until in self.pages.values())
+
     def snapshot(self, view, since):
         owner = self.codex
-        if not (owner and self.dashboard.writable and view in ("tasks", "sessions", "responses")):
+        if not (owner and self.dashboard.writable and view in ("tasks", "sessions", "responses", "board")):
             return self.dashboard.get(view, since)
         data = self.dashboard.get(view, "")
         revision = f"{data['revision']}.{owner.revision}"
         if revision == since:
             return None
+        if view == "board":
+            from stoner import top_board
+            threads = [thread for thread in owner.overlay("sessions", data["lang"]) if owner.pending or not owner.closed]
+            same = f"session:{owner.thread}"
+            known = next((card for card in data["cards"] if threads and card["id"] == same), None)
+            cards = [top_board.managed(owner.overlay("responses", data["lang"]) if owner.pending else [], thread, known)
+                     for thread in threads]
+            return {**data, "revision": revision, "cards": cards + [card for card in data["cards"] if card is not known],
+                    "responseCount": data["responseCount"] + len(owner.pending)}
         rows = [row for row in data["rows"] if view != "sessions" or row["id"] != owner.thread]
         return {**data, "revision": revision, "rows": owner.overlay(view, data["lang"]) + rows,
                 "responseCount": data.get("responseCount", 0) + len(owner.pending)}
@@ -692,7 +767,7 @@ def responses_once(root: str | None, cols: int) -> None:
         fields = [kind, name or row["sessionIdShort"], age]
         if not row.get("titleFromQuestion"):
             fields.append(title)
-        text = " · ".join(dict.fromkeys(fields))
+        text = " · ".join(dict.fromkeys(filter(None, fields)))
         print(top.fit("".join(c if c.isprintable() else " " for c in text), cols))
 
 
@@ -720,6 +795,13 @@ def run(root: str | None, interval: int, *, writable: bool = False, responses: b
         if url != public_url:
             print(t("웹 열기: {url}", url=url), flush=True)
         print(t("브라우저를 자동으로 열지 못했습니다. 위 주소를 열어 주세요"))
+    replaced, unknown = top_web_daemon.retire_replaced(writable)
+    if replaced:
+        print(t("업데이트 전 대시보드 {n}개는 쓰던 글이 없으면 곧 스스로 꺼짐. 다른 브라우저는 새 창의 더보기 → 다른 브라우저 연결에서 다시 연결",
+                n=replaced), flush=True)
+    if unknown:
+        print(t("어느 코드로 열었는지 알 수 없는 대시보드 {n}개가 떠 있음. 필요 없으면 stoner top --web-stop 뒤 다시 열기 (이 DB 의 대시보드가 모두 꺼짐)",
+                n=unknown), flush=True)
 
 
 def stop() -> None:

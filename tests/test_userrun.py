@@ -1,8 +1,11 @@
 """사용자 승인 원격 실행 (docs/spec/user-run-v1.md): 등록 → 승인 전용 대화 알림 → 사용자 코드 입력 → listen 이 실행.
 위협별 확인: 에이전트가 스스로 실행 못 함, 등록 뒤 바꿔치기, 재사용, 채널 위장, DB 조작."""
+import contextlib
 import hashlib
 import os
 import re
+import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -11,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from stoner import cli, hook, ingress, mailbox, store, userrun
+from stoner import cli, hook, ingress, mailbox, rerun, store, userrun
 from stoner.channels import ChannelError, Inbound
 
 OWNER, OTHER, STRANGER = "111", "222", "999"
@@ -30,7 +33,7 @@ class FakeChannel:
         self.edits: list[tuple[str, str, str]] = []
         self.docs: list[tuple[str, str, bytes]] = []  # send_document 로 받은 (대화, 이름, 바이트)
         self.members = 2                               # 승인 전용 대화 인원 (봇 + 사용자)
-        self.fail = False
+        self.fail = self.crowd_fail = False
         self.on_reply = None                           # 글을 보낼 때마다 부를 것 (보내는 사이에 끼어드는 프로세스 흉내)
         self._next = 900
 
@@ -56,6 +59,8 @@ class FakeChannel:
         return f"{thread_ref}:{self._next}"
 
     def member_count(self, thread_ref):
+        if self.crowd_fail:
+            raise ChannelError("down")
         return self.members
 
     def edit_message(self, thread_ref, external_id, text):
@@ -881,7 +886,7 @@ def test_listen_restart_closes_announced_requests(env):
     userrun.flush(env.conn, env.ch, T0 + 5, log=quiet)
     assert row(env, run_id)["state"] == "canceled" and "listen 이 다시 시작돼" in row(env, run_id)["error"]
     assert len(env.ch.sent) == sent and env.ch.edits[-1][:2] == (RUN_CHAT, code_post)  # 새 글 없이 옛 코드 글만 무효로
-    assert any("다시 등록 필요" in b for b in told(env))
+    assert any("다시 등록" in b for b in told(env))
     again = register(env, path, now=T0 + 6)
     assert again != run_id
     m, r = type_code(env, announce(env, now=T0 + 7), n=2, now=T0 + 8)
@@ -912,7 +917,286 @@ def test_run_interrupted_by_restart_is_marked_lost_not_rerun(env):
     userrun.flush(env.conn, env.ch, T0 + 60, log=quiet)
     assert row(env, run_id)["state"] == "lost" and "결과를 확인하지 못함" in env.ch.sent[-1][1]
     userrun.flush(env.conn, env.ch, T0 + 61, log=quiet)
-    assert ran(env) == 0 and any("확인하지 못함" in b for b in told(env))
+    assert ran(env) == 0 and any("아직 돌고 있을 수 있음 → 다시 등록하지 말고" in b for b in told(env))
+
+
+@pytest.fixture
+def orphan(env):
+    """listen 이 스크립트를 띄우고 죽은 상태: 실제 자식 프로세스가 execute 를 돌리다 SIGKILL 됨. (스크립트가 만들 파일, 요청 ID, pid)."""
+    import signal
+    pids = []
+
+    def start(body):
+        flag, go = env.mark.with_name("half"), env.mark.with_name("go")
+        run_id = register(env, script(env, body=f"echo step 1\ntouch {flag}\nwhile [ ! -f {go} ]; do sleep 0.05; done\n{body}"))
+        m, r = type_code(env, announce(env))
+        listen = os.fork()
+        if listen == 0:
+            try:
+                userrun.execute(store.connect(), env.ch, r.run, m.external_id, log=quiet)
+            finally:
+                os._exit(0)
+        end = time.time() + 20
+        while time.time() < end and not (flag.exists() and row(env, run_id)["pid"]):
+            time.sleep(0.05)
+        os.kill(listen, signal.SIGKILL)
+        os.waitpid(listen, 0)
+        pids.append(row(env, run_id)["pid"])
+        userrun.reset()
+        return go, run_id, pids[-1]
+
+    yield start
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def rounds_until(env, done):
+    end = time.time() + 20
+    while time.time() < end and not done():
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+        time.sleep(0.05)
+    assert done()
+
+
+def test_script_survives_a_listen_restart_and_is_reported(env, orphan):
+    """배포 스크립트가 진행 상황을 찍는 순간 죽어 점검 화면만 켜진 채 남았고, 알림은 '아직 돌고 있을 수 있음' 이었음."""
+    go, run_id, _ = orphan(f"echo step 2\nsleep 0.3\necho step 3\necho ran >> {env.mark}\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "running" and "계속 돌고 있음" in env.ch.sent[-1][1]
+    assert userrun.busy()                                         # 다른 스크립트가 겹쳐 돌지 않음
+    go.touch()
+    rounds_until(env, lambda: row(env, run_id)["state"] != "running")
+    assert ran(env) == 1                                          # 재시작 뒤의 출력(step 2)에서 죽지 않고 끝까지 감
+    assert Path(row(env, run_id)["output_path"]).read_text() == "step 1\nstep 2\nstep 3\n"
+    assert row(env, run_id)["state"] == "lost" and "끝났지만" in env.ch.sent[-1][1]
+    assert "job.sh" in env.ch.sent[-1][1]                          # 잠금 화면에서도 무엇이 끝났는지 보이게
+    assert "실제 상태를 먼저 확인" in told(env)[-1] and not userrun.busy()
+
+
+def test_script_from_before_a_restart_can_be_stopped(env, orphan):
+    _, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert "중단 신호 보냄" in userrun.stop()
+    rounds_until(env, lambda: row(env, run_id)["state"] != "running")
+    assert row(env, run_id)["state"] == "stopped" and "중단함" in env.ch.sent[-1][1]
+
+
+def test_time_limit_still_applies_after_a_restart(env, orphan):
+    _, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    store.set_setting(env.conn, userrun.ENABLED, "off")           # 도는 사이 /run off 를 해도 제한 시간은 그대로
+    env.conn.commit()
+    userrun.flush(env.conn, env.ch, time.time() + userrun.TIMEOUT_MAX + 1, log=quiet)
+    rounds_until(env, lambda: row(env, run_id)["state"] != "running")
+    assert row(env, run_id)["state"] == "timeout"
+
+
+def test_number_taken_over_by_another_process_is_let_go_and_never_signalled(env, orphan, monkeypatch):
+    """이어받은 뒤 스크립트가 끝나고 번호가 다른 프로세스에 가면, 그 프로세스에 종료 신호를 보내거나 영영 기다리지 않게."""
+    _, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    proc, sent = userrun._slot.proc, []
+    monkeypatch.setattr(userrun.os, "killpg", lambda pid, sig: sent.append(sig))
+    real = userrun._born
+    monkeypatch.setattr(userrun, "_born", lambda p: None)          # 확인하지 못함: 신호를 보내지 않고 기다림
+    assert "잠시 뒤 다시" in userrun.stop() and sent == [] and proc.poll() is None
+    monkeypatch.setattr(userrun, "_born", lambda p: real(p) + 40)  # 같은 번호, 다른 시작 시각
+    assert userrun._kill(proc, 15) is False and sent == []
+    assert userrun.stop() == "실행 중인 것 없음"
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "lost" and not userrun.busy() and sent == []
+
+
+def test_waiting_turn_also_holds_back_an_upgrade(monkeypatch):
+    from stoner import batch
+    assert not userrun.busy()
+    monkeypatch.setattr(batch, "_queue", [("abc123", "me", None, "card")])
+    assert userrun.busy() == "#abc123"
+
+
+def test_slow_first_round_does_not_call_a_live_script_ended(env, orphan):
+    """앞 단계가 1분 넘게 걸리면 (채널 시간 초과) 회차 시각이 낡아, 산 스크립트를 끝났다고 알리고 다른 스크립트를 띄울 수 있었음."""
+    _, run_id, _ = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time() - 90, log=quiet)
+    assert row(env, run_id)["state"] == "running" and userrun.busy() and "계속 돌고 있음" in env.ch.sent[-1][1]
+
+
+def test_unreadable_process_list_is_not_an_ending(env, orphan, monkeypatch):
+    _, run_id, _ = orphan("true\n")
+    other = register(env, script(env, "other.sh"), now=time.time())
+    real = userrun.subprocess.run
+    monkeypatch.setattr(userrun.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("ps", 5)))
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "running" and not userrun.busy()
+    assert row(env, other)["state"] == "requested"                # 앞 실행이 도는지 모르는 동안 새로 승인받아 겹치지 않게
+    monkeypatch.setattr(userrun.subprocess, "run", real)
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert userrun.busy()
+
+
+def test_ending_is_told_even_if_the_database_was_locked_then(env, orphan, monkeypatch):
+    go, run_id, pid = orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    go.touch()
+    end = time.time() + 20
+    while time.time() < end and userrun._slot.proc.poll() is None:
+        time.sleep(0.05)
+    lose = userrun._lose
+    monkeypatch.setattr(userrun, "_lose", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    monkeypatch.setattr(userrun, "_lose", lose)
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert row(env, run_id)["state"] == "lost" and "끝났지만" in env.ch.sent[-1][1] and not userrun.busy()
+
+
+def test_still_running_notice_is_sent_after_a_locked_round(env, orphan, monkeypatch):
+    _, run_id, _ = orphan("true\n")
+    real = userrun._tell
+    monkeypatch.setattr(userrun, "_tell", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert userrun.busy()
+    monkeypatch.setattr(userrun, "_tell", real)
+    for _ in range(2):
+        userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    assert sum("계속 돌고 있음" in t for _, t, _ in env.ch.sent) == 1 and "계속 돌고 있음" in told(env)[-1]
+
+
+def test_overdue_script_gets_a_chance_to_clean_up(env, orphan, monkeypatch):
+    orphan("true\n")
+    userrun.flush(env.conn, env.ch, time.time(), log=quiet)
+    sent = []
+    monkeypatch.setattr(userrun, "_kill", lambda proc, sig: sent.append(sig.name))
+    userrun.flush(env.conn, env.ch, time.time() + userrun.TIMEOUT_MAX * 9, log=quiet)  # 한참 늦게 봐도 SIGTERM 부터
+    assert sent == ["SIGTERM"]
+
+
+def relay_with(env, content):
+    fd = os.open(env.tmp / f"log{time.time_ns()}", os.O_RDWR | os.O_CREAT)
+    try:
+        return userrun._Relay(content, fd)
+    finally:
+        os.close(fd)
+
+
+def test_content_cut_off_by_a_dying_listen_is_not_run():
+    """listen 이 내용을 넘기다 죽으면 `rm -rf /srv/data/…` 가 `rm -rf /srv/d` 로 잘려 실행될 수 있었음."""
+    data = b"echo x\n" * 20000
+    r, w = os.pipe()
+    relay = subprocess.Popen([sys.executable, "-I", "-S", "-c", userrun.RELAY, str(len(data)), str(w), "0", "2"], pass_fds=(w,),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    os.close(w)
+    assert relay.communicate(data[:-3])[0] == b""  # 준비됐다고 알리지 않음
+    with os.fdopen(r, "rb") as f:
+        assert f.read() == b""
+
+
+@pytest.mark.parametrize("size", [0, 8192, 65536, 65537, 250_000])
+def test_relay_passes_the_whole_content(env, size):
+    data = os.urandom(size)
+    relay = relay_with(env, data)
+    os.close(relay.out)
+    with os.fdopen(relay.script, "rb") as f:
+        assert f.read() == data
+    assert relay.tail(5) == b"" and not relay.broken()
+
+
+def test_long_script_that_closes_its_output_early_runs_to_the_end(env):
+    path = script(env, body="exec >/dev/null 2>&1\nsleep 0.3\n" + ": pad pad pad\n" * 15000 + f"echo ran >> {env.mark}\n")
+    register(env, path)
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "done" and ran(env) == 1
+
+
+def test_relay_that_cannot_start_is_not_a_success(env, monkeypatch):
+    """전달 프로세스가 뜨지 못하면 스크립트는 빈 채로 끝나 '✅ 종료 코드 0' 으로 보였음."""
+    from stoner import distribution
+    monkeypatch.setattr(distribution, "python", lambda: "/usr/bin/false")
+    register(env, script(env))
+    m, r = type_code(env, announce(env))
+    fds = len(os.listdir("/dev/fd"))
+    assert execute(env, m, r) == "error" and ran(env) == 0
+    assert "실행 못 함" in env.ch.sent[-1][1] and len(os.listdir("/dev/fd")) == fds
+
+
+def test_relay_that_hangs_at_the_start_does_not_hold_the_slot(env, monkeypatch, tmp_path):
+    from stoner import distribution
+    stuck = tmp_path / "python"
+    stuck.write_text("#!/bin/sh\nexec /bin/sleep 60\n")
+    stuck.chmod(0o755)
+    monkeypatch.setattr(distribution, "python", lambda: str(stuck))
+    monkeypatch.setattr(userrun, "RELAY_START", 0.5)
+    register(env, script(env, body=": pad pad pad\n" * 15000))    # 파이프에 다 안 들어가는 크기
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "error" and not userrun.busy()
+
+
+def test_run_whose_relay_died_is_not_a_success(env):
+    """전달 프로세스가 죽으면 뒷부분이 안 넘어가도 앞부분만 돌고 0 으로 끝날 수 있음."""
+    go = env.mark.with_name("go")
+    path = script(env, body=f"while [ ! -f {go} ]; do sleep 0.05; done\n" + ": pad pad pad\n" * 15000 + f"echo ran >> {env.mark}\n")
+    run_id = register(env, path)
+    m, r = type_code(env, announce(env))
+    made = []
+    real = userrun._Relay.__init__
+
+    def spy(self, *a):
+        real(self, *a)
+        made.append(self)
+    userrun._Relay.__init__ = spy
+    try:
+        t = threading.Thread(target=lambda: userrun.execute(store.connect(), env.ch, r.run, m.external_id, log=quiet))
+        t.start()
+        end = time.time() + 20
+        while time.time() < end and not (made and row(env, run_id)["pid"]):
+            time.sleep(0.05)
+        made[0].proc.kill()
+        go.touch()
+        t.join(20)
+    finally:
+        userrun._Relay.__init__ = real
+    assert ran(env) == 0 and row(env, run_id)["state"] == "lost" and row(env, run_id)["exit_code"] is None
+    assert "결과를 모름" in env.ch.sent[-1][1] and "종료 코드 0" not in env.ch.sent[-1][1]
+
+
+def test_output_never_has_a_name_another_process_could_open(env):
+    """출력을 이름 있는 파일로 받으면 같은 사용자의 다른 프로세스가 미리 열어 둔 뒤 꾸민 출력을 결과 글에 넣을 수 있었음."""
+    run_id = register(env, script(env, body="ls \"$(dirname \"$1\")\" >/dev/null 2>&1; echo fine\n"))
+    m, r = type_code(env, announce(env))
+    seen = []
+    real = userrun._new_file
+    userrun._new_file = lambda folder, name: seen.append(name) or real(folder, name)
+    try:
+        assert execute(env, m, r) == "done"
+    finally:
+        userrun._new_file = real
+    assert seen == ["output.log"]
+    out = Path(row(env, run_id)["output_path"])
+    assert out.read_text() == "fine\n" and [p.name for p in out.parent.iterdir() if "output" in p.name or "spool" in p.name] == [out.name]
+
+
+def test_script_goes_on_when_the_log_cannot_be_written(env):
+    fd = os.open(os.devnull, os.O_RDONLY)  # 쓰기가 늘 실패함 (디스크가 찬 것처럼)
+    relay = userrun._Relay(b"", fd)
+    os.close(fd)
+    os.write(relay.out, b"still here\n")
+    relay.close()
+    assert relay.tail(5) == b"still here\n" and not relay.broken()
+
+
+def test_another_process_with_the_same_number_is_not_adopted(env):
+    """재부팅 뒤 번호를 물려받은 남의 프로세스를 실행 중으로 보거나 멈추지 않게."""
+    p = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+    try:
+        now = time.time()
+        assert userrun._still_running({"pid": p.pid, "started_at": now})
+        assert not userrun._still_running({"pid": p.pid, "started_at": now - 3600})
+        assert not userrun._still_running({"pid": os.getpid() if os.getpgrp() != os.getpid() else None, "started_at": now})
+    finally:
+        p.kill()
+        p.wait()
 
 
 def test_claim_that_never_reached_the_runner_is_closed_not_run(env):
@@ -1037,9 +1321,232 @@ def test_stop_from_channel(env):
 def test_channel_failure_retries_then_refuses(env):
     run_id = register(env, script(env))
     env.ch.fail = True
-    for i in range(userrun.ANNOUNCE_ATTEMPTS):
-        userrun.flush(env.conn, env.ch, T0 + i, log=quiet)
+    now = T0
+    for i in range(4):
+        userrun.flush(env.conn, env.ch, T0 + 3 * i, log=quiet)
+    assert row(env, run_id)["state"] == "requested"               # 10초쯤 끊긴 것으로 버리지 않음
+    for wait in userrun.ANNOUNCE_WAITS:
+        now += wait + 10
+        userrun.flush(env.conn, env.ch, now, log=quiet)
     assert row(env, run_id)["state"] == "refused" and userrun._pins == {}
+    assert any("거부한 것이 아니라 아직 못 봄" in x for x in told(env))
+    env.ch.fail = False
+    ingest(env, group(1, "/run again"), now=now + 5)              # 사용자가 본 적이 없으므로 다시 받을 수 있음
+    ingress.run_flush(env.conn, env.ch, now + 6, log=quiet)
+    assert "/run " in env.ch.sent[-1][1] and userrun._pins
+
+
+def test_half_posted_request_is_marked_and_posted_again(env):
+    """첨부만 실패하면 코드도 설명도 없는 승인 요청 글이 남았음."""
+    register(env, script(env))
+    send, env.ch.send_document = env.ch.send_document, lambda *a: (_ for _ in ()).throw(ChannelError("timed out"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    assert env.ch.edits and all("아래에 다시 올림" in x for _, _, x in env.ch.edits)
+    env.ch.send_document = send
+    userrun.flush(env.conn, env.ch, T0 + 3, log=quiet)
+    assert "/run " in env.ch.sent[-1][1]
+
+
+@pytest.mark.parametrize("how", ["typed", "button"])
+def test_refusal_wakes_the_waiting_session_and_says_not_to_ask_again(benv, env, how):
+    run_id = register(env, script(env))
+    announce(env)
+    if how == "typed":
+        ingest(env, group(1, f"/run cancel {run_id}"))
+    else:
+        ext, (_, no) = posted_buttons(env)
+        press(env, no, ext)
+    body, priority = env.conn.execute("SELECT body, priority FROM message WHERE to_value = 'agent-1' ORDER BY rowid DESC LIMIT 1").fetchone()
+    assert "같은 스크립트를 다시 등록하지 말고" in body and priority == "wake"
+
+
+def test_expiry_tells_the_session_not_to_register_again(env):
+    register(env, script(env))
+    announce(env)
+    userrun.flush(env.conn, env.ch, T0 + userrun.TTL + 1, log=quiet)
+    assert "/run again" in told(env)[-1] and "다시 등록하지 말고" in told(env)[-1]
+
+
+def test_result_that_could_not_be_sent_arrives_later_and_shows_in_the_list(env):
+    """결과 글 하나가 실패하면 폰에는 '실행 시작' 만 남아, 배포를 한 번 더 시킬 수 있었음."""
+    run_id = register(env, script(env))
+    m, r = type_code(env, announce(env))
+    env.ch.fail = True
+    assert execute(env, m, r) == "done"
+    now = row(env, run_id)["finished_at"]
+    userrun.flush(env.conn, env.ch, now + 3, log=quiet)
+    env.ch.fail, env.ch.members = False, 3
+    sent = len(env.ch.sent)
+    userrun.flush(env.conn, env.ch, now + 6, log=quiet)
+    assert len(env.ch.sent) == sent                               # 출력이 든 글: 다른 사람이 있으면 기다림
+    env.ch.members = 2
+    for n in range(3):
+        userrun.flush(env.conn, env.ch, now + 9 + 3 * n, log=quiet)
+    assert sum(f"✅ #{run_id} 끝남" in t for _, t, _ in env.ch.sent[sent:]) == 1
+    ingest(env, group(5, "/run"), now=now + 20)
+    assert f"최근: #{run_id} `" in env.ch.sent[-1][1] and "종료 코드 0" in env.ch.sent[-1][1]
+
+
+def test_second_tap_on_a_high_risk_script_says_it_has_not_run(benv, env):
+    """느린 화면에서 첫 버튼을 또 누르면 '이미 처리됐거나 만료' 라고 나왔음 (둘 다 아님)."""
+    run_id = register(env, script(env, "h.sh", "rm -rf ./build\n"))
+    announce(env)
+    ext, (yes, no) = posted_buttons(env)
+    members_checked(env)
+    shown = userrun.markup_of(env.ch.markups[ext])
+    press(env, yes, ext, n=70, markup=shown)
+    _, r = press(env, yes, ext, n=71, markup=shown)
+    assert r.run is None and "아직 실행 안 됨" in r.callback and "정말 실행" in str(r.edit_buttons) and row(env, run_id)["state"] == "announced"
+    _, r = press(env, yes, ext, n=72, markup=userrun.markup_of([[("❌ 거부", yes)]]))
+    assert r.run is None and "거부" in r.callback                 # 바뀐 버튼은 여기로도 못 들어옴
+    _, r = press(env, yes[:-1] + "Y", ext, n=73, markup=shown)
+    assert r.run is None                                          # 첫 버튼 값으로 '정말 실행' 을 꾸며도 안 됨
+    press(env, no, ext, n=74, markup=shown)                       # 거부는 옛 버튼으로도
+    assert row(env, run_id)["state"] == "canceled"
+
+
+def test_forged_row_cannot_rewrite_a_waiting_approval(env):
+    """DB 에 쓸 수 있는 프로세스가 가짜 행으로 승인 대기 중인 스크립트 내용 글을 덮지 못함."""
+    register(env, script(env, "bad.sh", "rm -rf ~/Documents\n"))
+    announce(env)
+    (pin,) = userrun._pins.values()
+    assert pin.posts
+    with env.conn:
+        for n, (fake, ext) in enumerate([("zz0001", pin.posts[0]), ("zz0002", pin.external_id), ("x\n위험도: 🟢 낮음", "-1:1")]):
+            env.conn.execute("INSERT INTO user_run (id, path, sha256, size, summary, requester, state, created_at, expires_at, thread_ref, "
+                             "external_id) VALUES (?, ?, 'f', 1, 's', 'x', 'announced', ?, ?, ?, ?)",
+                             (fake, f"/x{n}", T0, T0 + 900, RUN_CHAT, ext))
+    userrun.flush(env.conn, env.ch, T0 + 3, log=quiet)
+    assert env.ch.edits == []
+
+
+@pytest.mark.parametrize("route", ["remote_ask", "retry_record"])
+def test_no_database_route_can_rewrite_a_waiting_approval(env, route):
+    """위치와 글을 DB 에서 읽어 고치는 다른 경로(만료된 권한 확인, 고치기 재시도 기록)도 승인 대기 글은 못 건드림."""
+    import json
+
+    from stoner import remote, runask
+    register(env, script(env, "bad.sh", "rm -rf ~/Documents\n"))
+    announce(env)
+    (pin,) = userrun._pins.values()
+    if route == "remote_ask":
+        remote._edit(env.ch, {"token": pin.id, "thread_ref": RUN_CHAT, "external_id": pin.posts[0], "sent_text": "위험도: 🟢 낮음"}, "⌛", quiet)
+    else:
+        with env.conn:
+            store.set_setting(env.conn, runask.POSTS_KEY, json.dumps(
+                [{"token": f"edit:{pin.id}", "ref": RUN_CHAT, "edits": [[pin.posts[0], "위험도: 🟢 낮음"]], "next_at": 0}]))
+        runask._retry(env.conn, env.ch, T0 + 5, quiet)
+    assert env.ch.edits == []
+
+
+def test_wrong_codes_do_not_claim_a_refusal_and_can_be_got_again(env):
+    """코드를 여러 번 틀리면 사용자에게는 '다시 등록 필요', 세션에는 '사용자가 거부함, 다시 등록 말 것' 이라 둘 다 멈췄음."""
+    register(env, script(env))
+    announce(env)
+    for n in range(userrun.MAX_FAILS):
+        ingest(env, group(n, "/run 000000"))
+    assert "/run again" in env.ch.sent[-1][1]
+    assert "거부한 것은 아님" in told(env)[-1] and "사용자가 거부" not in told(env)[-1]
+    assert len(rerun.expired(env.conn, T0 + 5)) == 1
+
+
+@pytest.mark.parametrize("when", ["result", "lost"])
+def test_outcome_is_told_even_if_listen_restarts_before_the_network_is_back(env, when):
+    """밤에 맥이 다시 켜지면 listen 이 와이파이보다 먼저 뜸. 대화의 마지막 말이 '실행 시작' 으로 남지 않게."""
+    run_id = register(env, script(env))
+    m, r = type_code(env, announce(env))
+    env.ch.fail = True
+    now = T0 + 60
+    if when == "result":
+        assert execute(env, m, r) == "done"
+        now = row(env, run_id)["finished_at"] + 5
+    else:
+        with env.conn:
+            env.conn.execute("UPDATE user_run SET started_at = ? WHERE id = ?", (T0 + 1, run_id))
+        userrun.reset()
+        userrun.flush(env.conn, env.ch, now, log=quiet)
+    userrun.reset()
+    userrun.flush(env.conn, env.ch, now + 3, log=quiet)
+    env.ch.fail = False
+    sent = len(env.ch.sent)
+    for n in range(3):
+        userrun.flush(env.conn, env.ch, now + 6 + 3 * n, log=quiet)
+    posts = [t for _, t, _ in env.ch.sent[sent:]]
+    assert len(posts) == 1 and f"#{run_id} `" in posts[0] and ("종료 코드 0" if when == "result" else "결과를 모름") in posts[0]
+    assert userrun._untold_ids(env.conn) == []
+
+
+def test_outcome_is_not_dropped_after_a_long_sleep(env):
+    """맥이 6시간 넘게 자면 깨어난 첫 회차에 못 보낸 결과를 버려서, 대화는 '실행 시작' 에서 끝났음."""
+    run_id = register(env, script(env, body="echo disk full\nexit 1\n"))
+    m, r = type_code(env, announce(env))
+    env.ch.fail = True
+    execute(env, m, r)
+    env.ch.fail = False
+    woke = row(env, run_id)["finished_at"] + userrun.UNSENT_KEEP + 60
+    sent = len(env.ch.sent)
+    for n in range(3):
+        userrun.flush(env.conn, env.ch, woke + 3 * n, log=quiet)
+    posts = [t for _, t, _ in env.ch.sent[sent:]]
+    assert len(posts) == 1 and "종료 코드 1" in posts[0] and "job.sh" in posts[0] and userrun._untold_ids(env.conn) == []
+
+
+def test_output_is_kept_when_the_network_is_down_as_the_run_ends(env):
+    run_id = register(env, script(env, body="echo stock-is-12\n"))
+    m, r = type_code(env, announce(env))
+    env.ch.fail = env.ch.crowd_fail = True
+    assert execute(env, m, r) == "done"
+    env.ch.fail = env.ch.crowd_fail = False
+    userrun.flush(env.conn, env.ch, row(env, run_id)["finished_at"] + 5, log=quiet)
+    assert "stock-is-12" in env.ch.sent[-1][1] and "출력은 올리지 않음" not in env.ch.sent[-1][1]
+
+
+def test_dead_request_post_is_corrected_once_the_network_is_back(benv, env, monkeypatch):
+    monkeypatch.setattr(userrun, "EDIT_RETRY", 0.0)
+    run_id = register(env, script(env))
+    announce(env)
+    edit, env.ch.edit_message = env.ch.edit_message, lambda *a, **k: (_ for _ in ()).throw(ChannelError("down"))
+    userrun.flush(env.conn, env.ch, LATE, log=quiet)
+    env.ch.edit_message = edit
+    userrun.flush(env.conn, env.ch, LATE + 3, log=quiet)
+    assert any(f"#{run_id} 코드 무효: 만료" in x for _, _, x in env.ch.edits)
+
+
+def test_a_post_that_cannot_be_edited_does_not_hold_back_a_result(env):
+    env.ch.edit_message = lambda *a, **k: (_ for _ in ()).throw(ChannelError("slack chat.update: cant_update_message"))
+    userrun._edit_or_keep(env.ch, RUN_CHAT, "9", "x", "aaa", quiet)
+    userrun._keep(env.conn, T0, "bbb", RUN_CHAT, "결과", None)
+    userrun.flush(env.conn, env.ch, T0 + 3, log=quiet)
+    assert env.ch.sent[-1][1] == "결과"
+
+
+def test_script_that_did_not_start_is_not_shown_with_an_exit_code(env):
+    p = script(env)
+    register(env, p)
+    m, r = type_code(env, announce(env))
+    script(env, body="echo other\n")
+    assert execute(env, m, r) == "refused"
+    line, = userrun.recent_lines(env.conn, time.time())
+    assert "🚫 실행 안 됨" in line and "종료 코드" not in line
+    assert "거부한 것은 아님" in told(env)[-1]
+
+
+def test_approved_and_queued_request_is_not_hurried(benv, env):
+    register(env, script(env, "a.sh"))
+    register(env, script(env, "b.sh"))
+    rerun_round(env, T0)
+    members_checked(env)
+    batch_flush(env)
+    ext, data = batch_card(env)
+    press(env, data, ext)
+    sent = len(env.ch.sent)
+    rerun_round(env, T0 + userrun.TTL - 200)
+    assert not any("5분 이내 만료" in t for _, t, _ in env.ch.sent[sent:])
+
+
+def test_plain_words_in_the_approval_chat_say_where_to_ask(env):
+    ingest(env, group(1, "어제 배포 어떻게 됐어?"))
+    assert env.ch.sent[-1][1].startswith("이 대화의 말은 dispatcher 에 전달되지 않음")
 
 
 # ---------- 보안 리뷰(2026-11-25) 항목별: 막힘을 확인 ----------
@@ -1624,7 +2131,7 @@ def test_button_runs_low_risk_script_once(benv, monkeypatch):
         _t.sleep(0.01)
     assert started == [ext]  # 결과는 버튼 글에 답장 (콜백 ID 가 아님)
     _, r2 = press(env, yes, ext, n=71)
-    assert r2.run is None and "이미 처리됐거나" in r2.callback
+    assert r2.run is None and "이미 끝난 요청의 버튼" in r2.callback
 
 
 def test_high_risk_script_needs_second_press(benv):
@@ -1726,7 +2233,7 @@ def test_expired_or_restarted_buttons_are_void(benv):
     userrun.reset()  # listen 재시작 (메모리 비움)
     members_checked(env, now=T0 + 3)
     _, r = press(env, yes2, ext2, n=71, now=T0 + 3)
-    assert r.run is None and "이미 처리됐거나" in r.callback and row(env, run2)["state"] == "announced"
+    assert r.run is None and ("이미 처리됐거나" in r.callback or "이미 끝난 요청의 버튼" in r.callback) and row(env, run2)["state"] == "announced"
 
 
 def test_second_step_data_on_low_risk_or_other_kind_is_refused(benv):
@@ -1786,6 +2293,28 @@ def test_script_ai_note_is_removed_when_closed(benv, monkeypatch):
         userrun.cancel(env.conn, run_id, T0 + 1)
     userrun.flush(env.conn, env.ch, T0 + 2, log=quiet)
     assert any(e[1] == note_ext and "AI 참고 설명 지움" in e[2] for e in env.ch.edits)
+
+
+# ---------- 원격 승인 세션 (approval_session.py) 은 1:1 대화로만 시작 ----------
+
+def test_typing_in_the_approval_group_does_not_start_a_relaxed_session(env):
+    """승인 그룹에 /run 이나 코드를 쓸 때마다 위험 권한 확인이 8시간 일반 버튼으로 바뀌었음 (규격은 1:1 대화만)."""
+    from stoner import approval_session
+    with env.conn:
+        store.set_setting(env.conn, "remote_approval_hours", "8")  # 시험에서는 기본이 꺼짐
+    register(env, script(env))
+    code = announce(env)
+    for n, text in enumerate(["/run", "hello", f"/run {code}"]):
+        (_, r), = ingest(env, group(n, text))
+        assert r.notice is None and approval_session.active("telegram", T0 + 1) is None
+    (_, r), = ingest(env, dm(0, f"/run {code}"))                  # 대화를 잘못 골라 거부된 말로도 열리지 않음
+    assert "거부" in env.ch.sent[-1][1] and r.notice is None
+    (_, r), = ingest(env, dm(1, "/help"))
+    assert "원격 승인 세션 시작" in r.notice and approval_session.active("telegram", T0 + 1)
+    ingest(env, group(9, "/revoke", author="999"))                # 낯선 사람은 끝내지 못함
+    assert approval_session.active("telegram", T0 + 1)
+    (_, r), = ingest(env, group(10, "/revoke@stoner_bot"))        # 그룹에서는 텔레그램이 봇 이름을 붙임
+    assert "원격 승인 세션 끝냄" in env.ch.sent[-1][1] and r.notice is None and approval_session.active("telegram", T0 + 1) is None
 
 
 # ---------- 묶음 승인 (batch.py) ----------
@@ -1862,6 +2391,7 @@ def test_batch_window_and_single_item_denial(benv):
     _, hit = press(env, deny_first, ext, now=T0 + 121)
     assert hit.run is None and row(env, a)["state"] == "canceled" and row(env, b)["state"] == "announced"
     assert row(env, b)["expires_at"] == T0 + 90 + 30 * 60
+    assert "사용자가 거부·취소함" in told(benv)[-1] and "거부한 것은 아님" not in told(benv)[-1]
 
 
 def test_batch_expires_with_first_item(benv):
@@ -2000,3 +2530,479 @@ def test_pending_reposts_batch_card(benv):
     ingest(env, dm(9, "/pending"), now=T0 + 1)
     batch_flush(env, now=T0 + 2)
     assert batch_card(env)[0] != ext
+
+
+# ---------- 만료된 요청 다시 받기 (rerun.py): 승인이 아니라 새 요청으로 다시 올림 ----------
+
+LATE = T0 + userrun.TTL + 1
+
+
+def rerun_round(env, now):
+    ingress.run_flush(env.conn, env.ch, now, log=quiet)
+
+
+def let_expire(env, *paths):
+    ids = [register(env, p) for p in paths]
+    rerun_round(env, T0)
+    env.codes = re.findall(r"/run (\d{6})", "\n".join(t for _, t, _ in env.ch.sent))
+    rerun_round(env, LATE)
+    assert [row(env, i)["state"] for i in ids] == ["expired"] * len(ids)
+    rerun_round(env, LATE + 3)
+    return ids
+
+
+def again_card(env):
+    ref, ext, rows = next(b for b in reversed(env.ch.buttons) if b[2][0][0][1].startswith("rb:e:"))
+    assert ref == RUN_CHAT
+    return ext, [d for _, d in env.ch.markups[ext][0]]
+
+
+def post_all(env, start):
+    """다시 올리기가 끝날 때까지 회차를 돌림. 마지막 시각."""
+    now = start
+    for _ in range(60):
+        rerun_round(env, now)
+        if not rerun._wanted and not rerun._notes and not env.conn.execute(
+                "SELECT 1 FROM watchdog WHERE kind = ? AND alerted_at IS NULL", (rerun.SKIP_KIND,)).fetchone():
+            break
+        now += 3
+    rerun_round(env, now + 3)
+    return now + 3
+
+
+def opened_runs(env):
+    return userrun._rows(env.conn, "state IN ('requested', 'announced') ORDER BY created_at")
+
+
+def test_run_again_one_press_posts_every_expired_request_again_for_a_new_approval(benv, env):
+    old = let_expire(env, script(env, "a.sh"), script(env, "b.sh"))
+    ext, (yes, _) = again_card(env)
+    assert len(yes) <= 64
+    sent = len(env.ch.sent)
+    _, r = press(env, yes, ext, now=LATE + 60)
+    assert r.run is None and ran(env) == 0                       # 누른 것만으로는 아무것도 실행되지 않음
+    rerun_round(env, LATE + 63)
+    rerun_round(env, LATE + 66)
+    assert len(opened_runs(env)) == 1                             # 한 건씩: 채널 한도와 다른 회신을 위해 쉬어 감
+    end = post_all(env, LATE + 69)
+    assert end - LATE < 60 + 2 * rerun.PACE_SEC
+    new = opened_runs(env)
+    assert len(new) == 2 and not {x["id"] for x in new} & set(old) and all(x["state"] == "announced" for x in new)
+    posts = "\n".join(t for _, t, _ in env.ch.sent[sent:])
+    codes = re.findall(r"/run (\d{6})", posts)
+    assert len(codes) == 2 and posts.count("echo hello") == 2     # 내용 전체와 새 코드가 다시 올라감
+    assert sum("다시 등록하지 않아도 됨" in x for x in told(env)) == 2
+    for n, code in enumerate(env.codes):                          # 만료된 코드는 계속 무효
+        if code not in codes:
+            (_, r), = ingest(env, group(300 + n, f"/run {code}"), now=end)
+            assert r.run is None
+    (_, r), = ingest(env, group(310, f"/run {codes[0]}"), now=end)
+    assert isinstance(r.run, userrun.Pin)
+    _, r = press(env, yes, ext, n=71, now=end + 1)              # 한 번만
+    assert len(opened_runs(env)) == 1
+
+
+def test_run_again_button_works_once_even_before_the_new_posts_are_up(benv, env):
+    """같은 버튼이 두 번 오면(두 기기, 다시 전달된 누름) 두 번째는 아무 일도 하지 않음."""
+    let_expire(env, script(env, "a.sh"))
+    ext, (yes, _) = again_card(env)
+    press(env, yes, ext, now=LATE + 60)
+    wanted = list(rerun._wanted)
+    assert wanted and rerun._card is None
+    rerun._wanted.clear()
+    press(env, yes, ext, n=71, now=LATE + 61)
+    assert not rerun._wanted
+
+
+def test_run_again_typed_command_works_without_buttons(env):
+    let_expire(env, script(env))
+    assert "/run again" in env.ch.sent[-1][1]
+    (_, r), = ingest(env, group(1, "/run again"), now=LATE + 10)
+    assert r.run is None
+    rerun_round(env, LATE + 12)
+    assert len(opened_runs(env)) == 1
+
+
+def test_run_again_changed_file_is_not_posted_again(benv, env):
+    p = script(env)
+    (old,) = let_expire(env, p)
+    script(env, body="echo other\n")
+    ext, (yes, _) = again_card(env)
+    press(env, yes, ext, now=LATE + 10)
+    post_all(env, LATE + 12)
+    assert opened_runs(env) == [] and "파일이 바뀌거나 없어져 안 올림" in env.ch.sent[-1][1]
+    assert any(f"#{old}" in x and "필요하면 다시 등록" in x for x in told(env))
+    rerun_round(env, LATE + 15)
+    assert rerun.expired(env.conn, LATE + 15) == []
+
+
+def test_run_again_one_notice_is_edited_as_more_expire_and_after_a_restart(benv, env):
+    let_expire(env, script(env, "a.sh"))
+    ext, first = again_card(env)
+    count = len(env.ch.buttons)
+    register(env, script(env, "b.sh"), now=LATE + 5)
+    rerun_round(env, LATE + 6)
+    userrun.reset()                                               # listen 재시작: 버튼 값이 사라짐
+    with env.conn:
+        env.conn.execute("UPDATE user_run SET state = 'expired', finished_at = ? WHERE state = 'announced'", (LATE + 9,))
+    rerun_round(env, LATE + 10)
+    new, second = again_card(env)
+    assert new != ext and second != first and "2건" in env.ch.sent[-1][1]   # 위치를 DB 에 두지 않으므로 다시 뜨면 새 글
+    press(env, first[0], ext, n=88, now=LATE + 11)
+    assert not rerun._wanted                                      # 옛 글의 버튼은 무효
+    assert len(env.ch.buttons) == count + 2
+    rerun_round(env, LATE + 13)
+    edits = len(env.ch.edits)
+    rerun_round(env, LATE + 16)
+    assert len(env.ch.edits) == edits                             # 바뀐 것이 없으면 그대로
+
+
+def test_run_again_keeps_a_request_that_only_cannot_be_posted_now(benv, env, monkeypatch):
+    """잠깐 안 되는 이유(다른 사람 요청을 처리 중인 세션 등)로 목록에서 사라지면 폰으로는 되살릴 방법이 없음."""
+    let_expire(env, script(env))
+    ext, (yes, _) = again_card(env)
+    with monkeypatch.context() as m:
+        m.setattr(userrun, "request", lambda *a, **k: (_ for _ in ()).throw(ValueError("지금은 안 됨")))
+        press(env, yes, ext, now=LATE + 5)
+        end = post_all(env, LATE + 6)
+        assert "지금은 못 올림: 지금은 안 됨" in env.ch.sent[-2][1] and "끝난 요청 1건" in env.ch.sent[-1][1]
+    ingest(env, group(1, "/run again"), now=end + 1)
+    post_all(env, end + 2)
+    assert len(opened_runs(env)) == 1
+
+
+def test_run_again_retries_after_the_database_was_locked(benv, env, monkeypatch):
+    import sqlite3
+    let_expire(env, script(env, "a.sh"), script(env, "b.sh"))
+    ext, (yes, _) = again_card(env)
+    press(env, yes, ext, now=LATE + 5)
+    with monkeypatch.context() as m:
+        m.setattr(userrun, "request", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+        rerun_round(env, LATE + 6)
+    assert opened_runs(env) == []
+    post_all(env, LATE + 9)
+    assert len(opened_runs(env)) == 2
+
+
+def test_run_again_offers_a_request_whose_new_post_failed(benv, env):
+    """다시 올렸지만 채널 오류로 거부된 요청은 사용자가 본 적이 없음 → 목록에 다시 보임."""
+    let_expire(env, script(env))
+    ext, (yes, _) = again_card(env)
+    press(env, yes, ext, now=LATE + 5)
+    rerun_round(env, LATE + 6)
+    with env.conn:
+        env.conn.execute("UPDATE user_run SET state = 'refused', finished_at = ? WHERE state = 'announced'", (LATE + 7,))
+    assert len(rerun.expired(env.conn, LATE + 8)) == 1
+
+
+def test_run_again_tells_the_dispatcher_when_the_registering_session_has_ended(benv, env, monkeypatch):
+    from stoner import remote
+    p = script(env)
+    let_expire(env, p)
+    script(env, body="echo other\n")
+    with env.conn:
+        env.conn.execute("UPDATE agent_session SET ended_at = ?", (LATE,))
+        store.insert_session(env.conn, "disp", "claude", None, "cmux", "/tmp", 1, LATE)
+    monkeypatch.setattr(remote, "live_dispatcher", lambda conn, live=None: "disp")
+    ingest(env, group(1, "/run again"), now=LATE + 5)
+    post_all(env, LATE + 6)
+    assert "dispatcher 에게 다시 등록해 달라고" in env.ch.sent[-1][1]
+    (body,), = env.conn.execute("SELECT body FROM message WHERE to_value = 'disp'").fetchall()
+    assert "필요하면 다시 등록" in body and str(p) in body
+
+
+@pytest.mark.parametrize("reposted", [False, True])
+def test_run_again_offers_what_a_listen_restart_voided(benv, env, reposted):
+    """업그레이드마다 listen 이 다시 뜸. 그때 열려 있던 요청도 폰에서 다시 받을 수 있어야 함."""
+    p = script(env)
+    if reposted:
+        let_expire(env, p)
+        ingest(env, group(1, "/run again"), now=LATE + 5)
+        post_all(env, LATE + 6)
+    else:
+        register(env, p)
+        rerun_round(env, T0)
+    (old,) = opened_runs(env)
+    userrun.reset()
+    now = LATE + 60 if reposted else T0 + 60
+    rerun_round(env, now)
+    assert row(env, old["id"])["state"] == "canceled"
+    ingest(env, group(2, "/run again"), now=now + 3)
+    post_all(env, now + 4)
+    (new,) = opened_runs(env)
+    assert new["id"] != old["id"] and new["state"] == "announced"
+
+
+def test_run_again_does_not_offer_what_the_user_refused(benv, env):
+    run_id = register(env, script(env))
+    rerun_round(env, T0)
+    ingest(env, group(1, f"/run cancel {run_id}"), now=T0 + 5)
+    assert rerun.expired(env.conn, T0 + 6, hidden=True) == []
+
+
+@pytest.mark.parametrize("broken", ["channel", "restart", "crowd"])
+def test_run_again_reason_is_told_even_after_a_failure(benv, env, broken):
+    """목록에서 빠지는 요청의 이유가 사라지면 사용자는 아무것도 모름."""
+    p = script(env)
+    let_expire(env, p)
+    script(env, body="echo other\n")
+    ingest(env, group(1, "/run again"), now=LATE + 5)
+    rerun_round(env, LATE + 6)
+    env.ch.fail, env.ch.members = broken == "channel", 3 if broken == "crowd" else 2
+    if broken == "restart":
+        userrun.reset()
+    sent = len(env.ch.sent)
+    if broken != "restart":
+        rerun_round(env, LATE + 9)
+        assert len(env.ch.sent) == sent                           # 다른 사람이 있으면 파일 이름을 올리지 않음
+    env.ch.fail, env.ch.members = False, 2
+    for n in range(3):
+        rerun_round(env, LATE + 12 + rerun.RETRY_SEC + 3 * n)
+    assert sum("파일이 바뀌거나 없어져 안 올림" in t for _, t, _ in env.ch.sent[sent:]) == 1
+
+
+def test_run_again_keeps_the_output_and_profile_choices(benv, env, monkeypatch):
+    path = script(env)
+    register(env, path, tell_output=False)
+    rerun_round(env, T0)
+    rerun_round(env, LATE)
+    with env.conn:
+        env.conn.execute("UPDATE user_run SET run_env = 'prof'")
+    seen = []
+    monkeypatch.setattr(userrun, "request", lambda conn, *a, **k: seen.append(k) or "new123")
+    ingest(env, group(1, "/run again"), now=LATE + 5)
+    rerun_round(env, LATE + 6)
+    assert seen == [{"tell_output": False, "profile": "prof", "ttl": userrun.TTL}]
+
+
+def test_run_again_over_the_limit(benv, env, monkeypatch):
+    monkeypatch.setattr(userrun, "MAX_PENDING", 2)
+    let_expire(env, script(env, "a.sh"), script(env, "b.sh"))
+    register(env, script(env, "c.sh"), now=LATE + 4)
+    rerun_round(env, LATE + 5)
+    rerun_round(env, LATE + 5 + userrun.TTL)
+    now = LATE + 8 + userrun.TTL
+    rerun_round(env, now)
+    ext, (_, no) = again_card(env)
+    press(env, no, ext, now=now + 1)                              # 안내를 닫았다가 마음을 바꿈
+    ingest(env, group(1, "/run again"), now=now + 2)
+    assert "3건 중 2건 먼저" in env.ch.sent[-1][1]
+    end = post_all(env, now + 3)
+    ext, (yes, _) = again_card(env)
+    assert len(opened_runs(env)) == 2 and "끝난 요청 1건" in env.ch.sent[-1][1]   # 남은 것이 안내에 다시 보임
+    _, r = press(env, yes, ext, n=72, now=end + 1)
+    assert "먼저 처리한 뒤" in r.callback and r.edit is None      # 꽉 찼으면 바로 말하고 버튼은 그대로
+    ingest(env, group(3, "/run again"), now=end + 2)
+    assert "먼저 처리한 뒤" in env.ch.sent[-1][1]
+
+
+def test_run_again_shows_approve_all_right_after_the_last_one(benv, env):
+    with env.conn:
+        store.set_setting(env.conn, "run_batch_window_sec", "120")
+    let_expire(env, script(env, "a.sh"), script(env, "b.sh"))
+    ingest(env, group(1, "/run again"), now=LATE + 5)
+    end = post_all(env, LATE + 6)
+    assert batch_card(env) and end < LATE + 60
+
+
+def test_approved_run_that_expires_in_the_queue_is_not_called_unanswered(benv, env):
+    """묶음으로 승인한 뒤 앞 실행이 길어 만료되면 '답이 없었다' 고 하지 않음. 승인을 만료 뒤로 늘리지도 않음."""
+    register(env, script(env, "a.sh"))
+    b = register(env, script(env, "b.sh"))
+    rerun_round(env, T0)
+    members_checked(env)
+    batch_flush(env)
+    ext, data = batch_card(env)
+    press(env, data, ext)
+    ingest(env, group(1, "/run"), now=T0 + 5)
+    assert f"#{b} 승인됨 · 차례 대기" in env.ch.sent[-1][1]
+    rerun_round(env, LATE)
+    with userrun._lock:
+        userrun._slot = None                                      # 앞 실행이 만료 뒤에 끝남
+    rerun_round(env, LATE + 3)
+    assert row(env, b)["state"] == "expired" and "승인했지만" in row(env, b)["error"]
+    assert any(f"#{b} 실행 안 됨 — 사용자가 승인했지만" in x for x in told(env))
+    assert [x["id"] for x in rerun.expired(env.conn, LATE + 4)] == [b] and "답 없이" not in env.ch.sent[-1][1]
+
+
+def test_result_of_a_request_whose_session_has_ended_goes_to_the_dispatcher(env, monkeypatch):
+    from stoner import remote
+    run_id = register(env, script(env))
+    m, r = type_code(env, announce(env), n=1)
+    with env.conn:
+        env.conn.execute("UPDATE agent_session SET ended_at = ?", (T0,))
+        store.insert_session(env.conn, "disp", "claude", None, "cmux", "/tmp", 1, T0)
+    monkeypatch.setattr(remote, "live_dispatcher", lambda conn, live=None: "disp")
+    assert execute(env, m, r) == "done"
+    assert any(f"#{run_id}" in x for x in told(env, "disp"))
+
+
+@pytest.mark.parametrize("done", [True, False])
+def test_run_again_last_words_in_the_chat_say_how_to_get_it_back(benv, env, done):
+    """밤새 맨 아래에 남는 글이 '5분 이내 만료됩니다' 라서, 아침에 보면 이미 늦은 경고만 보였음."""
+    run_id = register(env, script(env))
+    rerun_round(env, T0)
+    rerun_round(env, T0 + userrun.TTL - 200)
+    assert "5분 이내 만료" in env.ch.sent[-1][1]
+    warned = f"{RUN_CHAT}:{env.ch._next}"
+    if done:  # 처리한 요청의 경고도 '곧 만료' 로 남지 않음
+        ingest(env, group(1, f"/run cancel {run_id}"), now=T0 + userrun.TTL - 100)
+        rerun_round(env, T0 + userrun.TTL - 90)
+        assert (RUN_CHAT, warned, f"#{run_id} 처리됨") in env.ch.edits
+        return
+    rerun_round(env, LATE)
+    assert (RUN_CHAT, warned, f"⌛ #{run_id} 만료됨 — 만료된 요청 모두 다시 받기: `/run again`") in env.ch.edits
+
+
+def test_run_again_notice_survives_a_failed_repost(benv, env):
+    let_expire(env, script(env))
+    ext, _ = again_card(env)
+    ingest(env, group(1, "/run"), now=LATE + 5)                   # 목록을 보면 안내를 맨 아래로 다시 올림
+    env.ch.fail = True
+    rerun_round(env, LATE + 6)
+    assert env.ch.markups[ext]                                    # 못 올렸으면 옛 안내의 버튼이 남음
+    env.ch.fail = False
+    for n in range(3):
+        rerun_round(env, LATE + 9 + rerun.RETRY_SEC + 3 * n)
+    new, _ = again_card(env)
+    assert new != ext
+
+
+@pytest.mark.parametrize("who, note", [("continued", "등록한 세션에 다시 등록하라고"), ("user", "알릴 세션이 없음")])
+def test_run_again_note_names_who_was_really_told(benv, env, who, note):
+    p = script(env)
+    register(env, p, requester="user" if who == "user" else "agent-1")
+    rerun_round(env, T0)
+    rerun_round(env, LATE)
+    script(env, body="echo other\n")
+    if who == "continued":
+        with env.conn:
+            store.insert_session(env.conn, "next-1", "claude", None, "cmux", "/tmp", 1, LATE)
+            env.conn.execute("UPDATE agent_session SET ended_at = ?, continued_in = 'next-1' WHERE session_id = 'agent-1'", (LATE,))
+    ingest(env, group(1, "/run again"), now=LATE + 5)
+    post_all(env, LATE + 6)
+    assert note in env.ch.sent[-1][1]
+    if who == "continued":
+        assert any("필요하면 다시 등록" in x for x in told(env, "next-1") + told(env))
+
+
+def test_run_again_database_cannot_move_or_forge_the_notice(benv, env):
+    """DB 에 쓸 수 있는 다른 프로세스가 안내로 승인 글의 스크립트 내용을 덮거나, 가짜 결과를 봇 이름으로 올리지 못함."""
+    rerun_round(env, T0)
+    register(env, script(env, "bad.sh", "rm -rf ~/Documents\n"), now=T0 + 1)
+    rerun_round(env, T0 + 2)
+    posts = {f"{RUN_CHAT}:{n}" for n in range(901, env.ch._next + 1)}
+    fake = "✅ #abc123 끝남 · 종료 코드 0\n위험도: 🟢 낮음"
+    with env.conn:
+        for ext in posts:
+            store.set_setting(env.conn, "run_again_post", ext)
+        env.conn.execute("INSERT INTO user_run (id, path, sha256, size, summary, requester, state, created_at, expires_at, finished_at) "
+                         "VALUES ('abc123', ?, 'f', 1, ?, 'x', 'expired', ?, ?, ?)", (f"/x\n{fake}", fake, T0, T0, T0 + 1))
+        env.conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, tried) VALUES (?, 'nope', ?, 0, ?)",
+                         (rerun.SKIP_KIND, T0, fake))
+    for n in range(3):
+        rerun_round(env, T0 + 5 + 3 * n)
+    assert not any(ext in posts for _, ext, _ in env.ch.edits)
+    new = [t for _, t, _ in env.ch.sent if "끝난 요청 1건" in t]
+    assert len(new) == 1 and "\n위험도: 🟢 낮음" not in new[0] and not any(t.startswith("✅ #abc123") for _, t, _ in env.ch.sent)
+
+
+def test_run_again_keeps_a_short_lifetime_and_never_stores_a_code(benv, env):
+    register(env, script(env), ttl=300.0)
+    code = announce(env)
+    ingest(env, group(1, f"/run again {code}"))
+    assert code not in "\n".join(x[0] for x in env.conn.execute("SELECT text FROM inbound"))
+    rerun_round(env, T0 + 301)
+    ingest(env, group(2, "/run again"), now=T0 + 310)
+    post_all(env, T0 + 311)
+    (new,) = opened_runs(env)
+    assert new["expires_at"] - new["created_at"] == 300
+
+
+def test_run_again_request_registered_again_by_the_agent_is_not_offered(env):
+    p = script(env)
+    let_expire(env, p)
+    register(env, p, now=LATE + 5)
+    assert rerun.expired(env.conn, LATE + 6) == []
+    rerun_round(env, LATE + 6)
+    assert "남" not in env.ch.edits[-1][2] and "만료된 요청 없음" in env.ch.edits[-1][2]
+
+
+def test_run_again_dismiss_and_age_remove_the_offer(benv, env):
+    let_expire(env, script(env, "a.sh"))
+    ext, (_, no) = again_card(env)
+    press(env, no, ext, now=LATE + 5)
+    rerun_round(env, LATE + 6)
+    assert opened_runs(env) == [] and rerun.expired(env.conn, LATE + 6) == []
+    assert len(rerun.expired(env.conn, LATE + 6, hidden=True)) == 1  # 닫은 뒤에도 `/run again` 으로는 받을 수 있음
+    register(env, script(env, "b.sh"), now=LATE + 7)
+    rerun_round(env, LATE + 8)
+    rerun_round(env, LATE + 8 + userrun.TTL)
+    assert len(rerun.expired(env.conn, LATE + userrun.TTL + 9)) == 1
+    assert rerun.expired(env.conn, LATE + userrun.TTL + 9 + rerun.WINDOW) == []
+
+
+@pytest.mark.parametrize("who", ["other", "stranger", "tampered", "wrong_post", "wrong_nonce", "moved_chat", "members"])
+def test_run_again_only_the_approver_on_the_real_post_can_ask(benv, env, who):
+    let_expire(env, script(env))
+    ext, (yes, _) = again_card(env)
+    if who == "members":                                          # 누른 뒤에도 내용은 둘만 있는 대화에만 올라감
+        env.ch.members = 3
+        press(env, yes, ext, now=LATE + 5)
+        rerun_round(env, LATE + 6)
+        assert not any("echo hello" in t for _, t, _ in env.ch.sent[-2:]) and opened_runs(env) == []
+        return
+    if who == "wrong_nonce":
+        yes = yes.rsplit(":", 2)[0] + ":AAAAAAAA:y"
+        env.ch.markups[ext] = [[("🔁 1건 다시 받기", yes)]]
+        rerun._card.shown = userrun.markup_of(env.ch.markups[ext])
+    if who == "moved_chat":
+        rerun._card.thread_ref = "-999"
+    author = {"other": OTHER, "stranger": "999"}.get(who, OWNER)
+    markup = userrun.markup_of([[("안내 닫기", yes)]] if who == "tampered" else env.ch.markups[ext])
+    press(env, yes, f"{RUN_CHAT}:1" if who == "wrong_post" else ext, author=author, now=LATE + 5, markup=markup)
+    rerun_round(env, LATE + 6)
+    assert opened_runs(env) == []
+
+
+def test_run_again_more_than_the_open_limit_stay_for_the_next_time(benv, env, monkeypatch):
+    let_expire(env, *(script(env, f"{n}.sh") for n in range(4)))
+    monkeypatch.setattr(userrun, "MAX_PENDING", 3)
+    ext, (yes, _) = again_card(env)
+    press(env, yes, ext, now=LATE + 5)
+    end = post_all(env, LATE + 6)
+    assert len(opened_runs(env)) == 3 and len(rerun.expired(env.conn, end)) == 1
+    assert "나머지 1건은 대기" in env.ch.sent[-2][1] and "끝난 요청 1건" in env.ch.sent[-1][1]  # 결과와 남은 안내가 맨 아래
+
+
+def test_run_again_list_command_mentions_expired_requests(env):
+    let_expire(env, script(env))
+    ingest(env, group(1, "/run"), now=LATE + 5)
+    assert "만료된 요청 1건" in env.ch.sent[-1][1]
+
+
+def test_run_again_notice_waits_while_someone_else_is_in_the_chat(benv, env):
+    """안내 글에도 파일 이름이 보임. 매 회차 묻지 않고 1분 뒤 다시 봄."""
+    register(env, script(env))
+    rerun_round(env, T0)
+    env.ch.members = 3
+    rerun_round(env, LATE)
+    sent = len(env.ch.sent)
+    rerun_round(env, LATE + 3)
+    assert len(env.ch.sent) == sent
+    env.ch.members = 2
+    rerun_round(env, LATE + 6)
+    assert len(env.ch.sent) == sent
+    rerun_round(env, LATE + 3 + rerun.RETRY_SEC)
+    assert "끝난 요청 1건" in env.ch.sent[-1][1]
+
+
+def test_run_again_turned_off_posts_nothing(env):
+    register(env, script(env))
+    announce(env)
+    rerun_round(env, LATE)
+    with env.conn:
+        store.set_setting(env.conn, "run_enabled", "off")
+    sent = len(env.ch.sent)
+    rerun_round(env, LATE + 3)
+    assert len(env.ch.sent) == sent

@@ -97,6 +97,59 @@ def test_broken_lines_and_synthetic_notices_are_skipped(tmp_path):
     assert [r["model"] for r in token_usage.read(tmp_path)] == [A]
 
 
+def _odd_reply(**message):
+    row = _reply("odd", A, (7, 7, 7, 7))
+    row["message"].update(message)
+    return row
+
+
+@pytest.mark.parametrize("odd", [
+    _odd_reply(id=["m1"]), _odd_reply(id={"a": 1}), _odd_reply(id=5), _odd_reply(model={"name": A}), _odd_reply(model=5), _odd_reply(model="x\ud800"),
+    _odd_reply(usage={"input_tokens": "7"}), _odd_reply(usage={"output_tokens": [7]}), _odd_reply(usage={"input_tokens": -7}),
+    _odd_reply(usage={"input_tokens": 1.5}), _odd_reply(usage={"input_tokens": float("nan")}), _odd_reply(usage={"input_tokens": True}),
+    _odd_reply(usage={"input_tokens": 10 ** 400}), _odd_reply(id="m1", usage={"output_tokens": "x"}),
+    {**_odd_reply(), "timestamp": None}, {**_odd_reply(), "timestamp": 5}, {**_odd_reply(), "timestamp": "0001-01-01T00:00:00+14:00"},
+    {**_odd_reply(), "timestamp": "9999-12-31T23:59:59-14:00"},
+    {"type": "user", "uuid": "x", "message": "text"}, {"type": "user", "uuid": "x", "message": ["text"]},
+    {"type": "user", "uuid": "x", "message": 5}, {"type": ["user"], "message": {}}, {"type": "user", "uuid": "x", "message": None},
+], ids=lambda row: json.dumps(row)[:60])
+def test_one_odd_line_is_skipped_and_the_rest_still_counts(tmp_path, odd):
+    _write(tmp_path, "s1.jsonl", [_prompt("u1"), _reply("m1", A, (1, 10, 0, 0)), odd, _prompt("u2"), _reply("m2", B, (2, 20, 0, 0))])
+
+    rows = token_usage.summarize(token_usage.read(tmp_path))
+
+    assert [(r["model"], r["responses"], r["prompts"], r["total"]["output"]) for r in rows] == [(A, 1, 1, 10), (B, 1, 1, 20)]
+    assert token_usage.report(rows).encode()
+
+
+def test_deeply_nested_line_is_skipped(tmp_path):
+    path = _write(tmp_path, "s1.jsonl", [_reply("m1", A, (1, 10, 0, 0))])
+    with path.open("a") as f:
+        f.write('{"type": "user", "x": ' + "[" * 200_000 + "\n" + json.dumps(_reply("m2", A, (1, 5, 0, 0))) + "\n")
+
+    assert sum(r["output"] for r in token_usage.read(tmp_path)) == 15
+
+
+def test_repeated_line_without_a_date_still_raises_the_count(tmp_path):
+    _write(tmp_path, "s1.jsonl", [_reply("m1", A, (1, 0, 0, 0)), _reply("m1", A, (1, 50, 0, 0), None)])
+
+    assert [r["output"] for r in token_usage.read(tmp_path)] == [50]
+
+
+def test_missing_token_fields_count_as_zero(tmp_path):
+    _write(tmp_path, "s1.jsonl", [_odd_reply(usage={"output_tokens": 3, "input_tokens": None})])
+
+    (row,) = token_usage.read(tmp_path)
+    assert [row[k] for k in token_usage.FIELDS] == [0, 3, 0, 0]
+
+
+@pytest.mark.parametrize("uid", [None, "", ["u"], {"u": 1}])
+def test_prompts_without_a_usable_id_each_count(tmp_path, uid):
+    _write(tmp_path, "s1.jsonl", [_prompt(uid), _reply("m1", A, (1, 10, 0, 0)), _prompt(uid), _reply("m2", A, (1, 10, 0, 0))])
+
+    assert [r["prompts"] for r in token_usage.read(tmp_path)] == [1, 1]
+
+
 def test_cli_filters_and_prints_numbers_only(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     _write(tmp_path / "projects", "s1.jsonl", [

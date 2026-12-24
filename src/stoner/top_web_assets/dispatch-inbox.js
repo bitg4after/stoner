@@ -24,6 +24,15 @@ const dispatchInbox = (() => {
       return false;
     }
   }
+  // Unsent questions of this tab that no editor shows yet: the server has not identified this browser.
+  function stranded() {
+    if (prefix) return [];
+    try {
+      return Object.keys(sessionStorage).filter(key => /^stoner-desk-v1-.+-compose$/.test(key))
+        .flatMap(key => JSON.parse(sessionStorage.getItem(key))?.items || [])
+        .map(item => item?.body).filter(body => typeof body === "string" && body.trim());
+    } catch { return []; }
+  }
   function remember() {
     save("marks", {seen:[...seen], unread:[...unread], pinned:[...pinned], later:[...later]});
   }
@@ -136,5 +145,5 @@ const dispatchInbox = (() => {
   for (const modal of document.querySelectorAll("dialog")) overlays.observe(modal, {attributeFilter:["open"]});
 
   return {unread, pinned, later, observe, observeTasks, workerUnread, watch, toggle, markRead, rememberSearch, search,
-    compose:value => save("compose", value)};
+    stranded, compose:value => save("compose", value)};
 })();

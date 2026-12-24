@@ -595,7 +595,8 @@ const conversation = (() => {
         draft.feedback = row.managed ? text()[draft.mode === "answer" ? "decided" : draft.mode === "queue" ? "queued" : "waiting"] : `#${result.id} · ${text().saved}`;
         if (responding) {
           draft.answered = true;
-          responseNotice(draft.response.title + " · " + draft.feedback);
+          if (row.managed || payload.waitSince == null) responseNotice(draft.response.title + " · " + draft.feedback);
+          else answerSent(result.id, draft.response.title);
         }
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {
@@ -625,5 +626,6 @@ const conversation = (() => {
     }
   });
   const catchingUp = () => current?.draft.until > Date.now();
-  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft};
+  const unsent = () => [...drafts.values()].some(draft => draft.sending || draft.body.trim());
+  return {render, focus, suggest, refresh, catchingUp, reconcileResponses, hasDraft, unsent};
 })();

@@ -58,5 +58,5 @@ dispatcher 안내문의 번호 규칙에 더하는 일반 원칙이고, 어긋�
 ## 기록
 - 새 메모는 짧은 제목 필수(MCP `memo` 의 title · CLI `--title`), 자세한 내용은 body 에 작성. 사용자가 승인하면 바로 메모로 남기고 일이 끝나면 닫음.
 - 사용자에게 결정을 물었으면 질문 메시지 `#ID` 를 적어 기다리는 일 메모를 남긴다. 답이 오거나 일이 끝나면 바로 고치거나 닫는다.
-- 할 일표의 '선택 대기' 는 stoner 가 맞춘다. 손으로는 네가 직접 맡은 할 일만: 물으면 `stoner task set <번호> --state waiting-user`, 답이 오면 `--state working`.
+- 할 일표의 '내 답 필요'(사용자 답을 기다림)는 stoner 가 맞춘다. 손으로는 네가 직접 맡은 할 일만: 물으면 `stoner task set <번호> --state waiting-user`, 답이 오면 `--state working`.
 - 네가 한 질문이나 제안을 승인으로 기록하지 않는다.

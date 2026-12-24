@@ -65,6 +65,7 @@ SETTINGS = {ENABLED: ("on", "off 면 사용자 응답을 기다리는 탭을 옮
             AFTER: ("next", "herdr 에서 답한 뒤 화면: next = 대기 workspace 의 다음 대기 탭 (없으면 되돌린 탭), "
                             "follow = 되돌린 탭을 따라감 (기본 next)")}
 PREFIX = "⏳ "
+TOGETHER_SEC = 5.0  # 한 응답에서 함께 부른 도구의 PermissionRequest 는 이 안에 모두 옴
 CLEAR_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
 TIMEOUT = 3
 
@@ -155,12 +156,46 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
     return True
 
 
+def _finish(conn, session_id: str, now: float, keys: list[str], cwd: str | None) -> bool:
+    """끝난 도구의 확인 창 기록에 표시 (remote._rivals·_moved_on). 함께 부른 다른 도구의 창이 아직 답을 기다리면
+    대기를 그 창의 것으로 넘기고 True: hook 이 뒤바뀐 순서로 기록돼도 남은 창의 대기가 풀리지 않게.
+    같은 명령이 여러 폴더에 있으면 그 폴더의 것. cd 한 명령은 끝난 뒤 cwd 가 달라 어느 것이 끝났는지 모름 → 표시하지 않음
+    (남은 창에 다른 요청의 답이 들어가지 않게)."""
+    answered = "(state = 'done' AND answered_at IS NOT NULL)"
+    same = (f"FROM remote_ask WHERE session_id = ?2 AND wait_key IN (?3, ?4) AND closed_at IS NULL AND NOT ({answered} AND answer = 'n') "
+            "AND state <> 'reissued' AND created_at >= COALESCE((SELECT last_prompt_at FROM agent_session WHERE session_id = ?2), 0) - 1")
+    with conn:
+        twins = conn.execute(f"SELECT DISTINCT cwd, command {same} AND ?1 = ?1", (now, session_id, *keys)).fetchall()
+        if len({c for c, _ in twins}) > 1 and (cwd not in {c for c, _ in twins}
+                                               or any(re.search(r"\b(cd|pushd|popd)\b", x or "") for _, x in twins)):
+            return False
+        ended = conn.execute(
+            f"UPDATE remote_ask SET closed_at = ?1 WHERE token = (SELECT token {same} "
+            f"ORDER BY cwd IS ?5 DESC, state = 'skipped', {answered} DESC, created_at LIMIT 1) "
+            "RETURNING COALESCE(origin_at, created_at), cwd", (now, session_id, *keys, cwd)).fetchone()
+        if ended is None:
+            return False
+        # 같은 요청을 guard 와 PermissionRequest 가 따로 남긴 것 (앞의 것은 skipped)
+        conn.execute("UPDATE remote_ask SET closed_at = ? WHERE session_id = ? AND wait_key IN (?, ?) AND cwd IS ? AND closed_at IS NULL "
+                     "AND state = 'skipped' AND ABS(created_at - ?) < ?", (now, session_id, *keys, ended[1], ended[0], TOGETHER_SEC))
+        return conn.execute(
+            "UPDATE session_wait SET tool_use_id = r.wait_key FROM (SELECT wait_key FROM remote_ask WHERE session_id = ?1 "
+            f"AND kind = 'permission' AND (mode IS NULL OR mode = 'away-key') AND wait_key NOT IN (?2, ?3) AND NOT {answered} "
+            "AND closed_at IS NULL AND state <> 'reissued' AND ABS(COALESCE(origin_at, created_at) - ?4) < ?5 "
+            "ORDER BY COALESCE(origin_at, created_at) LIMIT 1) r "
+            "WHERE session_id = ?1 AND cleared_at IS NULL AND tool_use_id IN (?2, ?3)",
+            (session_id, *keys, ended[0], TOGETHER_SEC)).rowcount > 0
+
+
 def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *, event: str | None = None,
-          tool_use_id: str | None = None, input_key: str | None = None) -> bool:
+          tool_use_id: str | None = None, input_key: str | None = None, cwd: str | None = None) -> bool:
     """대기를 풀고 옮긴 탭을 되돌림. 풀 것도 되돌릴 것도 없으면 False.
     권한 확인한 도구가 기록돼 있으면 PostToolUse 는 그 도구 것만 풂 (병렬 도구 호출 중 다른 도구가 먼저 끝나도 그대로).
     그 도구는 tool_use_id 또는 (Claude 처럼 확인 창 입력에 ID 가 없으면) 도구 이름·입력 키(input_key)로 맞춤."""
     now = time.time() if now is None else now
+    if event in ("PostToolUse", "PostToolUseFailure") and (done := [k for k in (tool_use_id, input_key) if k]):
+        if _finish(conn, session_id, now, (done + done)[:2], cwd if isinstance(cwd, str) else None):
+            return False
     # Read the restore record under the same lock as the asynchronous move.
     result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key),
                      wait=0.3 if event else 5.0)

@@ -1,6 +1,6 @@
 [project]
 name = "stoner"
-version = "0.2.21"
+version = "0.2.23"
 description = "개인용 에이전트 작업 현황 관제"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -39,6 +39,8 @@ select = ["F"]
 [tool.ruff.lint.per-file-ignores]
 # test_remote 의 pytest fixture(env)를 import 해서 인자로 받는 패턴
 "tests/test_fewer_prompts.py" = ["F811"]
+"tests/test_top_board.py" = ["F811"]  # test_top_web 의 browser_api·seeded fixture 를 씀
+"tests/test_top_board_page.py" = ["F811"]  # test_top_web 의 dispatcher_page fixture 를 씀
 "tests/test_goals.py" = ["F811"]  # test_tags 의 conn fixture 를 씀
 "tests/test_run_profile.py" = ["F811"]  # test_userrun 의 env fixture 를 씀
 "tests/test_scope_issue.py" = ["F811"]  # test_operation_request 의 env fixture 를 씀

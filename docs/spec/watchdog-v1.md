@@ -22,12 +22,15 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 
 ## 판정
 
+세션의 cmux 탭은 프로세스 tty 로 찾고, 맞는 tty 가 없으면 tty 가 비어 있는 탭을 프로세스 환경의 `CMUX_SURFACE_ID` 로 찾는다. 이 값은 그 탭 안의 tmux 등에서 뜬 다른 세션도 물려받으므로, 조상 프로세스를 거슬러 같은 tty 가 cmux 앱까지 바로 이어질 때만 쓴다(남의 탭에 글을 넣지 않게). stoner 가 `cmux new-workspace --command` 로 띄운 탭은 cmux 목록에 tty 가 없다.
+
 | 상태 | 기준 | 처리 |
 |---|---|---|
-| 바쁨 | 대기자 표시 없음 + 최근 hook 활동(`watchdog_busy_sec`, 기본 60초) 또는 화면에 `esc to interrupt` | 판정 안 함. 다음 hook(도구 사용·턴 끝)에서 받음 |
+| 바쁨 | 대기자 표시 없음 + 최근 hook 활동(`watchdog_busy_sec`, 기본 60초) 또는 화면에 `esc to interrupt` | 판정 안 함. 다음 hook(도구 사용·턴 끝)에서 받음. **도는 도구 하나가 끝나기 전에는 넣을 방법이 없음** — 5분짜리 명령이면 최대 5분 늦음 |
+| 바쁨 (화면을 못 읽는 Claude) | 턴이 열려 있고(`last_prompt_at > turn_ended_at`) 최근 hook 활동이 `lane_stuck_sec`(기본 10분) 안 | 판정 안 함. 그 뒤에도 '쉬는 중' 이라고 하지 않고 `턴이 끝났다는 기록 없음` 으로 알림 (긴 작업인지 Esc 로 멈췄는지 구분 못 함) |
 | Codex 승인 대기 | `PermissionRequest` 에서 기록한 `session_wait` 가 열려 있고, 화면이 작업 중(`esc to interrupt`)이면서 확인 창 문구가 없는 경우가 아님 (화면을 못 읽으면 기록만 봄) | 자동 입력을 건너뛰고, 오래된 미전달 메시지 또는 미착수 handoff 에 `/pending` 안내 표시 |
 | Claude 확인 창 대기 | 대기자가 없고 `session_wait`(reason `permission`·`question`)가 열려 있으며 그 뒤 턴이 끝나지 않았고, 화면 맨 아래에 확인 창(`remote.dialog_shown`)이나 질문 창(`remote.question_shown`)이 보임 (화면을 못 읽으면 기록만 봄) | 깨우지 않고, 오래된 미전달 메시지에 `확인 창 대기 — 답하면 전달 (hook-inject)` 안내 표시. 창이 안 보이면 다른 상태로 판정 |
-| Codex 작업 중 (확인 창 없음) | 위 `session_wait` 는 열려 있지만 화면이 작업 중이고 확인 창 문구가 없음. 승인한 긴 명령이 도는 동안 `PostToolUse` 전까지 기록이 남는 경우 | 자동 입력을 건너뛰고, `작업 중 — 다음 도구 호출 때 배달 (hook-inject)` 안내 표시 |
+| Codex 작업 중 (확인 창 없음) | 위 `session_wait` 는 열려 있지만 화면이 작업 중이고 확인 창 문구가 없음. 승인한 긴 명령이 도는 동안 `PostToolUse` 전까지 기록이 남는 경우 | 자동 입력을 건너뛰고, `작업 중 — 다음 도구 호출 때 받음` 안내 표시 |
 | 대기자 있음 | `waiter_token` 있고 `waiter_until` 이 미래 | 보통 3초 안에 가져감. 5초 넘으면 아래 흐름 |
 | 대기자 없음 | 쉬는데 대기자 표시가 없거나 만료 | 아래 흐름 |
 | 종료 | 프로세스 없음 | cmux 탭을 알면 재워진 탭 살리기 한 번, 아니면 바로 알림 |
@@ -71,10 +74,19 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 ```
 ⚠️ 세션 무응답: <제목> (<id 8자리>)
 메시지 N건 (#id …) <경과>째 안 가져감
-이유: 세션 종료됨 | 쉬는 중인데 깨울 대기자 없음 (마지막 활동 X 전, 대기자는 7일 뒤 끝남) | 깨울 대기자가 있는데 안 가져감 | 쉬는 중, 알림을 안 읽음
+이유: 세션 종료됨 | 턴이 끝났다는 기록 없음 — 긴 작업 중이거나 Esc 로 멈춤 | 쉬는 중이고 자동으로 못 깨움 — 그 탭에 아무 글이나 입력하면 받음 (마지막 활동 X 전) | 깨울 대기자가 있는데 안 가져감 | 쉬는 중, 알림을 안 읽음
 시도: cmux 탭 찾음, cmux 알림, …
 할 수 있는 것: …
 ```
+
+## 시작하지 못한 작업 세션 (`unstarted.py`)
+
+Claude 가 시작 창(새 MCP 서버 고르기, 폴더 신뢰 등)에 멈추면 hook 이 아직 돌지 않아 세션 기록이 없다. 위 판정은 세션 기록이 있어야 하므로 이런 세션을 보지 못한다.
+
+- 대상: stoner 가 띄웠고(`spawned_work`, 24시간 안) 맡은 handoff 가 열려 있는데 첫 입력(`last_prompt_at`)도 끝난 턴(`turn_ended_at`)도 없는 세션. Codex 는 기동 예약(`launch_expires_at`)이 끝난 뒤부터
+- 프로세스는 명령 인자 `--session-id` 로 찾고, 그 탭의 화면 끝 8줄을 비밀값을 가려 알림에 붙인다. 창 문구로 찾지 않으므로 새 시작 창도 잡는다. 화면이 작업 중이면 알리지 않고 1분 뒤 다시 본다. Codex 는 명령 인자에 세션 ID 가 없어 프로세스를 찾지 못하므로, 없다고 하지 않고 탭을 직접 확인하라고 알린다
+- 세션마다 한 번 채널과 일을 넘긴 세션에 알린다. 키는 넣지 않는다: MCP 서버를 켤지·폴더를 믿을지는 사용자가 정한다
+- `stoner close --stale` 끝에도 `시작 못 함` 으로 보이고, `stoner log --msg` 는 받는 세션을 `띄웠지만 아직 시작 안 함` 으로 적는다
 
 ## 받고 미착수 (stall)
 
@@ -92,6 +104,7 @@ handoff 가 전달됐는데 `watchdog_stall_sec`(기본 1800초) 넘게 확인(`
 | `watchdog_alert_sec` | 10 | 두 번 깨운 뒤 알리기까지 |
 | `watchdog_stall_sec` | 1800 | 받고 미착수 알림 (0 = 끔) |
 | `watchdog_busy_sec` | 60 | 최근 hook 활동을 바쁨으로 볼 범위 |
+| `watchdog_unstarted_sec` | 180 | 띄운 작업 세션이 첫 지시를 받지 못한 채 이만큼 지나면 알림 (0 이면 끔) |
 | `watchdog_app_wake_sec` | 300 | 살아 있는 Claude 세션: dispatcher 에게 앱으로 깨워 달라고 한 뒤 알리기까지 (0 = 부탁 없이 바로 알림) |
 | `wake_terminal` | 켜짐 | 입력창에 고정 문구 입력. 설정이 없거나 비었으면 켜짐, `off` 로 직접 끈 값은 유지 |
 
@@ -125,7 +138,7 @@ listen 이 재시작해도 이어서 본다. 48시간 지난 기록은 지운다
 hook 길(`remote.py`: PermissionRequest·Notification → 채널 버튼)은 Notification 누락, 끝난 PreToolUse 기다림 기록에 묻힘, 터미널을 몰라 건너뜀, 버튼 만료 뒤 재알림 없음(위험 작업·dispatcher 자신의 창), 새 Claude 권한 창 형식 같은 이유로 빠질 수 있다. 그래서 따로 본다.
 
 - 대상: 살아 있는 dispatcher · stoner 가 띄운 작업 세션(`spawned_work`) · 채널 일을 받은 세션(`remote.from_channel`). 자리 비움(`remote_away`)이면 전부
-- 대기 시작: 열린 `session_wait`(reason `permission`·`question`)의 `since`. 대기 뒤 턴이 끝났으면 남은 기록으로 보고 무시. 기록이 없으면 턴이 열린 채 hook 활동이 60초 넘게 없는 세션의 화면 맨 아래 15줄에 확인 창(`remote.dialog_shown`: 예전 Claude 문구 · 새 Claude 단축키 줄 `ctrl+x o once · ctrl+x d deny` · Codex 문구)이 보이면 마지막 활동 시각. 화면은 세션마다 60초에 한 번만 읽음
+- 대기 시작: 열린 `session_wait`(reason `permission`·`question`)의 `since`. 대기 뒤 턴이 끝났으면 남은 기록으로 보고 무시. 기록이 없으면 턴이 열린 채 hook 활동이 60초 넘게 없는 세션의 화면 맨 아래 15줄에 확인 창(`remote.dialog_shown`: 예전 Claude 문구 · 새 Claude 단축키 줄 `ctrl+x o once · ctrl+x d deny` · Codex 문구)이 보이면 마지막 활동 시각. 화면은 세션마다 60초에 한 번만 읽음. 이 감시는 채널 회신·승인 버튼을 보내는 스레드에서 돌므로 한 회차에 화면 읽기는 0.5초(`READ_BUDGET`)까지만 새로 시작하고, 남은 세션은 다음 회차에 봄. 읽는 순서는 미뤄진 시간에 가산을 더한 값이 큰 순: 디스패처와 확인 창이 떠 있다고 아는 세션은 600초(`WAITING_FIRST`), 마지막으로 읽은 뒤 움직였거나 처음 보는 세션은 300초(`MOVED_FIRST`). 가산이 정해져 있어 나머지 세션도 오래 미뤄지면 먼저 읽음. cmux 탭 목록은 회차마다 한 번만 읽음(못 읽었으면 다시). `listen --once` 는 다음 회차가 없어 끝까지 읽음
 - `watchdog_prompt_sec`(기본 300초, 0 이면 끔) 넘으면 채널에 한 번 (`ingress.notify`, dispatcher 를 거치지 않음)
 - 대기 하나에 알림 하나: `watchdog` 표 `kind=prompt-wait`(ref=세션, since=대기 시작). 대기가 풀리거나 다른 대기로 바뀌면 지움
 - 그 대기를 이미 채널 글로 올렸으면(`remote_ask.sent_at`) 따로 안 보냄. dispatcher 자신의 창은 예외로 늘 알리되, stoner watchdog(failover)이 그 사건을 이미 알렸으면 안 보냄. failover 가 돌고 있으면(마지막 회차가 `LEASE_SEC` 안) dispatcher 창은 `failover_dialog_sec` + 180초 뒤에만 봄 — 교체 버튼이 달린 failover 알림이 먼저 가고, 그걸 못 본 창만 여기서 알림

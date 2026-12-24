@@ -199,6 +199,8 @@ def test_cmux_surface_of_uses_env_when_tab_has_no_tty(monkeypatch):
         def run(args, timeout=0, **kw):
             if args[:2] == ["ps", "eww"]:
                 return f"claude --session-id x CMUX_SURFACE_ID=SURF-ARG {env}\n"
+            if args[:3] == ["ps", "-o", "ppid=,tty=,comm="]:  # 조상: claude ← cmux 앱
+                return {"123": "50 ttys007 claude\n", "50": "1 ?? /Applications/cmux.app/Contents/MacOS/cmux\n"}[args[-1]]
             if args[0] == "ps":
                 return "ttys007\n"
             return tree

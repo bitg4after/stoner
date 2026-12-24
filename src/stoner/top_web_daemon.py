@@ -2,19 +2,24 @@
 import fcntl
 import hashlib
 import http.client
+import importlib
 import json
 import os
+import pkgutil
 import re
+import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from stoner import store, top_web
+from stoner import distribution, store, top_web
 
 START_TIMEOUT = 5
+RETIRE_WAIT = 3
 RECORD_LIMIT = 16 * 1024
 
 
@@ -24,7 +29,20 @@ def _db_key() -> str:
 
 def _checkout_key() -> str:
     """Code location: a branch worktree and the installed copy each get their own dashboard for the same DB."""
-    return hashlib.sha256(os.fsencode(Path(top_web.__file__).resolve().parent)).hexdigest()[:16]
+    return hashlib.sha256(os.fsencode(_code())).hexdigest()[:16]
+
+
+def _code() -> Path:
+    return Path(top_web.__file__).resolve().parent
+
+
+def _replaced(code: object) -> bool:
+    """Whether code belongs to another version of the Homebrew install that runs now. A source worktree never does."""
+    prefix = distribution.brew_prefix()
+    if prefix is None or not isinstance(code, str):
+        return False
+    current = prefix.resolve()
+    return Path(code).is_relative_to(current.parent) and not Path(code).is_relative_to(current)
 
 
 def _name(writable: bool) -> str:
@@ -64,11 +82,11 @@ def _read(fd: int) -> dict | None:
     return None
 
 
-def _request(state: dict, method: str) -> bool:
+def _request(state: dict, method: str, **headers: str) -> bool:
     host, port = top_web.LOOPBACK, state["port"]
     try:
         with closing(http.client.HTTPConnection(host, port, timeout=2)) as conn:
-            conn.request(method, top_web.INSTANCE, headers={"Origin": f"http://{host}:{port}", "X-Stoner-Token": state["token"]})
+            conn.request(method, top_web.INSTANCE, headers={"Origin": f"http://{host}:{port}", "X-Stoner-Token": state["token"], **headers})
             response = conn.getresponse()
             return response.status == 204 and response.getheader("X-Stoner-Instance") == "1"
     except ConnectionRefusedError:
@@ -82,7 +100,8 @@ def start(root: str | None, interval: int, writable: bool) -> tuple[str, bool]:
     operator = ""
     with _state(_name(writable), create=True) as fd:
         state = _read(fd)
-        if state is None or not _request(state, "GET"):
+        # Reopening a version that was asked to finish keeps it running. Code before this header ignores it.
+        if state is None or not _request(state, "GET", **{"X-Stoner-Retire": "0"}):
             os.ftruncate(fd, 0)
             env = {**os.environ, "STONER_DB": str(store.db_path().resolve())}
             child = subprocess.Popen(
@@ -116,6 +135,52 @@ def start(root: str | None, interval: int, writable: bool) -> tuple[str, bool]:
     return f"http://{top_web.LOOPBACK}:{state['port']}/#{state['token']}{operator}", options_changed
 
 
+def retire_replaced(writable: bool) -> tuple[int, int]:
+    """Ask dashboards that an upgrade left behind to finish: (asked, running ones that never recorded their code).
+    Only the private record and the token that the process answers to identify a dashboard, never a PID.
+    A dashboard whose code is unknown may belong to a worktree, so it is only counted.
+    A port that hangs costs at most RETIRE_WAIT and does not keep the others from being asked."""
+    folder = store.data_dir() / "top-web"
+    if distribution.brew_prefix() is None or not folder.is_dir():
+        return 0, 0
+    mode, own = "write" if writable else "read", _name(writable)
+    names = [path.name for path in folder.glob(f"{_db_key()}-*-{mode}")
+             if path.name != own and re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}-(read|write)", path.name)]
+    found: list[str] = []
+    workers = [threading.Thread(target=_retire, args=(name, found), daemon=True) for name in names]
+    for worker in workers:
+        worker.start()
+    deadline = time.monotonic() + RETIRE_WAIT
+    for worker in workers:
+        worker.join(max(0, deadline - time.monotonic()))
+    return found.count("asked"), found.count("unknown")
+
+
+def _retire(name: str, found: list[str]) -> None:
+    try:
+        with _state(name, create=False) as fd:
+            state = _read(fd) if fd is not None else None
+            if state is None:
+                return
+            if not _listening(state["port"]):
+                os.ftruncate(fd, 0)  # That dashboard is gone.
+            elif "code" not in state:
+                if _request(state, "GET"):
+                    found.append("unknown")
+            elif _replaced(state["code"]) and _request(state, "POST", **{"X-Stoner-Retire": "1"}):
+                found.append("asked")
+    except (OSError, http.client.HTTPException):
+        pass  # Another program may own the port now. The new dashboard is open either way.
+
+
+def _listening(port: int) -> bool:
+    try:
+        with closing(socket.create_connection((top_web.LOOPBACK, port), timeout=1)):
+            return True
+    except ConnectionRefusedError:
+        return False
+
+
 def _stop_legacy(writable: bool) -> None:
     """A dashboard started before checkout keys runs older code: stop it instead of serving next to it."""
     name = f"{_db_key()}-{'write' if writable else 'read'}"
@@ -144,19 +209,33 @@ def stop() -> bool:
     return stopped
 
 
+def _preload() -> None:
+    """Load the modules that requests import on first use: an upgrade deletes this version's folder while its pages are open."""
+    import stoner
+    distribution.remember_python()
+    for module in pkgutil.walk_packages(stoner.__path__, "stoner.", onerror=lambda name: None):
+        if not module.name.endswith("__main__"):
+            try:
+                importlib.import_module(module.name)
+            except Exception:  # A module this platform cannot load fails the same way when a request needs it.
+                continue
+
+
 def _serve(fd: int, root: str | None, interval: int, writable: bool) -> None:
     with top_web.Server(root, interval, top_web.startup_language(), writable=writable) as server:
         server.managed = True
         if writable:
             os.write(sys.stdout.fileno(), server.operator.encode("ascii"))
         try:
-            state = {"port": server.server_port, "token": server.token, "root": root, "interval": interval}
+            state = {"port": server.server_port, "token": server.token, "root": root, "interval": interval,
+                     "code": str(_code())}
             record = json.dumps(state).encode()
             if len(record) > RECORD_LIMIT or os.pwrite(fd, record, 0) != len(record):
                 raise OSError("could not write dashboard state")
         finally:
             os.close(fd)
-        while not server.stopping:
+        threading.Thread(target=_preload, daemon=True).start()  # The first page does not wait for it.
+        while not server.finished():
             server.handle_request()
 
 
