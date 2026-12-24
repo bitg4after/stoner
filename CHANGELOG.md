@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Run requests that were waiting for approval are posted again on their own when `stoner listen` restarts, for example after an update. They come with a new ID, a new code and the full content, and still expire at the same time. A request is not posted again if its file changed, if it expires within 5 minutes or if it was made more than 6 hours ago. Before, you had to type `/run again`.
+
 ## [0.2.25] - 2026-12-24
 
 Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.

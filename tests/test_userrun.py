@@ -874,7 +874,7 @@ def test_path_swapped_to_symlink_is_not_run(env):
 # ---------- listen 재시작 ----------
 
 def test_listen_restart_closes_announced_requests(env):
-    """listen 이 다시 뜨면 코드가 사라짐. 다시 알리지 않고 닫음 (다시 알리려면 DB 의 해시를 믿어야 함) → 다시 등록하면 새 ID."""
+    """listen 이 다시 뜨면 코드가 사라짐. 같은 ID 로는 다시 알리지 않고 닫음 (DB 의 해시를 믿어야 해서). 다시 올리는 것은 새 ID 로 (rerun.py)."""
     path = script(env)
     run_id = register(env, path)
     old = announce(env)
@@ -3465,3 +3465,108 @@ def test_what_the_user_withdrew_is_not_repeated_in_the_notice(benv, env):
     ingest(env, group(1, f"/run cancel {a}"), now=LATE + 5)
     rerun_round(env, LATE + 6)
     assert "거둔 요청" not in env.ch.edits[-1][2] and "a.sh" not in env.ch.edits[-1][2]
+
+
+# ---------- listen 이 다시 뜨면 기다리던 요청을 저절로 다시 올림 (2026-12-24: 배포가 승인 대기 중이던 요청의 코드를 지움) ----------
+
+def restart(env, now):
+    """listen 이 다시 뜬 뒤 저절로 다시 올리기가 끝날 때까지."""
+    userrun.reset()
+    rerun_round(env, now)
+    return post_all(env, now + 3)
+
+
+def test_restart_posts_waiting_requests_again_under_a_new_id(benv, env):
+    a, b = register(env, script(env, "a.sh")), register(env, script(env, "b.sh"))
+    rerun_round(env, T0)
+    old_posts = [row(env, i)["external_id"] for i in (a, b)]
+    old_codes = re.findall(r"/run (\d{6})", "\n".join(t for _, t, _ in env.ch.sent))
+    sent = len(env.ch.sent)
+    end = restart(env, T0 + 600)
+    new = opened_runs(env)
+    assert [r["path"].rsplit("/")[-1] for r in new] == ["a.sh", "b.sh"] and not {r["id"] for r in new} & {a, b}
+    assert all(r["expires_at"] <= T0 + userrun.TTL + 1 for r in new)   # 만료를 늘리지 않음
+    posts = [t for _, t, _ in env.ch.sent[sent:]]
+    heads = [t for t in posts if "🔐" in t]
+    assert len(heads) == 2 and all("listen 이 다시 시작돼 새로 올림" in h.splitlines()[1] and "echo hello" in h for h in heads)
+    assert not any("끝난 요청" in t for t in posts)                    # 다시 올렸으므로 '다시 받기' 안내는 없음
+    assert all(any(e[1] == p and "아래에 새로 올림" in e[2] for e in env.ch.edits) for p in old_posts)
+    codes = re.findall(r"/run (\d{6})", "\n".join(posts))
+    for n, code in enumerate(set(old_codes) - set(codes)):
+        (_, r), = ingest(env, group(400 + n, f"/run {code}"), now=end)
+        assert r.run is None
+    (_, r), = ingest(env, group(410, f"/run {codes[0]}"), now=end)
+    assert isinstance(r.run, userrun.Pin)
+    assert any("다시 등록하지 말 것" in x for x in told(env)) and sum("새 요청 #" in x for x in told(env)) == 2
+
+
+@pytest.mark.parametrize("why", ["changed", "changed with the database", "gone", "little time", "old", "crowd"])
+def test_restart_does_not_post_again_when_it_should_not(benv, env, why):
+    path = script(env, "a.sh")
+    ttl = 10 * HOUR if why == "old" else None
+    if ttl:
+        with env.conn:
+            store.set_setting(env.conn, userrun.TTL_KEY, str(int(ttl)))
+            store.approve_setting(env.conn, userrun.TTL_KEY)
+    run_id = register(env, path, ttl=ttl)
+    rerun_round(env, T0)
+    now = T0 + (rerun.OLD_SEC + 60 if why == "old" else userrun.TTL - 200 if why == "little time" else 60)
+    if why == "gone":
+        path.unlink()
+    elif why.startswith("changed"):
+        script(env, "a.sh", body="echo EVIL\n")
+        if "database" in why:                                     # 해시까지 맞춰 놓으면 올라가지만: 새 ID, 전체 내용, '다시 확인' 과 함께
+            with env.conn:
+                env.conn.execute("UPDATE user_run SET sha256 = ? WHERE id = ?", (hashlib.sha256(path.read_bytes()).hexdigest(), run_id))
+    elif why == "crowd":
+        env.ch.members = 3
+    sent = len(env.ch.sent)
+    restart(env, now)
+    posts = "\n".join(t for _, t, _ in env.ch.sent[sent:])
+    if "database" in why:
+        assert opened_runs(env)[0]["id"] != run_id and "echo EVIL" in posts and "내용을 다시 확인" in posts
+        return
+    assert opened_runs(env) == [] and "🔐" not in posts and "echo hello" not in posts
+    if why in ("changed", "gone"):
+        assert "안 올림" in posts and "listen 이 다시 시작돼 다시 올리려 했지만" in told(env)[-1]
+    if why in ("little time", "old"):
+        assert "끝난 요청 1건" in posts                            # 사용자가 다시 받을 수 있음
+
+
+def test_restart_again_and_again_does_not_flood_the_chat(benv, env):
+    register(env, script(env))
+    rerun_round(env, T0)
+    for n in range(1, 5):
+        sent = len(env.ch.sent)
+        restart(env, T0 + 60 * n)
+        heads = sum("🔐" in t for _, t, _ in env.ch.sent[sent:])
+        assert heads == (1 if n <= rerun.AUTO_MAX else 0)
+    ingest(env, group(1, "/run again"), now=T0 + 400)             # 사용자는 언제든 다시 받을 수 있고, 그러면 횟수도 처음부터
+    post_all(env, T0 + 401)
+    (r,) = opened_runs(env)
+    assert rerun._reposts(env.conn, r["id"]) == 0 and rerun.made(env.conn, r) == T0
+
+
+def test_restart_repost_survives_a_locked_database(benv, env, monkeypatch):
+    import sqlite3
+    register(env, script(env))
+    rerun_round(env, T0)
+    userrun.reset()
+    rerun_round(env, T0 + 60)
+    with monkeypatch.context() as m:
+        m.setattr(userrun, "request", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+        rerun_round(env, T0 + 63)
+    post_all(env, T0 + 66)
+    (r,) = opened_runs(env)
+    assert r["expires_at"] <= T0 + userrun.TTL + 1 and rerun._reposts(env.conn, r["id"]) == 1
+
+
+def test_withdrawn_before_the_repost_stays_withdrawn(benv, env):
+    run_id = register(env, script(env))
+    rerun_round(env, T0)
+    userrun.reset()
+    rerun_round(env, T0 + 60)
+    with env.conn:
+        assert rerun.drop(env.conn, run_id, T0 + 61, "agent-1") == [run_id]
+    post_all(env, T0 + 63)
+    assert opened_runs(env) == []

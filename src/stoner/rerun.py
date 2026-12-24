@@ -5,6 +5,9 @@
 처음 만든 지 OLD_SEC(6시간) 넘은 요청은 만든 때를 보이고 한 번 더 확인받은 뒤에만 다시 올림 (2026-12-24: 이미 다음 버전으로
 대체된 배포 스크립트를 다시 받아 승인해 옛 태그가 push 됨). 그때 등록한 세션과 dispatcher 에도 알려 필요 없으면 거두게 함 (drop).
 
+listen 이 다시 떠 코드가 사라진 요청은 누르지 않아도 같은 길로 한 번 다시 올림 (can_repost). 같은 ID 로는 올리지 않음: DB 의 해시를
+믿고 아까 본 ID 에 다른 내용이 실릴 수 있어서.
+
 승인이 아니라 다시 묻기임:
 - 만료된 코드·버튼은 그대로 무효. 새 요청은 처음과 똑같이 내용 전체·규칙 요약·새 코드로 올라가고, 높음은 2단계 확인을 거침
 - 파일이 만료된 요청의 sha256 과 다르면 다시 올리지 않고 등록한 세션에 알림 (그 사이 바뀐 스크립트를 '아까 그것' 으로 여기지 않게).
@@ -86,6 +89,11 @@ _EN = {
     "사용자가 {when} 에 만든 이 요청을 다시 받으려 함 → 이미 끝났거나 새 요청으로 바뀌었으면 바로 거두기: `stoner run cancel {id}`. 아직 필요하면 그대로 둠":
         "the user is about to get this request again (made {when}) → if it is done or replaced by a newer one, withdraw it now: "
         "`stoner run cancel {id}`. If it is still needed, do nothing",
+    "🔁 listen 이 다시 시작돼 새로 올림 (파일을 새로 읽었으니 내용을 다시 확인) — 처음 만든 때: {when}":
+        "🔁 Posted again because listen restarted (the file was read again, so check the content again) — first made {when}",
+    "listen 이 다시 시작돼 다시 올림 → 새 요청 #{new} (다시 등록하지 않아도 됨)": "listen restarted, so it was posted again → new request #{new} (no need to register again)",
+    "listen 이 다시 시작돼 다시 올리려 했지만 파일이 바뀌거나 없어져 안 올림 → 필요하면 다시 등록: {path}":
+        "listen restarted, but the file changed or is gone, so it was not posted again → register it again if still needed: {path}",
     "🔁 다시 받은 요청 — 처음 만든 때: {when}": "🔁 Requested again — first made {when}",
     "⚠️ 그 뒤에 상황이 바뀌었을 수 있음 — 아직 필요한지 확인": "⚠️ Things may have changed since — check that it is still needed",
 }
@@ -102,6 +110,8 @@ SHOWN_MAX = 20              # 안내 글에 보이는 줄 수
 SKIP_KIND = "run-again-skip"  # watchdog 기록 종류: 파일이 바뀌거나 없어져 다시 올릴 수 없는 요청
 HIDE_KIND = "run-again-hide"  # 안내를 닫은 요청: 안내 글에는 안 나오지만 `/run again` 으로는 받을 수 있음
 ORIGIN_KIND = "run-again-origin"  # 다시 받은 요청 → 'tried' 에 '<처음 만든 때>:<앞 요청 ID>' (또 만료돼도 나이를 처음부터 셈)
+AUTO_MAX = 2                # listen 재시작 뒤 저절로 다시 올리는 횟수 (연달아 죽을 때 대화가 도배되지 않게)
+AUTO_LEFT = 300.0           # 만료까지 이만큼도 안 남았으면 저절로 올리지 않음
 PACE_SEC = 15.0             # 한 건씩 올리는 간격: 한 건이 글 4~6개라 한꺼번에 올리면 채널 전송 한도에 걸리고 다른 회신도 늦어짐
 
 
@@ -124,6 +134,7 @@ _card: Card | None = None
 _wanted: list[str] = []     # 사용자가 다시 받겠다고 한 요청 (관리 회차가 하나씩 등록)
 _notes: list[str] = []      # 안 올린 것의 이유 (다 올린 뒤 글 하나로)
 _typed: dict[str, tuple[float, str]] = {}  # `/run again <ID>` 로 한 번 입력한 오래된 요청 → (그 시각, 그 채널 글)
+_auto: dict[str, float] = {}  # listen 이 다시 떠 저절로 다시 올릴 요청 → 만료 시각 (늘리지 않음)
 _ask: list[str] = []        # 등록한 쪽에 아직 필요한지 알릴 요청 (관리 회차가 보냄)
 _asked: dict[str, float] = {}  # 알린 요청 → 그 시각
 _next_at = 0.0
@@ -143,6 +154,7 @@ def reset() -> None:
         _wanted.clear()
         _notes.clear()
         _typed.clear()
+        _auto.clear()
         _ask.clear()
         _asked.clear()
 
@@ -185,12 +197,31 @@ def _old(conn, row: dict, now: float) -> bool:
     return now - made(conn, row) > OLD_SEC
 
 
+def _reposts(conn, run_id: str) -> int:
+    """listen 재시작 때문에 저절로 다시 올린 횟수 (사용자가 다시 받으면 0 부터)."""
+    got = conn.execute("SELECT attempts FROM watchdog WHERE kind = ? AND ref = ?", (ORIGIN_KIND, run_id)).fetchone()
+    return got[0] if got and isinstance(got[0], int) else 0
+
+
+def can_repost(conn, row: dict, now: float) -> bool:
+    """listen 이 다시 떠 코드가 사라진 요청을 사용자가 누르지 않아도 다시 올릴지. 남은 시간이 짧거나, 오래됐거나(한 번 더 확인받아야 함),
+    listen 이 연달아 다시 떠 여러 번 올린 요청은 /run again 으로만."""
+    return row["expires_at"] - now >= AUTO_LEFT and not _old(conn, row, now) and 0 <= _reposts(conn, row["id"]) < AUTO_MAX
+
+
+def repost_run(row: dict) -> None:
+    with _lock():
+        _auto[row["id"]] = row["expires_at"]
+    _want([row["id"]])
+
+
 def origin_lines(conn, row: dict, now: float) -> list[str]:
     """새 승인 글 머리에 붙일 줄: 다시 받은 요청이면 처음 만든 때."""
     first = made(conn, row)
     if first >= row["created_at"]:
         return []
-    out = [t("🔁 다시 받은 요청 — 처음 만든 때: {when}", when=_when(first, now))]
+    out = [t("🔁 listen 이 다시 시작돼 새로 올림 (파일을 새로 읽었으니 내용을 다시 확인) — 처음 만든 때: {when}", when=_when(first, now)) if _reposts(conn, row["id"])
+           else t("🔁 다시 받은 요청 — 처음 만든 때: {when}", when=_when(first, now))]
     return out + [t("⚠️ 그 뒤에 상황이 바뀌었을 수 있음 — 아직 필요한지 확인")] if now - first > OLD_SEC else out
 
 
@@ -564,6 +595,9 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
     except (ValueError, OSError):
         same = False
     target = userrun.reader(conn, row["requester"])
+    with _lock():
+        until = _auto.pop(row["id"], None)
+    ttl = row["expires_at"] - row["created_at"] if until is None else max(until - now, userrun.TTL_MIN)  # 저절로 올릴 때는 만료를 늘리지 않음
 
     def changed() -> str:
         live = conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL",
@@ -572,7 +606,9 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
         with conn:
             _mark(conn, SKIP_KIND, [row["id"]], now, note)
             userrun._tell(conn, target, row["id"], t("사용자가 다시 받으려 했지만 파일이 바뀌거나 없어져 안 올림 → 필요하면 다시 등록: {path}",
-                                                    path=row["path"]), now, wake=True)
+                                                    path=row["path"]) if until is None
+                          else t("listen 이 다시 시작돼 다시 올리려 했지만 파일이 바뀌거나 없어져 안 올림 → 필요하면 다시 등록: {path}", path=row["path"]),
+                          now, wake=True)
         log(f"run #{row['id']} again: 파일이 바뀜")
         return SKIPPED
 
@@ -581,15 +617,20 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
     try:
         with conn:
             new = userrun.request(conn, row["path"], row["summary"], row["requester"], now, tell_output=bool(row["tell_output"]),
-                                  profile=row["run_env"], ttl=row["expires_at"] - row["created_at"])
+                                  profile=row["run_env"], ttl=ttl)
             if _dropped(conn, row["id"]) is not None:  # 파일을 읽는 사이에 거둠 (위 등록이 쓰기 잠금을 잡았으므로 이 뒤로는 못 거둠)
                 raise _Dropped
             if userrun._rows(conn, "id = ?", (new,))[0]["sha256"] != row["sha256"]:  # 위에서 본 뒤에 바뀜: '다시 받은 요청' 으로 올리지 않음
                 raise _Changed
-            _mark(conn, ORIGIN_KIND, [new], now, f"{made(conn, row):.3f}:{row['id']}")
+            conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, tried) VALUES (?, ?, ?, ?, ?)",
+                         (ORIGIN_KIND, new, now, 0 if until is None else _reposts(conn, row["id"]) + 1, f"{made(conn, row):.3f}:{row['id']}"))
             userrun._tell(conn, target, row["id"],
-                          t("사용자가 다시 받음 → 새 요청 #{new} (다시 등록하지 않아도 됨)", new=new), now)
+                          t("사용자가 다시 받음 → 새 요청 #{new} (다시 등록하지 않아도 됨)", new=new) if until is None
+                          else t("listen 이 다시 시작돼 다시 올림 → 새 요청 #{new} (다시 등록하지 않아도 됨)", new=new), now)
     except sqlite3.OperationalError:
+        if until is not None:  # 다음 회차에 같은 것부터 다시
+            with _lock():
+                _auto[row["id"]] = until
         raise
     except _Dropped:
         return _drop_note(conn, row["id"])
