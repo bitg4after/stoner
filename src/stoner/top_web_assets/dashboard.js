@@ -2695,7 +2695,7 @@ function approvalPanel(ask) {
       if (view.danger || view.masked) controls.append(typed);
       for (const k of [...choices, "y","n","up","down","enter"]) {
         const key = button("manual-key", ({up:"↑",down:"↓",enter:"Enter"})[k] || k, () => press(k));
-        controls.append(["n", "up", "down"].includes(k) ? key : allowing(key));
+        controls.append(["n", "up", "down", ...view.refuses || []].includes(k) ? key : allowing(key));
       }
       manual.replaceChildren(manual.firstElementChild, controls);
       manual.hidden = false;
@@ -2802,7 +2802,8 @@ function screenPanel(ask, answered) {
   let risky = false;
   const note = node("div");
   const {typed, clear} = typedConsent(gate);
-  const mayAllow = button => !["up", "down", "n"].includes(button.dataset.key) && !/^[1-9]\. No\b/.test(button.textContent);
+  let refuses = [];  // the digits that the server knows to be a No
+  const mayAllow = button => !["up", "down", "n", ...refuses].includes(button.dataset.key);
   function gate(given) {
     if (risky) for (const button of keys.querySelectorAll("button")) button.disabled = !given && mayAllow(button);
   }
@@ -2826,6 +2827,7 @@ function screenPanel(ask, answered) {
     keys.replaceChildren();
     clear();
     risky = Boolean(view.danger || view.masked);
+    refuses = view.refuses || [];
     if (manual) manual.hidden = true;
     note.replaceChildren(...(ask.danger || ask.masked || ask.unknown ? [] : riskNotes(view)));
     if (!ask.keys || !view.screen?.trim() || (ask.note === "codex" && !waitSince)) return;

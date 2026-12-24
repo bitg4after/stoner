@@ -29,6 +29,8 @@ KEYS = {
     "down": ("down", "down", "\x1b[B"),
 }
 CHARS = re.compile(r"[1-9yn]")
+_FRAME = re.compile(r"[╰└][─━]{2,}[╯┘]?$")
+_KEYS_LINE = re.compile(r"(?:(?:tab to amend|enter to confirm|ctrl\+\w(?: \w)? to [^·]+|[~/][^·]*) · )*esc to cancel", re.I)
 _OPTION = re.compile(r"^\s*[│┃|]?\s*([❯›>]\s*)?([1-9])[.)]\s+(.+?)\s*[│┃|]?\s*$")
 
 
@@ -49,7 +51,7 @@ def view(conn, sid: str) -> dict:
     term, screen = _capture(conn, sid)
     if not term:
         return {"error": "noTerminal", "message": t("세션 터미널을 모름")}
-    return {"screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind, **top_risk.of_screen(conn, sid, screen)}
+    return {"screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind, **_shown(conn, sid, screen)}
 
 
 def codex_approval(screen: str) -> dict | None:
@@ -113,15 +115,68 @@ def valid_key(key: str) -> bool:
     return key in KEYS or bool(CHARS.fullmatch(key))
 
 
+def _asks(lines: list[str]) -> list[int]:
+    """The question lines that have a first option below them, before the next question."""
+    from stoner import remote
+    marks = [i for i, line in enumerate(lines) if any(mark in line for mark in remote.DIALOG_MARKS)]
+    return [i for i, end in zip(marks, [*marks[1:], len(lines)]) if any((m := _OPTION.match(line)) and m[2] == "1" for line in lines[i + 1:end])]
+
+
+def several(screen: str) -> bool:
+    """More than one prompt on the screen. A worker can write below the real one, so nobody can say which one takes the key."""
+    from stoner import remote
+    return len(_asks(screen.splitlines())) > 1 or sum(remote.CODEX_RUN_HEAD in line for line in screen.splitlines()) > 1
+
+
+def options(screen: str) -> dict[str, tuple[str, bool]]:
+    """The options of the prompt, {digit: (label, marked)}. Empty unless the screen ends with exactly one prompt of a known shape:
+    a question, options from 1 upwards in one column, then only the frame and the line of its keys. Anything else there, such as
+    a line that looks like an option, can come from the command or be written by the worker, and then no label is believed."""
+    lines = [line.rstrip() for line in screen.splitlines()]
+    if approval := codex_approval(screen):
+        found = [m for m in map(_OPTION.match, lines) if m][-int(approval["deny"]):]
+        labels = ["Yes"] * (len(found) - 1) + ["No"]
+        return {str(n): (label, bool(m[1])) for n, (m, label) in enumerate(zip(found, labels), 1)}
+    asks = _asks(lines)
+    if len(asks) != 1:
+        return {}
+    found, column, ended, framed, rest = [], None, False, False, []
+    for line in lines[asks[0] + 1:]:
+        text, m = line.strip().strip("│┃").strip(), _OPTION.match(line)
+        if m:
+            if ended or m[2] != str(len(found) + 1) or column not in (None, m.start(2)):
+                return {}
+            column = m.start(2)
+            found.append((m[3], bool(m[1])))
+        elif not text or _FRAME.match(text):
+            ended, framed = bool(found), framed or bool(found and text)
+        elif ended:
+            rest.append(text)
+        elif found and line.index(text) <= column:
+            return {}  # not the rest of a long label: that is set further in
+    labels = [label for label, _ in found]
+    refused = [bool(re.match(r"No\b", label)) for label in labels]
+    if len(found) < 2 or not labels[0].startswith("Yes") or refused != sorted(refused) or sum(marked for _, marked in found) != 1:
+        return {}
+    if not (_KEYS_LINE.fullmatch(" ".join(rest)) if rest else framed):
+        return {}
+    return {str(n): option for n, option in enumerate(found, 1)}
+
+
 def _label(screen: str, key: str) -> str:
-    """The option that the key picks: a digit, or Enter on the marked one. Empty when the screen does not say."""
-    options = [m for m in map(_OPTION.match, screen.splitlines()) if m]  # the prompt is at the bottom, so the last one counts
-    return next((m[3] for m in reversed(options) if (m[1] if key == "enter" else m[2] == key)), "")
+    """The option that the key picks: a digit, or Enter on the marked one. Empty when that is not certain."""
+    found = options(screen)
+    return next((label for label, marked in found.values() if marked), "") if key == "enter" else found.get(key, ("",))[0]
 
 
 def allows(screen: str, key: str) -> bool:
     """Whether the key may allow what the screen asks. Only what surely does not is no."""
     return key not in ("up", "down", "n") and not re.match(r"No\b", _label(screen, key))
+
+
+def _shown(conn, sid: str, screen: str) -> dict:
+    """What the page needs to know about this screen: its risk, and the keys that surely refuse."""
+    return {**top_risk.of_screen(conn, sid, screen), "refuses": [key for key in options(screen) if not allows(screen, key)]}
 
 
 def _answers(conn, held: list[dict], screen: str, key: str) -> tuple[dict | None, str | None]:
@@ -172,7 +227,7 @@ def _press(conn, sid: str, expected: str, key: str, held: list[dict], confirmed:
     if fingerprint(screen) != expected:
         return {"sent": False, "error": "screenChanged", "result": t("화면이 바뀜 — 새 화면을 확인하고 다시 누르세요"),
                 "screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind,
-                **top_risk.of_screen(conn, sid, screen)}
+                **_shown(conn, sid, screen)}
     if not confirmed and allows(screen, key) and top_risk.needs_word(top_risk.of_screen(conn, sid, screen)):
         return {"sent": False, "error": "confirmDanger", "result": t("'허용' 을 입력해야 함")}
     approval = codex_approval(screen)

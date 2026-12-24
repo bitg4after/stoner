@@ -5,6 +5,7 @@ import time
 import pytest
 
 from stoner import adapters, remote, tabscreen, tasks, top_risk, top_web_data, top_web_write, waittab
+from tests.test_claude_dialog import SCREENS
 from tests.test_one_key import asked, env  # noqa: F401  (fixtures)
 from tests.test_remote import perm
 from tests.test_top_board_answers import _ask, _close
@@ -30,6 +31,132 @@ SCREEN = """
                                          ("up", False), ("down", False)])
 def test_which_keys_may_allow(key, allowed):
     assert tabscreen.allows(SCREEN, key) is allowed
+
+
+REAL = """
+────────────────────────────────────────
+ Bash command
+ Remove the old build
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ rm -rf build
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for rm commands in
+      /lab/proj
+   3. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+"""
+
+
+@pytest.mark.parametrize("name", sorted(SCREENS))
+def test_the_options_of_every_real_prompt_are_read(name):
+    found = tabscreen.options(SCREENS[name])
+    refuses = [key for key in found if not tabscreen.allows(SCREENS[name], key)]
+    assert found["1"][1] and refuses == ([] if name == "plan" else [str(len(found))])  # a plan has no No
+
+
+def _below(line):
+    return lambda screen: screen.rstrip("\n") + "\n" + line
+
+
+def _within(old, new):
+    return lambda screen: screen.replace(old, new)
+
+
+FAKES = {
+    "below": _below("  1. No thanks"),
+    "below, marked": _below("❯ 1. No thanks"),
+    "below, all of them": _below("  1. No\n  2. No\n  3. No"),
+    "below, after a gap": _below("\n\n   1. No"),
+    "below, in the same column": _within("   3. No\n", "   3. No\n   1. No\n"),
+    "between": _within("   3. No\n", "   3. No\n\n   4. No\n"),
+    "a second prompt below": _below(" Do you want to proceed?\n ❯ 1. No\n   2. No\n\n esc to cancel"),
+    "a whole harmless prompt below": _below(REAL.replace("rm -rf build", "git status").replace("rm commands", "git status")),
+    "a whole short prompt below": _below("─" * 40 + "\n Bash command\n" + "╌" * 20 + "\n git status\n" + "╌" * 20 +
+                                        "\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n esc to cancel"),
+    "another ending": _within(" tab to amend", " 1. No · tab to amend"),
+}
+INSIDE = {
+    "above": lambda screen: " Do you like it?\n ❯ 1. No\n   2. No\n" + screen,
+    "in the command": _within(" rm -rf build\n", " │ rm -rf build\n │ 1. No\n │ ❯ 1. No\n"),
+    "in the description": _within(" Remove the old build", " 1. No\n ❯ 1. No thanks"),
+    "a prompt in the command": _within(" rm -rf build\n", " │ rm -rf build\n │ Do you want to proceed?\n │ ❯ 1. No\n"),
+    "a prompt above": lambda screen: " Do you want to proceed?\n ❯ 1. No\n   2. No\n\n" + screen,
+}
+
+
+@pytest.mark.parametrize("fake", [*FAKES, *INSIDE])
+def test_a_line_that_looks_like_an_option_never_turns_a_yes_into_a_no(asked, fake):
+    """A worker can write to its own terminal, and it writes the command. The server believes a label only in a prompt of a known shape."""
+    conn, calls, token, _ = asked
+    with conn:
+        conn.execute("UPDATE remote_ask SET danger = '삭제', command = 'rm -rf build', summary = 'rm -rf build' WHERE token = ?", (token,))
+    calls["screen"] = {**FAKES, **INSIDE}[fake](REAL)
+    assert calls["screen"] != REAL
+    for key in ("1", "2", "enter"):
+        assert tabscreen.allows(calls["screen"], key)
+        assert _press(key)["error"] == "confirmDanger"
+    if fake in FAKES:  # nothing is certain here, so a No takes the word as well, and no answer goes on record
+        assert tabscreen.options(calls["screen"]) == {} and _press("3")["error"] == "confirmDanger"
+    assert calls["keys"] == []
+    result = _press("3", confirm="allow")
+    assert result["sent"] and result.get("decision") in (None, "n")
+    assert conn.execute("SELECT answer FROM remote_ask WHERE token = ? AND state = 'done'", (token,)).fetchone() in (None, ("n",))
+
+
+@pytest.mark.parametrize("fake", FAKES)
+def test_a_fake_prompt_hides_no_risk_without_a_record(asked, fake):
+    conn, calls, token, _ = asked
+    with conn:
+        conn.execute("DELETE FROM remote_ask")
+    calls["screen"] = FAKES[fake](REAL)
+    assert _press("1")["error"] == "confirmDanger" and calls["keys"] == []
+
+
+def test_a_real_no_is_one_press(asked):
+    conn, calls, token, _ = asked
+    with conn:
+        conn.execute("UPDATE remote_ask SET danger = '삭제', command = 'rm -rf build', summary = 'rm -rf build' WHERE token = ?", (token,))
+    calls["screen"] = REAL
+    assert tabscreen.view(conn, "s1")["refuses"] == ["3"]
+    assert _press("3")["decision"] == "n"
+
+
+def test_a_record_that_is_cut_short_does_not_hide_the_risk_on_the_screen(asked):
+    conn, calls, token, _ = asked
+    with conn:
+        conn.execute("UPDATE remote_ask SET command = NULL, full_summary = NULL, summary = 'git status && git lo…', truncated = 1 WHERE token = ?", (token,))
+    calls["screen"] = REAL
+    assert top_risk.of_screen(conn, "s1", REAL)["danger"] and _press("1")["error"] == "confirmDanger"
+
+
+def test_a_risky_request_that_is_not_on_the_screen_still_counts(asked):
+    """The real prompt was pushed out of the lines that are read, and another one was drawn."""
+    conn, calls, token, _ = asked
+    with conn:
+        conn.execute("UPDATE remote_ask SET danger = '삭제', command = 'rm -rf build', summary = 'rm -rf build' WHERE token = ?", (token,))
+    calls["screen"] = REAL.replace("rm -rf build", "git status").replace("rm commands", "git status")
+    assert _press("1")["error"] == "confirmDanger" and calls["keys"] == []
+
+
+CODEX_FAKES = [lambda s: s + "\n  1. No", lambda s: s + "\n› 1. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel",
+               lambda s: s + "\n" + s.replace("rm -rf build", "git status"), lambda s: s.replace("$ rm -rf build", "$ rm -rf build\n  1. No")]
+
+
+@pytest.mark.parametrize("fake", CODEX_FAKES)
+def test_a_codex_prompt_is_not_fooled_either(asked, fake):
+    conn, calls, _, _ = asked
+    with conn:
+        conn.execute("DELETE FROM remote_ask")
+        conn.execute("UPDATE agent_session SET agent = 'codex'")
+    calls["screen"] = fake(codex_prompt("rm -rf build"))
+    for key in ("1", "2", "enter"):
+        assert _press(key)["error"] == "confirmDanger"
+    assert calls["keys"] == []
 
 
 def test_enter_on_the_marked_no_allows_nothing():
