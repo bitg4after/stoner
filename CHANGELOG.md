@@ -21,6 +21,12 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A `yes` written in the **Board** chat beside a question that is no permission prompt is sent as a message. A permission prompt that had closed earlier held it back once.
 - In Safari, a **Board** page that is reloaded while an answer is on its way still says that it is unknown whether the answer arrived. Before, the question looked as if nobody had answered.
 - An AWS secret key is hidden when its name or its key ID stands near it, also in a sentence: in approvals, the log of what was allowed and the last words of an agent. It has no prefix of its own, so only `name=value` was recognized.
+- Work that only you can do has its **Mark as done** button where you open it. It was behind the "•••" menu and the task information.
+- Escape no longer throws away the text of a memo or a message that you are writing. The next time you open it, the text is back, and you can discard it.
+- A task with a half-written question for the dispatcher opens at that question.
+- A task that you have just answered is shown as "Answered", not as "Stopped".
+- A message between two sessions of this computer can be read where you open it, in a paired browser. Messages from a channel, from another computer, from an unverified sender or of a protected session stay hidden.
+- An open memo shows the exact time it was written, also on a phone.
 
 ## [0.2.26] - 2026-12-24
 

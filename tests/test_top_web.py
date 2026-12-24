@@ -3601,7 +3601,18 @@ def test_a_workers_reply_can_be_read_where_it_is_listed(browser_api, seeded, dis
     said = json.loads(browser_api(f"/api/messages/{reply}")[2])
     assert said["text"].startswith("Moved the limit.") and "abc_credential" not in said["text"]
     assert json.loads(browser_api(f"/api/messages/{order}")[2])["text"] == "PRIVATE_ORDER"
-    for hidden in (doubtful, aside):
+    assert json.loads(browser_api(f"/api/messages/{aside}")[2])["text"] == "ASIDE_BODY"  # between two sessions of this computer
+    assert b"ASIDE_BODY" not in raw  # only where the message is opened
+    with conn:
+        # What its sender did not open to the web, and what came from a channel or belongs to a guarded assignment
+        choices = {"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}
+        closed, opened = (mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=order, body="CHOICE_BODY",
+                                       sender_verified=True, now=now - 39, choices={**choices, "show_on_web": shown}) for shown in (False, True))
+        guarded, inbound = (mailbox.send(conn, kind="event", sender="web-sid", to_type="session", to_value="desk", body="KEPT", now=now - 38) for _ in "ab")
+        conn.execute("INSERT INTO message_guard VALUES(?, 'p')", (guarded,))
+        conn.execute("INSERT INTO inbound(channel, external_id, thread_ref, author_id, text, message_id, status, received_at) VALUES('telegram', 'x1', '1', '1', 'KEPT', ?, 'routed', ?)", (inbound, now))
+    assert json.loads(browser_api(f"/api/messages/{opened}")[2])["text"] == "CHOICE_BODY"
+    for hidden in (doubtful, closed, guarded, inbound):
         assert json.loads(browser_api(f"/api/messages/{hidden}")[2]) == {"id": hidden, "text": None}
     assert browser_api("/api/messages/missing")[0] == 404
     # 내가 보낸 말, 그 회신, 확인창에 답한 결과도 여기서 읽음. 발신을 확인하지 못한 회신은 빼고
@@ -3633,10 +3644,13 @@ def test_a_workers_reply_can_be_read_where_it_is_listed(browser_api, seeded, dis
     row.locator(".row-title").click()
     expect(page.locator("#message-text")).to_contain_text("Moved the limit.")
     page.locator(f'#rows tr[data-id="{aside}"] .row-title').click()
+    expect(page.locator("#message-text")).to_contain_text("ASIDE_BODY")
+    page.locator(f'#rows tr[data-id="{doubtful}"] .row-title').click()
     expect(page.locator("#message-text")).to_contain_text("The text of this message is not available here.")
     with conn:
         conn.execute("INSERT INTO session_guard VALUES ('web-sid','other',?)", (now,))
-    assert json.loads(browser_api(f"/api/messages/{reply}")[2])["text"] is None
+    for hidden in (reply, aside):
+        assert json.loads(browser_api(f"/api/messages/{hidden}")[2])["text"] is None
     assert b"Should it be 5?" not in browser_api("/api/messages")[2]
 
 

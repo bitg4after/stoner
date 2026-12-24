@@ -360,7 +360,14 @@ def _bodies(conn, ids):
 def message_text(conn, mid):
     if conn.execute("SELECT 1 FROM message WHERE id=?", (mid,)).fetchone() is None:
         raise top_web_write.Rejected(404, "missingRow")
-    return {"id": mid, "text": _bodies(conn, [mid]).get(mid) or _own(conn, [mid]).get(mid)}
+    return {"id": mid, "text": _bodies(conn, [mid]).get(mid) or _own(conn, [mid]).get(mid) or _between_sessions(conn, mid)}
+
+
+def _between_sessions(conn, mid):
+    """Text of any other message between two sessions of this computer. Only where the user opens it, never in a list."""
+    row = conn.execute(f"SELECT text FROM temp.{web.SESSIONS_VIEW} WHERE id=? AND NOT EXISTS "
+                       "(SELECT 1 FROM session_guard WHERE session_id IN (sender, receiver))", (mid,)).fetchone()
+    return row[0] if row else None
 
 
 def _own(conn, ids):

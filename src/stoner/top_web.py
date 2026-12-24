@@ -101,7 +101,7 @@ def _authorizer(action, table, column, _db, source):
         if (table, column) == ("inbound", "text"):
             return sqlite3.SQLITE_DENY
         if (table, column) == ("message", "body") and source in (top_web_data.TOP_REPLIES_VIEW, top_web_data.TOP_OPERATOR_VIEW, top_web_data.WORKER_VIEW,
-                                                                  top_web_data.NOTICE_VIEW):
+                                                                  top_web_data.NOTICE_VIEW, top_web_data.SESSIONS_VIEW):
             return sqlite3.SQLITE_OK
         if (table, column) in {("message", "body"), ("terminal_prompt", "text")} and source != top_web_data.PROMPT_LINKS_VIEW:
             return sqlite3.SQLITE_DENY
