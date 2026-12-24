@@ -56,14 +56,14 @@ def not_the_answer():
 
 def at_prompt(conn, sid):
     """Whether the session waits at a permission prompt. The wait of a prompt that was answered stays open until its command ends:
-    only when its own request was answered and no other is open there is no prompt."""
+    only when its own request was answered, or denied by stoner itself, and no other is open there is no prompt."""
     wait = conn.execute("SELECT since, tool_use_id FROM session_wait WHERE session_id=? AND reason='permission' AND cleared_at IS NULL",
                         (sid,)).fetchone()
     if not wait:
         return False
     asked = conn.execute(
-        "SELECT wait_key, state='done' AND answered_at IS NOT NULL FROM remote_ask WHERE session_id=? AND kind='permission' "
-        "AND closed_at IS NULL AND state<>'reissued' AND COALESCE(origin_at, created_at)>=?", (sid, wait[0] - 5)).fetchall()
+        "SELECT wait_key, closed_at IS NOT NULL OR state='done' AND answered_at IS NOT NULL FROM remote_ask WHERE session_id=? "
+        "AND kind='permission' AND state NOT IN ('reissued','skipped') AND COALESCE(origin_at, created_at)>=?", (sid, wait[0] - 5)).fetchall()
     return not wait[1] or (wait[1], 1) not in asked or not all(done for _, done in asked)
 
 

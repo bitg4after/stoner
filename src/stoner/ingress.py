@@ -838,7 +838,7 @@ def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) 
         return None
     desk = (to_type, to_value) == ("role", ROLE)
     card, waits, said = _replied_ask(conn, m)
-    if said and (card and waits or not desk):
+    if card and (waits or not desk):  # 스레드에 있는 다른 세션의 확인은 직접 연결된 세션에 하는 답을 막지 않음
         return t("보내지 않음. {why}. 다른 할 말이면 새 글로 보내 주세요", why=said)
     if _asks_permission(conn, m, to_type, to_value):
         return t("보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")

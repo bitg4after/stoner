@@ -1674,8 +1674,9 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
     for row in _rows(conn, "state IN ('timeout', 'cancelled')"):  # 자리 비움 hook 이 끝낸 것
         timeout = row["state"] == "timeout"
         with conn:
-            conn.execute("UPDATE remote_ask SET state = ? WHERE token = ?",
-                         ("expired" if timeout else "stale", row["token"]))
+            # hook 이 거부를 돌려줌 → 창이 없음. closed_at 이 없으면 만료된 버튼처럼 아직 기다리는 것으로 보임
+            conn.execute("UPDATE remote_ask SET state = ?, closed_at = COALESCE(closed_at, ?) WHERE token = ?",
+                         ("expired" if timeout else "stale", now if timeout and row.get("mode") == "away" else None, row["token"]))
             _ledger(conn, now, row["token"])
         if row.get("mode") == CODEX_WORKER:
             if row["thread_ref"] == thread_ref and _worker_channel(conn, ch.name, thread_ref):
@@ -1704,8 +1705,8 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         if row.get("mode") == "away-key" and now - row["created_at"] > life and not _passed(conn, row, screens):
             denied = _deny_on_screen(conn, row)  # 자리 비움 중 답이 없음 → 기본 거부
             with conn:
-                if not conn.execute(f"UPDATE remote_ask SET state = 'expired' WHERE token = ? AND state = ? AND (? OR {_FREE})",
-                                    (row["token"], row["state"], denied, time.time() - CLAIM_SEC)).rowcount:
+                if not conn.execute(f"UPDATE remote_ask SET state = 'expired', closed_at = ? WHERE token = ? AND state = ? AND (? OR {_FREE})",
+                                    (now if denied else row.get("closed_at"), row["token"], row["state"], denied, time.time() - CLAIM_SEC)).rowcount:
                     continue  # 그 사이 사용자가 답했거나 답하는 중
                 _ledger(conn, now, row["token"])
             _edit(ch, row, t("⌛ 답이 없어 거부함") if denied else t("⌛ 만료"), log)
@@ -2078,7 +2079,8 @@ def keep_subagent_waits(conn, now: float, screens: dict | None = None) -> None:
     from stoner import claude_dialog, ingress, waittab
     role, screens = ingress.get_role(conn), {} if screens is None else screens
     asked: dict[str, list[dict]] = {}
-    for row in _rows(conn, "agent_id IS NOT NULL AND kind = 'permission' AND closed_at IS NULL AND wait_key IS NOT NULL AND created_at > ? "
+    for row in _rows(conn, "agent_id IS NOT NULL AND kind = 'permission' AND wait_key IS NOT NULL AND created_at > ? "
+                           "AND (closed_at IS NULL OR state = 'expired' AND mode = 'away-key') "  # stoner 가 거부한 것도: 대기를 풀어야 함
                            "AND state <> 'reissued' AND (mode IS NULL OR mode = 'away-key') "  # hook 이 답을 기다리는 동안에는 창이 없음
                            "AND session_id IN (SELECT session_id FROM agent_session WHERE ended_at IS NULL AND continued_in IS NULL) "
                            "ORDER BY created_at DESC", (now - PENDING_WINDOW,)):
@@ -2096,7 +2098,7 @@ def keep_subagent_waits(conn, now: float, screens: dict | None = None) -> None:
             if mine and main > since:  # 다시 연 뒤 디스패처가 된 세션
                 waittab.clear(conn, sid, now)
             continue
-        waiting = [row for row in rows if not (row["state"] == "done" and row["answered_at"] is not None)]
+        waiting = [row for row in rows if not row["closed_at"] and not (row["state"] == "done" and row["answered_at"] is not None)]
         if not waiting and not mine:
             continue
         every = WAIT_LOOK_SEC if mine or now - rows[0]["created_at"] < ttl(conn) else LOOK_SEC
