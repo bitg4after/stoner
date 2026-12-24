@@ -93,6 +93,12 @@ _EN = {
     "자동 재배정 {n}회 도달 · 더 띄우지 않음 (사용자에게 알릴 것)":
         "reassigned automatically {n} times; no further launch (tell the user)",
     "기동 확인": "worker registered",
+    "[stoner] 이 세션은 할 일 #{id} 을 맡지 않음 (앞 담당이 돌아왔거나 기다리는 시간이 지남). 그 일을 시작하지 말 것. "
+    "다른 할 일도 없으니 탭을 닫아도 됨.":
+        "[stoner] this session does not get task #{id} (its previous owner is back, or the waiting time ran out). Do not start "
+        "that work. There is nothing else to do here, so the tab can be closed.",
+    "할 일 #{id}: 이어받으려고 띄운 세션 {sid} 은 필요 없어짐 → 그 탭을 닫을 것":
+        "task #{id}: the session {sid} that was started to take it over is no longer needed → close its tab",
     "이전 배정의 엔진을 확인할 수 없음": "could not identify the previous assignment's engine",
     "{engine} 실행 파일을 찾을 수 없음": "{engine} executable was not found",
     "보호 중인 요청은 Claude 세션에만 넘길 수 있음": "guarded requests can only be handed off to a Claude session",
@@ -626,6 +632,15 @@ def _forward_held_results(conn, task_id: int, epoch: int, owner: str, now: float
                      body=f"{heading}\n\n{quoted}", now=now, priority="wake", body_limit=None)
 
 
+def _tell_refused(conn, task_id: int, sid: str, engine: str, now: float) -> None:
+    """이어받으려고 뜬 세션이 거절됨 (앞 담당이 돌아옴 등): 빈 탭이 기다리거나 같은 일을 하지 않게 그 세션과 dispatcher 에 말함."""
+    from stoner import ingress
+    ingress.tell(conn, sid, t("[stoner] 이 세션은 할 일 #{id} 을 맡지 않음 (앞 담당이 돌아왔거나 기다리는 시간이 지남). 그 일을 시작하지 말 것. "
+                              "다른 할 일도 없으니 탭을 닫아도 됨.", id=task_id), now)
+    _tell_dispatcher(conn, t("할 일 #{id}: 이어받으려고 띄운 세션 {sid} 은 필요 없어짐 → 그 탭을 닫을 것", id=task_id, sid=sid[:8])
+                     + (f" (stoner close {sid[:8]})" if engine == "claude" else ""), now)
+
+
 def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: str, now: float) -> bool | None:
     """Transfer a staged task on registration. None means this is an ordinary launch."""
     from pathlib import Path
@@ -637,6 +652,7 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
         return None
     task_id, epoch, owner, seen, lease, approval, expected_cwd, expected_engine, started_at, deadline = attempt
     if engine != expected_engine or str(Path(cwd).resolve()) != expected_cwd or now > deadline:
+        _tell_refused(conn, task_id, session_id, engine, now)
         return False
     latest = assignment.latest(conn, task_id)
     if (session_id == owner or not latest or latest[0] != epoch or latest[3] is not None
@@ -645,6 +661,7 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
             or (approval is not None and _gate(conn) != (True, approval))
             or (engine == "codex" and _guarded_task(conn, task_id, now))):
         _fail_attempt(conn, launch_id, now, rejected=True)
+        _tell_refused(conn, task_id, session_id, engine, now)
         return False
     _forward_held_results(conn, task_id, epoch, owner, now)
     new_epoch, _ = assignment._reassign(conn, task_id, epoch, session_id, now)

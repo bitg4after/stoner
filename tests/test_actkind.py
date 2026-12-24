@@ -281,3 +281,19 @@ def test_a_folder_that_only_claims_to_be_a_work_tree_is_outside(trees, tmp_path)
     subprocess.run(["git", "init", "-q", str(clone)], check=True)
     for folder in (fake, nested, clone):
         assert [w for w, _ in actkind.command(f"{folder}/a.sh", str(work)).runs] == [actkind.OUTSIDE], folder
+
+
+def test_a_link_or_a_pipe_as_git_folder_is_outside_and_does_not_block(trees, tmp_path):
+    """판정은 listen 관리 스레드에서 돎: `mkfifo x/.git` 하나로 원격 응답이 멈췄음."""
+    import os
+    import subprocess
+    import sys
+    main, work, other = trees
+    for name, make in {"pipe": os.mkfifo, "folder": lambda p: os.symlink(main / ".git", p), "file": lambda p: os.symlink(other / ".git", p),
+                       "device": lambda p: os.symlink("/dev/zero", p)}.items():
+        folder = tmp_path / name
+        folder.mkdir()
+        make(folder / ".git")
+        code = f"from stoner import actkind; print([w for w, _ in actkind.command('bash {folder}/a.sh', '{work}').runs] == [actkind.OUTSIDE])"
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)  # 막히면 여기서 끝남
+        assert out.stdout.strip() == "True", (name, out)

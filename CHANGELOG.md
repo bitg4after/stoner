@@ -14,7 +14,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- When no tab can be opened for a new working session, the sender hears it at once, with the reason. A herdr or cmux that is off was already refused, but if it answered and then failed to open the tab, the handoff looked started and the notice came three minutes later. For the dispatcher the first failure is told too, with the reason.
+- When no tab can be opened for a new working session, the sender hears it at once, with the reason. A herdr or cmux that is off was already refused, but if it answered and then failed to open the tab, the handoff looked started and the notice came three minutes later. For the dispatcher the first failure is told too, with the reason, and again only when the reason changes.
+- A tab that was opened to take over a task, but came too late or lost it to the returning owner, is told that it has nothing to do. The dispatcher is told to close it.
 
 ## [0.2.28] - 2026-12-25
 

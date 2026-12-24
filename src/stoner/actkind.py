@@ -14,6 +14,7 @@ DANGER 에 걸리면 내용을 가리고 버튼도 달지 않지만, 여기서 �
 import fnmatch
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 
 DELETE, DEPLOY, SEND, SECRET = "삭제·덮어쓰기", "배포·게시", "밖으로 보내기", "비밀값 읽기"
@@ -1062,6 +1063,8 @@ def _repository(folder: str) -> str | None:
     worktree 는 저장소도 그 폴더를 가리켜야 함 (.git 파일만 써 넣은 폴더는 아님)."""
     dot = os.path.join(folder, ".git")
     try:
+        if os.path.islink(dot):  # 진짜 저장소로 건 링크로 같은 저장소인 척할 수 있음
+            return None
         if os.path.isdir(dot):
             return os.path.realpath(dot)
         git = os.path.realpath(_gitdir(dot))
@@ -1084,7 +1087,11 @@ def sibling(path: str, roots: list[str]) -> str | None:
 
 
 def _small(path: str) -> str:
-    with open(path, encoding="utf-8") as f:
+    """작은 보통 파일의 글. 작업 세션이 만들 수 있는 곳을 읽으므로 FIFO·장치에서 막히거나 링크를 따라가지 않게 함."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with open(fd, encoding="utf-8") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(path)
         return f.read(4096).strip()
 
 

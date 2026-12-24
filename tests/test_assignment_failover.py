@@ -1849,7 +1849,11 @@ def test_heartbeat_after_expiry_stops_the_replacement(conn):
     (new, cwd), = started
     assert assignment.heartbeat(conn, tid, 1, WORK) == assignment.active_clock(conn) + LEASE
     with conn:
+        store.insert_session(conn, new, "claude", None, [], cwd, None, clock.wall)
         assert lease_failover.claim_replacement(conn, new, new, cwd, "claude", clock.wall) is False
+        assert lease_failover.claim_replacement(conn, new, new, cwd, "claude", clock.wall) is None
+    assert ["does not get task" in b for b in events_to(conn, new)] == [True]  # the idle tab is told once, and so is the dispatcher
+    assert len([b for b in events_to(conn, DISP) if f"stoner close {new[:8]}" in b]) == 1
     assert [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
 
 

@@ -194,3 +194,23 @@ def test_dispatcher_without_a_tab_is_told_once_with_the_reason(tool, real_spawn,
         ingress.manage(conn, None, now + 3 * (n + 1), state, log=lambda x: None)
     assert [("no herdr server is running" in x) for x in said] == [False, True]
     assert ingress.get_role(conn).session_id == sid  # 다시 띄우는 간격은 그대로
+
+    def hours(start, end):  # 1분마다 보면서 다시 띄움
+        launches = set()
+        for at in range(start, end, 60):
+            ingress.manage(conn, None, now + at, state, log=lambda x: None)
+            launches.add(new := ingress.get_role(conn).session_id)
+            if new in ingress._LAUNCHES:
+                ingress._LAUNCHES[new][0].wait(10)
+        return len(launches)
+    assert hours(60, 7200) >= 4
+    assert len([x for x in said if "no herdr server is running" in x]) == 1 and len([x for x in said if "기동 요청" in x]) == 1
+    tool("herdr", HALF.replace("no herdr server is running", "disk is full"))
+    hours(7200, 20000)
+    assert len([x for x in said if "disk is full" in x]) == 1
+    with conn:  # 떴다가 나중에 다시 같은 까닭으로 실패하면 새 일이므로 말함
+        store.insert_session(conn, ingress.get_role(conn).session_id, "claude", None, "", "/tmp", 1, now)
+    monkeypatch.setattr(ingress, "is_alive", lambda conn, sid, live=None: True)
+    for at in (20060, 20120):
+        ingress.manage(conn, None, now + at, state, log=lambda x: None)
+    assert state.spawn_error is None and len([x for x in said if "떴음" in x]) == 1

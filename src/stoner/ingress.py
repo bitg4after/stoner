@@ -219,6 +219,7 @@ _EN = {
     "⚠️ 탭을 만들지 못해 이 일을 맡은 세션이 없음: {err}": "⚠️ No tab could be opened, so no session has this work: {err}",
     "까닭을 고친 뒤 옛 할 일을 닫으며 다시 넘기기: stoner send … --kind handoff --supersedes {task}":
         "fix the cause, then hand it off again and close the old task: stoner send … --kind handoff --supersedes {task}",
+    "✅ dispatcher 가 떴음 ({sid})": "✅ The dispatcher is running ({sid})",
     "까닭을 고친 뒤 다시 넘기기": "fix the cause, then hand it off again",
     "⚠️ dispatcher 탭을 만들지 못함: {err} → 기다리는 요청이 있으면 다시 띄움":
         "⚠️ No tab could be opened for the dispatcher: {err} → it is started again when a request is waiting",
@@ -2220,6 +2221,9 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
     _check_orphans(conn, role, now, live, log)
     if role and is_alive(conn, role.session_id, live):
         state.spawn_failures = 0
+        if state.spawn_error:  # 실패했다고 말한 뒤 다시 띄우는 동안은 조용했으므로
+            state.spawn_error = None
+            notify(conn, ch, None, t("✅ dispatcher 가 떴음 ({sid})", sid=role.session_id[:8]), log)
         if _waiting(conn, now):
             with timing.measure("db_readdress"), conn:
                 readdress(conn, role.session_id, now)
@@ -2315,8 +2319,9 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
     from stoner.agents import LiveSessionSnapshot
     if isinstance(live, LiveSessionSnapshot):
         live.invalidate()
-    state.spawn_error = None
     log(report)
+    if state.spawn_error:  # 지난번 탭을 만들지 못했다고 이미 말함: 같은 까닭이면 되풀이하지 않게 세션이 뜰 때까지 채널에는 말하지 않음
+        return
     if warn:
         report += "\n" + t("dispatcher 띄움 경고: {warn}", warn=warn)
     notify(conn, ch, stuck[0][0], report, log)
