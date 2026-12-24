@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.27] - 2026-12-24
+
 ### Added
 
 - Put the backlog of the **Board** in order: drag a card up or down, press `Alt+↑` or `Alt+↓`, or use its **⋯** menu. The order is kept for every browser, and new work comes first. `stoner status`, `stoner task` and the periodic report of the dispatcher name the tasks in the same order. Nothing is handed out by itself.
