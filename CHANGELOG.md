@@ -19,6 +19,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A stopped task says why: its session finished its turn, you denied it, or its turn is still open with no news. For delegated work it also says whether a reply came and only the done mark is missing. The list, `stoner task` and `stoner top` now use the word of the board, "Stopped", for what they called "Idle".
 - A finished task whose pull request is still open says so in the list ("PR #18 in review"). The board already showed that work under review, so the two seemed to disagree.
 - **Cleanup (AI)** in the web opens with what it does and starts only when you press **Start looking**. The button used to start the AI at once.
+- Run requests that were waiting for approval are posted again on their own when `stoner listen` restarts, for example after an update. They come with a new ID, a new code and the full content, and still expire at the same time. A request is not posted again if its file changed, if it expires within 10 minutes or if it was made more than 6 hours ago. Before, you had to type `/run again`.
 
 ### Fixed
 
