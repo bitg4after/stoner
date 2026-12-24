@@ -69,7 +69,7 @@ _EN = {
     "허용": "Allow", "거부": "Deny",
     "✅ 허용함": "✅ Allowed", "🚫 거부함": "🚫 Denied", "✅ 보냄: {label}": "✅ Sent: {label}",
     "⌛ 만료": "⌛ Expired", "✅ 컴퓨터에서 처리됨": "✅ Handled on the computer",
-    "다른 곳에서 이미 답함": "Already answered elsewhere",
+    "다른 곳에서 이미 답함 — 확인창이 남아 있으면 잠시 뒤 다시 답하세요": "Already answered elsewhere — if the prompt is still open, answer again in a moment",
     "이미 처리됐거나 만료됨": "Already handled or expired",
     "다른 대화의 버튼": "Button from another chat",
     "그 세션이 이미 다음으로 넘어감": "That session has already moved on",
@@ -2450,7 +2450,7 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
         return _press_answer(conn, row, choice, now, source)  # 키를 넣지 않거나, 보기 질문처럼 따로 잡음
     claim = _claim(conn, row)
     if not claim:
-        return t("다른 곳에서 이미 답함"), None
+        return t("다른 곳에서 이미 답함 — 확인창이 남아 있으면 잠시 뒤 다시 답하세요"), None
     try:
         return _press_answer(conn, row, choice, now, source)
     finally:
@@ -2549,7 +2549,7 @@ def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tupl
             return t("이미 처리됐거나 만료됨"), None
         conn.commit()
     if not _still_mine(conn, row):
-        return t("다른 곳에서 이미 답함"), None
+        return t("다른 곳에서 이미 답함 — 확인창이 남아 있으면 잠시 뒤 다시 답하세요"), None
     delivered = press(surface, row["kind"], choice)
     if not delivered:
         if durable_choice and delivered is False:
@@ -2763,7 +2763,7 @@ def _answer_escalated(conn, row: dict, choice: str, surface: adapters.Term, clos
     if d["hash"] != row["screen_hash"] or not _matches_record(conn, row, d):
         return close("stale", t("화면의 확인창이 올린 때와 다름"))
     if not _still_mine(conn, row):
-        return t("다른 곳에서 이미 답함"), None
+        return t("다른 곳에서 이미 답함 — 확인창이 남아 있으면 잠시 뒤 다시 답하세요"), None
     if choice == "y":
         if not d["selected"].startswith(CODEX_ONCE):
             return close("stale", t("확인창 선택이 '한 번 허용' 에 있지 않음 — 컴퓨터에서 확인"))
