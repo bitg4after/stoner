@@ -4,7 +4,7 @@ import time
 import pytest
 
 from stoner import tasks
-from tests.test_top_board_answers import TOUCH, _ask, _button, delivered  # noqa: F401  (fixture)
+from tests.test_top_board_answers import _ask, _button, delivered  # noqa: F401  (fixture)
 from tests.test_top_board_move import _state, board  # noqa: F401  (fixture)
 from tests.test_top_board_order import _until, backlog  # noqa: F401  (fixture)
 from tests.test_top_board_page import _agents, _card, _open, _refresh
@@ -219,7 +219,7 @@ def test_only_what_was_found_is_a_stop(backlog):  # noqa: F811
 
 
 HINT = "Arrows move · ? help"
-PLACES = """() => [...document.querySelectorAll('#board [data-card], main > header > *:not(#board-keys, #board-log, #board-help)')].map(el => {
+PLACES = """() => [...document.querySelectorAll('#board [data-card], main > header > *:not(#board-keys, #board-log)')].map(el => {
     const {x, y, width, height} = el.getBoundingClientRect();
     return [el.dataset.card || el.id, ...[x, y, width, height].map(Math.round)].join();
 })"""
@@ -275,7 +275,11 @@ def test_the_line_about_the_keys_fits_or_keeps_its_question_mark(board):  # noqa
         page.keyboard.press("ArrowDown")
         expect(hint).to_have_text(HINT)
         assert page.evaluate(PLACES) == was, width
-        assert hint.locator("span").evaluate("el => el.scrollWidth <= el.clientWidth"), width
+        assert hint.locator("span").evaluate("""el => {
+            const all = document.createRange();
+            all.selectNodeContents(el);  // scrollWidth is a whole number, and less than a pixel is enough to cut the text
+            return all.getBoundingClientRect().width <= el.getBoundingClientRect().width + .01;
+        }"""), width
     page.add_style_tag(content="#board-keys { max-width: 6rem }")
     line, mark = hint.bounding_box(), hint.locator("b").bounding_box()
     assert mark["x"] >= line["x"] and mark["x"] + mark["width"] <= line["x"] + line["width"] + .5
@@ -287,7 +291,7 @@ def test_a_question_mark_lists_the_keys_until_the_next_one(board):  # noqa: F811
     for count in (8, 0, 8):
         page.keyboard.press("?")
         expect(rows).to_have_count(count)
-        assert page.evaluate(PLACES) == was
+        assert (page.evaluate(PLACES) == was) is (count == 0)  # it pushes the board down, and everything comes back
     page.mouse.click(5, 300)
     expect(rows).to_have_count(0)
     page.locator("#find-words").fill("work")
@@ -309,21 +313,85 @@ def test_a_question_mark_lists_the_keys_until_the_next_one(board):  # noqa: F811
     expect(rows).to_have_count(0)
 
 
-@TOUCH  # a mouse press ends where it began, but a finger presses what is there when it lifts
-def test_a_press_on_the_list_of_keys_does_not_reach_what_is_below(board, delivered):  # noqa: F811
+TWICE = pytest.mark.parametrize("dispatcher_page", [{"has_touch": True}, {}], indirect=True, ids=["finger", "mouse"])
+
+
+def _twice(page, x, y):
+    if page.evaluate("navigator.maxTouchPoints"):
+        page.touchscreen.tap(x, y)
+        page.touchscreen.tap(x, y)
+    else:
+        page.mouse.dblclick(x, y)
+
+
+def _list(page, expect, open_=True):
+    if open_:
+        page.keyboard.press("?")
+    expect(page.locator("#board-help dt")).to_have_count(8 if open_ else 0)
+    return page.locator("#board-help > *").bounding_box() if open_ else None
+
+
+@TWICE
+def test_two_quick_presses_on_the_list_of_keys_answer_nothing(board, delivered):  # noqa: F811
     page, expect, conn, ids = board
-    page.add_style_tag(content="#board-help:not(:empty) { position: fixed; inset: 0; background: gray }")
+    allow = _button(_card(page, "session:b"), "Allow")
+    for width in (320, 390, 600, 700, 768, 900, 1440):
+        page.set_viewport_size({"width": width, "height": 844})
+        for part in (.02, .5, .98):  # of its height
+            expect(allow).to_be_visible()
+            page.wait_for_timeout(900)
+            box = _list(page, expect)
+            button = allow.bounding_box()
+            assert box["y"] + box["height"] <= button["y"] or box["x"] + box["width"] <= button["x"] or button["x"] + button["width"] <= box["x"], width
+            page.wait_for_timeout(600)  # the button could be pressed by now
+            x = min(max(button["x"] + button["width"] / 2, box["x"] + 5), box["x"] + box["width"] - 5)
+            _twice(page, x, box["y"] + box["height"] * part)
+            _list(page, expect, open_=False)
+            page.wait_for_timeout(200)
+            assert not delivered, (width, part)
+
+
+@TWICE
+def test_what_the_list_of_keys_uncovers_waits_before_it_answers(board, delivered):  # noqa: F811
+    page, expect, conn, ids = board
+    page.add_style_tag(content="#board-help:not(:empty) { position: fixed; inset: 0; z-index: 9; background: gray }")  # as if it lay over the button
     allow = _button(_card(page, "session:b"), "Allow").bounding_box()
-    page.wait_for_timeout(800)  # the button could be pressed by now
-    page.keyboard.press("?")
-    expect(page.locator("#board-help dt")).to_have_count(8)
     at = allow["x"] + allow["width"] / 2, allow["y"] + allow["height"] / 2
-    page.touchscreen.tap(*at)
-    expect(page.locator("#board-help dt")).to_have_count(0)
-    page.wait_for_timeout(700)
+    page.wait_for_timeout(800)
+    _list(page, expect)
+    _twice(page, *at)
+    _list(page, expect, open_=False)
+    page.wait_for_timeout(1000)
     assert not delivered
-    page.touchscreen.tap(*at)  # the button is there, and takes the next press
+    (page.touchscreen.tap if page.evaluate("navigator.maxTouchPoints") else page.mouse.click)(*at)  # the button is there, and takes the next press
     expect(_card(page, "session:b")).to_contain_text("You answered: Allow")
+    assert [answer for _, answer in delivered] == ["y"]
+
+
+def test_enter_closes_the_list_of_keys_and_answers_nothing(board, delivered):  # noqa: F811
+    page, expect, conn, ids = board
+    allow = _button(_card(page, "session:b"), "Allow")
+    page.wait_for_timeout(800)
+    allow.focus()
+    for key in ("Enter", "Space"):
+        _list(page, expect)
+        page.keyboard.press(key)
+        _list(page, expect, open_=False)
+        page.wait_for_timeout(1000)
+        assert not delivered, key
+    page.keyboard.press("Enter")
+    expect(_card(page, "session:b")).to_contain_text("You answered: Allow")
+    assert [answer for _, answer in delivered] == ["y"]
+
+
+def test_a_button_beside_the_list_of_keys_answers_as_always(board, delivered):  # noqa: F811
+    page, expect, conn, ids = board
+    page.wait_for_timeout(800)
+    _list(page, expect)
+    page.wait_for_timeout(800)
+    _button(_card(page, "session:b"), "Allow").click()
+    expect(_card(page, "session:b")).to_contain_text("You answered: Allow")
+    _list(page, expect, open_=False)
     assert [answer for _, answer in delivered] == ["y"]
 
 

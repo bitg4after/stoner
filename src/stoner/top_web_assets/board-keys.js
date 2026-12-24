@@ -51,7 +51,7 @@
   });
 
   // One line says so when the keyboard first comes to a card, until an arrow was used once. "?" lists all keys, until the next key or press.
-  // Nothing in the board moves for either.
+  // The line takes free room only. The list stands above the board and pushes it down: over the cards it would cover buttons that answer.
   const hint = document.getElementById("board-keys"), help = document.getElementById("board-help"), KNOWN = "stoner-top-board-keys";
   let known = false;
   try {
@@ -71,14 +71,17 @@
     if (!known && event.target.matches(":is(.open, .ask):focus-visible")) hint.replaceChildren(make("span", {}, words().arrows + " · "), make("b", {}, "? " + words().help));
   });
   document.addEventListener("focusin", event => { if (!event.target.closest?.("#board .card")) hush(); });
-  document.addEventListener("pointerdown", event => {
-    hush();
-    if (!help.contains(event.target)) help.replaceChildren();
-  }, true);
-  help.addEventListener("click", () => help.replaceChildren());  // not sooner: the rest of the press would reach the button below
+  document.addEventListener("pointerdown", hush, true);
+  function close() {
+    if (!help.firstChild) return;
+    help.replaceChildren();
+    boardAnswers.pause();
+  }
+  // Only after the press has done what it does: the board moves up, and a finger presses what is there when it lifts.
+  window.addEventListener("click", event => { if (event.isTrusted && help.firstChild) setTimeout(close); }, true);
   document.addEventListener("keydown", event => {
     if (!help.firstChild || ["Shift", "Alt", "Control", "Meta", "?"].includes(event.key)) return;
-    help.replaceChildren();
+    close();
     if (event.key !== "Escape") return;
     event.preventDefault();
     event.stopPropagation();  // it closes nothing else
@@ -87,8 +90,8 @@
     if (event.key !== "?" || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.defaultPrevented || root.hidden || root.closest("[inert]") || root.inert ||
       event.target.closest?.("input, textarea, select, [contenteditable]") || document.querySelector("dialog[open]")) return;
     event.preventDefault();
-    if (help.firstChild) return help.replaceChildren();
+    if (help.firstChild) return close();
     const list = words().list.filter(([key]) => writable || !["M", "Alt+↑↓"].includes(key));
-    help.append(make("dl", {}, list.map(([key, does]) => [make("dt", {}, key), make("dd", {}, does)])));
+    help.append(make("dl", {}, list.map(([key, does]) => make("div", {}, make("dt", {}, key), make("dd", {}, does)))));
   });
 })();
