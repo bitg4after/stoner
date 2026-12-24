@@ -1343,14 +1343,14 @@ def test_task_board_tab_filter_focus_and_detail(db, monkeypatch):
     # 주인 세션에 권한 창이 떠 있으면 둘 다 응답 대기로 묶이고, 묶음 첫 줄에만 상태 이름
     assert rows[0][0] == "내 답 필요 2" and rows[1][0] == "" and rows[2] == ("최근 완료 1", f"✓ #{c}", "끝난 일")
     assert "권한 확인 대기 2분" in sec.items[0].text and "할 일 담당" in sec.items[0].text
-    assert "할 일 진행 2 · 내 답 필요 2 · 유휴 0" in app.sections[0].items[0].text
-    # f: 상태 거르기 (전체 → 내 답 필요 → 세션 끝남 → 유휴 → 진행 중 …)
+    assert "할 일 진행 2 · 내 답 필요 2 · 멈춤 0" in app.sections[0].items[0].text
+    # f: 상태 거르기 (전체 → 내 답 필요 → 세션 끝남 → 멈춤 → 진행 중 …)
     app.handle(ord("f"), 40)
     assert app.task_filter == "waiting-user" and "거름: 내 답 필요" in app.sections[1].title
     app.handle(ord("f"), 40)
     assert app.task_filter == top.tasks.OWNER_ENDED and "거름: 세션 끝남 · 확인 필요" in app.sections[1].title
     app.handle(ord("f"), 40)
-    assert app.task_filter == top.tasks.IDLE and "거름: 유휴" in app.sections[1].title
+    assert app.task_filter == top.tasks.IDLE and "거름: 멈춤" in app.sections[1].title
     app.handle(ord("f"), 40)
     assert app.task_filter == "working" and app.sections[1].items[0].kind is None  # 이 상태 없음
     while app.task_filter is not None:
@@ -3150,3 +3150,45 @@ def test_today_line_matches_daily_report(db, monkeypatch, lang):
     app.reload()
     app.draw(screen)
     assert app.sections[0].meta["today"] is None and top.t("에이전트 작업 현황") in screen.line(0)
+
+
+def test_the_reason_a_direct_input_was_refused_is_not_cut_off(db):
+    """입력창이 열려 있으면 결과 안내가 키 안내 뒤로 밀려 화면 밖으로 잘렸음."""
+    app = top.App("/r", 5)
+    app.reload()
+    app.compose = {"sid": "sess-1", "text": "막힘", "mode": "herdr"}
+    app.message = top.t("herdr·Orca 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기")
+    screen = FakeScreen(24, 100)
+    app.draw_status(screen, 23, 100)
+    assert app.message in screen.line(23)
+    app.message = ""
+    app.draw_status(screen, 23, 100)
+    assert "Enter" in screen.line(23)
+
+
+def test_top_ends_when_its_terminal_is_gone_even_if_the_parent_ignores_hangups(tmp_path):
+    """닫힌 터미널에서는 입력 읽기가 바로 실패함. 이를 '입력 없음' 으로 보고 CPU 하나를 3시간 넘게 다 쓴 적이 있음."""
+    import pty
+    import select
+    import signal
+    import sys
+
+    code = "import signal; signal.signal(signal.SIGHUP, signal.SIG_IGN); from stoner import top; top.run('.', 60)"
+    pid, screen = pty.fork()
+    if not pid:
+        os.execve(sys.executable, [sys.executable, "-c", code], {**os.environ, "TERM": "xterm"})
+    try:
+        drawn, end = b"", time.time() + 30
+        while b"stoner" not in drawn and time.time() < end and select.select([screen], [], [], 1):
+            drawn += os.read(screen, 65536)
+        assert b"stoner" in drawn
+        os.close(screen)
+        end = time.time() + 10
+        while (ended := os.waitpid(pid, os.WNOHANG))[0] == 0 and time.time() < end:
+            time.sleep(.05)
+        pid = pid if ended[0] == 0 else 0
+        assert ended != (0, 0) and ended[1] == 0  # 오류로 죽은 것이 아니라 스스로 끝남
+    finally:
+        if pid:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)

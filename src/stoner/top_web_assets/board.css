@@ -46,7 +46,7 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .card.sent { background: none; }
 #board .card.sent :is(.ask, code) { color: var(--soft); font-weight: 400; }
 #board .said :is(.live, .halt) { margin-inline-start: .9rem; color: var(--soft); font-weight: 400; white-space: nowrap; }
-#board-stage .ok::before { content: "✓"; margin-inline-end: .4rem; color: var(--done); font-weight: 800; }
+#board-stage .ok::before { content: "✓"; margin-inline-end: .4rem; color: var(--done-ink); font-weight: 800; }
 #board .clear { position: sticky; bottom: -.7rem; z-index: 2; margin-bottom: -.7rem; background: inherit; padding: .5rem .2rem .8rem; font-size: 1.16rem; font-weight: 650; }
 #board .clear span { display: block; color: var(--soft); font-size: 1rem; font-weight: 400; }
 #board .card.ghost { position: fixed; z-index: 3; margin: 0; overflow: hidden; pointer-events: none; list-style: none; background: var(--surface); }
