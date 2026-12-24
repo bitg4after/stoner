@@ -272,7 +272,7 @@ const boardMoves = (() => {
       wish = null;
       hooks.changed(id);
     }));
-    return wish.was && make("div", {class: "moving"}, make("span", {role: "status"}, say.placed(all.indexOf(id) + 1, all.length)), button("undo:" + id, say.undo, () => put(id, wish.was, null)));
+    return wish.was && all.includes(id) && make("div", {class: "moving"}, make("span", {role: "status"}, say.placed(all.indexOf(id) + 1, all.length)), button("undo:" + id, say.undo, () => put(id, wish.was, null)));
   }
 
   // The line on the card.
