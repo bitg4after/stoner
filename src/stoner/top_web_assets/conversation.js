@@ -177,6 +177,7 @@ const conversation = (() => {
     const {draft} = current;
     draft.body = field.value;
     draft.closedAt = null;
+    draft.sure = false;
     // A bare "yes" written in front of a permission prompt must not be sent as a message, even when the prompt closes first.
     draft.prompted = Boolean(draft.body.trim()) && (draft.prompted || current.row.ask?.kind === "permission" || Boolean(current.row.aside));
     if (draft.agent && !draft.body.trim()) draft.payload = draft.signature = null;  // thrown away: the same words written later are another message
@@ -628,7 +629,8 @@ const conversation = (() => {
     try {
       const path = direct ? row.ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer` :
         row.managed ? "/api/codex" : "/api/messages";
-      const {ok, status, result} = await postWrite(path, draft.prompted && !direct && draft.mode !== "answer" ? {...payload, prompted: true} : payload, draft.request);
+      const {ok, status, result} = await postWrite(path, direct || draft.mode === "answer" ? payload :
+        {...payload, ...draft.prompted && {prompted: true}, ...draft.sure && {sure: true}}, draft.request);
       if (!direct) draft.uncertain = status >= 500;
       draft.error = !ok || (direct && !result.answered);
       if (direct) {
@@ -647,7 +649,7 @@ const conversation = (() => {
         if (!row.managed) originals.set(result.id, {body:payload.body, key});
         if (originals.size > 100) originals.delete(originals.keys().next().value);
         draft.body = "";
-        draft.prompted = false;
+        draft.prompted = draft.sure = false;
         draft.quote = draft.request = draft.signature = draft.suggestion = null;
         draft.savedId = result.id;
         atEnd = true;  // the next refresh shows what was just sent
@@ -666,6 +668,7 @@ const conversation = (() => {
           draft.payload = draft.signature = null;
           if (!draft.prompted) draft.closedAt = Date.now();
         }
+        if (result.error === "maybeDecision") Object.assign(draft, {sure: true, payload: null, signature: null, closedAt: Date.now()});
         draft.feedback = words()[result.error] || words().saveFailed;
       }
     } catch {

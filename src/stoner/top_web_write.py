@@ -214,8 +214,8 @@ def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> i
 
 
 def _message(conn, payload: dict, now: float, request_id=None):
-    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "aside", "prompted"} != {"to", "subject", "body"} \
-            or payload.get("prompted", True) is not True:
+    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "aside", *top_message.WRITER} != {"to", "subject", "body"} \
+            or any(payload.get(key, True) is not True for key in top_message.WRITER):
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
     reply_to, bound, quote = payload.get("replyTo"), payload.get("binding"), payload.get("quote")
@@ -240,10 +240,10 @@ def _message(conn, payload: dict, now: float, request_id=None):
         from stoner import top_web_data
         aside = "aside" in payload
         # The agent would take "yes, looks good" for the answer to what it is asking.
-        title = subject.strip() or (top_web_data.t("지금 묻고 있는 것의 답이 아님") if aside and top_web_data.asking(conn, recipient, now) else None)
+        title = subject.strip() or (top_message.not_the_answer() if aside and top_web_data.asking(conn, recipient, now) else None)
         return top_message.send(conn, recipient, body, now, subject=title, reply_to=reply_to, bound=bound, quote=quote,
                                 note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside=aside,
-                                prompted="prompted" in payload)
+                                prompted="prompted" in payload, sure="sure" in payload)
     return _enqueue(conn, payload, now, request_id, send, bound is not None or since is not None)
 
 
@@ -251,7 +251,7 @@ def _enqueue(conn, payload, now, request_id, send, pinned):
     # The HTTP server's short cache can be evicted or restarted. Keep the receipt with the message,
     # without copying its contents to the event stream. BEGIN IMMEDIATE serializes competing retries.
     if request_id:
-        digest = hashlib.sha256(json.dumps({k: v for k, v in payload.items() if k != "prompted"}, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps({k: v for k, v in payload.items() if k not in top_message.WRITER}, sort_keys=True).encode()).hexdigest()
         saved = conn.execute("SELECT payload FROM event_log WHERE ts>=? AND kind='top_message' AND source='web' "
                              "AND summary=? ORDER BY ts DESC LIMIT 1", (now - 86400, request_id)).fetchone()
         if saved:
@@ -263,6 +263,8 @@ def _enqueue(conn, payload, now, request_id, send, pinned):
         mid, wake = send((request_id, digest) if request_id else None)
     except top_message.PromptClosed:
         raise Rejected(409, "promptClosed") from None
+    except top_message.MaybeDecision:
+        raise Rejected(409, "maybeDecision") from None
     except top_message.DecideInPrompt:
         raise Rejected(409, "decideInPrompt") from None
     except top_message.StaleTarget:

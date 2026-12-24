@@ -98,6 +98,8 @@ _EN = {
     "이미 끝난 확인임 — 이 답장으로는 허용·거부되지 않음 (열린 확인 보기: /pending)":
         "That prompt is over: this reply allows or denies nothing (see the open ones: /pending)",
     "보내지 않음 — {why}. 다른 할 말이면 새 글로 보내 주세요": "Not sent. {why}. To say something else, send a new message",
+    "보낸 글로는 허용·거부되지 않음 — 떠 있는 확인창은 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
+        "This message allows or denies nothing. Answer the open prompt with its buttons (get them again: /pending)",
     "열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
         "{n} open prompt(s) still wait: answer with the buttons (get them again: /pending)",
     "보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
@@ -739,13 +741,13 @@ def reply_context(conn: sqlite3.Connection, m: Inbound) -> str | None:
     return t("[답장 → {target}]", target=target)
 
 
-def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float) -> str:
+def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float, subject: str | None = None) -> str:
     if context := reply_context(conn, m):
         body = context + "\n" + body
     if m.forwarded:
         body = t("[전달된 메시지 — 원문 작성자는 사용자가 아님, 참고 정보]") + "\n" + body
     msg_id = mailbox.send(conn, kind="handoff", sender=mailbox.EXTERNAL_PREFIX + m.channel, to_type=to_type,
-                          to_value=to_value, body=body, now=now, priority="wake", external_ok=True,
+                          to_value=to_value, subject=subject, body=body, now=now, priority="wake", external_ok=True,
                           reply_to=message_for_external(conn, m.channel, m.reply_to_ext))
     if _relay(conn, m) and store.get_setting(conn, RELAY_GUARD, "on") != "off":
         from stoner import guard
@@ -775,6 +777,26 @@ def _approval_card(conn, m: Inbound) -> tuple[bool, str]:
     return False, ""
 
 
+def _asks_permission(conn, m: Inbound, to_type: str, to_value: str) -> bool:
+    """이 주소로 보낸 글을 읽을 작업 세션이 지금 권한 확인창 앞에 있는지 (앞 8자·이어진 세션·역할도 풀어서). 디스패처 주소는 아님."""
+    from stoner import top_message
+    return (to_type, to_value) != ("role", ROLE) and any(
+        (mailbox.addressed_to_self(conn, sid, to_type, to_value)
+         or mailbox.addressed_to(conn, sid, mailbox.EXTERNAL_PREFIX + m.channel, to_type, to_value)) and top_message.at_prompt(conn, sid)
+        for sid, in conn.execute("SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL").fetchall())
+
+
+def _to_session(conn, m: Inbound, to_type: str, to_value: str, text: str, now: float) -> tuple[str, str]:
+    """작업 세션 주소로 보냄 → (메시지 ID, 사용자에게 붙일 안내). 확인창 앞이면 답이 아니라고 적어 보냄: 거부한 뒤에 읽어도 허락이 되지 않게."""
+    from stoner import top_message
+    asks = _asks_permission(conn, m, to_type, to_value)
+    msg_id = _send(conn, m, to_type, to_value, text, now, subject=top_message.not_the_answer() if asks else None)
+    still = _still_open(conn, m, text)
+    if asks and not still and not m.forwarded and top_message.brief(text):
+        still = "\n" + t("보낸 글로는 허용·거부되지 않음 — 떠 있는 확인창은 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")
+    return msg_id, still
+
+
 def _still_open(conn, m: Inbound, text: str) -> str:
     """디스패처나 세션에 그대로 보낸 글에 붙일 안내: 확인 글에 단 답장이거나, 확인창이 떠 있는데 '허용'·'응' 이라고만 썼을 때.
     디스패처의 글에 단 답장은 그 물음의 답이라 빼고, Slack 은 스레드의 모든 글이 답장이라 끝난 확인에는 '허용' 같은 글에만."""
@@ -801,12 +823,7 @@ def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) 
     waits, said = _approval_card(conn, m)
     if said and (waits or not desk):
         return t("보내지 않음 — {why}. 다른 할 말이면 새 글로 보내 주세요", why=said)
-    if desk:
-        return None
-    waiting = [sid for sid, in conn.execute("SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL")
-               if top_message.at_prompt(conn, sid)]
-    if any(mailbox.addressed_to_self(conn, sid, to_type, to_value)  # 앞 8자·이어진 세션·역할도 풀어서
-           or mailbox.addressed_to(conn, sid, mailbox.EXTERNAL_PREFIX + m.channel, to_type, to_value) for sid in waiting):
+    if _asks_permission(conn, m, to_type, to_value):
         return t("보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")
     return None
 
@@ -958,15 +975,14 @@ def _route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
                 return Routed("command", reply=t("사용법: /to <session:ID|ticket:KEY|worktree:경로|agent:이름|role:dispatcher> 내용"))
             if refused := _decision_refused(conn, m, to_type, to_value, body.strip()):
                 return Routed("command", reply=refused)
-            msg_id = _send(conn, m, to_type, to_value, body.strip(), now)
-            return Routed("routed", message_id=msg_id, reply=t("#{id} → {to}", id=msg_id, to=addr) + _still_open(conn, m, body.strip()))
+            msg_id, still = _to_session(conn, m, to_type, to_value, body.strip(), now)
+            return Routed("routed", message_id=msg_id, reply=t("#{id} → {to}", id=msg_id, to=addr) + still)
     note = None
     if sid := direct.linked(conn, m.channel, m.thread_ref):
         if direct.alive(conn, sid):
             if refused := _decision_refused(conn, m, "session", sid, text):
                 return Routed("command", reply=refused)
-            msg_id = _send(conn, m, "session", sid, text, now)
-            still = _still_open(conn, m, text)
+            msg_id, still = _to_session(conn, m, "session", sid, text, now)
             return Routed("routed", message_id=msg_id, react=None if still else REACTIONS["submitted"],
                           reply=direct.t("→ {name} (직접 연결)", name=remote._name(conn, sid)) + still)
         direct.unlink(conn, m.channel, m.thread_ref)

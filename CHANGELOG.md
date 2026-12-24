@@ -22,6 +22,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- A short text that you send while a permission prompt waits, such as "sounds good", is asked about once: answer in the prompt, or send it again as a message. This applies to the web and `stoner top`. In a channel it is sent, and the reply says that nothing was allowed.
+- A message that arrives while the worker waits at a permission prompt is titled "Not the answer to what you are asking", so that it does not pass for a permission after you deny.
 - A web answer to a permission that did not go in says so: "Not delivered. The worker is still waiting." It was a small grey line that looked the same for allow and deny, and the event list said that it was allowed. The typed `allow` is cleared after each press and after a minute.
 - The worker no longer gets a message that says "allowed" when that answer never reached its prompt. The dispatcher is told that nothing was allowed or denied.
 - "Last reply" of a task is the newest one, also when it answers what you wrote back. After your answer it still showed the old question. In `stoner top`, the reason a direct input was refused is no longer cut off at the edge of the screen.
