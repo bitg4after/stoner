@@ -80,6 +80,8 @@ _EN = {
     "만료된 이 요청을 거둠: {why} → 사용자가 다시 받을 수 없음. 기다리지 말 것, 아직 필요하면 다시 등록하기 전에 사용자에게 물을 것":
         "this expired request was withdrawn: {why} → the user can no longer get it again. Do not wait for it. If it is still needed, "
         "ask the user before registering it again",
+    "이 세션 이름으로 거둠: {why} → 직접 거뒀으면 할 일 없음 (새로 등록한 요청은 그대로). 거둔 적이 없으면 사용자에게 알릴 것":
+        "withdrawn in this session's name: {why} → nothing to do if you did it (a newly registered request stays open). If you did not, tell the user",
     "사용자가 거둠: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것":
         "withdrawn by the user: {why} → do not register the same script again; find another way or ask the user",
     "사용자가 {when} 에 만든 이 요청을 다시 받으려 함 → 이미 끝났거나 새 요청으로 바뀌었으면 바로 거두기: `stoner run cancel {id}`. 아직 필요하면 그대로 둠":
@@ -209,16 +211,20 @@ def drop(conn, run_id: str, now: float, by: str, why: str | None = None, source:
         seen.add(rid)
         todo += [r[0] for r in conn.execute("SELECT ref FROM watchdog WHERE kind = ? AND tried LIKE ?", (ORIGIN_KIND, f"%:{rid}"))]
         who = again.get(rid) or next((r["requester"] for r in userrun._rows(conn, "id = ?", (rid,))), None)
-        if userrun.cancel(conn, rid, now, why, tell=True, source=source, refused=refused):
+        # 등록한 세션(이어받은 세션도)이 거뒀다고 적혀 있으면: 확인된 값이 아니라 알리기는 하되, 새로 등록한 것까지 취소된 줄 알거나 사용자에게
+        # 묻게 하지 않고 깨우지도 않음
+        own = None if refused or who is None or by not in (who, store.resolve_session(conn, who)) else t(
+            "이 세션 이름으로 거둠: {why} → 직접 거뒀으면 할 일 없음 (새로 등록한 요청은 그대로). 거둔 적이 없으면 사용자에게 알릴 것", why=why)
+        if userrun.cancel(conn, rid, now, why, tell=True, source=source, refused=refused, told=own, wake=own is None):
             out.append(rid)
         elif rid in again:
             conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, alerted_at, tried) VALUES (?, ?, ?, 0, ?, ?)",
                          (SKIP_KIND, rid, now, now, f"{DROPPED}{'user' if refused else 'terminal' if by == 'user' else by}"))
             userrun._event(conn, now, rid, "withdrawn", source=source, by=by, why=why)
             if who:  # '사용자가 다시 받을 수 있으니 기다리라' 고 알려 둔 세션이 계속 기다리지 않게. 거둔 쪽이 자기라고 적혀 있어도 확인된 값이 아니므로 늘 알림
-                userrun._tell(conn, who, rid, t("사용자가 거둠: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것", why=why)
-                              if refused else t("만료된 이 요청을 거둠: {why} → 사용자가 다시 받을 수 없음. 기다리지 말 것, 아직 필요하면 다시 등록하기 전에 사용자에게 물을 것", why=why),
-                              now, wake=True)
+                userrun._tell(conn, who, rid, own or (t("사용자가 거둠: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것", why=why)
+                              if refused else t("만료된 이 요청을 거둠: {why} → 사용자가 다시 받을 수 없음. 기다리지 말 것, 아직 필요하면 다시 등록하기 전에 사용자에게 물을 것", why=why)),
+                              now, wake=own is None)
             out.append(rid)
     return out
 
