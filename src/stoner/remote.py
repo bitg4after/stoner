@@ -1563,6 +1563,11 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
     # answer/reissue paths outside this pass; the catch-up at the end re-projects these and marks anything it still has
     # to add as 'sync', so a missed dual-write, a decision included, raises the missing-event rate (caught_by_sync)
     touched = {r[0] for r in conn.execute("SELECT token FROM remote_ask WHERE kind = 'permission'")}
+    screens: dict = {}  # 이번 회차에 읽은 화면
+    try:
+        keep_subagent_waits(conn, now, screens)
+    except Exception as e:  # 표시만 늦음: 버튼·만료 정리는 계속
+        log(f"subagent wait error: {type(e).__name__}: {e}")
     disp = None
     if conn.execute("SELECT 1 FROM remote_ask WHERE state IN ('queued', 'forwarded') "
                     "AND mode IS NOT ? LIMIT 1", (CODEX_WORKER,)).fetchone():
@@ -1638,7 +1643,6 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         for row in _rows(conn, "token = ?", (token,)):
             _edit(ch, row, text, log)
     limit = ttl(conn)
-    screens: dict = {}
     for token in [k for k, at in _LOOKED.items() if now - at > PENDING_WINDOW]:
         del _LOOKED[token]
     try:
@@ -1962,7 +1966,7 @@ def _is_open(conn, row: dict, screen: str, deny: bool = False, shared: bool = Fa
         same = claude_dialog.matches(row, dialog) if deny or not dialog.card else False
     if same is False or same is None and not deny:
         return False
-    if same is None and row.get("agent_id") and not _from_subagent(screen) and _moved_on(conn, row):
+    if same is None and row.get("agent_id") and not _from_subagent(screen) and _main_went_on(conn, row):
         return False  # 본 대화가 넘어간 뒤 떠 있는 모르는 창은 본 대화의 질문일 수 있음
     return shared and same is True or not _rivals(conn, row, screen)
 
@@ -2032,6 +2036,55 @@ def _subagent_open(conn, row: dict, screens: dict | None = None) -> bool:
     화면을 못 읽으면 모르는 것이라 열린 것으로 봄."""
     screen = _subagent_screen(conn, row, screens)
     return screen is not None and (not screen.strip() or dialog_shown(screen))
+
+
+WAIT_LOOK_SEC = 10.0   # 하위 에이전트 창의 대기를 맞출 때 같은 세션의 화면을 다시 보는 간격. 오래된 요청뿐이면 LOOK_SEC
+_WAIT_LOOKED: dict[str, float] = {}
+
+
+def keep_subagent_waits(conn, now: float, screens: dict | None = None) -> None:
+    """하위 에이전트의 확인 창이 화면에 떠 있는 동안 그 세션의 대기를 열어 둠 → 웹·할 일표·탭 레인·감시가 모두 '내 답 필요' 로 봄.
+    대기는 세션에 하나라 본 대화의 프롬프트·Stop 이 풀고, 거부·중단에는 풀어 줄 hook 이 없음 → listen 이 화면에 맞춤.
+    디스패처는 뺌: 본 대화가 일하는 중인데 '확인 창에 막힘' 으로 보고 교체하지 않게."""
+    from stoner import claude_dialog, ingress, waittab
+    role, screens = ingress.get_role(conn), {} if screens is None else screens
+    asked: dict[str, list[dict]] = {}
+    for row in _rows(conn, "agent_id IS NOT NULL AND kind = 'permission' AND closed_at IS NULL AND wait_key IS NOT NULL AND created_at > ? "
+                           "AND state <> 'reissued' AND NOT (state = 'done' AND answered_at IS NOT NULL) "
+                           "AND session_id IN (SELECT session_id FROM agent_session WHERE ended_at IS NULL AND continued_in IS NULL) "
+                           "ORDER BY created_at DESC", (now - PENDING_WINDOW,)):
+        asked.setdefault(row["session_id"], []).append(row)
+    for sid in [sid for sid in _WAIT_LOOKED if sid not in asked]:
+        del _WAIT_LOOKED[sid]
+    for sid, rows in asked.items():
+        if role and role.session_id == sid:
+            continue
+        since, key, cleared, main = conn.execute(
+            "SELECT w.since, w.tool_use_id, w.cleared_at, MAX(COALESCE(s.last_prompt_at, 0), COALESCE(s.turn_ended_at, 0)) "
+            "FROM agent_session s LEFT JOIN session_wait w USING (session_id) WHERE s.session_id = ?", (sid,)).fetchone()
+        mine = cleared is None and key in {row["wait_key"] for row in rows}
+        if since is None or cleared is None and not (mine and main > since):
+            continue  # 본 대화의 창이 대기 중이거나, 본 대화가 아직 안 움직여 hook 이 연 대기가 그대로임
+        every = WAIT_LOOK_SEC if mine or now - rows[0]["created_at"] < ttl(conn) else LOOK_SEC
+        if now - _WAIT_LOOKED.get(sid, 0) < every and not (cleared is not None and main > _WAIT_LOOKED.get(sid, 0)):
+            continue
+        _WAIT_LOOKED[sid] = now
+        screen = _subagent_screen(conn, rows[0], screens)
+        if not (screen or "").strip():
+            continue  # 못 읽음 → 모름
+        dialog = claude_dialog.read(screen)
+        shown_row = next((row for row in rows if claude_dialog.matches(row, dialog) is not False), None) if _from_subagent(screen) else None
+        if shown_row and (not mine or shown_row["wait_key"] != key):
+            waittab.reopen(conn, sid, shown_row.get("origin_at") or shown_row["created_at"], shown_row["wait_key"], key if mine else None)
+        elif mine and not dialog_shown(screen):
+            waittab.clear(conn, sid, now)
+
+
+def _main_went_on(conn, row: dict) -> bool:
+    """이 요청 뒤 본 대화가 새 프롬프트를 받았거나 턴을 끝냈는지. 대기를 다시 열어 _moved_on 이 아니라고 해도 앎."""
+    return _moved_on(conn, row) or conn.execute(
+        "SELECT 1 FROM agent_session WHERE session_id = ? AND MAX(COALESCE(last_prompt_at, 0), COALESCE(turn_ended_at, 0)) > ?",
+        (row["session_id"], row.get("origin_at") or row["created_at"])).fetchone() is not None
 
 
 def _from_subagent(screen: str) -> bool:
