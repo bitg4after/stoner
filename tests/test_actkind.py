@@ -243,3 +243,57 @@ def test_the_full_text_of_a_long_risky_command_also_starts_with_the_risk(env):  
     ask(conn, ch, data={"command": command})
     heads = [text.splitlines()[0] for text in (ch.sent[0], ch.sent[-1])]
     assert heads == ["⚠️ 종류: 배포·게시"] * 2 and "요청 전체" in ch.sent[0] and len(ch.buttons) == 1
+
+
+# ---------- 같은 저장소의 다른 worktree ----------
+
+@pytest.fixture
+def trees(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b", *a], check=True, capture_output=True)  # noqa: E731
+    main, work, other = tmp_path / "main", tmp_path / "wt" / "work", tmp_path / "wt" / "other"
+    git("init", "-q", str(main))
+    git("-C", str(main), "commit", "-q", "--allow-empty", "-m", "x")
+    for path in (work, other):
+        git("-C", str(main), "worktree", "add", "-q", "--detach", str(path))
+    return main, work, other
+
+
+def test_scripts_of_other_work_trees_are_named_and_not_called_outside(trees, tmp_path):
+    main, work, other = trees
+    run = lambda command, cwd=work: actkind.command(command, str(cwd)).runs  # noqa: E731
+    assert run("./a.sh") == [(actkind.INSIDE, "a.sh")]
+    assert run(f"{other}/tools/a.sh") == [(actkind.INSIDE, "other/tools/a.sh")]
+    assert run("python3 ../other/a.py") == [(actkind.INSIDE, "other/a.py")]
+    assert run(f"bash {main}/a.sh") == [(actkind.INSIDE, "main/a.sh")]
+    assert run(f"{work}/a.sh", main) == [(actkind.INSIDE, "work/a.sh")]
+    assert run(f"{tmp_path}/a.sh") == [(actkind.OUTSIDE, f"{tmp_path}/a.sh")]
+
+
+def test_a_folder_that_only_claims_to_be_a_work_tree_is_outside(trees, tmp_path):
+    import subprocess
+    _, work, other = trees
+    fake, nested, clone = tmp_path / "fake", other / "vendor", tmp_path / "clone"
+    fake.mkdir()
+    (fake / ".git").write_text((other / ".git").read_text())
+    subprocess.run(["git", "init", "-q", str(nested)], check=True)
+    subprocess.run(["git", "init", "-q", str(clone)], check=True)
+    for folder in (fake, nested, clone):
+        assert [w for w, _ in actkind.command(f"{folder}/a.sh", str(work)).runs] == [actkind.OUTSIDE], folder
+
+
+def test_a_link_or_a_pipe_as_git_folder_is_outside_and_does_not_block(trees, tmp_path):
+    """판정은 listen 관리 스레드에서 돎: `mkfifo x/.git` 하나로 원격 응답이 멈췄음."""
+    import os
+    import subprocess
+    import sys
+    main, work, other = trees
+    for name, make in {"pipe": os.mkfifo, "folder": lambda p: os.symlink(main / ".git", p), "file": lambda p: os.symlink(other / ".git", p),
+                       "device": lambda p: os.symlink("/dev/zero", p)}.items():
+        folder = tmp_path / name
+        folder.mkdir()
+        make(folder / ".git")
+        code = f"from stoner import actkind; print([w for w, _ in actkind.command('bash {folder}/a.sh', '{work}').runs] == [actkind.OUTSIDE])"
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)  # 막히면 여기서 끝남
+        assert out.stdout.strip() == "True", (name, out)
