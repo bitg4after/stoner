@@ -2841,7 +2841,7 @@ function screenPanel(ask, answered) {
       if (found) options.set(found[1], found[2]);
     });
     if (manual) manual.hidden = false;
-    if (ask.kind === "permission") refusal.append(keyButton(words().deny, "n"));
+    if (ask.kind === "permission") refusal.append(keyButton("✕ " + words().deny, "n"));
     if (risky) keys.append(typed);
     options.forEach((label, digit) => keys.append(keyButton(`${digit}. ${label}`, digit)));
     // 확인창 답에 필요한 키만 (서버도 y·n·숫자·방향키·Enter 만 받음, 자유 글 없음)

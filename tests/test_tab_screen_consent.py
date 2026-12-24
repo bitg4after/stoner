@@ -272,7 +272,7 @@ def test_the_screen_of_a_risky_request_asks_for_the_same_word(phone):
     expect(panel.locator("pre")).to_contain_text("rm -rf build")
     yes = panel.get_by_role("button", name="1. Yes", exact=True)
     expect(yes).to_be_hidden()  # Allow and Deny are above
-    expect(panel.get_by_role("button", name="Deny", exact=True)).to_be_enabled()  # and Deny is here as well, without a fold
+    expect(panel.get_by_role("button", name="✕ Deny", exact=True)).to_be_enabled()  # and Deny is here as well, without a fold
     panel.locator("summary").click()
     expect(yes).to_be_disabled()
     expect(panel.get_by_role("button", name="Enter", exact=True)).to_be_disabled()
@@ -292,7 +292,7 @@ def test_a_risky_request_is_refused_from_its_screen_in_one_press(phone):
     titles.first.click()
     panel = page.locator(".task-ask .tab-screen")
     panel.get_by_role("button", name="tab screen").click()
-    deny = panel.get_by_role("button", name="Deny", exact=True)
+    deny = panel.get_by_role("button", name="✕ Deny", exact=True)
     expect(deny).to_be_in_viewport()  # on a phone, without scrolling
     deny.click()
     expect(page.locator("#response-notice")).to_contain_text("Denied")
