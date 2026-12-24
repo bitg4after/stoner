@@ -223,9 +223,10 @@ def test_a_key_of_the_screen_view_takes_its_turn_too(asked, pair, gap):
     answer_together(asked, pair, gap)
 
 
-def test_two_screen_keys_at_the_same_moment_are_one(asked):
-    """Two windows of the same dashboard: the same process, so the same tag."""
-    answer_together(asked, (screen_key, screen_key), 0)
+@pytest.mark.parametrize("gap", [0, .12, .3])
+def test_a_second_screen_key_waits_until_the_screen_had_time_to_change(asked, gap):
+    """Two windows of the dashboard, or a quick double press, while the terminal still shows the prompt that was answered."""
+    answer_together(asked, (screen_key, screen_key), gap)
 
 
 def test_keys_of_the_screen_view_follow_each_other(asked):
