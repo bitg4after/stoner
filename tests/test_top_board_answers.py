@@ -2007,7 +2007,7 @@ def test_a_command_with_a_hidden_part_is_not_allowed_with_one_press(dispatcher_p
     _ask(conn, "a", "a-1", summary="echo auth=x|make production|cat")
     _open(page)
     card = _card(page, "session:a")
-    expect(card.locator("code")).to_have_text("echo auth=[가림] production|cat")
+    expect(card.locator("code")).to_have_text("echo auth=[가림]|make production|cat")
     expect(_button(card, "Allow")).to_have_count(0)
     _button(card, "Allow in the chat").click()
     asked = page.locator("#board-pane .request")

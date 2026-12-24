@@ -289,11 +289,21 @@ def _seen(text: str | None) -> str:
     return _UNSEEN.sub(lambda m: f"<U+{ord(m[0]):04X}>", text or "")
 
 
+def _command(text, command) -> str:
+    """A shell command with only the secrets hidden, so that what runs after one stays readable. The agent's description may follow it."""
+    from stoner import shellmask
+    core = (command or "").strip()
+    if core and text.startswith(core):
+        return (shellmask.hide(core).text + incident.scrub_credentials(text[len(core):]))[:4000]
+    return shellmask.hide(text).text[:4000]
+
+
 def _ask_fields(kind, tool, summary, options, danger, command, full=None):
     """full: the whole text when summary is only its beginning."""
     if kind == "permission":
         summary, command = _seen(full or summary), _seen(command)
-    ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
+    text = command or summary if danger else summary
+    ask = {"kind": kind, "tool": _text(tool), "summary": _command(text, command) if kind == "permission" and tool == "Bash" else _text(text),
            "options": [_text(str(option)) for option in (json.loads(options) if options else [])]}
     if danger:
         from stoner import remote
@@ -306,11 +316,18 @@ def _request(row) -> dict:
     ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"], row["full_summary"])
     if masked(row):
         ask["masked"] = True  # the user cannot read all of it here, so the board does not take one press for it
+        if _masked(row).unsure:
+            ask["unsure"] = True  # a command may run inside the hidden part
     return ask
 
 
 def masked(row) -> bool:
-    return row["kind"] == "permission" and incident.scrub_credentials(text := _asked(row)) != text
+    return row["kind"] == "permission" and _masked(row).hidden > 0
+
+
+def _masked(row):
+    from stoner import remote
+    return remote.hidden({"tool_name": row["tool_name"], "summary": _asked(row)})
 
 
 def _asked(row) -> str:
@@ -320,7 +337,7 @@ def _asked(row) -> str:
 def unread(row) -> bool:
     """A permission whose end the page cannot show (_text). Nobody can allow it here, because nobody has read it."""
     return row["kind"] == "permission" and (bool(row.get("truncated") and not row["full_summary"])
-                                            or len(incident.scrub_credentials(_asked(row))) > 4000)
+                                            or len(_masked(row).text) > 4000)
 
 
 _PENDING = ("(state IN ('sent','forwarded') OR (state IN ('queued','posting') AND mode='hook') "

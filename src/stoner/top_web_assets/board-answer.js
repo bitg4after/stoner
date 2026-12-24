@@ -142,7 +142,7 @@ const boardAnswers = (() => {
         }});
       typed.value = state.confirm;
       allow.disabled = !["허용", "allow"].includes(typed.value.trim());
-      return add(box, ask.danger && make("p", {class: "risk"}, words().askDanger(ask.danger)), ask.masked && make("p", {class: "risk"}, t.masked), make("div", {class: "row"}, typed, allow, act("deny", t.deny, "n")));
+      return add(box, ask.danger && make("p", {class: "risk"}, words().askDanger(ask.danger)), ask.masked && make("p", {class: "risk"}, t.masked), ask.unsure && make("p", {class: "risk"}, words().askUnsure), make("div", {class: "row"}, typed, allow, act("deny", t.deny, "n")));
     }
     if (what === "choice") {
       return add(box, ask.options.map((label, i) => add(act("pick" + i, label, String(i + 1), "option"),

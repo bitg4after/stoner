@@ -2656,21 +2656,131 @@ def test_remote_approval_session_gives_risky_prompts_plain_buttons(env):
     assert ch.buttons == [] and "origin main" not in ch.sent[0] and state(conn, token2) != "sent"
 
 
-@pytest.mark.parametrize("command", ["git push -f token=abc|./deploy.sh|cat", "API_KEY=abc ./run.sh", "token=$(rm -rf build)",
-                                     "git push -f auth=x|./deploy.sh " + "x" * 6000])
-def test_a_command_with_hidden_parts_gets_no_button_even_in_an_approval_session(env, command):
-    """가린 자리에서 다른 명령이 돌 수 있음 (token=[가림]): 다 보지 못한 것을 한 번 눌러 허용하지 않게."""
-    from stoner import approval_session
+SECRET_VALUE = "hunter2Zq"
+
+
+def _hidden_prompt(env, command, now=100.0):
+    from stoner import approval_session, hiddenask
     conn, calls = env
+    hiddenask.reset()
     with conn:
         store.set_setting(conn, approval_session.SETTING, "8")
     approval_session.touch(conn, "telegram", OWNER, 50.0)
     ch, calls["screen"] = ButtonChannel(), dialog(command)
+    token = perm(conn, now, data={"command": command})
+    notify(now + 6)
+    remote.flush(conn, ch, now + 7, CHAT)
+    ext = conn.execute("SELECT external_id FROM remote_ask WHERE token = ?", (token,)).fetchone()[0]
+    return conn, calls, ch, token, ext
+
+
+@pytest.mark.parametrize("command,seen,unsure", [
+    (f"git push -f auth={SECRET_VALUE}|./deploy.sh|cat", "auth=[가림]|./deploy.sh|cat", False),
+    (f"API_KEY={SECRET_VALUE} ./run.sh", "API_KEY=[가림] ./run.sh", False),
+    (f"rm -rf a; token={SECRET_VALUE}$(./x)", "token=[가림]$(./x)", False),
+    (f"bash -c 'token={SECRET_VALUE}|./x'", "token=[가림]", True),
+    (f"git push -f auth={SECRET_VALUE}|./deploy.sh " + "x" * 6000, "auth=[가림]|./deploy.sh", False),
+])
+def test_a_command_with_hidden_parts_is_allowed_in_two_presses(env, command, seen, unsure):
+    """밖에서는 채널이 유일한 길이라 막지 않음. 비밀값은 어느 글에도 없고, 이어서 실행되는 것은 보이고, 두 번 눌러야 들어감."""
+    conn, calls, ch, token, ext = _hidden_prompt(env, command)
+    assert any(seen in text for text in ch.sent) and "한 번 더 확인" in ch.sent[-1]
+    assert ("가린 곳 안에서도" in ch.sent[-1]) == unsure
+    first = press(conn, ch, f"ra:{token}:y", ext, 108.0)
+    assert calls["keys"] == [] and state(conn, token) == "sent" and first.edit is None
+    (cancel, _), (allow, data) = ch.buttons[-1][0]
+    assert (cancel, allow) == ("취소", "그래도 허용") and ("가린 곳 안에서도" in ch.sent[-1]) == unsure
+    done = press(conn, ch, data, "555:confirm", 110.0)
+    assert state(conn, token) == "done" and "허용함" in done.callback and calls["keys"]
+    assert SECRET_VALUE not in "".join(ch.sent + ch.answers + [text for _, text in ch.edits])
+    keys = len(calls["keys"])
+    press(conn, ch, data, "555:confirm", 111.0)  # 한 번만
+    assert len(calls["keys"]) == keys
+    remote.flush(conn, ch, 112.0, CHAT)  # 첫 글의 버튼도 내림
+    assert ch.edits[-1][0] == ext and "허용함" in ch.edits[-1][1]
+
+
+def test_the_second_press_belongs_to_one_request_one_person_and_a_short_time(env):
+    from stoner import approval_session, hiddenask
+    command = f"git push -f auth={SECRET_VALUE}|./deploy.sh"
+    conn, calls, ch, token, ext = _hidden_prompt(env, command)
+
+    def confirm(now):
+        press(conn, ch, f"ra:{token}:y", ext, now)
+        return ch.buttons[-1][0][1][1]
+
+    data = confirm(108.0)
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", f"{OWNER},222")
+    press(conn, ch, data, "x:1", 109.0, author="222")              # 허용 사용자라도 처음 누른 사람이 아니면
+    press(conn, ch, data, "x:1", 109.1, chat="999")                # 다른 대화
+    press(conn, ch, data, "x:1", 109.2, author="333")              # 허용 사용자가 아님
+    press(conn, ch, data[:-1] + ("0" if data[-1] != "0" else "1"), "x:1", 109.3)  # 지어낸 값
+    press(conn, ch, f"rh:{token}:y", "x:1", 109.4)
+    newer = confirm(110.0)
+    press(conn, ch, data, "x:1", 111.0)                            # 다시 물은 뒤의 옛 버튼
+    press(conn, ch, newer, "x:1", 110.0 + hiddenask.WINDOW)        # 시간이 지남
+    other = perm(conn, 172.0, data={"command": command + " --other"})
+    third = confirm(173.0)
+    press(conn, ch, third.replace(token, other), "x:1", 174.0)     # 다른 요청
+    with conn:
+        conn.execute("UPDATE remote_ask SET command = 'rm -rf /' WHERE token = ?", (token,))
+    press(conn, ch, third, "x:1", 175.0)                           # 처음 누른 뒤 명령이 달라짐
+    with conn:
+        conn.execute("UPDATE remote_ask SET command = ? WHERE token = ?", (command, token))
+    fourth = confirm(176.0)
+    hiddenask.reset()                                              # listen 이 다시 뜸
+    press(conn, ch, fourth, "x:1", 177.0)
+    fifth = confirm(178.0)
+    approval_session.revoke("telegram")
+    press(conn, ch, fifth, "x:1", 179.0)                           # 원격 승인 세션이 끝남
+    assert calls["keys"] == [] and state(conn, token) == "sent"
+
+    approval_session.touch(conn, "telegram", OWNER, 180.0)
+    sixth = confirm(181.0)
+    press(conn, ch, sixth.replace(":y:", ":n:"), "x:1", 182.0)     # 취소: 아직 답하지 않음, 다시 누를 수 있음
+    press(conn, ch, sixth, "x:1", 183.0)
+    assert calls["keys"] == [] and state(conn, token) == "sent" and "취소함" in "".join(ch.answers)
+    press(conn, ch, f"ra:{token}:n", ext, 184.0)                   # 거부는 한 번
+    assert state(conn, token) == "done" and calls["keys"]
+
+
+def test_the_plain_answer_never_skips_the_second_press(env):
+    conn, calls, _, token, ext = _hidden_prompt(env, f"API_KEY={SECRET_VALUE} ./run.sh")
+    with pytest.raises(remote.HiddenParts):
+        remote.answer_button(conn, CHAT, ext, f"ra:{token}:y", 108.0, f"telegram:{OWNER}")
+    assert calls["keys"] == []
+
+
+def test_a_risky_prompt_from_before_the_session_gets_buttons_from_pending(env):
+    """밖에 나온 뒤에야 알림을 본 경우: 말을 보내 승인 세션을 열고 /pending 을 보내면 그 창의 버튼을 받음."""
+    from stoner import approval_session
+    conn, calls = env
+    with conn:
+        store.set_setting(conn, approval_session.SETTING, "8")
+    command = f"git push -f auth={SECRET_VALUE}|./deploy.sh"
+    ch, calls["screen"] = ButtonChannel(), dialog(command)
     token = perm(conn, 100.0, data={"command": command})
     notify(106.0)
     remote.flush(conn, ch, 107.0, CHAT)
-    assert ch.buttons == [] and "컴퓨터에서" in ch.sent[0] and "abc" not in "".join(ch.sent) and "deploy" not in "".join(ch.sent)
-    assert state(conn, token) == "done" and calls["keys"] == []
+    assert ch.buttons == [] and "/pending" in ch.sent[-1] and state(conn, token) == "done"
+    assert "컴퓨터에서만" in remote.pending(conn, 108.0, CHAT, f"telegram:{OWNER}")
+    approval_session.touch(conn, "telegram", OWNER, 109.0)
+    listed = remote.pending(conn, 110.0, CHAT, f"telegram:{OWNER}")
+    assert "새 버튼 보냄" in listed and SECRET_VALUE not in listed
+    conn.commit()
+    remote.flush(conn, ch, 111.0, CHAT)
+    new, danger = conn.execute("SELECT token, danger FROM remote_ask WHERE state = 'sent'").fetchone()
+    assert new != token and danger and ch.buttons[-1][0][0][1] == f"ra:{new}:y"
+    assert SECRET_VALUE not in "".join(ch.sent)
+
+
+def test_a_secret_cut_by_the_length_limit_is_not_shown(env):
+    """너무 길어 전문이 없는 명령: 잘린 비밀값은 규칙에 안 걸리므로 끝의 낱말을 뺌."""
+    head = "rm -rf build && git clone "
+    command = head + "x" * (remote.SUMMARY_MAX - len(head) - 30) + f" https://me:{SECRET_VALUE}" + "y" * remote.FULL_MAX + "@github.com/a/b"
+    _, _, ch, _, _ = _hidden_prompt(env, command)
+    assert ch.buttons == [] and SECRET_VALUE not in "".join(ch.sent) and "git clone" in "".join(ch.sent)
 
 
 def test_remote_approval_session_expires_and_is_off_at_zero(env):
@@ -2920,6 +3030,6 @@ def test_ordinary_flags_and_variables_are_not_taken_for_secrets(command):
 def test_hiding_arguments_stays_fast_on_long_text():
     from stoner import incident
     for part in ("mysql ", "curl -u ", "a://", "A_", "--a-", "htpasswd -b "):
-        started = time.perf_counter()
+        started = time.process_time()
         incident.hide_arguments(part * (60000 // len(part)))
-        assert time.perf_counter() - started < 3, part
+        assert time.process_time() - started < 3, part

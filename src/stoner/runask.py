@@ -168,7 +168,9 @@ def _session_name(conn, token: str, remote) -> str:
 
 
 def mask(text: str) -> str:
-    from stoner import userrun
+    from stoner import incident, userrun
+    # 채널 글에서 가리는 규칙(incident)을 모두 품음: 여기서 '비밀값 없음' 인 명령이 거기서 가려지는 일이 없게
+    text = incident.scrub_credentials(text)
     for pattern, shown in _CMD_SECRETS:
         text = pattern.sub(shown, text)
     return userrun.redact_output(text)
