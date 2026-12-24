@@ -28,7 +28,7 @@ def backlog(board):  # noqa: F811
 
 
 def _names(page):
-    return "".join(text[-1] for text in page.locator("#board [data-column=backlog] ul").first.locator("h3").all_inner_texts())
+    return "".join(text.strip()[-1] for text in page.locator("#board [data-column=backlog] ul").first.locator("h3").all_inner_texts())
 
 
 def _saved(conn, ids):
