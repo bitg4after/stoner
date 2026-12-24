@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.28] - 2026-12-25
+
 ### Added
 
 - Permission prompts name the kind of risky work: deleting, deploying or publishing, sending data out, reading secrets, writing startup or CI files, rewriting git history, installing software, and more. These go through the dispatcher and keep their buttons. For a script the message names the file and says when it lies outside the work folder. When stoner does not recognize a command, it says so and asks you to read it.
