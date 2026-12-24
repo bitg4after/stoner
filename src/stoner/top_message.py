@@ -34,6 +34,17 @@ def decides(text):
     return _DECISION.fullmatch(_REPEATED.sub(r"\1", words)) is not None
 
 
+def at_prompt(conn, sid):
+    """Whether the session waits at a permission prompt. The wait of a prompt that was answered stays open until its command ends."""
+    wait = conn.execute("SELECT since FROM session_wait WHERE session_id=? AND reason='permission' AND cleared_at IS NULL", (sid,)).fetchone()
+    if not wait:
+        return False
+    asked = [done for done, in conn.execute(
+        "SELECT state='done' AND answered_at IS NOT NULL FROM remote_ask WHERE session_id=? AND kind='permission' AND closed_at IS NULL "
+        "AND state<>'reissued' AND COALESCE(origin_at, created_at)>=?", (sid, wait[0] - 5))]
+    return not asked or not all(asked)
+
+
 def prompted_since(conn, sid, since):
     """Whether a permission prompt was open at any time since then."""
     return conn.execute("SELECT 1 FROM session_wait WHERE session_id=? AND reason='permission' AND (cleared_at IS NULL OR cleared_at>=?)",
@@ -44,7 +55,7 @@ def check_decision(conn, sid, text, prompted=False):
     """Refuse a bare yes or no while the session waits for a permission. prompted: the writer had a prompt in view."""
     if not decides(text):
         return
-    if conn.execute("SELECT 1 FROM session_wait WHERE session_id=? AND reason='permission' AND cleared_at IS NULL", (sid,)).fetchone():
+    if at_prompt(conn, sid):
         raise DecideInPrompt
     if prompted:
         raise PromptClosed
@@ -170,7 +181,7 @@ def question_handoff(conn, sid, question):
     return row[0] if row else None
 
 
-def check(conn, sid, reply_to=None, bound=None, quote=None):
+def check(conn, sid, reply_to=None, bound=None, quote=None, aside=False):
     agent = live(conn, sid)
     if not agent:
         raise StaleTarget
@@ -196,7 +207,8 @@ def check(conn, sid, reply_to=None, bound=None, quote=None):
             or task.state not in tasks.OPEN_STATES
             or task.owner != sid
             or task.handoff_id != reply_to
-            or binding(conn, task) != bound
+            # A question that comes or goes changes nothing for words that do not answer it.
+            or binding(conn, task) | ({"question": None} if aside else {}) != bound | ({"question": None} if aside else {})
         ):
             raise StaleTarget
     elif reply_to is not None:
@@ -208,10 +220,13 @@ def check(conn, sid, reply_to=None, bound=None, quote=None):
 
 
 def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None,
-         dispatch=None, wait_since=None, prompted=False):
+         dispatch=None, wait_since=None, aside=False, prompted=False):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
     assignment.begin(conn)
-    agent = check(conn, sid, reply_to, bound, quote)
+    # Beside a question (the board), a quote only names a message: it is no thread, so it may be from work that has ended.
+    if aside and quote is not None and quote_target(conn, quote) != sid:
+        raise StaleTarget
+    agent = check(conn, sid, reply_to, bound, None if aside else quote, aside)
     if not body.strip() or len(body) > mailbox.BODY_LIMIT:
         raise ValueError
     if note and mailbox.is_dispatcher(conn, sid):  # the dispatcher always wakes on events
@@ -221,11 +236,12 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         check_decision(conn, sid, body, prompted)
     question = (quote or bound.get("question")) if bound else None
     # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
-    implied = wait_since is None and not note and (not quote or quote == (bound or {}).get("question"))
+    # aside: the board shows the question in its own box, and says that this text is not the answer.
+    implied = wait_since is None and not note and not aside and (not quote or quote == (bound or {}).get("question"))
     if implied:
         wait_since = asked_since(conn, sid, bound)
-    parent = reply_to or quote
-    reference = question
+    parent = reply_to or (None if aside else quote)
+    reference = quote if aside else question  # a message that the user chose to reply to stays named
     if wait_since is not None:
         wait = conn.execute("SELECT reason,reply_id FROM session_wait WHERE session_id=? AND since=? AND cleared_at IS NULL",
                             (sid, wait_since)).fetchone()
@@ -238,12 +254,11 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
                 raise StaleTarget
             if not implied:
                 parent, reference = question, reply_to
-            # Consume this wait atomically with the message. waittab.clear would commit early.
-            if not conn.execute(
-                waittab.DEFER_RESTORE_SQL + " AND since=? AND reason=? AND reply_id=?",
-                (now, sid, wait_since, lanes.REPLY_REASON, question),
-            ).rowcount:
-                raise StaleTarget
+        # Consume this wait atomically with the message: a second window, or this one after a reload, must not answer again.
+        # waittab.clear would commit early.
+        if not conn.execute(waittab.DEFER_RESTORE_SQL + " AND since=? AND reason=? AND reply_id IS ?",
+                            (now, sid, wait_since, *wait)).rowcount:
+            raise StaleTarget
     mid = mailbox.send(
         conn,
         kind="event",
@@ -261,6 +276,7 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     payload = {"id": mid, "digest": digest}
     if wait_since is not None:  # what this message answered (answers.recent)
         payload["answered"] = {"since": wait_since, "task": bound["task"] if bound else None}
+    payload["work"] = bound["task"] if bound else tasks.current(conn, sid)  # its name in the record (top_history.given)
     if dispatch is not None:
         payload["dispatch"] = {**dispatch, "to": sid, "topic": dispatch["topic"] or "d:" + mid}
     conn.execute(

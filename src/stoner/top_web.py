@@ -202,6 +202,9 @@ def _assets(interval: int, lang: str, writable: bool):
         "/dispatcher.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatcher.js").read_bytes()),
         "/dispatch-inbox.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-inbox.js").read_bytes()),
         "/dispatch-history.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-history.js").read_bytes()),
+        "/side-pane.js": ("application/javascript; charset=utf-8", (ASSETS / "side-pane.js").read_bytes()),
+        "/side-pane.css": ("text/css; charset=utf-8", (ASSETS / "side-pane.css").read_bytes()),
+        "/board-answer.js": ("application/javascript; charset=utf-8", (ASSETS / "board-answer.js").read_bytes()),
         "/board.js": ("application/javascript; charset=utf-8", (ASSETS / "board.js").read_bytes()),
         "/board.css": ("text/css; charset=utf-8", (ASSETS / "board.css").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
@@ -617,7 +620,8 @@ class Handler(BaseHTTPRequestHandler):
             snapshot = server.snapshot(view, since)
             if view == "board" and snapshot is not None and self._operator_key():
                 from stoner import top_history
-                snapshot = {**snapshot, "cards": top_history.with_board_questions(server.dashboard._connection(), snapshot["cards"])}
+                conn = server.dashboard._connection()
+                snapshot = {**snapshot, "cards": top_history.with_board_questions(conn, snapshot["cards"]), "given": top_history.given(conn, time.time())}
             elif view in ("tasks", "responses") and snapshot is not None and self._operator_key():
                 # Never mutate the cached rows shared with token-only clients.
                 from stoner import top_history

@@ -757,7 +757,8 @@ def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) 
             "SELECT 1 FROM remote_ask WHERE kind = 'permission' AND external_id = ? AND thread_ref IN (?, ?)",
             (m.reply_to_ext, m.thread_ref, m.thread_ref.partition(":")[0])).fetchone():
         return t("보내지 않음 — 확인 글에는 답장이 아니라 버튼으로 답해 주세요 (버튼 다시 받기: /pending). 다른 할 말이면 새 글로 보내 주세요")
-    waiting = [sid for sid, in conn.execute("SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL")]
+    waiting = [sid for sid, in conn.execute("SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL")
+               if top_message.at_prompt(conn, sid)]
     if any(sid == to_value if to_type == "session" else
            mailbox.addressed_to(conn, sid, mailbox.EXTERNAL_PREFIX + m.channel, to_type, to_value) for sid in waiting):
         return t("보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")

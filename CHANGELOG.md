@@ -6,8 +6,23 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered, and what you were writing stays on the card, to send in the chat. A message to the agent in that chat stays whole when its work changes or a question comes or goes, and the agent is told when it does not answer what it is asking. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press, and neither does one whose question was not on the screen from its beginning. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
+
+### Changed
+
+- Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
+- The web has no Allow button for a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `\u{202e}`.
+
 ### Fixed
 
+- A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
+- A question that an agent asked in plain text takes one answer. A second window could answer it again.
+- A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. It also survives a reload in the same tab, and closing the page asks first.
+- A task whose agent waits for a run approval, or for the answer to a question in a channel, is shown as "needs you" in the task list, `stoner task` and the terminal `stoner top`. It was shown as idle or working.
+- When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
+- The web hides only the characters of a secret in a command, as the channels do. It used to hide what runs behind the secret as well. A command with a hidden part takes a typed "allow" on every page.
 - A bare "allow", "yes", "ok" or "1" typed into the message box while a session waits for a permission is no longer sent as a message. It never answered the prompt, but the agent read it afterwards, even when the prompt had been denied. The web, `stoner top` and Telegram (`/to …` and direct links) now say to answer in the prompt. In the web and `stoner top` the text stays in the box, also when the prompt closes while you write. Ordinary sentences are sent as before.
 - The list of tasks says "Denied" or "Allowed" after such an answer. It kept showing the last message, so a denied task could read "You → worker · allow".
 - The web says which answer it sent to a Codex prompt. Allow and deny showed the same line.

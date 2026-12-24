@@ -18,6 +18,11 @@ STOPPED_MIN = 60   # 이보다 짧게 기다린 것은 '멈춰 있던 일' 이 �
 SHOWS_BODY = ("hook-inject", "claude-rewake")
 
 
+def was_read(delivered, adapter, acked, prompted) -> bool:
+    """전달된 메시지를 세션이 읽었는지."""
+    return delivered is not None and bool(adapter in SHOWS_BODY or acked or (prompted or 0) >= delivered)
+
+
 @dataclass
 class Answer:
     id: str
@@ -66,10 +71,8 @@ def recent(conn, now: float | None = None, task_id: int | None = None) -> list[A
             row = conn.execute("SELECT state, owner, handoff_id, done_at FROM task WHERE id = ?", (task,)).fetchone()
             if not row or row[1] != sid:
                 continue
-        read = None
-        if delivered is not None:
-            # last_prompt_at 은 프롬프트마다 바뀌므로 읽었는지만 보고, 시각은 움직이지 않는 전달 시각으로
-            read = delivered if adapter in SHOWS_BODY or acked or (prompted or 0) >= delivered else None
+        # last_prompt_at 은 프롬프트마다 바뀌므로 읽었는지만 보고, 시각은 움직이지 않는 전달 시각으로
+        read = delivered if was_read(delivered, adapter, acked, prompted) else None
         gone = ended is not None or (agent != "codex" and pid and not store._alive(pid))
         finished = task is not None and row[0] == "done"
         closed = task is not None and row[0] not in tasks.OPEN_STATES

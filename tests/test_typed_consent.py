@@ -125,6 +125,46 @@ def test_the_list_says_the_answer_and_not_what_was_written_before_it(browser_api
     expect(snippet).to_contain_text("Yes, but keep dist")  # a sentence says more than the answer to some prompt
 
 
+def test_an_answered_prompt_does_not_hold_a_message_back(seeded):
+    """The wait stays open while the allowed command runs, and there is no prompt to point at."""
+    conn, _ = seeded
+    prompt(conn)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=? WHERE token='p1'", (time.time(),))
+        assert top_message.send(conn, "web-sid", "ok", time.time())
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
+                     "VALUES ('p2','web-sid','permission','Bash','ls','sent',?)", (time.time(),))
+        with pytest.raises(top_message.DecideInPrompt):
+            top_message.send(conn, "web-sid", "ok", time.time())
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_chat_of_the_board_sends_no_decision_either(browser_api, seeded, dispatcher_page):
+    from tests.test_top_board_answers import _ask, _close
+    from tests.test_top_board_page import _card, _open, _refresh
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "web-sid", "b-1", 5, summary="ls")
+    _open(page)
+    _card(page, "session:web-sid").locator(".open").click()
+    message = page.locator("#reply-body")
+    message.fill("no")
+    message.press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text("Allow or deny in the prompt")
+    expect(message).to_be_focused()
+    _close(conn, "b-1")
+    _refresh(page)
+    expect(page.locator("#board-pane .request")).to_have_count(0)
+    message.press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text("the prompt has closed")
+    expect(message).to_have_value("no")
+    assert mail(conn) == []
+    message.fill("no, use the other folder")
+    message.press("Enter")
+    expect(message).to_have_value("")
+    assert mail(conn) == ["no, use the other folder"]
+
+
 @pytest.fixture
 def telegram(seeded, monkeypatch):
     from stoner import direct

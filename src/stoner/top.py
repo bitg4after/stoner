@@ -12,7 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import adapters, agents, classify, goals, guard_exception, i18n, lanes, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, model_policy, updates, usage
+from stoner import adapters, agents, classify, goals, guard_exception, i18n, lanes, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, model_policy, updates, usage, waittab
 
 _EN = {
     "R 리포트": "R Report", "R/Esc 닫기": "R/Esc Close", "Tab 일간·주간": "Tab Day/Week",
@@ -782,6 +782,9 @@ def waiting_for(conn, sid: str, now: float) -> str:
                         (sid,)).fetchone()
     if wait and wait[1] == lanes.REPLY_REASON:
         return _asking_reply(conn, sid)[1]
+    if not wait and (asked := tasks.question_since(conn, sid, now)) is not None:  # 채널에 올린 질문
+        row = conn.execute("SELECT summary FROM remote_ask WHERE session_id = ? AND kind = 'question' AND created_at = ?", (sid, asked)).fetchone()
+        return " ".join(top_web_data._text(row[0]).split())
     if not wait or wait[1] not in ("permission", "question"):
         return ""
     since, reason, key = wait
@@ -829,7 +832,7 @@ def _wait_label(reason: str, since: float | None, now: float) -> str:
 def wait_lines(conn, sid: str, now: float) -> tuple[str, str | None] | None:
     """세션 목록 아랫줄: (대기 이유, 화면에서만 보이는 이유 · 묻는 내용). 기다리지 않으면 None."""
     wait = conn.execute("SELECT reason, since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
-    if not wait:
+    if not wait or waittab.answered(conn, sid):
         return None
     label, asked = _wait_label(*wait, now), waiting_for(conn, sid, now)
     return label, f"{label} · {asked}" if asked else None

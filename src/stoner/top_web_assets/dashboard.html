@@ -9,15 +9,19 @@
   <link rel="stylesheet" href="/clean.css">
   <link rel="stylesheet" href="/dispatcher.css">
   <link rel="stylesheet" href="/board.css">
+  <link rel="stylesheet" href="/side-pane.css">
   <script src="/dispatch-inbox.js" defer></script>
   <script src="/dispatcher.js" defer></script>
   <script src="/dispatch-history.js" defer></script>
   <script src="/conversation.js" defer></script>
+  <script src="/side-pane.js" defer></script>
+  <script src="/board-answer.js" defer></script>
   <script src="/board.js" defer></script>
   <script src="/dashboard.js" defer></script>
   <script src="/clean.js" defer></script>
 </head>
 <body>
+  <button id="board-skip" type="button" hidden></button>
   <header class="shell">
     <div class="brand">
       <button id="stone" type="button" aria-label="돌멩이 터뜨리기"><svg aria-hidden="true" fill="none" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 36 36"><path fill="#8aadff" d="M4 12Q8 4 18 4q8 0 13 8 4 8-1 14-5 6-13 6Q6 32 3 23q-2-6 1-11Z"/><path fill="#5579d7" d="M3 15q3 10 15 10 10 0 15-8 0 14-15 15Q3 32 3 15Z"/><path d="M11 10q3-3 8-2" stroke="#d0e2ff" stroke-width="2.7"/><g fill="#1f2a4b"><ellipse cx="13" cy="17" rx="1.6" ry="2.2"/><ellipse cx="23" cy="17" rx="1.6" ry="2.2"/></g><path d="M16 20q2 2 4 0" stroke="#24335b" stroke-width="1.6"/></svg></button>
@@ -42,6 +46,9 @@
         <h1 id="heading">할 일</h1>
         <div id="task-layout" role="group" hidden><button type="button" data-layout="tasks"></button><button type="button" data-layout="board"></button></div>
         <button id="show-goals" type="button" hidden></button>
+        <button id="board-new" type="button" hidden></button>
+        <span id="board-heard" role="status"></span>
+        <details id="board-log" hidden><summary></summary><ul></ul></details>
         <div id="controls" class="controls">
           <input type="search" id="search" aria-label="검색" placeholder="검색">
           <select id="audience" aria-label="대상" hidden></select>
@@ -153,7 +160,10 @@
           <div id="links"></div>
         </aside>
       </div>
-      <section id="board" hidden></section>
+      <div id="board-stage" hidden>
+        <section id="board"></section>
+        <aside id="board-pane" hidden></aside>
+      </div>
       <p id="report-now-label" class="report-group" hidden></p>
       <section id="report" aria-labelledby="heading" hidden></section>
       <section id="pr-panel" hidden aria-labelledby="pr-title">
