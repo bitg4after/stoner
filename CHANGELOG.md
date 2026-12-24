@@ -6,6 +6,29 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.24] - 2026-12-24
+
+**After upgrading, run `stoner install-listen --channel <your channel>` once** (for example `telegram`). Replies and approvals get the higher priority below only after that. Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.
+
+### Added
+
+- Risky commands with a secret in them can be allowed from the phone with a clear view of what runs. During a remote approval session only the characters of the secret are hidden, so `auth=x|./deploy.sh` is shown as `auth=[가림]|./deploy.sh`. When it is not certain that nothing runs inside a hidden part (quotes, a here-document), a line says so. **Allow** asks once more, and the second button works only for that request, for the person who pressed, once, within 60 seconds.
+- A risky prompt that was announced without buttons, because no approval session was open yet, can be answered from outside: send the bot any message in the 1:1 chat, then `/pending`. The notice now says so.
+
+### Changed
+
+- `stoner listen` runs at the same CPU priority as apps, so Telegram replies and approval buttons should be held up less when the Mac is busy. macOS ran it at a lower priority before. In a test program doing similar work on a very busy Mac, one round took 0.8 s instead of 7.3 s (median). If you skip the command above, the next Homebrew `stoner update` after this one applies it.
+
+### Fixed
+
+- In sessions that skip permission prompts, a command that stoner could not check no longer runs. This happened when the Mac was busy, the database was locked, the check failed or Python did not start. The command is now refused with the reason and what to do next, and `stoner doctor` lists it under recent incidents. Other sessions still leave the decision to Claude Code.
+- A word such as `~nosuchuser/…` in a command no longer makes the whole check fail, and writes outside the work folder spelled with `~+` or `~-` are now recognized.
+- In sessions that skip permission prompts, a push to the default branch is refused when `git` does not answer within 2 seconds. It used to go through.
+- Passwords given as command arguments are hidden in channels, the web and reports, and such commands count as risky: `--password …`, `--token …`, `mysql -p…`, `curl -u name:…`, `docker login -p …`, `PGPASSWORD=…`, `scheme://name:…@host` and others. They went to the channel as they were. Also when only the password is quoted, or when a long command is cut in the middle of it.
+- A request that no longer matches the message its buttons came with is not allowed, and the option buttons of a question can never allow a permission prompt. After listen restarts, permission prompts need new buttons from `/pending`. After `/revoke`, the buttons already sent for risky actions no longer allow them (they can still deny).
+- Buttons are never placed under a cut command: one that grows when hidden characters are spelled out is posted in full first, a long session title no longer pushes the command out, and in Slack the buttons are removed when the command could not be posted.
+- Characters that nobody can see, or that turn the text around, are spelled out (`\u{202e}`) in the commands sent to a channel.
+
 ## [0.2.23] - 2026-12-24
 
 ### Added

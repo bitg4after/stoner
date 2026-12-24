@@ -333,6 +333,13 @@ def test_listen_reinstall_preserves_watch_settings(tmp_path, monkeypatch):
     assert env["PATH"] != "old" and "OTHER" not in env
 
 
+def test_only_listen_asks_for_app_priority():
+    """값이 없으면 launchd 가 낮은 우선순위로 돌려 바쁜 맥에서 채널 답이 밀림. 주기 작업은 기다리는 사람이 없어 그대로."""
+    assert install.listen_plist("telegram")[1]["ProcessType"] == "Interactive"
+    assert "ProcessType" not in install.schedule_plist(600)
+    assert "ProcessType" not in install.report_plist("daily", "09:00", False)[1]
+
+
 def test_listen_plist_sets_umask_and_log_is_private(tmp_path, monkeypatch):
     import subprocess
     from stoner import ingress

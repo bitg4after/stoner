@@ -564,9 +564,12 @@ def test_self_protect_shell_strings_share_one_budget_and_deadline(monkeypatch, t
             (work / f"t/d{i}/e{j}").mkdir(parents=True)
     db = "../h/app/data/db.sqlite"
     many = "; ".join(f"bash -c 'cat **/z{i}'" for i in range(63)) + f"; bash -c 'cat {db}'"
-    started = time.monotonic()
+    reads, scandir = [], os.scandir
+    monkeypatch.setattr(guard.os, "scandir", lambda d: reads.append(d) or scandir(d))
     assert guard.self_protect("Bash", {"command": many}, str(work))
-    assert time.monotonic() - started < 1.5, "셸 문자열마다 트리를 다시 훑음"
+    # 시간이 아니라 읽은 폴더를 셈: 바쁜 맥에서는 한 번만 훑어도 1.5초를 넘음
+    assert len(reads) > 3_000 and len(reads) == len(set(reads)), "셸 문자열마다 트리를 다시 훑음"
+    monkeypatch.setattr(guard.os, "scandir", scandir)
     # 셸 문자열 수 상한은 단계별이 아니라 전체로: 8개 × 안쪽 9개 = 80 > 64
     def outer(n: int) -> str:
         return "; ".join("bash -c " + shlex.quote("; ".join(f"bash -c 'ls {k}{j}'" for j in range(9))) for k in range(n))
@@ -1212,6 +1215,151 @@ def test_check_in_time_gives_no_answer_when_the_check_runs_long(monkeypatch):
     monkeypatch.setattr(guard, "check", lambda p: None)
     assert guard.check_in_time(payload) is None
     assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def _hook_main(monkeypatch, capsys, payload, agent="claude"):
+    """hook 프로세스가 하는 그대로 (hook.main): 표준 출력에 나온 판정 하나 또는 None."""
+    import io
+    from stoner import hook
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    with pytest.raises(SystemExit) as end:
+        hook.main(agent)
+    assert end.value.code == 0
+    out = capsys.readouterr().out
+    return json.loads(out)["hookSpecificOutput"] if out.strip() else None
+
+
+def _raise(e):
+    raise e
+
+
+CALL = {"hook_event_name": "PreToolUse", "session_id": "abcdefgh-1", "tool_name": "Bash", "cwd": "/private/tmp",
+        "tool_input": {"command": "rm -rf ~/x"}}
+BYPASS = {**CALL, "permission_mode": "bypassPermissions"}
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+@pytest.mark.parametrize("error,key", [
+    (RuntimeError("x"), "guard.failed"), (KeyError("x"), "guard.failed"), (RecursionError(), "guard.failed"),
+    (UnicodeError("x"), "guard.failed"), (PermissionError(13, "x"), "guard.failed"), (ImportError("x"), "guard.failed"),
+    (MemoryError(), "guard.unchecked"), (OSError(24, "too many open files"), "guard.unchecked"),
+    (BlockingIOError(35, "fork"), "guard.unchecked"), (guard.Unjudged("x"), "guard.unchecked"),
+], ids=lambda v: type(v).__name__ if isinstance(v, Exception) else None)
+def test_any_guard_error_is_a_deny_only_when_prompts_are_skipped(monkeypatch, capsys, error, key, lang):
+    """권한 생략 세션은 무응답이면 그대로 실행됨 → guard 가 어떤 오류로 끝나도 거부. 보통 세션·codex 는 전과 같이 무응답."""
+    from stoner import shared, store
+    monkeypatch.setenv("STONER_LANG", lang)
+    monkeypatch.setattr(guard, "check", lambda p: _raise(error))
+    spec = _hook_main(monkeypatch, capsys, BYPASS)
+    assert spec == {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                    "permissionDecisionReason": shared.STRINGS[key][lang]}
+    for mode in ({}, {"permission_mode": "default"}, {"permission_mode": "acceptEdits"}):
+        assert _hook_main(monkeypatch, capsys, {**CALL, **mode}) is None, mode
+    log = (store.db_path().parent / "hook-errors.log").read_text()
+    assert "abcdefgh Bash 거부\n" in log and "abcdefgh Bash 무응답\n" in log and "rm -rf" not in log
+
+
+def test_refusal_survives_a_broken_guard_module(monkeypatch, capsys):
+    """guard 를 불러오지도, 문구를 만들지도 못해도 거부는 냄. 이미 답을 낸 뒤의 오류는 두 번째 답을 내지 않음."""
+    from stoner import incident
+    monkeypatch.setattr(guard, "check", lambda p: _raise(RuntimeError("x")))
+    monkeypatch.setattr(guard, "refusal", lambda e: _raise(RuntimeError("y")))
+    assert _hook_main(monkeypatch, capsys, BYPASS)["permissionDecision"] == "deny"
+    allow = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}})
+    monkeypatch.setattr(guard, "check", lambda p: time.sleep(0.25) or allow)
+    monkeypatch.setattr(incident, "check_slow", lambda *a, **k: _raise(RuntimeError("z")))
+    assert _hook_main(monkeypatch, capsys, BYPASS)["permissionDecision"] == "allow"
+
+
+def test_overtime_and_locked_db_deny_when_prompts_are_skipped(monkeypatch, capsys):
+    """제한 시간 초과와 DB 잠금: 다시 하라는 문구로 거부. 사건 파일이 잠겨 있어도 답은 먼저 나감."""
+    import fcntl
+    import sqlite3
+    from stoner import incident, shared, store
+    monkeypatch.setenv("STONER_LANG", "ko")
+    store.connect().close()
+    monkeypatch.setattr(guard, "WATCHDOG_SECONDS", 0.3)
+    monkeypatch.setattr(guard, "check", lambda p: time.sleep(5))
+    assert guard.check_in_time(CALL) is None
+    busy = shared.STRINGS["guard.unchecked"]["ko"]
+    with open(incident.path(), "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        started = time.monotonic()
+        assert _hook_main(monkeypatch, capsys, BYPASS)["permissionDecisionReason"] == busy
+        assert time.monotonic() - started < 2.5
+    assert _hook_main(monkeypatch, capsys, CALL) is None
+
+    def locked(p):
+        holder = sqlite3.connect(store.db_path(), isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            sqlite3.connect(store.db_path(), timeout=0).execute("BEGIN IMMEDIATE")
+        finally:
+            holder.close()
+
+    monkeypatch.setattr(guard, "check", locked)
+    assert _hook_main(monkeypatch, capsys, BYPASS)["permissionDecisionReason"] == busy
+    assert _hook_main(monkeypatch, capsys, CALL) is None
+
+
+def test_push_is_not_passed_when_git_cannot_answer(monkeypatch, capsys):
+    """기본 브랜치인지 git 에 묻다 시간·프로세스가 모자라면 전에는 '아님' 으로 보고 push 를 통과시켰음."""
+    import subprocess
+    from stoner import guard_bypass
+    push = {**BYPASS, "tool_input": {"command": "git push origin HEAD"}}
+    for error in (subprocess.TimeoutExpired("git", 2), BlockingIOError(35, "fork")):
+        monkeypatch.setattr(guard_bypass.subprocess, "run", lambda *a, error=error, **k: _raise(error))
+        assert _hook_main(monkeypatch, capsys, push)["permissionDecision"] == "deny", error
+
+
+def test_push_is_not_passed_when_git_dies(monkeypatch, capsys, tmp_path):
+    """저장소 안인데 git 이 죽거나 답하지 못하면 거부. 저장소가 아니면 push 도 되지 않으니 전과 같음."""
+    import subprocess
+    from stoner import guard_bypass
+    (tmp_path / ".git").mkdir()
+    push = {**BYPASS, "cwd": str(tmp_path), "tool_input": {"command": "git push origin HEAD"}}
+    for code in (-9, 128):
+        monkeypatch.setattr(guard_bypass.subprocess, "run",
+                            lambda *a, code=code, **k: subprocess.CompletedProcess(a, code, "", ""))
+        assert _hook_main(monkeypatch, capsys, push)["permissionDecision"] == "deny", code
+
+
+def test_deny_is_printed_whatever_the_reason_or_input(monkeypatch, capsys):
+    """거부 이유를 출력하지 못하거나(짝 없는 surrogate) 입력을 JSON 으로 못 읽어도 권한 생략 세션이면 거부."""
+    import io
+    from stoner import hook
+    odd = {**BYPASS, "tool_input": {"command": "git push origin +x\ud83d"}}
+    assert _hook_main(monkeypatch, capsys, odd)["permissionDecision"] == "deny"
+    for mode, want in (("bypassPermissions", True), ("default", False)):
+        raw = json.dumps({**CALL, "permission_mode": mode})[:-1] + ', "x": '  # 잘린 JSON
+        monkeypatch.setattr("sys.stdin", io.StringIO(raw))
+        with pytest.raises(SystemExit):
+            hook.main("claude")
+        assert ('"deny"' in capsys.readouterr().out) is want, mode
+
+
+def test_shell_directory_words_are_resolved(tmp_path):
+    """`~+` 는 지금 폴더, `~-`·`~1` 은 알 수 없는 폴더: 작업 폴더 밖 쓰기를 가리지 못함."""
+    work = tmp_path / "work"
+    work.mkdir()
+    assert guard._norm("~+/../y", str(work)) == tmp_path.resolve() / "y"
+    assert guard._norm("~+", str(work)) == work.resolve()
+    for raw in ("~-/z", "~1/z", "~-2/z", "~+1", "~-"):
+        assert not guard._under(guard._norm(raw, str(work)), tmp_path.resolve()), raw
+    assert guard._norm("~-x/z", str(work)) == work.resolve() / "~-x/z"
+
+
+def test_unknown_user_home_does_not_stop_the_check(tmp_path):
+    """`~없는사용자/…` 낱말이 하나 들면 Path.expanduser 의 오류로 판정 전체가 끝나 통과했음."""
+    ghost = "~no_such_user_zz/y"
+    assert guard._norm(ghost, str(tmp_path)) == tmp_path.resolve() / ghost
+    assert not guard._install_path(tmp_path, ghost, str(tmp_path))
+    payload = {"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "Bash", "cwd": str(tmp_path),
+               "permission_mode": "bypassPermissions"}
+    for command in [f"touch /etc/zz-hook-test; echo {ghost}", f"echo {ghost} && cat ~/.ssh/id_rsa"]:
+        out = guard.check({**payload, "tool_input": {"command": command}})
+        assert out and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny", command
+    assert guard.check({**payload, "tool_input": {"command": f"echo {ghost}"}}) is None
 
 
 def test_check_in_time_keeps_callers_timer_and_cannot_be_swallowed(monkeypatch):
