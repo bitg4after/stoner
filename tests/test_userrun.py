@@ -2803,13 +2803,13 @@ def test_run_again_reason_is_told_even_after_a_failure(benv, env, broken):
 
 def test_run_again_keeps_the_output_and_profile_choices(benv, env, monkeypatch):
     path = script(env)
-    register(env, path, tell_output=False)
+    run_id = register(env, path, tell_output=False)
     rerun_round(env, T0)
     rerun_round(env, LATE)
     with env.conn:
         env.conn.execute("UPDATE user_run SET run_env = 'prof'")
     seen = []
-    monkeypatch.setattr(userrun, "request", lambda conn, *a, **k: seen.append(k) or "new123")
+    monkeypatch.setattr(userrun, "request", lambda conn, *a, **k: seen.append(k) or run_id)
     ingest(env, group(1, "/run again"), now=LATE + 5)
     rerun_round(env, LATE + 6)
     assert seen == [{"tell_output": False, "profile": "prof", "ttl": userrun.TTL}]
@@ -3420,3 +3420,48 @@ def test_a_session_is_not_told_about_its_own_withdrawal(env, monkeypatch, who):
         monkeypatch.setattr(sys, "argv", ["stoner", "run", "cancel", old, "--from", "agent-1"])
         cli.main()
     assert len(told(env)) == n and told(env, "next-1") == [] and rerun.expired(env.conn, LATE + 6, hidden=True) == []
+
+
+def test_file_changed_between_the_check_and_the_new_request_is_not_posted(benv, env, monkeypatch):
+    """확인한 뒤 등록하기 전에 바뀌면, 바뀐 내용이 '다시 받은 요청' 이라는 이름으로 올라갔음."""
+    path = script(env, "a.sh")
+    (old,) = let_expire(env, path)
+    ext, (yes, _) = again_card(env)
+    press(env, yes, ext, now=LATE + 5)
+    real, calls = userrun.inspect, []
+
+    def inspect(cfg, p):
+        calls.append(1)
+        if len(calls) == 2:
+            script(env, "a.sh", body="echo other\n")
+        return real(cfg, p)
+    monkeypatch.setattr(userrun, "inspect", inspect)
+    post_all(env, LATE + 6)
+    assert len(calls) >= 2 and opened_runs(env) == []
+    assert not any("echo other" in t for _, t, _ in env.ch.sent)
+    assert any("a.sh — 파일이 바뀌거나 없어져 안 올림" in t for _, t, _ in env.ch.sent) and "필요하면 다시 등록" in told(env)[-1]
+
+
+@pytest.mark.parametrize("by, shown", [("disp-1234", "다른 세션 배포 담당 · disp-123"), ("agent-1", "등록한 세션"), ("user", "터미널")])
+def test_notice_says_who_withdrew_a_request(benv, env, by, shown):
+    a, b = let_expire(env, script(env, "a.sh"), script(env, "b.sh"))
+    ext, _ = again_card(env)
+    sent = len(env.ch.sent)
+    with env.conn:
+        store.insert_session(env.conn, "disp-1234", "claude", None, "cmux", "/tmp", 1, T0)
+        env.conn.execute("UPDATE agent_session SET title = '배포 담당' WHERE session_id = 'disp-1234'")
+        rerun.drop(env.conn, a, LATE + 5, by)
+    rerun_round(env, LATE + 6)
+    assert f"`a.sh` — 거둔 쪽: {shown}" in env.ch.edits[-1][2] and "b.sh" in env.ch.edits[-1][2]
+    with env.conn:
+        rerun.drop(env.conn, b, LATE + 7, by)
+    rerun_round(env, LATE + 9)
+    assert "만료된 요청 없음" in env.ch.edits[-1][2] and f"`b.sh` — 거둔 쪽: {shown}" in env.ch.edits[-1][2]
+    assert len(env.ch.sent) == sent                               # 새 글로 울리지 않음
+
+
+def test_what_the_user_withdrew_is_not_repeated_in_the_notice(benv, env):
+    a, _ = let_expire(env, script(env, "a.sh"), script(env, "b.sh"))
+    ingest(env, group(1, f"/run cancel {a}"), now=LATE + 5)
+    rerun_round(env, LATE + 6)
+    assert "거둔 요청" not in env.ch.edits[-1][2] and "a.sh" not in env.ch.edits[-1][2]

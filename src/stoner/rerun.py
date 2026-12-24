@@ -69,7 +69,12 @@ _EN = {
     "만든 지 오래된 요청 — 한 번 더 확인": "an old request — confirm once more",
     "만든 지 {h}시간 넘은 요청 {n}건은 안내 글에서 하나씩 확인한 뒤 받기": "{n} requests are more than {h} hours old: check and get them one by one in the notice",
     "다시 받을 수 있는 요청이 아님 — 목록: `/run`": "that request cannot be got again — list: `/run`",
-    "{name} — 더는 필요 없다고 거둔 요청이라 다시 올리지 않음": "{name} — not posted again: it was withdrawn as no longer needed",
+    "{name} — 더는 필요 없다고 거둔 요청이라 다시 올리지 않음 (거둔 쪽: {who})":
+        "{name} — not posted again: it was withdrawn as no longer needed (by {who})",
+    "거둔 요청 (다시 받을 수 없음):": "Withdrawn (cannot be got again):",
+    "· `{name}` — 거둔 쪽: {who}": "· `{name}` — by {who}",
+    "등록한 세션": "the session that registered it", "터미널": "a terminal", "사용자": "you",
+    "다른 세션 {name}": "another session, {name}",
     "… 그 밖에 {n}건 (오래됨, 하나씩 `/run again <ID>`): {ids}": "… and {n} more old ones (one at a time, `/run again <ID>`): {ids}",
     "세션·CLI 에서 거둠": "withdrawn from a session or the CLI",
     "세션·CLI 에서 거둠 (거둔 쪽이 적은 이유: {why})": "withdrawn from a session or the CLI (reason given by whoever withdrew it: {why})",
@@ -88,6 +93,7 @@ t = i18n.translator(_EN)
 
 WINDOW = 86400.0            # 이보다 오래전에 만료된 것은 안 보여 줌
 SKIPPED = "skipped"
+DROPPED = "by:"             # SKIP_KIND 기록의 tried 가 이것으로 시작하면 거둔 요청 (뒤는 거둔 쪽)
 OLD_SEC = 6 * 3600.0        # 처음 만든 지 이보다 오래된 요청은 한 번 더 확인받음
 REMIND_SEC = 3600.0         # 같은 요청을 이만큼 뒤에 또 다시 받으려 하면 등록한 쪽에 다시 알림
 CONFIRM_SEC = 600.0         # 그 확인을 기다리는 시간. 지나면 목록으로 돌아감
@@ -212,8 +218,8 @@ def drop(conn, run_id: str, now: float, by: str, why: str | None = None, source:
         if userrun.cancel(conn, rid, now, why, tell=not _same(conn, who, by), source=source, refused=refused):
             out.append(rid)
         elif rid in again:
-            conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES (?, ?, ?, 0, ?)",
-                         (SKIP_KIND, rid, now, now))
+            conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, alerted_at, tried) VALUES (?, ?, ?, 0, ?, ?)",
+                         (SKIP_KIND, rid, now, now, f"{DROPPED}{'user' if refused else 'terminal' if by == 'user' else by}"))
             userrun._event(conn, now, rid, "withdrawn", source=source, by=by, why=why)
             if not _same(conn, who, by):  # '사용자가 다시 받을 수 있으니 기다리라' 고 알려 둔 세션이 계속 기다리지 않게
                 userrun._tell(conn, who, rid, t("사용자가 거둠: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것", why=why)
@@ -223,15 +229,38 @@ def drop(conn, run_id: str, now: float, by: str, why: str | None = None, source:
     return out
 
 
-def _dropped(conn, run_id: str) -> bool:
-    return conn.execute("SELECT 1 FROM watchdog WHERE kind = ? AND ref = ? AND tried IS NULL", (SKIP_KIND, run_id)).fetchone() is not None
+def _dropped(conn, run_id: str) -> str | None:
+    """거둔 쪽 (세션 ID·terminal·user, 스스로 적은 값). 거두지 않았으면 None."""
+    got = conn.execute("SELECT tried FROM watchdog WHERE kind = ? AND ref = ? AND tried LIKE ?", (SKIP_KIND, run_id, f"{DROPPED}%")).fetchone()
+    return got[0][len(DROPPED):] if got and isinstance(got[0], str) else None
+
+
+def _who(conn, by: str, requester: str) -> str:
+    from stoner import ingress, userrun
+    if by in ("user", "terminal"):
+        return t("사용자") if by == "user" else t("터미널")
+    if _same(conn, requester, by):
+        return t("등록한 세션")
+    return t("다른 세션 {name}", name=userrun._plain(userrun._clean(ingress._sender_label(conn, by), 60)))
 
 
 def _drop_note(conn, run_id: str) -> str | None:
     """거둔 요청이면 사용자에게 보일 한 줄."""
     from stoner import userrun
-    rows = userrun._rows(conn, "id = ?", (run_id,)) if _dropped(conn, run_id) else []
-    return t("{name} — 더는 필요 없다고 거둔 요청이라 다시 올리지 않음", name=_name(rows[0])) if rows else None
+    rows = userrun._rows(conn, "id = ?", (run_id,)) if (by := _dropped(conn, run_id)) is not None else []
+    return t("{name} — 더는 필요 없다고 거둔 요청이라 다시 올리지 않음 (거둔 쪽: {who})", name=_name(rows[0]),
+             who=_who(conn, by, rows[0]["requester"])) if rows else None
+
+
+def _withdrawn_lines(conn, now: float) -> list[str]:
+    """안내 글 끝에 붙일 줄: 세션이 거둬 목록에서 빠진 요청과 거둔 쪽 (사용자가 직접 거둔 것은 뺌). 이유 없이 사라진 것처럼 보이지 않게."""
+    from stoner import userrun
+    out = []
+    for (ref,) in conn.execute("SELECT ref FROM watchdog WHERE kind = ? AND tried LIKE ? AND tried != ? AND since > ? ORDER BY since DESC LIMIT 5",
+                               (SKIP_KIND, f"{DROPPED}%", f"{DROPPED}user", now - WINDOW)).fetchall():
+        for r in userrun._rows(conn, "id = ?", (ref,)):
+            out.append(t("· `{name}` — 거둔 쪽: {who}", name=_name(r)[:50], who=_who(conn, _dropped(conn, ref) or "", r["requester"])))
+    return [t("거둔 요청 (다시 받을 수 없음):"), *out] if out else []
 
 
 def _shown(conn, rows: list[dict], now: float) -> list[dict]:
@@ -267,6 +296,8 @@ def _text(conn, rows: list[dict], now: float, button: bool) -> str:
         lines.append(t("… 그 밖에 {n}건", n=len(hidden) - len(far)))
     if far:
         lines.append(t("… 그 밖에 {n}건 (오래됨, 하나씩 `/run again <ID>`): {ids}", n=len(far), ids=" ".join(far[:40])))
+    if gone := _withdrawn_lines(conn, now):
+        lines += ["", *gone]
     lines += ["", t("다시 받으면 파일을 새로 읽어 내용과 새 코드를 올림. 실행은 그때 따로 승인")]
     if all(_old(conn, r, now) for r in rows):
         return "\n".join(lines)
@@ -521,6 +552,10 @@ class _Dropped(Exception):
     pass
 
 
+class _Changed(Exception):
+    pass
+
+
 def _again(conn, cfg, row: dict, now: float, log) -> str | None:
     """요청 하나를 새로 등록. 안 올렸으면 사용자에게 보일 이유 (목록에서 뺀 것은 이유를 DB 에 적고 SKIPPED)."""
     from stoner import userrun
@@ -529,7 +564,8 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
     except (ValueError, OSError):
         same = False
     target = userrun.reader(conn, row["requester"])
-    if not same:
+
+    def changed() -> str:
         live = conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL",
                             (store.resolve_session(conn, target),)).fetchone()  # 이어진 세션이 받음. 세션이 아닌 등록자(user)는 못 받음
         note = "nobody" if not live else "session" if target == row["requester"] else "dispatcher"
@@ -539,12 +575,17 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
                                                     path=row["path"]), now, wake=True)
         log(f"run #{row['id']} again: 파일이 바뀜")
         return SKIPPED
+
+    if not same:
+        return changed()
     try:
         with conn:
             new = userrun.request(conn, row["path"], row["summary"], row["requester"], now, tell_output=bool(row["tell_output"]),
                                   profile=row["run_env"], ttl=row["expires_at"] - row["created_at"])
-            if _dropped(conn, row["id"]):  # 파일을 읽는 사이에 거둠 (위 등록이 쓰기 잠금을 잡았으므로 이 뒤로는 못 거둠)
+            if _dropped(conn, row["id"]) is not None:  # 파일을 읽는 사이에 거둠 (위 등록이 쓰기 잠금을 잡았으므로 이 뒤로는 못 거둠)
                 raise _Dropped
+            if userrun._rows(conn, "id = ?", (new,))[0]["sha256"] != row["sha256"]:  # 위에서 본 뒤에 바뀜: '다시 받은 요청' 으로 올리지 않음
+                raise _Changed
             _mark(conn, ORIGIN_KIND, [new], now, f"{made(conn, row):.3f}:{row['id']}")
             userrun._tell(conn, target, row["id"],
                           t("사용자가 다시 받음 → 새 요청 #{new} (다시 등록하지 않아도 됨)", new=new), now)
@@ -552,6 +593,8 @@ def _again(conn, cfg, row: dict, now: float, log) -> str | None:
         raise
     except _Dropped:
         return _drop_note(conn, row["id"])
+    except _Changed:
+        return changed()
     except Exception as e:  # 지금만 안 되는 이유일 수 있음 (다른 사람 요청을 처리 중인 세션 등) → 목록에 남김
         log(f"run #{row['id']} again: {type(e).__name__}: {e}")
         return t("{name} — 지금은 못 올림: {why}", name=_name(row), why=e)
@@ -619,7 +662,7 @@ def flush(conn, ch, now: float, log) -> None:
     edit = getattr(ch, "edit_message", None)
     if not rows:
         if old and edit:
-            _try(lambda: edit(cfg.chat, old, t("⌛ 다시 받을 만료된 요청 없음")), log)
+            _try(lambda: edit(cfg.chat, old, "\n".join([t("⌛ 다시 받을 만료된 요청 없음"), *_withdrawn_lines(conn, now)])), log)
         _save(None)
         _repost = False
         _held_until = 0.0
