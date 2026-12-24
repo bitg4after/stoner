@@ -449,6 +449,7 @@ const conversation = (() => {
     const key = keyFor(row);
     const sid = row.message?.to;
     follow(row, key);
+    const stayed = current?.row.id === row.id && current.view === page();  // the key differs once a question becomes a permission
     const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== page(), before = current?.draft;
     const name = row.dispatcher && language === "ko" ? "디스패처" :
       row.recipient || (page() === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
@@ -468,7 +469,7 @@ const conversation = (() => {
       if (ask) {
         requests.append(ask);
         requests.scrollTop = 0;
-        if (!changed) ask.settle();  // it came while this was open
+        if (stayed) ask.settle();  // it came while this was open
         // Only a selected row may read its permission screen, including a link from the dispatcher.
         if (row.ask.note === "codex" && row.ask.kind === "permission" && !document.hidden &&
             requests.getClientRects().length) {
@@ -543,6 +544,7 @@ const conversation = (() => {
   }
   function revealInput() {
     if (!current || form.hidden) return;
+    measureHead();
     const decision = current.row.ask && !["reply", "action"].includes(current.row.ask.kind);
     (decision ? requests : form).scrollIntoView({block:"nearest"});
   }
@@ -681,6 +683,7 @@ const conversation = (() => {
         update();
         // Never onto the buttons of the prompt: a second Enter after "no" would press Allow.
         if (form.contains(document.activeElement)) field.focus({preventScroll:true});
+        if (draft.error && info.closest(".side-pane")) info.scrollIntoView({block:"nearest"});  // a low pane ends right below the field
         // A lost response may have left a receipt placeholder in the history. A cached retry
         // has no new dashboard revision, so replace it with the original text from this tab.
         if (retry && !draft.error && !row.managed && !direct) {

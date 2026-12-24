@@ -2296,10 +2296,14 @@ function askPanel(row) {
   const box = node("section");
   const paned = paneList();
   // A refresh can put a request under a finger that is already on its way down. It takes no press until it was seen.
-  box.settle = () => {
+  let settled, unread = false;
+  const hold = () => {
+    clearTimeout(settled);
     box.classList.add("settling");
-    setTimeout(() => box.classList.remove("settling"), 800);
+    settled = setTimeout(() => box.classList.remove("settling"), 800);
   };
+  box.settle = () => { unread = true; hold(); };
+  box.screenRead = () => { if (unread) hold(); unread = false; };  // its command and its buttons are only here now
   box.addEventListener("click", event => {
     if (!box.classList.contains("settling") || !event.target.closest("button") || event.target.closest(".screen-refresh")) return;
     event.preventDefault();
@@ -2618,6 +2622,7 @@ function approvalPanel(ask) {
     summary.append(reason, heading, command);
     keys.append(button("approval-once", words().allowOnce, () => press("1", true)),
       button("approval-deny", words().deny, () => press(details.deny, false)));
+    box.closest(".task-ask")?.screenRead?.();
     if (details.prefix) keys.append(button("approval-scope", words().reviewScope + " ›", reviewScope));
     // On a small display sticky choices can sit over the tail. Make that overflow explicit.
     requestAnimationFrame(() => {
@@ -3430,6 +3435,9 @@ document.addEventListener("keydown", event => {
 // After the keys above: Escape first closes a menu of the pane. The address already names the row, so Back closes the pane by itself.
 const listPane = sidePane(ui.detail, {shown: () => paneList() && !ui.detail.hidden ? states[active].selected : null,
   behind: () => [element("list"), element("task-states")], home: () => null, close: closeDetail});
+// The head stays while the pane scrolls (dispatcher.css). Its height depends on the title, and what is scrolled to must end up below it.
+const measureHead = () => ui.detail.style.setProperty("--head", ui.detail.querySelector("header").offsetHeight + "px");
+new ResizeObserver(measureHead).observe(ui.detail.querySelector("header"));
 matchMedia("(max-width: 1199px), (max-height: 600px)").addEventListener("change", () => {
   if (!paneList()) return;
   const held = element("list").contains(document.activeElement);  // the pane now covers the row that had the focus
