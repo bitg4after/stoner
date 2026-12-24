@@ -2078,7 +2078,8 @@ def keep_subagent_waits(conn, now: float, screens: dict | None = None) -> None:
     from stoner import claude_dialog, ingress, waittab
     role, screens = ingress.get_role(conn), {} if screens is None else screens
     asked: dict[str, list[dict]] = {}
-    for row in _rows(conn, "agent_id IS NOT NULL AND kind = 'permission' AND closed_at IS NULL AND wait_key IS NOT NULL AND created_at > ? "
+    for row in _rows(conn, "agent_id IS NOT NULL AND kind = 'permission' AND wait_key IS NOT NULL AND created_at > ? "
+                           "AND (closed_at IS NULL OR state = 'expired' AND mode = 'away-key') "  # stoner 가 거부한 것도: 대기를 풀어야 함
                            "AND state <> 'reissued' AND (mode IS NULL OR mode = 'away-key') "  # hook 이 답을 기다리는 동안에는 창이 없음
                            "AND session_id IN (SELECT session_id FROM agent_session WHERE ended_at IS NULL AND continued_in IS NULL) "
                            "ORDER BY created_at DESC", (now - PENDING_WINDOW,)):
@@ -2096,7 +2097,7 @@ def keep_subagent_waits(conn, now: float, screens: dict | None = None) -> None:
             if mine and main > since:  # 다시 연 뒤 디스패처가 된 세션
                 waittab.clear(conn, sid, now)
             continue
-        waiting = [row for row in rows if not (row["state"] == "done" and row["answered_at"] is not None)]
+        waiting = [row for row in rows if not row["closed_at"] and not (row["state"] == "done" and row["answered_at"] is not None)]
         if not waiting and not mine:
             continue
         every = WAIT_LOOK_SEC if mine or now - rows[0]["created_at"] < ttl(conn) else LOOK_SEC

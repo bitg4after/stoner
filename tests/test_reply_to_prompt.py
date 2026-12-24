@@ -3,9 +3,9 @@ import time
 
 import pytest
 
-from stoner import direct, hook, ingress, mailbox, remote, store
+from stoner import direct, hook, ingress, mailbox, remote, store, waittab
 from stoner.channels import Inbound
-from tests.test_remote import CHAT, OWNER, ButtonChannel, ch_ext, env, notify, perm, press  # noqa: F401  (fixture)
+from tests.test_remote import CHAT, OWNER, SUBAGENT_BASH, ButtonChannel, _request, ch_ext, env, notify, perm, press  # noqa: F401  (fixture)
 
 # ruff: noqa: F811  (fixtures)
 
@@ -188,3 +188,19 @@ def test_the_thread_is_linked_to_another_session(chat, monkeypatch):
     monkeypatch.setattr(direct, "alive", lambda *a: True)
     assert say(conn, "네", t0 + 20, "D1:1.1", "slack", card).status == "routed"
     assert conn.execute("SELECT to_value FROM message WHERE sender = 'external:slack'").fetchall() == [("s2",)]
+
+
+def test_a_subagent_that_stoner_denied_needs_nobody(chat):
+    conn, calls, ch, t0 = chat
+    token = _request(t0, "Bash", {"command": "touch one.txt"}, agent="a1")
+    calls["screen"] = SUBAGENT_BASH
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'queued', mode = 'away-key' WHERE token = ?", (token,))
+    remote.flush(conn, ch, t0 + 1, CHAT)
+    now = t0 + remote.ttl(conn) + 200
+    remote.flush(conn, ch, now, CHAT)
+    assert "답이 없어 거부함" in ch.edits[-1][1]
+    calls["screen"] = "❯ \n"
+    for minute in range(1, 4):
+        remote.flush(conn, ch, now + minute * 60, CHAT)
+    assert not waittab.waiting(conn, "s1")

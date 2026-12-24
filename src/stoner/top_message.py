@@ -44,7 +44,7 @@ def at_prompt(conn, sid):
         return False
     asked = conn.execute(
         "SELECT wait_key, closed_at IS NOT NULL OR state='done' AND answered_at IS NOT NULL FROM remote_ask WHERE session_id=? "
-        "AND kind='permission' AND state<>'reissued' AND COALESCE(origin_at, created_at)>=?", (sid, wait[0] - 5)).fetchall()
+        "AND kind='permission' AND state NOT IN ('reissued','skipped') AND COALESCE(origin_at, created_at)>=?", (sid, wait[0] - 5)).fetchall()
     return not wait[1] or (wait[1], 1) not in asked or not all(done for _, done in asked)
 
 
