@@ -1276,8 +1276,23 @@ function threadDetails(row) {
 
 // The list opened the chat of the recipient, so the message that was clicked could not be read anywhere.
 const messageTexts = new Map();
+const inLanguage = (ko, en) => language === "ko" ? ko : en;
+const memoFact = (row, ko, en) => row.facts.find(([label]) => label === inLanguage(ko, en))?.[1] || "";
 async function renderMessage(row) {
   const box = element("message-text");
+  if (active === "memos") {  // what was written comes first; when and where it belongs take one line
+    const [state, , work, when] = row.cells;
+    const head = node("p", [state, when, work].filter(Boolean).join(" · "));
+    head.className = "message-route";
+    head.title = memoFact(row, "정확한 시각", "Exact time");
+    const text = memoFact(row, "내용", "Content");
+    const body = node("p", text || inLanguage("적은 내용이 더 없습니다.", "Nothing else was written."));
+    body.className = text ? "message-body" : "message-note";
+    delete box.dataset.id;
+    box.hidden = false;
+    box.replaceChildren(head, body);
+    return;
+  }
   const shown = active === "messages" && personal;
   box.hidden = !shown;
   if (!shown) return;
@@ -1418,8 +1433,10 @@ function renderDetail() {
   editItem.classList.toggle("task-edit-icon", task);
   if (!task) ui.facts.before(editItem);
   if (focusedReference >= 0) (ui.references.children[focusedReference] || ui.close).focus({preventScroll: true});
-  const fields = states[active].data.columns.map((label, i) => [label, row.cells[i]])
-    .filter(([label, value], i) => label && value && i !== keyColumn[active]);
+  // The text and the flow of a message, and the text of a memo, are what a person opened the row for.
+  const message = active === "messages" && personal, memo = active === "memos";
+  const fields = memo ? [] : states[active].data.columns.map((label, i) => [label, row.cells[i]])
+    .filter(([label, value], i) => label && value && i !== keyColumn[active] && !(message && i !== 3));
   ui.facts.classList.toggle("session-facts", Boolean(row.session));
   if (goalLabel(row)) {
     fields.push([words().sessionRole, goalLabel(row) + " " + goalNames(row)]);
@@ -1427,7 +1444,16 @@ function renderDetail() {
     fields.push([words().sessionRole, row.session.role === "dispatcher" ? words().dispatcherRole : row.session.role]);
   }
   const tagLabel = words().taskDetailTags;
-  const facts = task ? row.facts.filter(([label]) => label !== tagLabel) : row.facts;
+  const facts = task ? row.facts.filter(([label]) => label !== tagLabel)
+    : memo ? row.facts.filter(([, value]) => ![memoFact(row, "내용", "Content"), memoFact(row, "정확한 시각", "Exact time")].includes(value))
+    : row.facts;
+  const moreFacts = element("more-facts");
+  moreFacts.hidden = !message;
+  moreFacts.querySelector("summary").textContent = inLanguage("전달 정보", "Delivery");
+  if (message && !moreFacts.contains(ui.facts)) moreFacts.append(ui.facts);
+  if (!message && moreFacts.contains(ui.facts)) moreFacts.before(ui.facts);
+  if (message) element("conversation").before(ui.thread);
+  else moreFacts.after(ui.thread);
   if (task) fields.splice(1, 0, [tagLabel, row.facts.find(([label]) => label === tagLabel)?.[1] || words().noTags]);
   ui.facts.replaceChildren(...[...fields, ...facts].filter(([, value]) => value)
     .flatMap(([label, value]) => {
