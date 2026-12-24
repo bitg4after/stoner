@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- The channels say that nothing was allowed when you reply "allow" or "ok" to a permission or approval message that still waits, and ask for the buttons. They said "received → dispatcher", as if the reply had worked. A longer reply still goes to the dispatcher, with the same note. A prompt that is over says whether it was allowed or denied. A bare "yes" to the dispatcher says how many prompts still wait.
+- The channels say that nothing was allowed when you reply "allow" or "ok" to a permission message that still waits, or to what the dispatcher wrote about it, and ask for the buttons. They said "received → dispatcher", as if the reply had worked. A longer reply still goes to the dispatcher, with the same note. A prompt that you answered with a button says whether it was allowed or denied. A bare "yes" to the dispatcher says how many prompts still wait.
 
 ## [0.2.25] - 2026-12-24
 
