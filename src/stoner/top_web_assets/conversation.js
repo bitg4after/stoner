@@ -213,6 +213,7 @@ const conversation = (() => {
     states[active].source = current.source = id;
     topNav.save();
     current.historyKey = null;
+    render(current.row);  // another source may not have the question
     viewHistory(current.rows, true);
   }
   sourceSelect.onchange = () => {
@@ -456,13 +457,15 @@ const conversation = (() => {
     current = {key, row, draft, name, view:page(), source:states[active].source || "all",
       rows: changed ? [] : current.rows, historyKey: changed ? null : current.historyKey};
     // A question asked in the conversation is right above the box that answers it.
-    const ask = row.ask && !(taskList() && row.ask.kind === "reply" && !row.ask.options.length) && askPanel(row);
+    const inTalk = taskList() && row.ask?.kind === "reply" && !row.ask.options.length && ["all", "mail"].includes(current.source);
+    const ask = row.ask && !inTalk && askPanel(row);
     if ((ask || null) !== requests.firstElementChild) {
       current.historyKey = null;
       clearRequests();
       if (ask) {
         requests.append(ask);
         requests.scrollTop = 0;
+        if (!changed) ask.settle();  // it came while this was open
         // Only a selected row may read its permission screen, including a link from the dispatcher.
         if (row.ask.note === "codex" && row.ask.kind === "permission" && !document.hidden &&
             requests.getClientRects().length) {

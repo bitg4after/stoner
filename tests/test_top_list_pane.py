@@ -1,10 +1,12 @@
 """Tasks, messages and memos open what is picked in a pane at the right, and the list stays as it is."""
+import os
 import time
 
 import pytest
 
-from stoner import mailbox, memo, tasks
-from tests.test_top_web import browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
+from stoner import agents, lanes, mailbox, memo, store, tasks, waittab
+from tests.test_top_board_answers import _ask, _close, delivered  # noqa: F401  (fixture)
+from tests.test_top_web import _open_wait, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
 
 # ruff: noqa: F811  (fixtures)
 
@@ -161,7 +163,7 @@ def test_a_low_window_still_names_the_session(filled, seeded):
 
 def test_the_reason_stays_with_the_request(filled, seeded):
     """The conversation may show another source, where the last words of the agent are not."""
-    from tests.test_top_board_answers import _ask, _transcript
+    from tests.test_top_board_answers import _transcript
     page, expect, pane, titles = filled("tasks")
     conn, _ = seeded
     _transcript("asks", [("user", "Clean up"), ("assistant", "The old build is in the way.")])
@@ -195,3 +197,129 @@ def test_the_focus_goes_into_a_pane_that_starts_to_cover_the_list(filled):
     expect(titles.nth(1)).to_be_focused()
     page.set_viewport_size({"width": 1000, "height": 900})
     expect(page.locator("#close")).to_be_focused()
+
+
+SHARE_IN_VIEW = """el => {
+  const box = el.getBoundingClientRect();
+  let top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
+  for (let up = el.parentElement; up && up !== document.body; up = up.parentElement) {
+    const style = getComputedStyle(up);
+    if (style.display === "contents" || !/auto|scroll|hidden/.test(style.overflowY)) continue;
+    top = Math.max(top, up.getBoundingClientRect().top); bottom = Math.min(bottom, up.getBoundingClientRect().bottom);
+  }
+  for (const over of document.querySelectorAll("#detail > header, #reply-requests .ask-compact > .task-ask-actions")) {
+    const part = over.getBoundingClientRect();
+    if (over.contains(el) || getComputedStyle(over).position !== "sticky" || !part.height) continue;
+    if (part.top <= top) top = Math.max(top, Math.min(bottom, part.bottom));
+    else if (part.top < bottom) bottom = part.top;
+  }
+  return Math.max(0, bottom - top) / box.height;
+}"""
+
+
+@pytest.mark.parametrize("language", ["ko", "en"])
+@pytest.mark.parametrize("touch", [False, True])
+def test_a_codex_command_is_never_behind_the_button_that_allows_it(browser_api, dispatcher_page, seeded, monkeypatch, language, touch):
+    """On a phone the reason took the room, and "Allow once" was next to a command that nobody could see."""
+    first, _ = dispatcher_page
+    conn, tid = seeded
+    now, server = time.time(), browser_api.server
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
+    with conn:
+        _open_wait(conn, "web-sid", now - 30)
+        store.set_setting(conn, "lang", language)
+    page = first.context.browser.new_page(has_touch=touch, is_mobile=touch, viewport={"width": 390, "height": 664})
+    page.route("**/api/sessions/web-sid/screen", lambda route: route.fulfill(json={
+        "screen": "rm -rf ~/work/build\n1. Yes\n2. No", "hash": "h", "waitSince": now - 30, "terminal": "cmux",
+        "approval": {"command": "rm -rf ~/work/build", "deny": "3", "prefix": "rm -rf",
+                     "reason": "이전 결과가 남아 있어 시험이 옛 코드를 보고 있습니다. 이전 결과를 지우고 시험을 처음부터 다시 돌려야 합니다."}}))
+    page.goto(f"{server.origin}/#{server.token}.{server.operator}")
+    page.locator("#rows .row-title").first.wait_for()
+    seen = {}
+    for width, height in ((320, 646), (360, 646), (390, 664), (430, 700), (700, 646), (1000, 700), (1200, 700), (1440, 800), (1440, 900)):
+        page.set_viewport_size({"width": width, "height": height})
+        page.goto(f"{server.origin}/?view=tasks&id={tid}")
+        page.locator("#detail .approval-once").wait_for()
+        page.wait_for_timeout(250)
+        seen[width, height] = round(page.locator("#detail .approval-summary pre").evaluate(SHARE_IN_VIEW), 2)
+    assert all(share >= .95 for share in seen.values()), seen
+
+
+@pytest.mark.parametrize("size", [(1440, 646), (1440, 700), (1200, 800), (1440, 870), (390, 700), (1440, 640), (390, 569)])
+def test_the_session_is_named_while_a_message_is_written(filled, seeded, size):
+    page, expect, pane, _ = filled("tasks", *size)
+    conn, _ = seeded
+    _ask(conn, "asks", "t2", 540, summary="rm -rf build/ && " + " && ".join(f"echo step-{n} >> /var/log/some/long/path/{n}.log" for n in range(12)), danger="rm -rf")
+    page.reload()
+    page.locator("#rows .row-title", has_text="Work of asks").first.click()
+    page.locator("#reply-body").click()
+    page.keyboard.type("hello")
+    page.wait_for_timeout(200)
+    shares = {part: pane.locator(part).evaluate(SHARE_IN_VIEW) if pane.locator(part).is_visible() else 0 for part in ("#detail-owner", "#reply-target")}
+    assert max(shares.values()) > .95, shares
+    if size[1] > 645:
+        expect(page.locator("#close")).to_be_in_viewport(ratio=1)
+
+
+def test_a_new_request_takes_no_press_that_was_meant_for_the_last(filled, seeded, delivered):
+    page, expect, pane, _ = filled("tasks")
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90, summary="first command")
+    page.reload()
+    page.locator("#rows .row-title", has_text="Work of a").first.click()
+    allow = pane.locator(".task-ask-allow")
+    allow.hover()
+    _close(conn, "a-1")
+    _ask(conn, "a", "a-2", 1, summary="second command")
+    page.evaluate("stopPolling(); poll()")
+    expect(pane.locator(".task-ask")).to_contain_text("second command")
+    allow.click()
+    page.wait_for_timeout(200)
+    assert delivered == []
+    page.wait_for_timeout(700)
+    allow.click()
+    expect(pane.locator(".task-ask-allow")).to_have_count(0)
+    assert delivered == [("a-2", "y")]
+
+
+def test_the_question_stays_when_the_other_source_does_not_have_it(filled, seeded):
+    page, expect, pane, _ = filled("tasks")
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        order = mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid", subject="Do it", body="Brief",
+                             sender_verified=True, now=now - 60)
+        mailbox.mark_delivered(conn, [order], "web-sid", "hook-inject", now - 59)
+        mailbox.ack(conn, order, "web-sid", now - 58, "accepted")
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (order, tid))
+        asked = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=order,
+                             body="Shall we start with 24 partitions?", sender_verified=True, now=now - 30)
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now - 30, move=False, reply_id=asked)
+    page.reload()
+    page.locator(f'#rows [data-id="{tid}"] .row-title').click()
+    expect(pane.locator("#reply-history")).to_contain_text("Shall we start with 24 partitions?")
+    expect(pane.locator("#reply-requests .request")).to_have_count(0)  # once is enough
+    pane.locator("#task-source").select_option("terminal")
+    expect(pane.locator("#reply-requests .request")).to_be_visible()
+    pane.locator("#task-source").select_option("mail")
+    expect(pane.locator("#reply-requests .request")).to_have_count(0)
+
+
+@pytest.mark.parametrize("width", [1000, 390])
+def test_the_dispatcher_key_works_over_a_pane(filled, width):
+    page, expect, pane, titles = filled("memos", width)
+    titles.nth(1).click()
+    page.keyboard.press("Meta+j")
+    page.keyboard.type("hello")
+    expect(page.locator("#desk-input")).to_have_value("hello")
+    expect(page.locator("#desk-input")).to_be_in_viewport(ratio=1)
+
+
+@pytest.mark.parametrize("width", [1440, 1000])
+def test_back_gives_the_focus_to_the_row(filled, width):
+    page, expect, pane, titles = filled("tasks", width)
+    title = titles.filter(has_text="Other work 3").first
+    title.click()
+    page.go_back()
+    expect(pane).to_be_hidden()
+    expect(title).to_be_focused()

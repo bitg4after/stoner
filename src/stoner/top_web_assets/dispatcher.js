@@ -191,6 +191,7 @@ const dispatcher = (() => {
   }
   function show() {
     if (inline()) setDetailInfo(false);
+    else if (paneList() && listPane.covers()) closeDetail();  // it would open behind the pane
     toggle(true, true);
     topNav.save();
   }

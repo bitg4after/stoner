@@ -2281,6 +2281,16 @@ function askPanel(row) {
   }
   const box = node("section");
   const paned = paneList();
+  // A refresh can put a request under a finger that is already on its way down. It takes no press until it was seen.
+  box.settle = () => {
+    box.classList.add("settling");
+    setTimeout(() => box.classList.remove("settling"), 800);
+  };
+  box.addEventListener("click", event => {
+    if (!box.classList.contains("settling") || !event.target.closest("button") || event.target.closest(".screen-refresh")) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
   box.className = paned ? "task-ask request" : "task-ask";
   box.tabIndex = -1;
   box.setAttribute("aria-label", words().askKinds[ask.kind] || ask.kind);
@@ -3489,9 +3499,12 @@ const topNav = (() => {
     ready();
   }
   window.addEventListener("popstate", () => {
+    const view = active, was = states[active].selected;
     stopPolling();
     restore();
     render();
+    if (paneList() && active === view && was && !states[active].selected &&
+        (document.activeElement === document.body || ui.detail.contains(document.activeElement))) focusRow(was);
     if (active === "report") {
       refreshWeekly();
       refreshReceipt();
