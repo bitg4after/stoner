@@ -216,6 +216,12 @@ _EN = {
     "다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함":
         "an alternate model requires 'model: <ID>' or '모델: <ID>' on the first line of the original channel request",
     "보호 중인 요청은 Claude 세션에만 넘길 수 있음": "guarded requests can only be handed off to Claude",
+    "⚠️ 탭을 만들지 못해 이 일을 맡은 세션이 없음: {err}": "⚠️ No tab could be opened, so no session has this work: {err}",
+    "까닭을 고친 뒤 옛 할 일을 닫으며 다시 넘기기: stoner send … --kind handoff --supersedes {task}":
+        "fix the cause, then hand it off again and close the old task: stoner send … --kind handoff --supersedes {task}",
+    "까닭을 고친 뒤 다시 넘기기": "fix the cause, then hand it off again",
+    "⚠️ dispatcher 탭을 만들지 못함: {err} → 기다리는 요청이 있으면 다시 띄움":
+        "⚠️ No tab could be opened for the dispatcher: {err} → it is started again when a request is waiting",
     "관리 세션은 기본 실행 틀이 필요함 (dispatcher_command = preset:<도구>)":
         "managed sessions require a built-in launch template (dispatcher_command = preset:<tool>)",
 }
@@ -1710,6 +1716,49 @@ def require_launcher(template: str) -> None:
                         "preset:<도구>` 로 바꾸기", tool=tool, said=str(said)[:200]))
 
 
+LAUNCH_WAIT_SEC = 3.0  # 작업 세션을 띄운 쪽이 띄우는 명령의 끝을 기다리는 시간 (보통 1초 안에 끝남)
+_LAUNCHES: dict[str, tuple[subprocess.Popen, Path | None, int]] = {}  # 세션 ID → (띄우는 명령, 탭에서 실행할 파일, 로그의 시작 위치)
+
+
+def _launch_said(start: int) -> str:
+    """dispatcher.log 에 도구가 남긴 까닭 (herdr 는 JSON 오류). 없으면 빈 글."""
+    try:
+        with (store.db_path().parent / "dispatcher.log").open("rb") as f:
+            f.seek(start)
+            lines = [x.strip() for x in f.read(20_000).decode(errors="replace").splitlines() if x.strip()]
+    except OSError:
+        return ""
+    for line in lines:
+        try:
+            return str(json.loads(line)["error"]["message"])[:200]
+        except (ValueError, KeyError, TypeError):
+            continue
+    return lines[-1][:200] if lines else ""
+
+
+def launch_error(session_id: str, wait: float = 0.0) -> str | None:
+    """이 프로세스가 띄운 세션의 탭을 만들지 못한 것이 확실하면 그 까닭. 잘 됐거나 아직 모르면 None (DB 를 잠근 채 부르지 말 것).
+    확실함: 띄우는 명령이 오류로 끝났고 탭에서 실행할 파일이 그대로 남음 (실행되면 스스로 지워짐). 그 파일을 먼저 지워 늦게 시작하지 못하게 함."""
+    if not (launch := _LAUNCHES.get(session_id)):
+        return None
+    process, script, start = launch
+    try:
+        code = process.wait(wait) if wait else process.poll()
+    except subprocess.TimeoutExpired:
+        return None
+    if code is None:
+        return None
+    del _LAUNCHES[session_id]
+    if not code:
+        return None
+    if script:
+        try:
+            script.unlink()
+        except OSError:
+            return None
+    return _launch_said(start) or f"exit {code}"
+
+
 def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
           profile: LaunchProfile = DEFAULT_LAUNCH, workspace: str = "stoner-running") -> None:
     """Start the terminal launcher using a Stoner-controlled command line."""
@@ -1744,8 +1793,9 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
             label = profile.report(session_id, worker=template in WORK_TEMPLATES.values())
             out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {'sh -c' if shell else 'exec'}: {shown} · {label}\n".encode())
             out.flush()
-            subprocess.Popen(args, shell=shell, cwd=cwd, env=env,
-                             stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+            start = out.tell()
+            _LAUNCHES[session_id] = (subprocess.Popen(args, shell=shell, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                                      start_new_session=True), script, start)
     except OSError:
         if script:
             script.unlink(missing_ok=True)
@@ -1963,7 +2013,13 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
                              engine=engine, cwd=str(path), handoff_id=msg_id)
     except OSError as e:
         raise ValueError(t("새 작업 세션 띄우기 실패: {err}", err=e)) from e
-    return msg_id, profile.report(sid, worker=True)
+    report = profile.report(sid, worker=True)
+    if err := launch_error(sid, LAUNCH_WAIT_SEC):
+        task = conn.execute("SELECT id FROM task WHERE handoff_id = ? ORDER BY id DESC LIMIT 1", (msg_id,)).fetchone()
+        report = t("⚠️ 탭을 만들지 못해 이 일을 맡은 세션이 없음: {err}", err=err) + "\n" + (
+            t("까닭을 고친 뒤 옛 할 일을 닫으며 다시 넘기기: stoner send … --kind handoff --supersedes {task}", task=task[0]) if task
+            else t("까닭을 고친 뒤 다시 넘기기"))
+    return msg_id, report
 
 
 def detect_launcher(env=None, which=shutil.which, platform: str = sys.platform) -> str | None:
@@ -2193,6 +2249,11 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
                   result=nudge(conn, role.session_id, len(stale))))
         return
     stuck = _waiting(conn, now) + (_undelivered(conn, role.session_id, now) if role else [])
+    if role and role.spawned_at and (err := launch_error(role.session_id)):  # 다시 띄우는 시각은 그대로 (아래 SPAWN_GRACE)
+        log(t("dispatcher 띄우기 실패: {err}", err=err))
+        if state.spawn_error != err:
+            state.spawn_error = err
+            notify(conn, ch, stuck[0][0] if stuck else None, t("⚠️ dispatcher 탭을 만들지 못함: {err} → 기다리는 요청이 있으면 다시 띄움", err=err), log)
     if not stuck:
         return
     template, approved = dispatcher_template(conn)

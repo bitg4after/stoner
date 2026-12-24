@@ -7,6 +7,7 @@ import pytest
 
 from stoner import ingress, store
 
+SPAWN = ingress.spawn
 OFF = """echo '{"id":"x","error":{"code":"server_not_running","message":"no herdr server is running"}}'; exit 1"""
 
 
@@ -123,3 +124,73 @@ def test_handoff_asks_before_it_locks_the_database(disp, monkeypatch):
 def test_missing_tool_is_named(tool):
     with pytest.raises(OSError, match="herdr 실행 파일을 찾을 수 없음.*preset:"):
         ingress.require_launcher(ingress.WORK_TEMPLATES["herdr"])
+
+
+# ---------- 켜져 있다고 답했는데 탭을 못 만듦 ----------
+
+HALF = """case "$1 $2" in "workspace list") echo '{"result":{"workspaces":[]}}';; *) (""" + OFF.replace("; exit 1", "") + """) >&2; exit 1;; esac"""  # 실제 herdr 는 만들기 오류를 stderr 에 씀
+WORKS = """case "$1 $2" in "workspace list") echo '{"result":{"workspaces":[]}}';;
+"pane run") shift 3; sh -c "$1";; *) echo '{"result":{"tab":{"tab_id":"t"},"root_pane":{"pane_id":"p"}}}';; esac"""
+
+
+@pytest.fixture
+def real_spawn(disp, monkeypatch):
+    monkeypatch.setattr(ingress, "spawn", SPAWN)
+    return disp[0]
+
+
+def test_sender_hears_at_once_that_no_tab_was_opened(tool, real_spawn):
+    """전에는 '기동 요청' 만 나오고 3분 뒤에야 까닭 없이 '프로세스 없음' 이라고 했음."""
+    conn = real_spawn
+    tool("herdr", HALF)
+    tool("claude", "exit 0")
+    msg_id, report = ingress.handoff_new(conn, "disp", "", "일", time.time(), sender_verified=True)
+    sid, = conn.execute("SELECT to_value FROM message WHERE id = ?", (msg_id,)).fetchone()
+    assert "no herdr server is running" in report and "기동 요청" not in report
+    task = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (msg_id,)).fetchone()
+    assert task is None or f"--supersedes {task[0]}" in report
+    assert not ingress.launcher_path(sid).exists()  # 늦게라도 시작하지 못함
+    assert ingress.launch_error(sid) is None        # 한 번만 말함
+
+
+def test_a_tab_that_opened_is_not_reported(tool, real_spawn):
+    conn = real_spawn
+    tool("herdr", WORKS)
+    tool("claude", "exit 0")
+    _, report = ingress.handoff_new(conn, "disp", "", "일", time.time(), sender_verified=True)
+    assert "기동 요청" in report
+
+
+def test_a_started_script_or_a_slow_command_is_not_a_failure(tmp_path):
+    import subprocess
+    script = tmp_path / "gone.sh"
+    ingress._LAUNCHES["started"] = (subprocess.Popen(["false"]), script, 0)   # 파일이 이미 실행돼 지워짐
+    assert ingress.launch_error("started", 5) is None
+    slow = subprocess.Popen(["sleep", "30"])
+    ingress._LAUNCHES["slow"] = (slow, None, 0)
+    try:
+        assert ingress.launch_error("slow", 0.05) is None and "slow" in ingress._LAUNCHES
+    finally:
+        slow.kill()
+        slow.wait()
+        ingress._LAUNCHES.pop("slow", None)
+
+
+def test_dispatcher_without_a_tab_is_told_once_with_the_reason(tool, real_spawn, monkeypatch):
+    """전에는 두 번 실패한 뒤에야 (몇 분) 까닭 없이 알렸음."""
+    conn = real_spawn
+    with conn:
+        store.approve_setting(conn, "dispatcher_command")
+        conn.execute("DELETE FROM session_role")
+    tool("herdr", HALF)
+    tool("claude", "exit 0")
+    said, now, state = [], time.time(), ingress.ManageState()
+    monkeypatch.setattr(ingress, "notify", lambda conn, ch, mid, text, log: said.append(text))
+    monkeypatch.setattr(ingress, "_waiting", lambda conn, now: [("abc", "x")])
+    ingress.manage(conn, None, now, state, log=lambda x: None)
+    sid = ingress.get_role(conn).session_id
+    ingress._LAUNCHES[sid][0].wait(10)
+    for n in range(3):
+        ingress.manage(conn, None, now + 3 * (n + 1), state, log=lambda x: None)
+    assert [("no herdr server is running" in x) for x in said] == [False, True]
+    assert ingress.get_role(conn).session_id == sid  # 다시 띄우는 간격은 그대로

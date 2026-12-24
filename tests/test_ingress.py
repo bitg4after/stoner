@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+from types import SimpleNamespace
 
 import pytest
 
@@ -2364,7 +2365,7 @@ def test_codex_dispatcher_waits_for_hook_review(conn, monkeypatch, tmp_path, aft
 
     ch = FakeChannel()
     launched = []
-    monkeypatch.setattr(ingress.subprocess, "Popen", lambda args, **kwargs: launched.append(args))
+    monkeypatch.setattr(ingress.subprocess, "Popen", lambda args, **kwargs: launched.append(args) or SimpleNamespace(poll=lambda: 0))
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
     reads = []
     prompt = f"  Hooks need review\n  {hook_summary}\n"
