@@ -3267,6 +3267,63 @@ def test_a_command_is_allowed_only_after_its_beginning_was_on_the_screen(dispatc
     assert delivered[-1] == ("a-2", "y")
 
 
+@pytest.mark.parametrize("gap", [60, 180])
+def test_a_second_enter_allows_nothing_that_nobody_can_have_read(dispatcher_page, seeded, delivered, gap):
+    """The command fits the window: the refused press brings all of it into view, and the next press of the same hand follows at once."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 60, summary=_long("first"))
+    _open(page, 1440, 700)
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:a").locator(".opens").click()
+    page.wait_for_timeout(QUIET)
+    _ask(conn, "a", "a-2", 1, summary=_long("second", 14))
+    _refresh(page)
+    box = page.locator("#board-pane .request", has=page.locator("code", has_text="cd /w/second"))
+    allow, code = box.get_by_role("button", name="Allow", exact=True), box.locator("code")
+    # Its button is near the top of the pane and has the focus. Its first line is above, and was not in view.
+    allow.evaluate("""el => { const pane = document.getElementById('board-pane');
+      pane.scrollTop += el.getBoundingClientRect().top - pane.getBoundingClientRect().top - 60; el.focus({preventScroll: true}); }""")
+    page.wait_for_timeout(QUIET)
+    assert code.evaluate("el => el.getBoundingClientRect().top < document.getElementById('board-pane').getBoundingClientRect().top")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(gap)
+    expect(box).to_contain_text("Not sent yet. Read it from its beginning, then press again.")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(200)
+    assert delivered == []
+    page.wait_for_timeout(QUIET)
+    allow.focus()
+    page.keyboard.press("Enter")  # now it has been there to read
+    expect(page.locator("#board-pane")).to_contain_text("You answered: Allow")
+    assert delivered == [("a-2", "y")]
+
+
+@pytest.mark.parametrize("size", [(1440, 900), (390, 664)])
+@pytest.mark.parametrize("press", ["last", "text"])
+def test_a_question_with_many_options_can_be_answered(dispatcher_page, seeded, delivered, size, press):
+    """The first option may be far above the one that is pressed, and above the field."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    options = [f"Way {i}: keep both tables, and copy the new rows every night until the end of month {i}" for i in range(1, 9)]
+    _ask(conn, "a", "a-1", 60, kind="choice" if press == "last" else "question", summary="Which way?\n" + "\n".join(f"Reason {i}" for i in range(20)), options=options)
+    _open(page, *size)
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:a").locator(".opens, .open").first.click()
+    box = page.locator("#board-pane .request")
+    page.wait_for_timeout(QUIET)
+    if press == "last":
+        button = box.get_by_role("button", name=re.compile("Way 8"))
+    else:
+        box.locator("textarea").fill("Another way")
+        button = box.get_by_role("button", name="Send answer")
+    button.scroll_into_view_if_needed()
+    page.wait_for_timeout(QUIET)
+    button.click()
+    expect(page.locator("#board-pane .said")).to_contain_text("You answered")
+    assert len(delivered) == 1
+
+
 @pytest.mark.parametrize("change", ["quote", "note", "later"])
 def test_another_message_after_a_lost_receipt_is_another_message(dispatcher_page, seeded, change):
     """Only the same message goes out again as the same one: not with another quote or mode, and not the same words written later."""

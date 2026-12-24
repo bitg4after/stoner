@@ -114,9 +114,11 @@ const boardAnswers = (() => {
       state.error = text().astray;
       return changed(card, state);
     }
-    // In view together with the button, all of it is. The keyboard also reaches a button that is not in view: there the end was not read.
-    if (!(begun.get(place(box)) >= QUIET || inView(asks(box))) || !inView(box.querySelector(".row, .option, .write"))) {
-      state.error = text().begin;
+    // The page has just gone back to the beginning. A second press of the same hand comes before anybody has read it.
+    if (performance.now() - (state.refused ?? -Infinity) < QUIET) return;
+    // In view together with a button, all of it is. The keyboard also reaches a button that is not in view: there the end was not read.
+    if (!(begun.get(place(box)) >= QUIET || inView(asks(box))) || ![...box.querySelectorAll(".row, .option, .write")].some(inView)) {
+      Object.assign(state, {error: text().begin, refused: performance.now()});
       changed(card, state);
       const again = [...document.querySelectorAll(".answer[data-asks]")].find(el => el.dataset.asks === state.key), says = again && asks(again);
       says?.scrollIntoView({block: "start"});
