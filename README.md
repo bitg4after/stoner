@@ -195,7 +195,7 @@ Back and Forward restore the selected task, filters, conversation and Q&A. Reloa
 
 After setting up the Codex CLI, run `stoner top --codex` in your own terminal from the desired working directory, or specify a directory with `--root`. A new temporary conversation appears at the top of the list. Existing Codex sessions keep their original connections.
 
-- Start with **New request** or **Plan first**. While a turn runs, choose **Steer current turn** or **Queue next turn**. You can queue one request and cancel it. It starts only after the current turn succeeds.
+- Start with **New request** or **Plan first**. While it works, choose **Add to the current work** or **Do after the current work**. You can queue one request and cancel it. It starts only after the current work succeeds.
 - Selecting a Codex answer submits it immediately. Questions that accept other answers also allow text. Approval defaults to one execution. For a small set of read-only checks, **Review repeat approval** can allow the identical command in that directory and turn up to three times including the initial approval, for at most 15 minutes. Revoke it at any time. Unanswered commands are declined after two minutes. An unanswered question closes the connection.
 - Press `Ctrl+C` in the launching terminal to stop this dashboard. The temporary thread, queue and repeat approval are process-local. File changes made by the work remain.
 

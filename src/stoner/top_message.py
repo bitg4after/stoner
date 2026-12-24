@@ -8,7 +8,8 @@ import unicodedata
 from stoner import assignment, i18n, lanes, mailbox, shared, tasks, waittab
 
 _NOTICES = {"지금 묻고 있는 것의 답이 아님": "Not the answer to what you are asking",
-            "방금 닫힌 확인창의 답이 아님": "Not the answer to the prompt that just closed"}
+            "방금 닫힌 확인창의 답이 아님": "Not the answer to the prompt that just closed",
+            "확인창의 답이 아님": "Not the answer to a permission prompt"}
 t = i18n.translator(_NOTICES)
 DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
 
@@ -56,6 +57,11 @@ def brief(text):
 def not_the_answer():
     """The subject of a message that arrives while the agent asks something else. It would take "yes, looks good" for the answer."""
     return t("지금 묻고 있는 것의 답이 아님")
+
+
+def not_for_a_prompt():
+    """The same for an address that many sessions read. Some ask nothing, and one may be at a prompt only when it reads the message."""
+    return t("확인창의 답이 아님")
 
 
 def own_subject(subject):

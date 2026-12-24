@@ -6,6 +6,18 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Plainer words on the web: `Turn ended` is now `Work finished`, `Queue next turn` is `Do after the current work`, and `Steer current turn` is `Add to the current work`. A message says `arrived`, `delivered` or `seen` instead of `Saved locally`, `sent 1` or `ack 1/1`, also in the terminal dashboard.
+
+### Fixed
+
+- A short text such as "allow" or "sounds good" that you send from a channel to an address that many sessions read (`/to agent:…`, `ticket:…`, `worktree:…`) now carries the subject "Not the answer to a permission prompt". It had none, so a session that read it later in front of a prompt could take it for permission. While one of the receivers is at a prompt, longer texts carry it too.
+- In a narrow window one press on another row opens that row while the side pane is open. The first press used to close the pane only.
+- When you reopen a half-written message whose session has ended since, the window says so. The recipient used to be empty without a reason.
+- Text that waits in a closed editor asks only once before you leave the page, not every time.
+- The **Cleanup (AI)** and **Finished tabs** buttons follow when you change the language of an open dashboard.
+
 ## [0.2.27] - 2026-12-24
 
 ### Added

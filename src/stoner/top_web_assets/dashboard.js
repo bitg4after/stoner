@@ -15,7 +15,7 @@ const labels = {
     loading: "연결 중…", live: "갱신 중", clearFilters: "검색어와 거르기 지우기",
     noMatch: ["조건에 맞는 것이 없습니다", "검색어나 거르기를 바꿔 보세요."],
     emptyViews: {
-      tasks: ["열린 할 일이 없습니다", "디스패처나 세션에 일을 맡기면 누가 하고 있고 어디까지 됐는지 여기에 나옵니다."],
+      tasks: ["열린 할 일이 없습니다", "디스패처(일을 받아 알맞은 세션에 나눠 주는 세션)나 다른 세션에 일을 맡기면 누가 하고 있고 어디까지 됐는지 여기에 나옵니다."],
       sessions: ["켜진 세션이 없습니다", "터미널에서 claude 나 codex 를 켜면 여기에 나옵니다. 켰는데 안 보이면 stoner doctor 로 설치를 확인하세요."],
       responses: ["답을 기다리는 질문이 없습니다", "작업자가 묻거나 허락을 기다리면 여기에 나옵니다."],
       onlyDispatcher: ["디스패처 말고 켜진 세션이 없습니다", "디스패처에게 일을 맡기거나 터미널에서 claude 나 codex 를 켜면 여기에 나옵니다."],
@@ -26,7 +26,7 @@ const labels = {
       docs: ["읽을 문서가 없습니다", "stoner 설명서가 여기에 나옵니다."]
     },
     close: "상세 닫기",
-    auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
+    auth: "이 브라우저는 아직 이 대시보드에 연결되지 않았습니다. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
     replaced: "stoner가 업데이트되어 이 화면은 더 이상 갱신되지 않습니다. 새로 열린 창을 쓰세요.",
     replacedDraft: "stoner가 업데이트됐습니다. 쓰던 글은 여기서 보낼 수 있습니다. 보낸 뒤에는 새로 열린 창을 쓰세요.",
@@ -54,7 +54,7 @@ const labels = {
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
     screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "이 작업자의 탭을 찾지 못해 여기서는 답할 수 없습니다. 컴퓨터에서 그 탭을 열어 답하세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
-    saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
+    saving: "저장 중…", stored: "저장됨", sent: "메시지를 보냈습니다.",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
     editTags: "태그 편집", addTag: "붙일 태그 검색", removeTag: name => `#${name} 제거`, noTags: "붙은 태그 없음",
     newTag: name => `#${name} 등록하고 추가`, newTagDescription: name => `#${name} 설명`,
@@ -80,7 +80,7 @@ const labels = {
     moreWorktrees: n => `+${n}곳`,
     sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
     resultLeft: "남음", resultDone: "끝남", noResults: "핵심 결과가 아직 없습니다.",
-    goals: "목표", goalLead: "목표 담당", goalWorker: "워커", otherSessions: "일반 세션",
+    goals: "목표", goalLead: "목표 담당", goalWorker: "작업자", otherSessions: "일반 세션",
     keyResults: "핵심 결과", goalDue: "기한", overdue: days => `${days}일 지남`, offlineLead: "담당 미접속", noLead: "미배정",
     workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
     moreWorkedTrees: n => `작업한 곳 ${n}개 더 보기`, lookedTrees: n => `참고한 곳 ${n}개`,
@@ -117,7 +117,7 @@ const labels = {
     loading: "Connecting…", live: "Live", clearFilters: "Clear search and filters",
     noMatch: ["Nothing matches", "Try another search or filter."],
     emptyViews: {
-      tasks: ["No open tasks", "Give work to the dispatcher or a session, and see here who has it and how far it is."],
+      tasks: ["No open tasks", "Give work to the dispatcher, the session that hands work out to the others, or to a session itself, and see here who has it and how far it is."],
       sessions: ["No sessions are running", "Start claude or codex in a terminal and it appears here. If it does not, check the setup with stoner doctor."],
       responses: ["No question is waiting for you", "When a worker asks something or needs permission, it appears here."],
       onlyDispatcher: ["Only the dispatcher is running", "Give it work, or start claude or codex in a terminal, and the session appears here."],
@@ -310,7 +310,13 @@ if (personal) try {
   boardMoves.restore(kept.moves || []);
   (kept.typed || []).forEach(([key, text]) => unsavedText.set(key, text));
 } catch { /* written by another version */ }
-addEventListener("beforeunload", event => { if (conversation.unsent() || board.unsent() || unsavedText.size) event.preventDefault(); });
+addEventListener("beforeunload", event => {
+  const texts = [...unsavedText.values()];
+  if (!conversation.unsent() && !board.unsent() && texts.every(text => text.asked)) return;
+  event.preventDefault();
+  // Text that waits in a closed editor asks once. It also stays through a reload. A page that nobody touched yet shows no question.
+  if (navigator.userActivation?.hasBeenActive !== false) texts.forEach(text => { text.asked = true; });
+});
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".
 addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });
 addEventListener("pageshow", () => { leaving = false; });
@@ -575,6 +581,14 @@ function chooseRow(id, openDesk = false) {
   if (row && !row.ask && row.binding?.task && !row.managed && dispatcher.taskActivity(row.id).draft && !conversation.hasDraft(row)) openDesk = true;
   if (openDesk) dispatcher.ask();
   else topNav.save();
+}
+
+function pressRow(id) {
+  chooseRow(id);
+  ui.detail.scrollTop = 0;
+  // A tap opens the transcript without raising the on-screen keyboard.
+  if (!touchPointer.matches && conversation.focus()) return;
+  if (!paneList() || listPane.covers()) ui.close.focus({preventScroll:paneList()});  // beside the list, the keys go on in the list
 }
 
 async function postWrite(path, payload, requestId) {
@@ -864,11 +878,7 @@ function renderRows(state, preserveSelect = true) {
             closeDetail();
             return;
           }
-          chooseRow(row.id);
-          ui.detail.scrollTop = 0;
-          // A tap opens the transcript without raising the on-screen keyboard.
-          if (!touchPointer.matches && conversation.focus()) return;
-          if (!paneList() || listPane.covers()) ui.close.focus({preventScroll:paneList()});  // beside the list, the keys go on in the list
+          pressRow(row.id);
         });
         td.append(button);
         if (taskList()) {
@@ -1600,7 +1610,7 @@ function render() {
   goals.hidden = !goalCount;
   if (!goals.hidden) {
     goals.textContent = words().goals + " " + goalCount + " ›";
-    goals.title = language === "ko" ? "목표 담당 세션과 워커 보기" : "View goal leads and workers";
+    goals.title = language === "ko" ? "목표 담당 세션과 작업자 보기" : "View goal leads and workers";
   }
   if (active === "sessions" && state.data?.goals?.length) {
     ui.heading.append(node("small", words().goals + " " + state.data.goals.length));
@@ -2820,6 +2830,7 @@ function keepTyping(context, id) {
     context.shown = kept;
     context.startTo = kept.to ?? null;
     said.textContent = inLanguage("저장하지 않은 글을 되살렸습니다.", "Your unsaved text is back.");
+    context.recipientGone = () => { said.textContent = inLanguage("저장하지 않은 글을 되살렸습니다. 받을 세션이 끝났으니 다른 세션을 고르세요.", "Your unsaved text is back. The session it was for has ended, so pick another one."); };
     fill(kept.values);
   };
   note.className = "unsaved-note";
@@ -2831,6 +2842,7 @@ function keepTyping(context, id) {
     settle(context);
     context.shown = null;
     context.startTo = id ?? null;
+    context.recipientGone = null;
     context.restart?.();
     note.remove();
     typedFields().at(-1).focus();
@@ -2928,6 +2940,7 @@ async function openEditor(view, row, editingState = false, replyTo = null) {
     if (editContext !== context || !ui.editor.open) return;
     context.restart = () => { if (context.startTo) setRecipients(rows, context.startTo); };
     setRecipients(rows, context.startTo);
+    if (context.startTo && !rows.some(item => item.id === context.startTo)) context.recipientGone?.();
     if (!rows.length) editError("noSessions");
   } catch {
     if (editContext === context && ui.editor.open) editError("offline");
@@ -3480,7 +3493,13 @@ document.addEventListener("keydown", event => {
 });
 // After the keys above: Escape first closes a menu of the pane. The address already names the row, so Back closes the pane by itself.
 const listPane = sidePane(ui.detail, {shown: () => paneList() && !ui.detail.hidden ? states[active].selected : null,
-  behind: () => [element("list"), element("task-states")], home: () => null, close: closeDetail});
+  behind: () => [element("list"), element("task-states")], home: () => null, close: closeDetail,
+  pick: el => {
+    const title = el.closest("#rows .row-title"), id = title?.closest("[data-id]").dataset.id;
+    if (!id || id === states[active].selected) return false;
+    pressRow(id);
+    return true;
+  }});
 // The head stays while the pane scrolls (dispatcher.css). Its height depends on the title, and what is scrolled to must end up below it.
 const measureHead = () => ui.detail.style.setProperty("--head", ui.detail.querySelector("header").offsetHeight + "px");
 new ResizeObserver(measureHead).observe(ui.detail.querySelector("header"));

@@ -120,7 +120,7 @@ _EN = {
     "메모 검색 취소": "Memo search cancelled", "/ 검색": "/ search", "f 상태": "f state",
     "새 승인 근거가 필요합니다": "New approval source needed",
     "Enter 검색": "Enter search", "검색": "search", "검색 결과 없음": "No matching memos",
-    "만료": "expired", "확인 {n}/{total}": "ack {n}/{total}", "전달 {n}": "sent {n}",
+    "만료": "expired", "확인 {n}/{total}": "seen {n}/{total}", "확인함": "seen", "전달 {n}곳": "sent to {n}", "전달 완료": "delivered",
     "보낸 쪽 → 받는 쪽": "From → To", "제목 없음": "Untitled",
     "방향": "Dir", "받음": "in", "전달됨": "fwd", "답장": "reply", "사람": "person", "경유": "relay", "발송": "sent", "실패": "failed",
     "전체": "All", "Tab 대상(전체·사용자·에이전트)": "Tab audience (all·user·agent)", "[ ] 탭": "[ ] tabs",
@@ -248,7 +248,7 @@ _EN = {
     "초안 보관": "Draft kept", "Esc 초안 보관": "Esc keep draft",
     "확인 대기·보호 세션에는 직접 입력할 수 없음": "Cannot type into a waiting or protected session",
     "이 메시지는 세션에 답장할 수 없음": "This message has no local session to reply to",
-    "m 답장": "m reply", "로컬 저장": "Saved locally",
+    "m 답장": "m reply", "도착": "arrived",
     "herdr·Orca 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기":
         "session is outside herdr and Orca, cannot type into it — press Tab to send as a stoner message",
     "Orca 입력 실패 (확인 창이 열려 있을 수 있음)": "Orca input failed (a prompt may be open)",
@@ -1324,9 +1324,9 @@ def message_status(now: float, expires, delivered: int, acked: int, sent) -> tup
     if sent == "failed":
         return t("실패"), "warn"
     if acked:
-        return t("확인 {n}/{total}", n=acked, total=delivered), "ok"
+        return t("확인함") if delivered == 1 else t("확인 {n}/{total}", n=acked, total=delivered), "ok"
     if delivered:
-        return t("전달 {n}", n=delivered), "accent"
+        return t("전달 완료") if delivered == 1 else t("전달 {n}곳", n=delivered), "accent"
     if expires is not None and expires <= now:
         return t("만료"), "muted"
     return t("대기"), "warn"
@@ -1350,7 +1350,7 @@ def message_items(conn, now: float, limit: int, audience: str = "all") -> list[I
     names = party_names(conn)
     for mid, ts, kind, sender, to_type, to_value, subject, body, expires, delivered, acked, forwarded, sent in rows:
         glyph, direction = message_direction(sender, to_type, body, forwarded)
-        status, role = (t("로컬 저장"), "ok") if to_type == "top" else message_status(now, expires, delivered, acked, sent)
+        status, role = (t("도착"), "ok") if to_type == "top" else message_status(now, expires, delivered, acked, sent)
         items.append(cell_item([
             (f"{status} {glyph}" if glyph else status, role), (message_title(subject, body), ""),
             # 누가 → 누구에게 를 방향보다 앞에 (좁으면 뒤 열부터 빠짐)

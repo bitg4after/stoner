@@ -273,3 +273,91 @@ def test_an_agent_that_read_the_answer_and_stands_still_is_stopped(filled, seede
     row = page.locator(f'#rows tr[data-id="{tid}"]')
     expect(row).to_contain_text("answer read")
     expect(row.locator("td").first).to_have_text("Stopped")
+
+
+def test_a_kept_message_says_that_its_session_has_ended(filled, seeded):
+    conn, _ = seeded
+    page, expect, _, _ = filled("messages")
+    body, recipient, note = page.locator('#edit-fields [name="body"]'), page.locator('#edit-fields [name="recipient_query"]'), page.locator(".unsaved-note")
+    page.locator("#new-item").click()
+    _pick(page, "Web task")
+    body.fill("Half a message")
+    page.keyboard.press("Escape")
+    page.locator("#new-item").click()
+    expect(page.locator("#save-edit")).to_be_enabled()
+    expect(note).not_to_contain_text("has ended")
+    body.press("Escape")
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (time.time(),))
+    page.locator("#new-item").click()
+    expect(note).to_contain_text("The session it was for has ended, so pick another one.")
+    expect(body).to_have_value("Half a message")
+    expect(recipient).to_have_value("")
+    expect(page.locator("#save-edit")).to_be_disabled()
+    _pick(page, "Disp")
+    expect(page.locator("#save-edit")).to_be_enabled()
+
+
+def test_kept_text_asks_only_once_before_the_page_goes(filled):
+    page, expect, pane, titles = filled("memos")
+    asked = []
+    page.on("dialog", lambda dialog: (asked.append(dialog.type), dialog.accept()))
+    edit, body = pane.locator("#edit-item"), page.locator('#edit-fields [name="body"]')
+
+    def write(title, text):
+        titles.filter(has_text=title).first.click()
+        edit.click()
+        body.fill(text)
+        page.keyboard.press("Escape")
+        expect(page.locator("#editor")).to_be_hidden()
+
+    write("Note 3", "A long thought")
+    page.reload()
+    assert asked == ["beforeunload"]
+    expect(titles.nth(20)).to_be_attached()
+    page.locator("#search").click()  # the browser asks nothing for a page that nobody touched
+    page.reload()
+    assert asked == ["beforeunload"]
+    expect(titles.nth(20)).to_be_attached()
+    write("Note 5", "Another one")  # this text was not asked about yet
+    page.reload()
+    assert asked == ["beforeunload"] * 2
+    expect(titles.nth(20)).to_be_attached()
+    titles.filter(has_text="Note 3").first.click()
+    edit.click()
+    expect(body).to_have_value("A long thought")
+
+
+@pytest.mark.parametrize("view", ["tasks", "messages", "memos"])
+def test_one_press_shows_another_row_beside_a_pane_that_covers(filled, view):
+    page, expect, pane, titles = filled(view, 1000)
+    row = page.locator("#rows tr[data-id]")
+
+    def press(n):
+        box = titles.nth(n).bounding_box()
+        page.mouse.click(box["x"] + 6, box["y"] + box["height"] / 2)
+
+    titles.nth(2).click()
+    expect(page.locator(".side-scrim").first).to_be_visible()
+    press(4)
+    expect(row.nth(4)).to_have_attribute("data-selected", "true")
+    expect(pane).to_be_visible()
+    expect(pane.locator("#detail-title")).to_contain_text(titles.nth(4).inner_text().removeprefix("↳ ").split("\n")[0])
+    expect(page.locator(".side-scrim").first).to_be_visible()
+    assert page.evaluate("document.getElementById('list').inert && document.getElementById('detail').contains(document.activeElement)")
+    page.go_back()  # as when the pane stands beside the list
+    expect(row.nth(2)).to_have_attribute("data-selected", "true")
+    press(2)  # the open row closes, as beside the list
+    expect(pane).to_be_hidden()
+    titles.nth(4).click()
+    page.mouse.click(5, page.locator("#list").bounding_box()["y"] + 2)  # no row
+    expect(pane).to_be_hidden()
+    assert not page.evaluate("[...document.querySelectorAll('*')].some(el => el.inert)")
+
+
+def test_the_tools_follow_the_language(filled):
+    page, expect, _, _ = filled("tasks")
+    tools = page.locator("#clean-open, #finished-open")
+    expect(tools).to_have_text(["Cleanup (AI)", "Finished tabs"])
+    page.evaluate("document.documentElement.lang = 'ko'")
+    expect(tools).to_have_text(["정리(AI)", "끝난 탭"])

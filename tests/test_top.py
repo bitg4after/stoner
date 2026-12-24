@@ -2661,7 +2661,7 @@ def test_message_list_always_has_the_time(db, cols, style, monkeypatch):
         for subject, at in (("오늘 온 긴 제목의 메시지입니다", noon), ("그저께 메시지", noon - 2 * 86400)):
             mailbox.send(conn, kind="event", sender="sess-1", to_type="session", to_value="sess-1", subject=subject, body="x", now=at)
         local = mailbox.send(conn, kind="event", sender="sess-1", to_type="session", to_value="sess-1", body="로컬 저장", now=noon)
-        conn.execute("UPDATE message SET to_type='top' WHERE id=?", (local,))  # 가장 긴 상태 글 (Saved locally)
+        conn.execute("UPDATE message SET to_type='top' WHERE id=?", (local,))  # 가장 긴 상태 글 (arrived)
     app = top.App("/r", 5)
     app.reload()
     app.active = next(i for i, sec in enumerate(app.sections) if sec.meta.get("messages"))

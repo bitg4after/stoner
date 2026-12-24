@@ -805,8 +805,10 @@ def _to_session(conn, m: Inbound, to_type: str, to_value: str, text: str, now: f
     """작업 세션 주소로 보냄 → (메시지 ID, 사용자에게 붙일 안내). 확인창 앞이면 답이 아니라고 적어 보냄: 거부한 뒤에 읽어도 허락이 되지 않게."""
     from stoner import top_message
     asks = _asks_permission(conn, m, to_type, to_value)
-    # 여럿이 읽는 주소(agent·ticket·worktree)에는 제목을 안 붙임: 묻고 있지 않은 세션이 먼저 읽을 수 있음
-    subject = top_message.not_the_answer() if asks and to_type in ("session", "role") else None
+    if to_type in ("session", "role"):
+        subject = top_message.not_the_answer() if asks else None
+    else:  # 여럿이 읽는 주소(agent·ticket·worktree): 지금 아무도 묻지 않아도, 나중에 확인창 앞에서 읽는 세션이 짧은 동의를 허락으로 읽을 수 있음
+        subject = top_message.not_for_a_prompt() if asks or top_message.decides(text) or top_message.brief(text) else None
     msg_id = _send(conn, m, to_type, to_value, text, now, subject=subject)
     still = _still_open(conn, m, text)
     if asks and not still and not m.forwarded and top_message.brief(text):
