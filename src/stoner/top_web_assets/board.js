@@ -38,6 +38,7 @@ const board = (() => {
       noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 에이전트가 보드에서 사라져 쓰던 말을 보내지 않음. "${body}"`, unsure: (title, body) => `${title}: 에이전트가 보드에서 사라져, 마지막 말이 갔는지 알 수 없음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
       other: "다르게 하라고 쓰기", otherText: "그 명령은 실행하지 말고 다른 방법으로 이어서 해 주세요.",
       after: "그 뒤에 말을 더 보냈습니다.", unread: "보낸 말을 아직 읽지 않았습니다.", sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
+      why: {said: "말을 마침", limit: "사용 한도", login: "로그인 만료", error: "오류", cut: "터미널에서 Esc", unknown: "까닭 모름"},
       result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
         silent: "답한 뒤 소식이 없습니다. 오래 걸리는 명령이거나, 터미널에 확인 창이 남아 있을 수 있습니다."},
       log: "기록", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
@@ -74,6 +75,7 @@ const board = (() => {
       unsaid: (title, body) => `${title}: the agent left the board, so your message was not sent. "${body}"`, unsure: (title, body) => `${title}: the agent left the board, and it is unknown whether your last message arrived. "${body}"`, nudge: "Ask it to continue",
       nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
       after: "You wrote to it after that.", unread: "It has not read your message yet.", sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
+      why: {said: "finished talking", limit: "usage limit", login: "login expired", error: "an error", cut: "Esc in its terminal", unknown: "reason unknown"},
       result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
         silent: "Nothing has happened since your answer. The command may take long, or the prompt may still be open in the terminal."},
       log: "History", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
@@ -185,7 +187,8 @@ const board = (() => {
     if (card.status === "goal") return ["", names.goal, card.due && clock(day => text().left(Math.round((new Date(day + "T00:00") - new Date().setHours(0, 0, 0, 0)) / 864e5)), card.due)];
     if (!holds(card)) return card.busy ? ["live", names.busy] : ["", names.free, clock(during, card.since)];
     if (card.column === "backlog") return ["", names[card.status], clock(ago, card.since)];
-    return [{running: "live", stopped: "halt"}[card.status] || "", names[card.status], clock(during, card.since)];
+    // Why it stands still is the first thing one wants to know of it. Its last words follow on the card.
+    return [{running: "live", stopped: "halt"}[card.status] || "", names[card.status] + (card.why ? ": " + text().why[card.why] : ""), clock(during, card.since)];
   }
 
   const rested = card => Boolean(said.get(card.id)?.sent) && !(isNow(card) && waiting(card).length);
@@ -246,7 +249,8 @@ const board = (() => {
     const says = card.crew ? words.crew(card.crew) : card.note || (card.results && [words.results(card.results),
       card.workers && words.workers(card.workers)].filter(Boolean).join(", "));
     add(el, make("div", {class: "line", id}, make("span", {class: mark}, label), time), title,
-      says && make("p", {class: "now"}, says), card.answered && !(card.answered === "refused" && card.sent) && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]));
+      says && make("p", {class: "now"}, says), card.answered && !(card.answered === "refused" && card.sent) && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]),
+      card.says && make("p", {class: "says"}, card.says));
     if (card.status === "goal") about[0] = "";
     foot(...about, ...(card.prs || []).map(([name, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": `pr:${card.id}:${href}`}, name + " ↗")));
     add(el, moves.line(card.id), moves.handle(card));
@@ -440,7 +444,8 @@ const board = (() => {
       if (Math.abs(by) >= 1) (getComputedStyle(body).overflowY === "visible" ? document.scrollingElement : body).scrollTop += by;
     }
   }
-  // force: the user has just clicked something here. wanted: the element that takes the focus afterwards, if the focus was on the board.
+  // force: the user has just clicked something here. wanted: the element that takes the focus afterwards, if the focus was on the board
+  // or nowhere: Safari gives none to a button that is clicked.
   function paint(force = false, wanted = null) {
     if (!data || root.hidden) return;
     late = !force && busy();
@@ -464,7 +469,7 @@ const board = (() => {
     for (const el of root.querySelectorAll("[data-scroll]")) ours.set(el, el.scrollTop);
     paintPane();
     seen();
-    if (!inside || (!wanted && root.contains(document.activeElement))) return;
+    if (!(inside || wanted && at === document.body) || (!wanted && root.contains(document.activeElement))) return;
     const home = column && root.querySelector(`[data-column="${column}"]`), others = home ? [...home.querySelectorAll(".open")] : [];
     const same = key && root.querySelector(`[data-key="${CSS.escape(key)}"]`);
     // A card that left takes its button along. Stay in the column instead of following the card.

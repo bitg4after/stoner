@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - Put the backlog of the **Board** in order: drag a card up or down, press `Alt+↑` or `Alt+↓`, or use its **⋯** menu. The order is kept for every browser, and new work comes first. `stoner status`, `stoner task` and the periodic report of the dispatcher name the tasks in the same order. Nothing is handed out by itself.
+- A stopped card of the **Board** says why: `finished talking`, `usage limit`, `login expired`, `an error`, `Esc in its terminal`, or `reason unknown`. A connected browser also shows the last words of the agent, with secrets hidden.
 - In a narrow window a folded column of the **Board** takes a dragged card anywhere down to its lower edge, not only on its name.
 
 ### Changed
@@ -18,6 +19,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - A `yes` written in the **Board** chat beside a question that is no permission prompt is sent as a message. A permission prompt that had closed earlier held it back once.
+- In Safari, a **Board** page that is reloaded while an answer is on its way still says that it is unknown whether the answer arrived. Before, the question looked as if nobody had answered.
+- An AWS secret key is hidden when its name or its key ID stands near it, also in a sentence: in approvals, the log of what was allowed and the last words of an agent. It has no prefix of its own, so only `name=value` was recognized.
 
 ## [0.2.26] - 2026-12-24
 

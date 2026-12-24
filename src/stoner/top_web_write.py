@@ -102,14 +102,20 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
     return ref
 
 
+ORDER_MAX = 2000  # cards of the backlog that keep the place that the user gave them
+
+
 def _board_order(conn, payload: dict) -> dict:
     """What to do first, as the user put it. An order only: nothing is handed out and no task changes."""
     ids = payload.get("order")
-    if set(payload) != {"order"} or not isinstance(ids, list) or not 0 < len(ids) <= 500 or len({str(key) for key in ids}) != len(ids) or not all(
+    if set(payload) != {"order"} or not isinstance(ids, list) or not 0 < len(ids) <= ORDER_MAX or len({str(key) for key in ids}) != len(ids) or not all(
             isinstance(key, str) and re.fullmatch(r"(?:task:[1-9][0-9]{0,18}|goal:\S{1,64})", key) for key in ids):
         raise ValueError
-    # The page sends one group of the column. The others keep their order behind it.
-    store.set_setting(conn, tasks.BACKLOG_ORDER, json.dumps([*ids, *(key for key in tasks.backlog_order(conn) if key not in ids)][:500], ensure_ascii=False))
+    # The page sends one group of the column. The others keep their order behind it. What is done gives its place up: a list that
+    # only grows would push open work out at its end, and that would come back at the top as new.
+    gone = {f"task:{tid}" for (tid,) in conn.execute(f"SELECT id FROM task WHERE state IN ({','.join('?' * len(tasks.DONE_STATES))})", tasks.DONE_STATES)}
+    rest = [key for key in tasks.backlog_order(conn) if key not in {*ids, *gone}]
+    store.set_setting(conn, tasks.BACKLOG_ORDER, json.dumps([*ids, *rest][:ORDER_MAX], ensure_ascii=False))
     return {"order": len(ids)}
 
 

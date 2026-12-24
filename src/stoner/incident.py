@@ -95,6 +95,11 @@ _TOKENS = (
     (re.compile(r"(?i)(?<![a-z0-9])((?:secret[_-]?access[_-]?key|access[_-]?key|api[_-]?key|private[_-]?key|password|passwd|"
                 r"pwd|secret|token|authorization|auth)[\"']?\s*(?:\+?=|:)\s*[\"']?)" + _DONE + r"(?!(?<=[Tt]oken=)\d{1,4}\b|(?<=TOKEN=)\d{1,4}\b)[^\s\"',;&]+"), r"\1[가림]"),
 )
+# AWS 비밀 키는 앞머리가 없는 40글자라 모양만으로는 모름 → 대·소문자와 숫자가 다 있고 가까이에 이름이나 키 ID 가 있을 때만.
+# 커밋 해시(40글자)는 소문자와 숫자뿐이라 안 걸림
+_AWS_SECRET = re.compile(r"(?<![A-Za-z0-9_/+-])(?=[^A-Z]{0,39}[A-Z])(?=[^a-z]{0,39}[a-z])(?=[^0-9]{0,39}[0-9])[A-Za-z0-9/+]{40}(?![A-Za-z0-9_/+=-])")
+_AWS_NAME = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|(?i:(?<![a-z0-9])aws(?![a-z0-9])[^\n]{0,40}?(?:secret|credential|key|키|시크릿|비밀)|"
+                       r"secret[\s_-]?(?:access[\s_-]?)?key|access[\s_-]?key|(?:비밀|시크릿|액세스)\s?키)")
 # 명령 인자로 준 비밀값. 이름이 비밀번호처럼 생기지 않아 (-p, -u 사용자:값) 위 모양으로는 못 잡음.
 # $변수는 값이 아니라 남김. 앞 토막 길이를 묶어 둔 것은 긴 글에서 느려지지 않게
 _VALUE = r"(?!\"?\$(?!'))(?![\"']?\[(?:토큰 |비밀값 )?가림\])(?:\$'(?:[^'\\\n]|\\.)*'|'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"|;&<>()]+)"
@@ -167,9 +172,17 @@ def _identity() -> list[str]:
     return out
 
 
+def aws_secrets(text: str) -> list[tuple[int, int]]:
+    """이름이나 키 ID 곁에 있는 AWS 비밀 키의 자리 (앞 120글자·뒤 60글자 안)."""
+    return [m.span() for m in _AWS_SECRET.finditer(text)
+            if _AWS_NAME.search(text, max(0, m.start() - 120), m.start()) or _AWS_NAME.search(text, m.end(), m.end() + 60)]
+
+
 def scrub_credentials(text: str, secrets: tuple[str, ...] = ()) -> str:
     from stoner.channels import redact
 
+    for a, b in reversed(aws_secrets(text)):  # 키 ID 를 가리기 전에: 그것이 이름 노릇을 함
+        text = text[:a] + "[가림]" + text[b:]
     for s in sorted((s for s in secrets if s and len(s) >= 6), key=len, reverse=True):
         text = text.replace(s, "[가림]")
     text = hide_arguments(redact(text))

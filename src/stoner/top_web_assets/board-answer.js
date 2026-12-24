@@ -273,6 +273,12 @@ const boardAnswers = (() => {
       const was = known.get(id(el));
       return Boolean(was) && when - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, look(el)));
     };
+    // When the press was made, which is earlier than now on a busy page. A time that cannot be is not believed: one from another
+    // clock would let every press through, or none.
+    const pressed = event => {
+      const now = performance.now();
+      return event.timeStamp <= now && event.timeStamp > now - 5000 ? event.timeStamp : now;
+    };
     const answer = event => event.target.closest(".answer button:not(.opens)");
     // Opening a card answers nothing, so it only waits when the card has just moved: then another one was meant.
     const slipped = (el, when) => {
@@ -282,18 +288,18 @@ const boardAnswers = (() => {
     // A press counts from its beginning: the button may arrive while the finger is already down.
     area.addEventListener("pointerdown", event => {
       const el = answer(event);
-      press = {el: el && id(el), steady: Boolean(el) && steady(el, event.timeStamp, true)};
+      press = {el: el && id(el), steady: Boolean(el) && steady(el, pressed(event), true)};
     }, true);
     area.addEventListener("click", event => {
-      const el = answer(event), pointer = event.detail > 0, began = pointer && press;  // the focus follows a button that moves
+      const el = answer(event), at = pressed(event), pointer = event.detail > 0, began = pointer && press;  // the focus follows a button that moves
       press = null;
       if (!event.isTrusted) return;
       const opens = !el && pointer && event.target.closest(OPENS), card = event.target.closest("[data-card]")?.dataset.card;
       // The second tap of a double tap on an answer: the button is gone, and the card is under the finger.
-      if (opens && (slipped(opens, event.timeStamp) || (took && took.card === card && event.timeStamp - took.at < QUIET))) return refuse(event, opens);
+      if (opens && (slipped(opens, at) || (took && took.card === card && at - took.at < QUIET))) return refuse(event, opens);
       if (!el) return;
-      if (steady(el, event.timeStamp, pointer) && (!began || (began.el === id(el) && began.steady))) {
-        took = {card, at: event.timeStamp};
+      if (steady(el, at, pointer) && (!began || (began.el === id(el) && began.steady))) {
+        took = {card, at};
         return;
       }
       refuse(event, el);
@@ -334,7 +340,8 @@ const boardAnswers = (() => {
   }
 
   // What was typed survives a reload in this tab. "allow" is typed again. An answer on its way keeps its request ID: sent again, it counts once.
-  const store = () => [...entries.values()].filter(state => !state.done && (state.sending || state.body.trim()))
+  // Safari breaks off a request before it says that the page goes, so an answer on its way is by then one that may have arrived.
+  const store = () => [...entries.values()].filter(state => !state.done && (state.sending || state.unsure || state.body.trim()))
     .map(({key, body, title, error, unsure, signature, request, said, card, sending, asked, closed, why, born}) => ({key, body, title, born, signature, request, said, card, asked, closed, why, confirm: "",
       error: sending ? text().retry : error, unsure: sending ? unsure || said : unsure}));
   const restore = kept => { for (const state of kept) if (!entries.has(state.key)) entries.set(state.key, state); };

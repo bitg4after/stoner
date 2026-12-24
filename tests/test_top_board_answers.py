@@ -531,6 +531,27 @@ def test_a_button_that_has_just_moved_takes_no_press(dispatcher_page, seeded, de
     assert delivered == [("a-1", "2")]
 
 
+@pytest.mark.parametrize("clock", ["1e12 + performance.now()", "performance.now() - 1e12"])
+def test_a_press_with_a_time_from_another_clock_is_measured_by_the_page(dispatcher_page, seeded, delivered, clock):
+    """WebKit gave the mouse such times in a test. Every button took a press at once, so a yes could reach another question."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1")
+    _open(page)
+    page.evaluate(f"Object.defineProperty(Event.prototype, 'timeStamp', {{get: () => {clock}}})")
+    allow = _button(_card(page, "session:a"), "Allow")
+    _aim(page, allow)
+    page.evaluate("document.querySelector('[data-card=\"session:a\"]').style.marginTop = '8px'")
+    page.wait_for_timeout(200)
+    _press(page)
+    page.wait_for_timeout(300)
+    assert delivered == []
+    _aim(page, allow)
+    _press(page)
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    assert delivered == [("a-1", "y")]
+
+
 def test_scrolling_to_a_button_does_not_hold_it_back(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
@@ -1935,9 +1956,15 @@ def test_the_card_counts_the_questions_and_its_buttons_stay(dispatcher_page, see
     low = max(box["y"] + box["height"] for box in before)
     assert 0 <= count.bounding_box()["y"] - low < 40  # right below them: it is seen before the first answer
     page.wait_for_timeout(QUIET)
+    _ask(conn, "a", "a-3", 1, summary="third command")
+    _refresh(page)
+    expect(count).to_have_text("Question 1 of 3")
     _button(card, "Allow").click()
-    expect(_button(card, "Show its next question (1)")).to_be_visible()
+    expect(_button(card, "Show its next question (2)")).to_be_visible()
     expect(count).to_have_count(0)
+    _button(card, "Show its next question (2)").click()
+    expect(card.locator("code")).to_have_text("second command")
+    expect(count).to_have_text("Question 1 of 2")  # of those that still wait
 
 
 def test_next_goes_on_past_a_question_that_cannot_be_answered(dispatcher_page, seeded, delivered):
@@ -2324,6 +2351,25 @@ def test_a_press_that_the_terminal_refused_is_no_answer(browser_api, seeded, mon
     assert _given(browser_api) == [] and not screen
 
 
+def test_an_answer_that_broke_off_is_not_forgotten_by_a_reload(dispatcher_page, seeded, delivered):
+    """Safari breaks the request off before the page goes. After the reload the question looked as if nobody had pressed."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "p-1", summary="npm run test")
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    page.route("**/answer", lambda route: route.abort())
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("It is unknown whether this arrived.")
+    page.reload()
+    expect(_card(page, "session:a")).to_contain_text("It is unknown whether this arrived.")
+    page.unroute("**/answer")
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    assert delivered == [("p-1", "y")]
+
+
 def test_an_answer_on_its_way_is_not_forgotten_by_a_reload(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
@@ -2600,7 +2646,7 @@ def test_a_message_beside_a_question_is_confirmed_where_it_was_written(dispatche
     page.locator("#reply-send").click()
     expect(line).to_contain_text("Sent. The question above still waits for an answer.")
     expect(line).to_be_in_viewport()
-    assert allow.bounding_box() == was
+    assert allow.bounding_box()["y"] == pytest.approx(was["y"], abs=1)  # WebKit rounds the line to half a pixel
     page.locator("#reply-body").fill("And")
     expect(line).to_contain_text("This does not answer the question above.")
 
