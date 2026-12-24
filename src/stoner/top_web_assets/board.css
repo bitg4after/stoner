@@ -125,6 +125,7 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .card.lifted > .handle { display: none; }
 #board .says-drop { margin: .5rem 0 0; min-height: 1.4em; font-size: var(--small); font-weight: 600; color: var(--strong); }
 #board.dragging :is(.column, .rail) { position: relative; border-radius: .5rem; }
+#board.dragging .rail { align-self: stretch; }  /* a folded column takes the card down to the lower edge, as the others do */
 #board.dragging .can { outline: 2px dashed var(--strong); outline-offset: 2px; }
 #board.dragging .can.aim { outline-style: solid; background: color-mix(in srgb, var(--strong) 12%, transparent); }
 #board.dragging .cannot > * { opacity: .5; }
