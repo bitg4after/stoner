@@ -3208,3 +3208,118 @@ def test_a_button_on_the_card_of_another_agent_sends_nothing(dispatcher_page, se
     _button(page.locator('#board [data-card="session:b"]'), "Allow").click()
     expect(_card(page, "session:a")).to_contain_text("Not sent: it would have gone to another agent than the one on the screen.")
     assert delivered == []
+
+
+def _long(name, lines=40):
+    return "\n".join([f"cd /w/{name}", *(f"uv run python tools/{name}_{i}.py" for i in range(lines))])
+
+
+@pytest.mark.parametrize("size", [(1440, 789), (720, 450), (1440, 900), (390, 844)])
+@pytest.mark.parametrize("first", ["stays", "closes"])
+def test_a_command_is_allowed_only_after_its_beginning_was_on_the_screen(dispatcher_page, seeded, delivered, size, first):
+    """The "Allow" of a second request came to where the first one was, with only the end of its command in view."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    page.set_viewport_size({"width": size[0], "height": size[1]})
+    _ask(conn, "a", "a-1", 60, summary=_long("first"))
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    _card(page, "session:a").locator(".opens").click()
+    allow = page.locator("#board-pane .answer").get_by_role("button", name="Allow", exact=True)
+    expect(allow).to_have_count(1)
+    page.wait_for_timeout(QUIET)
+    allow.scroll_into_view_if_needed()  # the user has read to the end
+    page.wait_for_timeout(QUIET)
+    spot = allow.bounding_box()
+    _ask(conn, "a", "a-2", 1, summary=_long("second"))
+    if first == "closes":
+        _close(conn, "a-1")
+    _refresh(page)
+    code = page.locator("#board-pane code", has_text="cd /w/second")
+    expect(code).to_be_visible()
+    page.wait_for_timeout(QUIET)
+    page.mouse.click(spot["x"] + spot["width"] / 2, spot["y"] + spot["height"] / 2)
+    page.wait_for_timeout(300)
+    assert "a-2" not in [token for token, _ in delivered]
+    # Whatever is pressed next: the second command is not allowed before its first line was in view.
+    box = page.locator("#board-pane .request", has=page.locator("code", has_text="cd /w/second"))
+    button = box.get_by_role("button", name="Allow", exact=True)
+    button.focus()  # with the keyboard, which goes to the end of the command
+    began = code.evaluate("el => el.getBoundingClientRect().top") >= page.locator("#board-pane").evaluate("el => el.getBoundingClientRect().top")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(300)
+    if began:  # it fits: the whole command is on the screen, and Enter allowed it or came too early
+        return
+    expect(box).to_contain_text("Not sent yet. Read it from its beginning, then press again.")
+    top = code.evaluate("el => el.getBoundingClientRect().top")
+    assert 0 <= top < size[1] - 16, "the page goes to the beginning"
+    page.wait_for_timeout(QUIET)
+    button.scroll_into_view_if_needed()
+    page.wait_for_timeout(QUIET)
+    button.click()
+    expect(page.locator("#board-pane")).to_contain_text("You answered: Allow")
+    assert delivered[-1] == ("a-2", "y")
+
+
+@pytest.mark.parametrize("change", ["quote", "note", "later"])
+def test_another_message_after_a_lost_receipt_is_another_message(dispatcher_page, seeded, change):
+    """Only the same message goes out again as the same one: not with another quote or mode, and not the same words written later."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    root = _job(conn, tid)
+    now = time.time()
+    with conn:
+        plans = [mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=root, body=f"Plan {name}", sender_verified=True, now=now - 90 + i)
+                 for i, name in enumerate("AB")]
+        _turn(conn, "web-sid", now - 200, now - 80)
+        _pr(conn, "web-sid", 7, now)
+    _open(page)
+    page.locator('#board [data-card="session:web-sid"] .open').click()
+    field = page.locator("#reply-body")
+    quote = lambda name: page.locator("#board-pane #reply-history article", has_text=f"Plan {name}").get_by_role("button", name="Reply").click()
+    if change == "quote":
+        quote("A")
+    page.route("**/api/messages", lambda route: (route.fetch(), route.abort()) if change == "later" else route.abort())
+    field.fill("Yes, do this one")
+    field.press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text("Save not confirmed")
+    page.unroute("**/api/messages")
+    if change == "quote":
+        quote("B")
+    elif change == "note":
+        page.locator("#reply-mode").select_option("note")
+    else:
+        field.fill("")
+        field.fill("Yes, do this one")
+    field.focus()
+    field.press("Enter")
+    expect(field).to_have_value("")
+    rows = conn.execute("SELECT body, refs, priority FROM message WHERE sender='user' ORDER BY created_at").fetchall()
+    assert {body for body, _, _ in rows} == {"Yes, do this one"}
+    if change == "quote":
+        assert [json.loads(refs) for _, refs, _ in rows] == [["#" + plans[1]]]
+    elif change == "note":
+        assert len(rows) == 1 and rows[0][2] != "wake"
+    else:
+        assert len(rows) == 2
+
+
+def test_the_box_takes_the_rest_when_the_agent_ends(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 60)
+    _open(page)
+    _card(page, "session:a").locator(".open").click()
+    field = page.locator("#reply-body")
+    field.click()
+    page.keyboard.type("Please stop before")
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='a'", (time.time(),))
+        conn.execute("UPDATE task SET state='done', done_at=? WHERE owner='a'", (time.time(),))
+    _refresh(page)
+    page.wait_for_timeout(700)
+    page.keyboard.type(" you delete the table")
+    expect(field).to_have_value("Please stop before you delete the table")
+    expect(page.locator("#reply-send")).to_be_disabled()
+    page.locator("#board-pane .x").click()
+    expect(page.locator("#board-log")).to_contain_text('was not sent. "Please stop before you delete the table"')

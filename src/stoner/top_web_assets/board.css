@@ -140,6 +140,8 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
 
 /* The chat next to the board. */
 #board-pane { flex: none; width: clamp(24rem, 32vw, 36rem); box-sizing: border-box; min-height: 0; margin-inline-start: 1rem; padding: 0; display: flex; flex-direction: column; overflow: auto; border: 1px solid var(--line); border-bottom: 0; border-radius: .6rem .6rem 0 0; background: var(--surface); }
+/* The browser would keep the message box in place when a request comes, and move the "Allow" of the new one under the hand. */
+#board-pane, #board-pane .requests { overflow-anchor: none; }
 #board-pane > header { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; padding: 1rem 1.2rem .8rem; border-bottom: 1px solid var(--line); }
 #board-pane .top { display: flex; gap: .5rem; align-items: start; }
 #board-pane .news { flex: none; min-height: 2.2rem; padding: .3rem .6rem; border: 1px solid var(--wait); border-radius: .4rem; background: var(--tray); color: var(--ink); font-size: var(--small); font-variant-numeric: tabular-nums; }

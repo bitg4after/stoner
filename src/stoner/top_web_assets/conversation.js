@@ -151,7 +151,8 @@ const conversation = (() => {
     const enabled = (draft.mode === "answer" ? canAnswer(row) : Boolean(row.message?.to)) && !stale && !draft.sending && !draft.answered && !live?.closed;
     const blocked = live && (live.busy || (draft.mode === "steer" && row.pending) || (draft.mode === "queue" && live.queued));
     const note = draft.mode === "note";
-    field.readOnly = !enabled;
+    // The agent can end while the user writes to it on the board. The box takes the rest, which goes into the log with the beginning.
+    field.readOnly = !enabled && !(row.apart && !row.message?.to && !draft.sending);
     mode.disabled = !enabled;
     field.maxLength = answering && webQuestion(row) ? 2000 : 4000;
     field.placeholder = answering ? text().replyHint : beside(current) ? text().aside : webQuestion(row) && !note ? text().chatHint : text().write;
@@ -174,6 +175,7 @@ const conversation = (() => {
   function change() {
     const {draft} = current;
     draft.body = field.value;
+    if (draft.agent && !draft.body.trim()) draft.payload = draft.signature = null;  // thrown away: the same words written later are another message
     draft.mode = mode.value;
     draft.feedback = "";
     if (mode.value && draft.address === identity(current.row)) draft.rejected = false;
@@ -604,7 +606,8 @@ const conversation = (() => {
     if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""}, row.apart && {aside: true});
     if (!direct && draft.quote) payload.quote = draft.quote.id;
     // Nobody knows whether the last try arrived. The same words go out as the same message, whatever changed since, and count once.
-    const again = !direct && Boolean(payload.body) && draft.uncertain && draft.payload?.body === payload.body && draft.payload.to === payload.to;
+    const again = !direct && Boolean(payload.body) && draft.uncertain && Boolean(draft.payload) &&
+      ["to", "body", "quote", "mode"].every(part => draft.payload[part] === payload[part]);
     if (again) payload = draft.payload;
     else draft.payload = payload;
     const signature = JSON.stringify(payload);

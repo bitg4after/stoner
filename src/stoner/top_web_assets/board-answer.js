@@ -30,6 +30,7 @@ const boardAnswers = (() => {
       elsewhere: "이 요청이 있는 화면 열기", retry: "전달됐는지 알 수 없습니다. 같은 답을 다시 보내도 두 번 전달되지 않습니다.",
       check: "이미 전달됐을 수 있습니다. 대화를 확인한 뒤 다시 답해 주세요.",
       still: "답을 보냈지만 에이전트가 아직 기다리고 있습니다.", closed: "질문이 그사이 닫히거나 바뀌었습니다.",
+      begin: "아직 보내지 않았습니다. 처음부터 읽고 다시 눌러 주세요.",
       astray: "보내지 않았습니다. 화면에 보이는 에이전트와 받을 에이전트가 다릅니다. 카드를 다시 열어 주세요.",
       unsent: asked => `보내기 전에 닫힌 질문: "${asked}"`, elsewhereSaid: (asked, said) => `다른 창에서 이미 답한 질문: "${asked}" 보낸 답: ${said}`, wrote: said => `보낸 말: ${said}`, inChat: "대화에서 보내기", discard: "지우기", about: (asked, body) => asked ? `"${asked}" 질문에 대한 내 답입니다: ${body}` : body,
       missed: (said, why) => `전달되지 않은 답: ${said}. ${why}`,
@@ -39,6 +40,7 @@ const boardAnswers = (() => {
       elsewhere: "Open the page with this request", retry: "It is unknown whether this arrived. Sending the same answer again delivers it only once.",
       check: "It may have arrived. Check the chat before you answer again.",
       still: "Your answer was sent, but the agent is still waiting.", closed: "The question closed or changed in the meantime.",
+      begin: "Not sent yet. Read it from its beginning, then press again.",
       astray: "Not sent: it would have gone to another agent than the one on the screen. Open the card again.",
       unsent: asked => `The question closed before you sent this: "${asked}"`, elsewhereSaid: (asked, said) => `You answered this question in another window: "${asked}" You answered: ${said}`, wrote: said => `You wrote: ${said}`, inChat: "Send in the chat", discard: "Discard", about: (asked, body) => asked ? `My answer to "${asked}": ${body}` : body,
       missed: (said, why) => `Not delivered: ${said}. ${why}`,
@@ -76,12 +78,46 @@ const boardAnswers = (() => {
     return (at?.card ?? at?.chat) !== card.id || Boolean(card.session) && card.session !== to;
   }
 
+  // The other last check: what is being answered was on the screen from its beginning. A second request of the same agent can bring its
+  // "Allow" to where the first one was, with only the end of its command in view.
+  const begun = new Map();  // for how long the first line was in view, by place, question and text
+  const asks = box => document.getElementById(box.getAttribute("aria-describedby")?.split(" ").at(-1));
+  const place = box => [box.closest("#board, #board-pane")?.id, box.dataset.asks, asks(box)?.textContent].join("\n");
+  function inView(el) {
+    if (!el) return false;
+    const {top, bottom} = el.getBoundingClientRect(), line = Math.min(bottom, top + 16);
+    if (line <= top || top < -1 || line > innerHeight + 1) return false;
+    for (let up = el.parentElement; up && up !== document.body; up = up.parentElement) {
+      if (up.scrollHeight <= up.clientHeight + 1 || getComputedStyle(up).overflowY === "visible") continue;
+      const box = up.getBoundingClientRect();
+      if (top < box.top - 1 || line > box.bottom + 1) return false;
+    }
+    return true;
+  }
+  function watch(area) {
+    const here = new Set();
+    for (const box of area.querySelectorAll(".answer[data-asks]")) {
+      const key = place(box), so = begun.get(key) || 0;
+      here.add(key);
+      if (so < QUIET && inView(asks(box))) begun.set(key, so + 100);
+    }
+    for (const key of begun.keys()) if (key.startsWith(area.id + "\n") && !here.has(key)) begun.delete(key);
+  }
+
   async function send(row, card, box, said, answer, more) {
     const state = entry(row), {ask} = row;
     if (state.sending || state.done) return;
     if (astray(row, card, box)) {
       state.error = text().astray;
       return changed(card, state);
+    }
+    if (!(begun.get(place(box)) >= QUIET || inView(asks(box)))) {  // now in view together with the button: all of it is
+      state.error = text().begin;
+      changed(card, state);
+      const again = [...document.querySelectorAll(".answer[data-asks]")].find(el => el.dataset.asks === state.key), says = again && asks(again);
+      says?.scrollIntoView({block: "start"});
+      says?.animate([{opacity: .35}, {opacity: 1}], {duration: QUIET, easing: "ease-in"});
+      return;
     }
     // The token, or the time this wait began, names one question. The server refuses the answer if it is no longer open.
     const payload = ask.token ? {token: ask.token, answer, ...more} :
@@ -156,7 +192,7 @@ const boardAnswers = (() => {
   function controls(row, card, {pane = false, cut = false, open, asked = ""}) {
     const state = entry(row), {ask} = row, t = text(), id = key(row), what = kind(row);
     // A changed assignment draws the controls again, with the address that the server will accept.
-    const box = make("div", {class: "answer", role: "group", "aria-label": t.to(card.title), "data-to": JSON.stringify([row.message?.replyTo, row.binding])});
+    const box = make("div", {class: "answer", role: "group", "aria-label": t.to(card.title), "data-asks": id, "data-to": JSON.stringify([row.message?.replyTo, row.binding])});
     if (state.sending) return add(box, report(card, t.sending(state.said), "said"));
     if (state.error) box.append(report(card, state.error, "refused"));
     if (ask.listed && !pane) return add(box, button("open:" + id, t.openToSee, open, {class: "opens"}));
@@ -216,6 +252,7 @@ const boardAnswers = (() => {
     setInterval(() => {
       // Hidden or under the chat: the time starts again when they can be pressed.
       if (document.hidden || area.closest("[inert]") || !area.getClientRects().length) return known.clear();
+      watch(area);
       const now = performance.now(), next = new Map();
       let scrolled = false;
       for (const el of area.querySelectorAll(PRESSED)) {
