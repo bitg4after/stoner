@@ -191,8 +191,13 @@ def close_reports(conn, role, sid, now):
 
 
 def remind(conn, now):
+    from stoner import news
     active = set()
-    for sid, role in _owners(conn):
+    owners = _owners(conn)
+    # Run before any reminder writes, so the model never waits inside a write transaction.
+    if news.enabled(conn):
+        owners = sorted(owners, key=lambda pair: pair[1] != "dispatcher")
+    for sid, role in owners:
         level, hours = policy(conn, role)
         ref = f"{role}/{sid}"
         if level != "high":
@@ -201,12 +206,17 @@ def remind(conn, now):
         row = conn.execute("SELECT since FROM watchdog WHERE kind='autonomy' AND ref=?", (ref,)).fetchone()
         if not row:
             conn.execute("INSERT OR IGNORE INTO watchdog(kind,ref,since) VALUES ('autonomy',?,?)", (ref, now))
-        elif now - row[0] >= hours * 3600 and conn.execute(
+            continue
+        if now - row[0] < hours * 3600:
+            continue
+        summary = news.work(conn, now, row[0]) if role == "dispatcher" else ""
+        if conn.execute(
                 "UPDATE watchdog SET since=? WHERE kind='autonomy' AND ref=? AND since=?", (now, ref, row[0])).rowcount:
             # MCP 메모는 아무 세션이나 남길 수 있으므로 담당자가 쓴 것만 셈
             count = sum(author == sid for _, _, author in _entries(conn, role, row[0], limit=-1))
             mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
-                         body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요.")
+                         body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요."
+                         + ("\n" + summary if summary else ""))
     # Avoid acquiring a write lock during an idle watchdog pass.
     stale = [(kind, ref) for kind, ref in conn.execute(
         "SELECT kind,ref FROM watchdog WHERE kind='autonomy' OR (kind='autonomy-context' AND NOT EXISTS "

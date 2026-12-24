@@ -907,6 +907,20 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
             "이 태그의 열린 할 일 없음 — t 로 태그 바꾸기" if tag_filter else
             "이 상태 할 일 없음 — f 로 거르기 바꾸기" if state_filter else
             "열린 할 일 없음\ndispatcher 나 세션에 일을 맡기면 여기에 보임").split("\n")]
+    from stoner import news
+    if not tag_filter and not state_filter and news.enabled(conn):
+        rows = news.inbox(conn)
+        ko = i18n.lang() == "ko"
+        labels = {"urgent": "긴급", "work": "업무", "ignore": "무시", "pending": "요약 전", "failed": "요약 못 함"}
+        counts = news.counts(conn)
+        total, ignored = sum(counts.values()), counts.get("ignore", 0)
+        title = f"소식함 전체 {total} · 무시 {ignored}" if ko else f"News · Total {total} · Ignored {ignored}"
+        if total > len(rows):
+            title += f" · 최근 {len(rows)}건" if ko else f" · Latest {len(rows)}"
+        items.append(Item(title, bold=True))
+        for row in rows:
+            label = labels[row["category"]] if ko else row["category"]
+            items.append(Item(f"{label} · {row['url']}", sub=row["summary"]))
     shown = tasks.t("최근 완료") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
     waiting = sum(r.shown_state == "waiting-user" for r in open_rows)
     return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else "")

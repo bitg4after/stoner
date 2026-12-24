@@ -19,6 +19,8 @@ from stoner import workapprove
 from stoner import sync as sync_mod
 
 _EN = {
+    "소식함 켜기 (on | off, 기본 off)": "Enable news digest (on | off, default off)",
+    "소식함 요약 명령 (기본 claude -p --model sonnet)": "News command (default claude -p --model sonnet)",
     "권한 생략 모드: auto(기본, 승인된 폴더에서 자동) | explicit(--bypass 를 쓸 때만)":
         "worker permission mode: auto (default, automatic in approved directories) | explicit (requires --bypass)",
     "승인된 폴더에서 이 작업 세션의 권한 확인을 생략 (--to new)":
@@ -1296,6 +1298,8 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in workapprove.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in engine_capabilities.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in engine_contract.SETTINGS.items()},
+               "news_digest": "소식함 켜기 (on | off, 기본 off)",
+               "news_summarizer": "소식함 요약 명령 (기본 claude -p --model sonnet)",
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
 # + M3 범위 판정 켜기 (scope_matching=on 은 승인된 값일 때만 허용, compare·off 는 승인 없이도 그대로)
@@ -1306,7 +1310,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
 WORKER_BYPASS = "worker_permission_bypass_dirs"  # ingress.WORKER_BYPASS (cli 는 ingress 를 늦게 읽음)
 TRUSTED_ROOTS = "trusted_roots"  # ingress.TRUSTED_ROOTS: 같은 터미널 숫자 승인
 DIR_LISTS = (WORKER_BYPASS, TRUSTED_ROOTS)
-APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
+APPROVED_KEYS = (*store.APPROVED_COMMANDS, "news_summarizer", *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
                  *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING, *workapprove.ENABLING,
                  *DIR_LISTS)
 # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
@@ -1465,6 +1469,10 @@ def _config_key(key: str) -> str:
 def cmd_config(args: argparse.Namespace) -> None:
     if args.action in ("set", "unset") and args.key:
         _config_key(args.key)
+    if args.action == "set" and args.key == "news_summarizer":
+        from stoner import news
+        if not news.COMMAND.fullmatch(args.value):
+            raise SystemExit("news_summarizer: claude -p --model MODEL")
     conn = store.connect()
     with conn:
         if args.action == "set":
@@ -1516,7 +1524,7 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_capabilities.EXPLICIT_MODES)}")
             elif args.key in engine_contract.SETTINGS and args.value not in engine_contract.TARGET_VALUES:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_contract.TARGET_VALUES)}")
-            elif args.key in workapprove.SETTINGS and args.value not in ("on", "off"):
+            elif (args.key == "news_digest" or args.key in workapprove.SETTINGS) and args.value not in ("on", "off"):
                 raise SystemExit(f"{args.key}: on | off")
             elif args.key in DIR_LISTS:
                 from stoner import ingress

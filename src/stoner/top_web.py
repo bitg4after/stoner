@@ -629,6 +629,10 @@ class Handler(BaseHTTPRequestHandler):
                 conn, rows = server.dashboard._connection(), snapshot["rows"]
                 snapshot = {**snapshot, "rows": top_history.with_questions(conn, view, rows)}
                 if view == "tasks":
+                    from stoner import news
+                    if news.enabled(conn):
+                        snapshot["news"] = news.inbox(conn)
+                        snapshot["newsCounts"] = news.counts(conn)
                     snapshot["previews"] = top_history.task_previews(conn, rows)
         except Unavailable as e:
             self._json(503, {"error": str(e)})

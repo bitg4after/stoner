@@ -8,6 +8,19 @@ import zlib
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS watch_news (
+    id INTEGER PRIMARY KEY,
+    event_key TEXT NOT NULL UNIQUE,
+    is_dm INTEGER NOT NULL DEFAULT 0,
+    url TEXT NOT NULL,
+    content TEXT NOT NULL,
+    received REAL NOT NULL,
+    category TEXT,
+    summary TEXT,
+    classified REAL
+);
+CREATE INDEX IF NOT EXISTS watch_news_received ON watch_news(received, id);
+CREATE INDEX IF NOT EXISTS watch_news_category ON watch_news(category, id);
 CREATE TABLE IF NOT EXISTS watcher_state (
     source TEXT PRIMARY KEY,
     snapshot TEXT NOT NULL
