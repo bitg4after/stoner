@@ -188,7 +188,7 @@ def snapshot(conn, now, responses) -> dict:
         if rows:
             made.update(task=rows[0].task.id, title=title(rows[0].task.title))
         elif past:
-            made.update(task=past[0], title=title(past[1]))
+            made.update(task=past[0], title=title(past[1]), past=True)  # it is over: nothing is left to finish
         else:
             made["title"] = web._text(leads.get(sid) or info.get("title") or sid[:8])
         if len(rows) > 1:
@@ -256,22 +256,29 @@ def snapshot(conn, now, responses) -> dict:
             cards[key] = card(key, BACKLOG, "goal", None, title=web._text(name), goals=[name], due=group["due"],
                               results=[group["done"], group["total"]], workers=len(group["workers"]))
 
-    shown = {made.get("task") for made in cards.values() if made["column"] != DONE}
+    shown, ready = {made.get("task") for made in cards.values() if made["column"] != DONE}, {}
     for row in finished:
         task, key = row.task, f"task:{row.task.id}"
+        ready[f"session:{task.owner}"] = max(row.latest_completion, ready.get(f"session:{task.owner}", 0))
         if task.id not in shown:
             repo = _repo(conn, task.owner) if task.owner else ""
             cards[key] = card(key, DONE, task.state, row.latest_completion, task=task.id, title=title(task.title),
                               goals=goals_of([task.id]), repo=repo, session=task.owner,
                               agent=web._text(_named(conn, task.owner).get("agent")))
+    for sid, info in live.items():  # open, but it holds nothing: it stays in sight, and more work can be given to it
+        if f"session:{sid}" not in cards and sid not in dispatchers:
+            cards[f"session:{sid}"] = card(
+                f"session:{sid}", DONE, "free", info["turn_ended"] or info["seen"] or None, title=web._text(info["title"]) or title((_past_task(conn, sid, now) or (0, sid[:8]))[1]),
+                session=sid, agent=web._text(info["agent"]), repo=_repo(conn, sid), busy=lanes.view_state(conn, sid, now) == lanes.RUNNING)
     for made in cards.values():
         made["goals"] = [web._text(name) for name in made["goals"]]
-    resting = [sid for sid in live if f"session:{sid}" not in cards and sid not in dispatchers]
     return {
+        # An agent whose work was finished just now is what the user looks for next, however long it has been silent.
         "cards": sorted(cards.values(), key=lambda made: (
-            COLUMNS.index(made["column"]), (made["since"] or 0) * (1 if made["column"] == MINE else -1), made["id"])),
+            COLUMNS.index(made["column"]), max(made["since"] or 0, ready.get(made["id"], 0) if made["status"] == "free" else 0) *
+            (1 if made["column"] == MINE else -1), made["id"])),
         "goals": [web._text(group["name"]) for group in groups],
-        "ownActions": len(own), "resting": len(resting),
+        "ownActions": len(own),
     }
 
 

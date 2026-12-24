@@ -12,6 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - **Needs you** shows what you answered next to how far the work got, in a connected browser.
 - **Messages** shows the message you open, and a line of each reply in the list. It used to open the chat of the recipient, where the reply could not be read. Only a connected browser gets the text, and only of verified assignments and their replies. Values that look like secrets stay hidden.
 - **Tasks**, **Messages** and **Memos** open what you select in a pane at the right, as the board does. The list stays where it is, the request and the message box are at the end of the pane, and its head shows the state, the number and how long it has waited. A narrow window shows the pane over the list, a phone on the whole screen.
+- Drag a card on the **Board** to finish a task, to put finished work back into the backlog, or to ask the dispatcher for an agent or a merge. Columns light up where the card can go and say why not elsewhere. Nothing is sent for 8 seconds, so **Undo** leaves no trace; reloading or closing the page, or a computer that goes to sleep, sends nothing either. An agent without work stays on the board, under **Finished**. The **⋯** menu and `M` do the same without a mouse. A drag never allows a command and never merges.
 
 ### Changed
 
