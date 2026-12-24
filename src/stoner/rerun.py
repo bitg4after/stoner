@@ -12,6 +12,7 @@
 - 등록 규칙(userrun.request: 허용 폴더·열린 요청 5건·다른 사람 요청을 처리 중인 세션)도 그대로
 - 등록은 관리 회차가 함 (받기 흐름은 무엇을 다시 받을지만 남김)"""
 import hmac
+import json
 import re
 import secrets
 import sqlite3
@@ -187,6 +188,10 @@ def origin_lines(conn, row: dict, now: float) -> list[str]:
     return out + [t("⚠️ 그 뒤에 상황이 바뀌었을 수 있음 — 아직 필요한지 확인")] if now - first > OLD_SEC else out
 
 
+def _same(conn, requester: str | None, by: str) -> bool:
+    return requester is not None and by in (requester, store.resolve_session(conn, requester))
+
+
 def drop(conn, run_id: str, now: float, by: str, why: str | None = None, source: str = "cli", refused: bool = False) -> list[str]:
     """더는 필요 없는 요청을 거둠 (누구나: 줄이는 쪽이라 안전). 열려 있으면 취소하고, 실행되지 않고 끝났으면 다시 받을 수 없게 함.
     사용자가 이미 다시 받았으면 그 새 요청도. 거둔 ID 들 (없으면 빈 목록). 커밋은 부른 쪽."""
@@ -202,14 +207,15 @@ def drop(conn, run_id: str, now: float, by: str, why: str | None = None, source:
             continue
         seen.add(rid)
         todo += [r[0] for r in conn.execute("SELECT ref FROM watchdog WHERE kind = ? AND tried LIKE ?", (ORIGIN_KIND, f"%:{rid}"))]
+        # 등록한 세션을 이어받은 세션이 거둔 것도 자기 것
         who = again.get(rid) or next((r["requester"] for r in userrun._rows(conn, "id = ?", (rid,))), None)
-        if userrun.cancel(conn, rid, now, why, tell=who != by, source=source, refused=refused):
+        if userrun.cancel(conn, rid, now, why, tell=not _same(conn, who, by), source=source, refused=refused):
             out.append(rid)
         elif rid in again:
             conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES (?, ?, ?, 0, ?)",
                          (SKIP_KIND, rid, now, now))
             userrun._event(conn, now, rid, "withdrawn", source=source, by=by, why=why)
-            if who != by:  # '사용자가 다시 받을 수 있으니 기다리라' 고 알려 둔 세션이 계속 기다리지 않게
+            if not _same(conn, who, by):  # '사용자가 다시 받을 수 있으니 기다리라' 고 알려 둔 세션이 계속 기다리지 않게
                 userrun._tell(conn, who, rid, t("사용자가 거둠: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것", why=why)
                               if refused else t("만료된 이 요청을 거둠: {why} → 사용자가 다시 받을 수 없음. 기다리지 말 것, 아직 필요하면 다시 등록하기 전에 사용자에게 물을 것", why=why),
                               now, wake=True)
@@ -287,6 +293,10 @@ def _confirm_text(conn, row: dict, now: float) -> str:
                         h=int(OLD_SEC // 3600))])
 
 
+def _ask_text(conn, row: dict, now: float) -> str:
+    return _confirm_text(conn, row, now) + "\n" + t("아직 필요한 요청이면 [⚠️ 그래도 다시 받기]")
+
+
 def _check_need(run_id: str, now: float) -> None:
     with _lock():
         if not 0 <= now - _asked.get(run_id, -REMIND_SEC) < REMIND_SEC and run_id not in _ask:
@@ -320,7 +330,7 @@ def again(conn, now: float, run_id: str | None = None, ext: str = ""):
         if full := _full(conn, now):
             return userrun.Hit(full)
         with _lock():
-            first, seen = _typed.pop(row["id"], (None, ""))
+            first, seen = _typed.get(row["id"], (None, ""))
         if _old(conn, row, now) and (first is None or not ext or seen == ext or not 0 <= now - first <= CONFIRM_SEC):
             with _lock():
                 _typed[row["id"]] = now, ext
@@ -381,19 +391,24 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
     from stoner import userrun
     with _lock():
         card = _card
-        if (card and card.asking and card.first and hmac.compare_digest(card.first[0], nonce)
-                and hmac.compare_digest((m.markup or "").encode(), card.first[1].encode())):
-            # 확인 글로 못 바꿔 화면에 옛 버튼이 남음 → 누르기 전으로 되돌리고 처음 누른 것처럼 (확인은 건너뛰지 못함)
-            (card.nonce, card.shown), card.asking, card.first = card.first, None, None
-        if (card is None or card.id != ref or not hmac.compare_digest(card.nonce, nonce) or not m.reply_to_ext
+        # 확인 글로 못 바꿔 화면에 앞 버튼이 남았을 수 있음 → 앞 버튼은 처음 누른 것처럼 받음 (확인은 건너뛰지 못함: 'Y' 는 안 됨)
+        front = bool(card and card.asking and card.first and act != "Y" and hmac.compare_digest(card.first[0], nonce))
+        if (card is None or card.id != ref or not front and not hmac.compare_digest(card.nonce, nonce) or not m.reply_to_ext
                 or m.reply_to_ext != card.external_id or cfg.chat != card.thread_ref or (act == "Y") > bool(card.asking)
-                or act.startswith("y") and card.asking):
+                or act.startswith("y") and card.asking and not front):
             return tap(t("이미 처리됐거나 바뀐 버튼"), m)
-        if not userrun.markup_ok(m, card.shown, data):
+        if not userrun.markup_ok(m, card.first[1] if front else card.shown, data):
             return tap(t("버튼이 바뀜 — 봇 토큰 유출 의심"), m)
+        again_same = front and act != "y" and act != "n" and card.items[int(act[1:]):int(act[1:]) + 1] == (card.asking,)
+        if front and not again_same:
+            (card.nonce, card.shown), card.asking, card.first = card.first, None, None
     if act != "n" and (full := _full(conn, now)):
         return userrun.Hit(None, callback=full)  # 버튼은 그대로 둠
     rows = {r["id"]: r for r in expired(conn, now, hidden=True)}
+    if again_same and card.asking in rows:  # 같은 요청을 또 누름 → 같은 확인 글 (버튼 값도 그대로라 어느 쪽이 화면에 남아도 됨)
+        card.asked_at = now
+        return userrun.Hit(None, callback=t("만든 지 오래된 요청 — 한 번 더 확인"), edit=_ask_text(conn, rows[card.asking], now),
+                           buttons=[[(label, d) for label, d in line] for line in json.loads(card.shown)])
     if card.asking and (act == "n" or card.asking not in rows or not 0 <= now - card.asked_at <= CONFIRM_SEC):
         repost()  # 목록으로 (지금 상태로 새로 올림)
         with _lock():
@@ -420,7 +435,7 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
                 card.shown = userrun.markup_of(buttons)
             _check_need(want[0], now)
             return userrun.Hit(None, callback=t("만든 지 오래된 요청 — 한 번 더 확인"), buttons=buttons,
-                               edit=_confirm_text(conn, rows[want[0]], now) + "\n" + t("아직 필요한 요청이면 [⚠️ 그래도 다시 받기]"))
+                               edit=_ask_text(conn, rows[want[0]], now))
     if act != "n" and not want:  # 안내를 올린 뒤에 거뒀거나 6시간을 넘김 → 지금 목록을 다시 보임
         repost()
         return tap(t("이미 처리됐거나 바뀐 버튼"), m)
@@ -616,9 +631,7 @@ def flush(conn, ch, now: float, log) -> None:
     buttons, items = _buttons(conn, rows, now, base) if use_buttons else (None, ())
     if old and edit and not fresh:
         done = _try(lambda: edit(cfg.chat, old, text, buttons) if buttons else edit(cfg.chat, old, text), log)
-        if not done and card.ids == ids and not card.asking:  # 'n시간 전' 만 바뀐 것 → 새 글로 울리지 않고 옛 글을 그대로 씀
-            card.text = text
-            _held_until = 0.0
+        if not done and card.ids == ids and not card.asking:  # 'n시간 전' 만 바뀐 것 → 새 글로 울리지 않고 잠시 뒤 다시 고침
             return
         ext = old if done else None
     else:

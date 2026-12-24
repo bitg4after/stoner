@@ -286,6 +286,7 @@ _EN = {
         "withdraw the earlier request this one replaces (repeatable). The user can no longer get it again, even if it had expired",
     "더는 필요 없는 요청 거두기: 열린 것은 취소, 만료된 것은 사용자가 다시 받을 수 없게 함":
         "withdraw a request that is no longer needed: an open one is cancelled, an expired one can no longer be got again",
+    "거두는 세션 ID (기본: 현재 세션)": "session ID that withdraws it (default: the current session)",
     "거두는 이유 한 줄 (기록에 남음)": "why it is withdrawn, one line (kept in the log)",
     "#{id} 거둘 것이 없음 (이미 실행 중이거나 끝났거나, 다시 받을 수 있는 시간이 지남)":
         "#{id} nothing to withdraw (it is running or done, or can no longer be got again)",
@@ -2372,6 +2373,7 @@ def add_parser(sub, duration) -> None:
     sh.add_argument("id")
     cn = rs.add_parser("cancel", help=t("더는 필요 없는 요청 거두기: 열린 것은 취소, 만료된 것은 사용자가 다시 받을 수 없게 함"))
     cn.add_argument("id")
+    cn.add_argument("--from", dest="sender", help=t("거두는 세션 ID (기본: 현재 세션)"))
     cn.add_argument("--why", help=t("거두는 이유 한 줄 (기록에 남음)"))
 
 
@@ -2485,7 +2487,7 @@ def main(args) -> None:
     elif args.run_cmd == "cancel":
         from stoner import rerun
         with conn:
-            done = rerun.drop(conn, args.id, now, os.environ.get("CLAUDE_CODE_SESSION_ID") or "user", _clean(args.why or "") or None)
+            done = rerun.drop(conn, args.id, now, args.sender or os.environ.get("CLAUDE_CODE_SESSION_ID") or "user", _clean(args.why or "") or None)
         if not done:
             raise SystemExit(t("#{id} 거둘 것이 없음 (이미 실행 중이거나 끝났거나, 다시 받을 수 있는 시간이 지남)", id=args.id.lstrip("#")))
         print("\n".join(t("#{id} 취소함", id=i) for i in done))

@@ -3363,3 +3363,60 @@ def test_forged_origin_row_does_not_stop_other_requests(env):
         env.conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, tried) VALUES (?, ?, ?, 0, ?)",
                          (rerun.ORIGIN_KIND, run_id, T0, b"\xff"))
     assert announce(env)
+
+
+def test_double_tap_on_an_old_request_leaves_a_working_confirmation(benv, env):
+    """두 번째 누름의 글 고치기만 실패해도, 화면에 남은 첫 확인 글의 버튼이 통해야 함."""
+    (old,) = let_expire(env, script(env, "old.sh"))
+    rerun_round(env, OLD)
+    ext, _ = again_card(env)
+    before = env.ch.markups[ext]
+    pick = item_button(env, ext, "old.sh")
+    press(env, pick, ext, now=OLD + 1)
+    confirm = env.ch.markups[ext]
+    press(env, pick, ext, n=71, now=OLD + 2, markup=userrun.markup_of(before))
+    env.ch.markups[ext] = confirm
+    press(env, item_button(env, ext, "그래도"), ext, n=72, now=OLD + 3)
+    assert rerun._wanted == [old]
+
+
+def test_refused_press_does_not_cancel_a_pending_confirmation(benv, env):
+    (old,) = let_expire(env, script(env, "old.sh"))
+    rerun_round(env, OLD)
+    ext, _ = again_card(env)
+    pick = item_button(env, ext, "old.sh")
+    press(env, pick, ext, now=OLD + 1)
+    press(env, pick, ext, n=71, now=OLD + 2, markup="[]")
+    press(env, pick[:-2] + "Y", ext, n=72, now=OLD + 2, markup=userrun.markup_of([[("x", pick[:-2] + "Y")]]))
+    assert rerun._card.asking == old and not rerun._wanted
+    press(env, item_button(env, ext, "그래도"), ext, n=73, now=OLD + 3)
+    assert rerun._wanted == [old]
+
+
+def test_age_update_that_reached_the_screen_but_was_reported_as_failed_is_repaired(benv, env, monkeypatch):
+    let_expire(env, script(env, "a.sh"))
+    ext, _ = again_card(env)
+    sent, real = len(env.ch.sent), env.ch.edit_message
+    with monkeypatch.context() as m:
+        m.setattr(env.ch, "edit_message", lambda *a, **k: (real(*a, **k), (_ for _ in ()).throw(ChannelError("timeout"))))
+        rerun_round(env, T0 + HOUR + 1)
+    rerun_round(env, T0 + HOUR + 2 + rerun.RETRY_SEC)
+    press(env, env.ch.markups[ext][0][0][1], ext, now=T0 + HOUR + 70)
+    assert len(rerun._wanted) == 1 and len(env.ch.sent) == sent
+
+
+@pytest.mark.parametrize("who", ["continued", "--from"])
+def test_a_session_is_not_told_about_its_own_withdrawal(env, monkeypatch, who):
+    (old,) = let_expire(env, script(env))
+    n = len(told(env))
+    if who == "continued":
+        with env.conn:
+            store.insert_session(env.conn, "next-1", "claude", None, "cmux", "/tmp", 1, LATE)
+            env.conn.execute("UPDATE agent_session SET ended_at = ?, continued_in = 'next-1' WHERE session_id = 'agent-1'", (LATE,))
+            rerun.drop(env.conn, old, LATE + 5, "next-1")
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "")
+        monkeypatch.setattr(userrun.time, "time", lambda: LATE + 5)
+        monkeypatch.setattr(sys, "argv", ["stoner", "run", "cancel", old, "--from", "agent-1"])
+        cli.main()
+    assert len(told(env)) == n and told(env, "next-1") == [] and rerun.expired(env.conn, LATE + 6, hidden=True) == []
