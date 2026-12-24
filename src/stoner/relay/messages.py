@@ -29,6 +29,7 @@ KEEP = 90 * 86400            # 메시지 상태·감사 기록 보관
 MESSAGE_TTL = 3 * 86400
 HOPS_MAX = 8                 # 답장 줄기 길이. 에이전트끼리 끝없이 주고받지 않게
 TEXT_MAX = 4000              # /v1/send 와 같음
+LIVE_TOKEN = "(token_hash = ? OR (old_hash = ? AND old_until >= ?))"  # device·agent_token: 지금 토큰, 또는 유예가 안 끝난 바로 앞 토큰
 MOVED = "↪ 승인 위치가 내 PC 로 바뀜 → 그 PC 에 새로 뜨는 승인 글에서 처리"
 ROW = ("id", "digest", "from_user", "from_agent", "from_trust", "to_user", "to_agent", "to_direct", "kind", "context_id",
        "reply_to", "auto", "hops", "state", "place", "device", "round", "hold_id", "button_ext", "data", "created_at", "decided_at",
@@ -37,11 +38,12 @@ ROW = ("id", "digest", "from_user", "from_agent", "from_trust", "to_user", "to_a
 
 @dataclass(frozen=True)
 class Caller:
-    """토큰으로 확인한 부른 쪽. agent 가 있으면 에이전트 토큰, 없으면 기기 토큰(device).
-    둘 다 없으면 Slack 에서 확인한 사람(버튼) — 토큰으로 하는 일(Messages.acting)은 못 함."""
+    """토큰으로 확인한 부른 쪽. agent 가 있으면 에이전트 토큰, 없으면 기기 토큰(device). token 은 인증한 토큰의 해시.
+    토큰이 없으면 Slack 에서 확인한 사람(버튼) — 토큰으로 하는 일(Messages.acting)은 못 함."""
     user: str
     agent: str | None = None
     device: str | None = None
+    token: str | None = None
 
 
 def address(user: str, agent: str | None) -> str:
@@ -67,6 +69,7 @@ class Messages:
     def __init__(self, relay):
         from stoner.relay import server
         self.r, self.db, self.s = relay, relay.db, server
+        self._asking: set[str] = set()  # 지금 공유 앱에 승인 글을 올리는 중인 메시지 (서버가 다시 뜨면 비어 있음 → 이어서 올림)
 
     def _error(self, status: int, code: str, message: str = ""):
         return self.s.RelayError(status, code, message)
@@ -80,8 +83,7 @@ class Messages:
         h, now = self.s._hash(token), self.r.clock()
         with self.r.lock:
             self.db.execute("DELETE FROM agent_token WHERE COALESCE(last_seen, created_at) < ?", (now - self.r.device_ttl,))
-            row = self.db.execute("SELECT token_hash, user_id, name FROM agent_token "
-                                  "WHERE token_hash = ? OR (old_hash = ? AND old_until >= ?)", (h, h, now)).fetchone()
+            row = self.db.execute(f"SELECT token_hash, user_id, name FROM agent_token WHERE {LIVE_TOKEN}", (h, h, now)).fetchone()
             if not row:
                 return None
             self.db.execute("UPDATE agent_token SET last_seen = ? WHERE token_hash = ?", (now, row[0]))
@@ -93,15 +95,19 @@ class Messages:
         return (row[0], row[1] == "direct") if row else None
 
     @contextlib.contextmanager
-    def acting(self, who: Caller):
-        """토큰으로 온 요청이 무엇이든 쓰는 유일한 입구: 잠금과 tx 를 잡고, 인증한 뒤 폐기된 토큰이면 401. 안에서 Slack 을 부르지 말 것."""
+    def acting(self, who: Caller | None):
+        """메시지·에이전트·키·승인 위치·기기·받는 사람 정책을 바꾸는 요청의 입구: 잠금과 tx 를 잡고, 인증한 토큰이 그사이 안 통하게 됐으면 401.
+        None 은 Slack 에서 확인한 본인(버튼). 안에서 Slack 을 부르지 말 것."""
         with self.r.cond, self.db.tx():
-            self.connected(who)
+            if who:
+                self.connected(who)
             yield
 
     def connected(self, who: Caller) -> None:
-        """인증한 뒤 지금까지 토큰이 폐기되지 않았는지 (아니면 401). lock 안에서."""
-        if not (self._agent(who.user, who.agent) if who.agent else self._linked(who.user, who.device)):
+        """처음 인증한 바로 그 토큰이 지금도 통하는지: 끊거나 폐기했거나, 교체한 뒤 유예가 지났으면 401. lock 안에서."""
+        table = "agent_token" if who.agent else "device"
+        if not self.db.execute(f"SELECT 1 FROM {table} WHERE user_id = ? AND {LIVE_TOKEN}",
+                               (who.user, who.token, who.token, self.r.clock())).fetchone():
             raise self._error(401, "unauthorized", "the token was revoked")
 
     def _linked(self, user: str, device: str | None) -> bool:
@@ -340,15 +346,17 @@ class Messages:
         if old:  # 같은 요청을 다시 보냄 (답을 못 받은 재시도) → 처음 결과. 남의 id 여도 있는지만 알 수 있음
             if old["digest"] != digest:
                 raise self._error(409, "id_conflict", "that id was used for a different message")
-            return {"id": old["id"], "state": old["state"]}
+            if not self._unposted(old):
+                return {"id": old["id"], "state": old["state"]}
         with self.r.lock:
             known = self.db.execute("SELECT 1 FROM member WHERE user_id = ? AND linked_at IS NOT NULL", (m["to"],)).fetchone()
         if not known:
             raise self._error(404, "user_unknown", "no linked user by that ID")
         self.r.throttle("send", who.user)  # 에이전트를 여럿 만들어도 늘지 않게 주인 단위로
-        self.r.gate(who.user, m["to"])
+        if not old:  # 이미 저장한 것은 상한에 들어 있음
+            self.r.gate(who.user, m["to"])
         hops = 0
-        if m["reply_to"]:
+        if m["reply_to"] and not old:
             parent, _ = self._mine(who, m["reply_to"])
             hops, m["context_id"] = parent["hops"] + 1, m["context_id"] or parent["context_id"] or parent["id"]
             if hops > HOPS_MAX:
@@ -361,8 +369,17 @@ class Messages:
             found = self._agent(m["to"], m["to_agent"]) if m["to_agent"] else ("", False)
             if not found:
                 raise self._error(404, "agent_unknown", "no such agent")
-            row = self._new_row(who, m, digest, hops, found[1])
-            self._hold(row, name)
+            if not old:
+                row = self._new_row(who, m, digest, hops, found[1])
+                self._hold(row, name)
+            else:  # 저장한 뒤 승인 글을 올리기 전에 서버가 멈췄던 것 → 이어서 함
+                row = self._row("id = ?", (m["id"],))
+                if not row or not self._unposted(row) or row["id"] in self._asking:  # 올리다 실패하면 지우므로 아직 저장됐다고 답하지 않음
+                    raise self._error(503, "try_again", "the same id is being sent")
+                if not row["to_direct"]:
+                    self._to_pc(row, name)
+            if row["place"] == "relay":
+                self._asking.add(row["id"])
         if row["place"] == "relay":
             try:
                 self._ask_owner(row, m["text"])
@@ -371,9 +388,16 @@ class Messages:
                     if self.db.execute("DELETE FROM agent_message WHERE id = ? AND state = 'held' AND place = 'relay'",
                                        (row["id"],)).rowcount:
                         raise
+            finally:
+                self._asking.discard(row["id"])
         self.held_notice(who, row, m["text"])
         with self.r.lock:
             return {"id": row["id"], "state": self._row("id = ?", (row["id"],))["state"]}
+
+    def _unposted(self, row: dict) -> bool:
+        """공유 앱에서 승인할 메시지인데 승인 글이 없음: 올리는 중이거나, 저장한 뒤 서버가 멈춤 → 보낸 쪽이 같은 요청을 다시 보내면 이어서 올림.
+        올렸는데 기록만 못 한 것이면 글이 둘이 되지만 보류 번호가 같아 한 번만 확정됨."""
+        return row["state"] == "held" and row["place"] == "relay" and not row["button_ext"]
 
     def _hold(self, row: dict, name: str) -> None:
         """보류로 저장. 내 PC 에서 승인하는 메시지면 그 기기의 대기열에도. lock·tx 안에서."""
@@ -582,16 +606,10 @@ class Messages:
         """→ 바꿨는지 (이미 그 상태면 False). 안 되면 RelayError. lock·tx 안에서."""
         if (state == "canceled") != (role == "from"):
             raise self._error(403, "forbidden_state", "the sender can only cancel, the recipient cannot")
-        # 내 PC 에서 승인하는 메시지는 배달받은 기기만 승인·거절함. 이미 승인된 것도 다른 기기에는 알려 주지 않음 (두 번 전달되지 않게)
-        if role == "to" and row["place"] == "local" and (row["state"] == "held" or state in ("accepted", "declined")):
-            if row["device"] != who.device:
-                raise self._error(403, "wrong_device", "another device of yours approves this message")
-            if state in ("accepted", "declined") and row["round"] != round_:  # 다른 기기에 다녀온 글: 그 전에 받은 것으로 답하지 못하게
-                raise self._error(409, "wrong_round", "this message was delivered again")
+        if role == "to":
+            self._holder(who, row, state, round_)
         if state == row["state"]:
             return False
-        if row["state"] == "held" and role == "to" and not (row["place"] == "local" and state in ("accepted", "declined")):
-            raise self._error(403, "approval_required", "only the owner's approval can change a held message")
         if row["state"] in FINAL or (state in ORDER and ORDER.index(state) < ORDER.index(row["state"])):
             raise self._error(409, "final", f"already {row['state']}")
         if row["state"] == "held" and state == "accepted" and self._late(row):
@@ -599,6 +617,18 @@ class Messages:
         if not self._finish(row, state):
             raise self._error(409, "final", "changed by another request")
         return True
+
+    def _holder(self, who: Caller, row: dict, state: str, round_) -> None:
+        """받는 쪽이 알리는 상태는 무엇이든 이 메시지를 가진 기기(승인할 기기, 또는 공유 앱에서 승인한 뒤 처음 가져간 기기)가 받은 회차로만.
+        이미 정해진 것도 다른 기기에는 알려 주지 않음 (두 번 전달되지 않게). direct 는 주소가 맞는지 _role 에서 봄."""
+        if row["state"] == "held" and not (row["place"] == "local" and state in ("accepted", "declined")):
+            raise self._error(403, "approval_required", "only the owner's approval can change a held message")
+        if row["to_direct"]:
+            return
+        if row["device"] != who.device:
+            raise self._error(403, "wrong_device", "this message belongs to another device of yours")
+        if row["place"] == "local" and row["round"] != round_:  # 다른 기기에 다녀온 글: 그 전에 받은 것으로 답하지 못하게
+            raise self._error(409, "wrong_round", "this message was delivered again")
 
     def held(self, user: str) -> int:
         """승인을 기다리는 수 (Relay.gate 의 상한). lock 안에서."""
@@ -616,8 +646,8 @@ class Messages:
         with self.r.lock, self.db.tx():
             gone = self._rows("state = 'held' AND (expires_at < ? OR (created_at < ? AND (place = 'relay' OR fetched_at IS NULL)))", (now, old))
             gone = [row for row in gone if self._finish(row, "declined")]
-            self.db.execute("UPDATE agent_message SET state = 'failed' WHERE state = 'accepted' AND fetched_at IS NULL "
-                            "AND place = 'relay' AND decided_at < ?", (old,))
+            for row in self._rows("state = 'accepted' AND fetched_at IS NULL AND place = 'relay' AND decided_at < ?", (old,)):
+                self._finish(row, "failed")
             self.db.execute("DELETE FROM agent_item WHERE created_at < ?", (old,))
             self.db.execute("DELETE FROM agent_message WHERE created_at < ?", (now - KEEP,))
             self.db.execute("DELETE FROM audit WHERE at < ?", (now - KEEP,))

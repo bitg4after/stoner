@@ -380,8 +380,7 @@ class Relay:
         h, now = _hash(token), self.clock()
         with self.lock:
             self.db.execute("DELETE FROM device WHERE COALESCE(last_seen, created_at) < ?", (now - self.device_ttl,))
-            row = self.db.execute("SELECT token_hash, user_id, id, last_ip FROM device "
-                                  "WHERE token_hash = ? OR (old_hash = ? AND old_until >= ?)", (h, h, now)).fetchone()
+            row = self.db.execute(f"SELECT token_hash, user_id, id, last_ip FROM device WHERE {messages.LIVE_TOKEN}", (h, h, now)).fetchone()
             if not row:
                 return None
             key, user_id, device_id, last_ip = row
@@ -431,9 +430,9 @@ class Relay:
         return {"devices": [{"id": i, "name": n, "created_at": c, "last_seen": s, "last_ip": ip, "current": i == current}
                             for i, n, c, s, ip in rows]}
 
-    def revoke(self, user_id: str, current: str, device_id, all_others: bool = False) -> dict:
-        """본인 기기만 지움. 남의 기기 id 는 없는 것과 같게 404. 그 기기가 열어 둔 조회는 바로 끝남 (_poll)."""
-        with self.cond:
+    def revoke(self, user_id: str, current: str, device_id, all_others: bool = False, who: messages.Caller | None = None) -> dict:
+        """본인 기기만 지움. 남의 기기 id 는 없는 것과 같게 404. 그 기기가 열어 둔 조회는 바로 끝남 (_poll). who: 토큰으로 온 요청이면 꼭 넘길 것."""
+        with self.messages.acting(who):
             if all_others:
                 n = self.db.execute("DELETE FROM device WHERE user_id = ? AND id <> ?", (user_id, current)).rowcount
             elif isinstance(device_id, str) and device_id:
@@ -491,16 +490,16 @@ class Relay:
             return ([i for i in items if self.messages.claim(i, device)], rows[-1][0] if rows else after)
         return self._poll(cursor, timeout, device, "item", fetch, who)
 
-    def agent_inbox(self, user_id: str, agent: str, cursor: str, timeout: float) -> dict:
+    def agent_inbox(self, who: messages.Caller, cursor: str, timeout: float) -> dict:
         """에이전트 자기 대기열 (/v1/inbox 와 같은 규칙)."""
         self.messages.expire()
-        address = messages.address(user_id, agent)
+        address = messages.address(who.user, who.agent)
 
         def fetch(after):
             rows = self.db.execute("SELECT seq, data FROM agent_item WHERE address = ? AND seq > ? ORDER BY seq LIMIT 100",
                                    (address, after)).fetchall()
             return [{**json.loads(d), "seq": s} for s, d in rows], rows[-1][0] if rows else after
-        return self._poll(cursor, timeout, address, "agent_item", fetch, messages.Caller(user_id, agent))
+        return self._poll(cursor, timeout, address, "agent_item", fetch, who)
 
     def _poll(self, cursor: str, timeout: float, device: str, table: str, fetch, who: messages.Caller | None) -> dict:
         """롱폴링 공용. fetch(커서) → (줄 항목, 새 커서). 이 기기에 안 주는 항목만 있으면 커서를 넘기고 계속 기다림.
@@ -914,9 +913,7 @@ class Relay:
         if mode is not None and mode not in RECIPIENT_MODES:
             raise RelayError(400, "bad_request", f"mode: {' | '.join(RECIPIENT_MODES)}")
         ops = {k: self._resolve_refs(change.get(k) or []) for k in ("allow_add", "allow_remove", "deny_add", "deny_remove")}
-        with self.lock:
-            if who:  # 이름을 찾는 사이에 끊긴 기기
-                self.messages.connected(who)
+        with self.messages.acting(who):
             if mode:
                 self.db.execute("INSERT INTO peer_mode (user_id, mode) VALUES (?, ?) ON CONFLICT(user_id) "
                                 "DO UPDATE SET mode = excluded.mode", (user_id, mode))
@@ -1017,10 +1014,10 @@ class Handler(BaseHTTPRequestHandler):
         ip = (self.headers.get("X-Forwarded-For") or "").rpartition(",")[2].strip() or self.client_address[0]
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else None
         if found := self.relay.auth(token, ip[:64]):
-            self._who = messages.Caller(found[0], None, found[1])
+            self._who = messages.Caller(found[0], None, found[1], _hash(token))
             return self._who
         if found := self.relay.messages.auth(token):
-            self._who = messages.Caller(*found)
+            self._who = messages.Caller(*found, token=_hash(token))
             return self._who
         raise RelayError(401, "unauthorized", "missing or invalid token")
 
@@ -1110,7 +1107,7 @@ class Handler(BaseHTTPRequestHandler):
             case "POST", "/v1/devices/revoke":
                 user = self._user()
                 d = self._json()
-                return r.revoke(user, self._who.device, d.get("id"), d.get("all_others") is True)
+                return r.revoke(user, self._who.device, d.get("id"), d.get("all_others") is True, self._who)
             case "POST", "/v1/rotate":
                 who = self._caller()
                 return r.messages.rotate(who) if who.agent else r.rotate(who)
@@ -1143,7 +1140,7 @@ class Handler(BaseHTTPRequestHandler):
                 who = self._caller()
                 if not who.agent:
                     raise RelayError(403, "forbidden_device", "agent token required")
-                return r.agent_inbox(who.user, who.agent, q.get("cursor", "0"), self._timeout(q))
+                return r.agent_inbox(who, q.get("cursor", "0"), self._timeout(q))
             case "GET", "/v1/inbox":
                 user = self._user()
                 return r.inbox(user, q.get("cursor", "0"), self._timeout(q), self._who.device, self._who)

@@ -666,4 +666,3 @@ def known_id(conn, ref: str) -> str | None:
     row = conn.execute("SELECT r.relay_id FROM relay_message r LEFT JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 "
                        "WHERE (r.direction = 'out' AND r.ref = ?) OR (r.direction = 'in' AND i.message_id = ?)", (ref, ref)).fetchone()
     return row[0] if row else None
-

@@ -117,6 +117,8 @@ stoner send "리뷰 부탁" --to user:<Slack ID>/reviewer
 stoner peer status <메시지 번호>                              # 상대 쪽 처리 상태
 ```
 
+상태 `accepted` 는 상대가 승인했다는 뜻일 뿐, 상대 PC 가 글을 받았거나 일을 했다는 보장이 아님 → 결과는 답장으로 확인할 것
+
 stoner 를 거치지 않고 직접 받는 에이전트는 `--direct --out <토큰 파일>`. 이 에이전트에는 stoner 의 도구 제한이 적용되지 않으니 승인할 때 내용을 확인할 것 ([규격](../spec/relay-v1.md#에이전트-메시지))
 
 ## 끄기 · 연결 정리 · 다른 PC

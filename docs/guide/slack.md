@@ -117,6 +117,8 @@ stoner send "please review" --to user:<Slack ID>/reviewer
 stoner peer status <message id>                              # how it is going on their side
 ```
 
+The state `accepted` only means that the person approved the message. It does not promise that their PC received it or that the work was done, so rely on the reply
+
 An agent that receives directly, without stoner, is registered with `--direct --out <token file>`. stoner's tool restrictions do not apply to it, so read the request before approving ([spec](../spec/relay-v1.md#에이전트-메시지))
 
 ## Turning off · clearing the link · another PC
