@@ -5,7 +5,7 @@ import time
 import pytest
 
 from stoner import tasks, top_web
-from tests.test_top_board_answers import _ask, _button, delivered  # noqa: F401  (fixture)
+from tests.test_top_board_answers import _ask, _button, delivered, dialog, terminal  # noqa: F401  (fixtures)
 from tests.test_top_board_move import _state, board  # noqa: F401  (fixture)
 from tests.test_top_board_order import _until, backlog  # noqa: F401  (fixture)
 from tests.test_top_board_page import _agents, _card, _open, _refresh
@@ -449,3 +449,36 @@ def test_the_button_that_moves_a_card_covers_neither_the_time_nor_the_state(boar
         handle, clock, state = (card.locator(part).bounding_box() for part in (".handle", ".line time", ".line > span"))
         assert clock["x"] + clock["width"] <= handle["x"] + .5 and state["x"] + state["width"] <= clock["x"]
         assert handle["width"] >= 24 and handle["height"] >= 24
+
+
+@pytest.mark.parametrize("command,risky", [("touch a.txt", False), ("git push origin main", True)])
+def test_the_list_of_keys_also_moves_the_keys_of_the_tab_screen(dispatcher_page, terminal, command, risky):  # noqa: F811
+    page, expect = dispatcher_page
+    terminal["screen"] = dialog(command)
+    body = (top_web.ASSETS / "board-answer.js").read_text()
+    assert "AFTER = 800" in body
+    page.route(re.compile(r"/board-answer\.js"), lambda route: route.fulfill(  # longer, so that a slow machine is not too late
+        body=body.replace("AFTER = 800", "AFTER = 3000"), content_type="application/javascript"))
+    page.reload()
+    _open(page, height=1600)  # all of it is in sight: nothing scrolls
+    _button(_card(page, "session:tab"), "Read the screen and answer").click()
+    pane = page.locator("#board-pane .request")
+    yes = _button(pane, "1. Yes")
+    expect(yes).to_be_visible()
+    if risky:
+        expect(yes).to_be_disabled()
+        pane.locator("input").fill("allow")
+    expect(yes).to_be_enabled()
+    page.locator("#board-pane-title").focus()
+    page.wait_for_timeout(1000)
+    _list(page, expect)
+    page.wait_for_timeout(900)  # it stands still by now, and only the list of keys holds the press back
+    yes.click()
+    page.wait_for_timeout(300)
+    assert not terminal["keys"]
+    page.wait_for_timeout(3200)
+    if risky:
+        expect(yes).to_be_enabled()  # the word is still there
+    yes.click()
+    page.wait_for_timeout(300)
+    assert terminal["keys"] == [command]
