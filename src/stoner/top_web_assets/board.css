@@ -1,12 +1,12 @@
 /* The agent board (board.js). Orange marks only what the user has to do, and only as an area, a dot or a line:
    --wait is too weak for small text in most light palettes, so text uses mixes with --fg. */
-#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip {
+#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find {
   --ink: var(--fg); --strong: color-mix(in srgb, var(--accent) var(--lean, 65%), var(--ink)); --soft: color-mix(in srgb, var(--muted) 60%, var(--ink));
   --tray: color-mix(in srgb, var(--wait) 9%, var(--bg)); --rim: color-mix(in srgb, var(--muted) 75%, var(--line));
   --small: .88rem;
 }
 /* The text of these two is close to their background. */
-html:is([data-palette="rosédawn"], [data-palette="solarized"]) :is(#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip) { --lean: 40%; --ink: color-mix(in srgb, var(--fg) 72%, #000); }
+html:is([data-palette="rosédawn"], [data-palette="solarized"]) :is(#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find) { --lean: 40%; --ink: color-mix(in srgb, var(--fg) 72%, #000); }
 #task-layout { display: inline-flex; border: 1px solid var(--rim); border-radius: .45rem; overflow: hidden; margin-inline-end: auto; }
 #task-layout button { border: 0; background: none; white-space: nowrap; padding: .3rem .85rem; min-height: 2.15rem; color: var(--soft); outline-offset: -3px; }
 #task-layout [aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); color: var(--ink); font-weight: 650; }
@@ -66,7 +66,8 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .card.on { border-color: var(--strong); box-shadow: 0 0 0 1px var(--strong); }
 #board h3 { font-size: 1rem; line-height: 1.4; font-weight: 600; min-width: 0; }
 #board .open { border: 0; padding: 0; background: none; font: inherit; color: inherit; text-align: start; overflow-wrap: anywhere; }
-#board h3 .open { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+#board h3 .open { display: block; }
+#board h3 .open > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }  /* in Safari a button itself is not cut */
 #board .open::after { content: ""; position: absolute; inset: 0; border-radius: .5rem; }
 #board .open:focus-visible { outline: none; }
 #board .open:focus-visible::after { outline: 2px solid var(--strong); outline-offset: 1px; }
@@ -188,7 +189,21 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board-log li button:hover { color: var(--strong); text-decoration: underline; text-underline-offset: .2em; }
 #board-log time { flex: none; color: var(--soft); }
 body[data-page="board"] main > header { flex-wrap: wrap; }
-body[data-page="board"] #controls { margin-inline-start: auto; }
+body[data-page="board"] #controls { margin-inline-start: 0; }
+
+/* Finding cards (board-find.js). The field is where the lists have theirs. */
+#board-find { display: flex; align-items: center; gap: .45rem; margin-inline-start: auto; }
+#board-find input { width: 15rem; max-width: 100%; min-height: 2.35rem; box-sizing: border-box; border-color: var(--rim); }
+#board-find input::placeholder { color: var(--soft); opacity: 1; }
+#board-find button { display: none; border: 0; background: none; color: var(--strong); min-height: 2.75rem; padding: 0 .4rem; white-space: nowrap; }
+#board-find .lens { display: block; box-sizing: border-box; width: 1rem; height: 1rem; margin: 0 .25rem .25rem 0; border: 2px solid; border-radius: 50%; position: relative; }
+#board-find .lens::after { content: ""; position: absolute; width: .5rem; height: 2px; inset: calc(100% - 1px) auto auto calc(100% - 2px); background: currentColor; transform: rotate(45deg); transform-origin: left; }
+#find-heard { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#board .veiled { color: var(--soft); font-size: var(--small); padding: 0 .1rem; }
+#board .veiled .link { padding: 0 .1rem; }
+#board .rail.hit { border-color: var(--strong); color: var(--ink); }
+#board .card :is(.open > span, .now, .ask).whole { display: block; -webkit-line-clamp: none; overflow: visible; }
+#board ::highlight(board-found) { background-color: color-mix(in srgb, var(--accent) 20%, var(--surface)); color: var(--ink); text-decoration: underline 2px var(--strong); }
 
 #board-pane .news { flex: none; min-height: 2.2rem; padding: .3rem .6rem; border: 1px solid var(--wait); border-radius: .4rem; background: var(--tray); color: var(--ink); font-size: var(--small); font-variant-numeric: tabular-nums; }
 #board-pane .idle { visibility: hidden; }
@@ -220,6 +235,15 @@ body[data-page="board"] #controls { margin-inline-start: auto; }
   body[data-page="board"] #show-goals { margin-inline-end: auto; white-space: nowrap; }
   #board-new { white-space: nowrap; font-variant-numeric: tabular-nums; }
   #board-log { flex: none; }
+  /* The glass opens the field, which takes the place of the line. New questions stay in it. */
+  #board-find { margin: 0; }
+  #board-find #find-open { display: block; min-width: 2.75rem; }
+  body:not(.finding) #board-find input, .finding #board-find #find-open { display: none; }
+  .finding #board-find { flex: 1; min-width: 0; }
+  .finding #board-find #find-close { display: block; }
+  .finding #board-find input { flex: 1; min-width: 0; max-width: none; min-height: 2.75rem; font-size: 16px; }
+  .finding :is(#task-layout, #show-goals, #board-log) { display: none; }
+  header:has(#board-new:not([hidden])) #show-goals { display: none; }  /* no room for both */
   #board-log summary { padding: .8rem .2rem; }
   #board-log summary span { display: none; }
   #board-log ul { inset-inline: auto 0; }

@@ -6,6 +6,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Find a card on the **Board**: type in **Find a card** or press `/`. It looks in titles, questions, commands, goals, pull requests, task numbers and the other work of an agent, marks what it found, and shows how many of all are left in each column. How many questions the search hides is always in sight, and a new question is told as before. A card that was found stays until you change the words, so you can answer, move and order cards meanwhile. Escape clears the search, and a reload does too.
+
+### Fixed
+
+- In Safari, a long title of a **Board** card is cut after three lines, as in other browsers.
+
 ## [0.2.27] - 2026-12-24
 
 ### Added

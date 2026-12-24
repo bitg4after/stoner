@@ -208,6 +208,7 @@ def _assets(interval: int, lang: str, writable: bool):
         "/side-pane.css": ("text/css; charset=utf-8", (ASSETS / "side-pane.css").read_bytes()),
         "/board-answer.js": ("application/javascript; charset=utf-8", (ASSETS / "board-answer.js").read_bytes()),
         "/board-move.js": ("application/javascript; charset=utf-8", (ASSETS / "board-move.js").read_bytes()),
+        "/board-find.js": ("application/javascript; charset=utf-8", (ASSETS / "board-find.js").read_bytes()),
         "/board.js": ("application/javascript; charset=utf-8", (ASSETS / "board.js").read_bytes()),
         "/board.css": ("text/css; charset=utf-8", (ASSETS / "board.css").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
