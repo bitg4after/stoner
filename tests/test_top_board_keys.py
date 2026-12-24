@@ -1,9 +1,10 @@
 """Arrow keys on the board (board-keys.js). The rules are in docs/spec/agent-board.md, "폭, 많은 카드, 휴대폰, 키보드"."""
+import re
 import time
 
 import pytest
 
-from stoner import tasks
+from stoner import tasks, top_web
 from tests.test_top_board_answers import _ask, _button, delivered  # noqa: F401  (fixture)
 from tests.test_top_board_move import _state, board  # noqa: F401  (fixture)
 from tests.test_top_board_order import _until, backlog  # noqa: F401  (fixture)
@@ -343,7 +344,7 @@ def test_two_quick_presses_on_the_list_of_keys_answer_nothing(board, delivered):
             box = _list(page, expect)
             button = allow.bounding_box()
             assert box["y"] + box["height"] <= button["y"] or box["x"] + box["width"] <= button["x"] or button["x"] + button["width"] <= box["x"], width
-            page.wait_for_timeout(600)  # the button could be pressed by now
+            page.wait_for_timeout(1000)  # the button could be pressed by now
             x = min(max(button["x"] + button["width"] / 2, box["x"] + 5), box["x"] + box["width"] - 5)
             _twice(page, x, box["y"] + box["height"] * part)
             _list(page, expect, open_=False)
@@ -359,6 +360,7 @@ def test_what_the_list_of_keys_uncovers_waits_before_it_answers(board, delivered
     at = allow["x"] + allow["width"] / 2, allow["y"] + allow["height"] / 2
     page.wait_for_timeout(800)
     _list(page, expect)
+    page.wait_for_timeout(1000)
     _twice(page, *at)
     _list(page, expect, open_=False)
     page.wait_for_timeout(1000)
@@ -375,6 +377,7 @@ def test_enter_closes_the_list_of_keys_and_answers_nothing(board, delivered):  #
     allow.focus()
     for key in ("Enter", "Space"):
         _list(page, expect)
+        page.wait_for_timeout(1000)
         page.keyboard.press(key)
         _list(page, expect, open_=False)
         page.wait_for_timeout(1000)
@@ -384,11 +387,36 @@ def test_enter_closes_the_list_of_keys_and_answers_nothing(board, delivered):  #
     assert [answer for _, answer in delivered] == ["y"]
 
 
+def test_the_list_of_keys_opens_under_a_press_that_was_meant_for_another_card(board, delivered):  # noqa: F811
+    page, expect, conn, ids = board
+    body = (top_web.ASSETS / "board-answer.js").read_text()
+    assert "AFTER = 800" in body
+    page.route(re.compile(r"/board-answer\.js"), lambda route: route.fulfill(  # longer, so that a slow machine is not too late
+        body=body.replace("AFTER = 800", "AFTER = 3000"), content_type="application/javascript"))
+    _ask(conn, "a", "a-1", 50, summary="make other")
+    page.reload()
+    _open(page)
+    first, second = (_button(_card(page, key), "Allow") for key in ("session:b", "session:a"))
+    expect(second).to_be_visible()
+    page.wait_for_timeout(800)
+    above, old = first.bounding_box(), second.bounding_box()
+    # The board goes down by as much as the two are apart.
+    page.add_style_tag(content=f"#board-help dl {{ box-sizing: border-box; height: {old['y'] - above['y']}px; margin: 0 }}")
+    _list(page, expect)
+    now = first.bounding_box()
+    assert abs(now["y"] - old["y"]) < 2 and abs(now["x"] - old["x"]) < 2
+    at = old["x"] + old["width"] / 2, old["y"] + old["height"] / 2
+    page.wait_for_timeout(700)
+    page.mouse.click(*at)
+    page.wait_for_timeout(300)
+    assert not delivered
+
+
 def test_a_button_beside_the_list_of_keys_answers_as_always(board, delivered):  # noqa: F811
     page, expect, conn, ids = board
     page.wait_for_timeout(800)
     _list(page, expect)
-    page.wait_for_timeout(800)
+    page.wait_for_timeout(1000)
     _button(_card(page, "session:b"), "Allow").click()
     expect(_card(page, "session:b")).to_contain_text("You answered: Allow")
     _list(page, expect, open_=False)

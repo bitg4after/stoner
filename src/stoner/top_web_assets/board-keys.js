@@ -93,5 +93,6 @@
     if (help.firstChild) return close();
     const list = words().list.filter(([key]) => writable || !["M", "Alt+↑↓"].includes(key));
     help.append(make("dl", {}, list.map(([key, does]) => make("div", {}, make("dt", {}, key), make("dd", {}, does)))));
+    boardAnswers.pause();  // the board went down: a press that is on its way was meant for what was there
   });
 })();

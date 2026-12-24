@@ -239,10 +239,10 @@ const boardAnswers = (() => {
   document.addEventListener("keydown", event => {
     if (["PageDown", "PageUp", "ArrowDown", "ArrowUp", "Home", "End", " "].includes(event.key)) byHand = performance.now();
   }, true);
-  // Something was closed by a press or a key, such as the list of keys. The second press of a double click, or an Enter, was meant for that,
-  // and must not answer what is there now.
-  let closed = -Infinity;
-  const pause = () => { closed = performance.now(); };
+  // The list of keys opened or closed, and the board moved with it. A press on its way, the second one of a double click, or the Enter that
+  // closed the list was not meant for what is there now, and must not answer it.
+  let paused = -Infinity;
+  const pause = () => { paused = performance.now(); };
   function protect(area) {
     let known = new Map(), press = null, took = null;
     const id = el => el.dataset.key ? el.dataset.key + "\n" + el.textContent : el;
@@ -275,7 +275,7 @@ const boardAnswers = (() => {
     }, 100);
     const steady = (el, when, pointer) => {
       const was = known.get(id(el));
-      return Boolean(was) && when - closed >= AFTER && when - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, look(el)));
+      return Boolean(was) && when - paused >= AFTER && when - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, look(el)));
     };
     // When the press was made, which is earlier than now on a busy page. A time that cannot be is not believed: one from another
     // clock would let every press through, or none.
