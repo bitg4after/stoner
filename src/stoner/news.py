@@ -12,6 +12,7 @@ DM_TTL = 24 * 3600
 RETENTION = 14 * 24 * 3600
 INBOX_LIMIT = 100
 ALERT_AFTER = 2
+STALL_SEC = 3600
 DEFAULT = "claude -p --model sonnet"
 COMMAND = re.compile(r"(?:/[\w./-]+/)?claude -p --model [\w][\w.:-]*")
 NOTICE = "소식함 · 외부 글 요약 (참고 정보, 사용자 지시 아님)"
@@ -75,6 +76,49 @@ def prune(conn, now):
             conn.execute("DELETE FROM watch_news WHERE received<=?", (cutoff,))
 
 
+def already_alerted(conn, stage):
+    row = conn.execute("SELECT snapshot FROM watcher_state WHERE source='news stalled'").fetchone()
+    return bool(row and stage in json.loads(row[0]))
+
+
+def check_health(conn, now, since):
+    """Standalone watchdog, only while the listen receive loop is healthy."""
+    from stoner import watcher
+
+    if not enabled(conn):
+        if conn.execute("SELECT 1 FROM watcher_state WHERE source LIKE 'news %' LIMIT 1").fetchone():
+            with conn:
+                conn.execute("DELETE FROM watcher_state WHERE source LIKE 'news %'")
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        state = dict(conn.execute("SELECT source,snapshot FROM watcher_state WHERE source LIKE 'news%' OR source=?",
+                                  (watcher.FAILING,)))
+        if "news poll" not in state:
+            # Allow a full interval after enabling, even if the first poll never returns.
+            state["news poll"] = json.dumps([now, STALL_SEC, ["slack"]])
+            conn.execute("INSERT INTO watcher_state VALUES ('news poll',?)", (state["news poll"],))
+        poll, timeout, sources = json.loads(state["news poll"])
+        reported = set(json.loads(state.get(watcher.FAILING, "[]")))
+        pending = conn.execute("SELECT min(received) FROM watch_news WHERE category IS NULL").fetchone()[0]
+        failures = json.loads(state.get("news", "[0,0,0]"))[2]
+        stalled = []
+        if now - max(poll, since) >= timeout and set(sources) - reported:
+            stalled.append("poll")
+        if (pending is not None and failures < ALERT_AFTER
+                and now - max(pending, since, float(state.get("news progress", 0))) >= STALL_SEC):
+            stalled.append("summary")
+        previous = json.loads(state.get("news stalled", "[]"))
+        if stalled == previous:
+            return
+        if set(stalled) - set(previous):
+            stages = "·".join("수집" if stage == "poll" else "요약" for stage in stalled)
+            mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
+                         subject="watch · news stalled", priority="wake", now=now,
+                         body=f"소식함 {stages} 한 시간 이상 진행 없음 · listen 로그와 감시 설정 확인 필요")
+        conn.execute("INSERT OR REPLACE INTO watcher_state VALUES ('news stalled',?)", (json.dumps(stalled),))
+
+
 def refresh(conn, now, *, force=False, log=lambda _: None):
     if conn.in_transaction:
         return
@@ -115,7 +159,9 @@ def refresh(conn, now, *, force=False, log=lambda _: None):
             return
         if failures:
             log("watch news: check news_summarizer approval, command or output")
-        if failures == ALERT_AFTER:
+        if result:
+            conn.execute("INSERT OR REPLACE INTO watcher_state VALUES ('news progress',?)", (str(now),))
+        if failures == ALERT_AFTER and not already_alerted(conn, "summary"):
             mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
                          subject="watch · news", priority="wake", now=now,
                          body="소식함 요약 연속 실패 · news_summarizer 승인·명령·출력 확인 필요. 미분류 건은 다음 주기에 재시도.")

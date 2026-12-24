@@ -183,14 +183,19 @@ def _round(stop, sources, failures, now, seconds, batch, automatic, log, complet
     if complete:
         for source in failures.keys() - set(sources):
             del failures[source]
-    _report(sources if complete else None, failures, healthy, now)
+    _report(sources if complete else None, failures, healthy, now, seconds)
 
 
-def _report(sources, failures, healthy, now):
+def _report(sources, failures, healthy, now, seconds=300):
     """Tell the dispatcher once when a source keeps failing and once when it works again. What was reported is saved
     with the notice, so a restart does not repeat it and a notice that could not be stored is sent next round."""
     down = {s for s, (count, _, _) in failures.items() if count >= ALERT_AFTER}
     with closing(store.connect()) as conn:
+        if sources and healthy and ("slack" not in sources or "slack" in healthy) and news.enabled(conn):
+            monitored = ["slack"] if "slack" in sources else sources
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO watcher_state VALUES ('news poll',?)",
+                             (json.dumps([now, max(news.STALL_SEC, 2 * seconds), monitored]),))
         row = conn.execute("SELECT snapshot FROM watcher_state WHERE source=?", (FAILING,)).fetchone()
         reported = set(json.loads(row[0])) if row else set()
         current = (reported | down) - healthy
@@ -198,8 +203,11 @@ def _report(sources, failures, healthy, now):
             current &= set(sources)
         if current == reported:
             return
+        newly_down = current - reported
+        if "slack" in newly_down and news.enabled(conn) and news.already_alerted(conn, "poll"):
+            newly_down.remove("slack")
         lines = [f"{s} · failed {failures[s][0]} times in a row ({failures[s][2]})"
-                 + ("" if s == "local" else " · check its login or network") for s in sorted(current - reported)]
+                 + ("" if s == "local" else " · check its login or network") for s in sorted(newly_down)]
         lines += [f"{s} · working again" for s in sorted(reported & healthy)]
         with conn:
             conn.execute("BEGIN IMMEDIATE")
