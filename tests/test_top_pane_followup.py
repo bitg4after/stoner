@@ -290,7 +290,7 @@ def test_a_kept_message_says_that_its_session_has_ended(filled, seeded):
     with conn:
         conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (time.time(),))
     page.locator("#new-item").click()
-    expect(note).to_contain_text("The session it was for has ended, so pick another one.")
+    expect(note).to_contain_text("The session it was for has ended or goes on as another one. Pick a session.")
     expect(body).to_have_value("Half a message")
     expect(recipient).to_have_value("")
     expect(page.locator("#save-edit")).to_be_disabled()
@@ -298,34 +298,77 @@ def test_a_kept_message_says_that_its_session_has_ended(filled, seeded):
     expect(page.locator("#save-edit")).to_be_enabled()
 
 
-def test_kept_text_asks_only_once_before_the_page_goes(filled):
+def test_kept_text_asks_until_the_user_leaves_in_spite_of_it(filled):
     page, expect, pane, titles = filled("memos")
-    asked = []
-    page.on("dialog", lambda dialog: (asked.append(dialog.type), dialog.accept()))
+    asked, stay = [], []
+    page.on("dialog", lambda dialog: (asked.append(dialog.type), dialog.dismiss() if stay else dialog.accept()))
     edit, body = pane.locator("#edit-item"), page.locator('#edit-fields [name="body"]')
 
-    def write(title, text):
-        titles.filter(has_text=title).first.click()
+    def start(title):
+        if title not in page.locator("#detail-title").inner_text():  # a reload keeps what is open
+            titles.filter(has_text=title).first.click()
         edit.click()
+
+    def write(title, text, close=True):
+        start(title)
         body.fill(text)
-        page.keyboard.press("Escape")
-        expect(page.locator("#editor")).to_be_hidden()
+        if close:
+            page.keyboard.press("Escape")
+            expect(page.locator("#editor")).to_be_hidden()
+
+    def leave():
+        before = len(asked)
+        page.evaluate("setTimeout(() => location.reload())")
+        page.wait_for_timeout(700)
+        expect(titles.nth(20)).to_be_attached()
+        page.locator("body").press("Shift")  # the browser asks nothing for a page that nobody touched
+        return len(asked) - before
 
     write("Note 3", "A long thought")
-    page.reload()
-    assert asked == ["beforeunload"]
-    expect(titles.nth(20)).to_be_attached()
-    page.locator("#search").click()  # the browser asks nothing for a page that nobody touched
-    page.reload()
-    assert asked == ["beforeunload"]
-    expect(titles.nth(20)).to_be_attached()
-    write("Note 5", "Another one")  # this text was not asked about yet
-    page.reload()
-    assert asked == ["beforeunload"] * 2
-    expect(titles.nth(20)).to_be_attached()
-    titles.filter(has_text="Note 3").first.click()
-    edit.click()
+    stay.append(True)
+    assert leave() == 1 and leave() == 1  # who stays wants to keep it
+    stay.clear()
+    page.keyboard.press("Escape")
+    assert leave() == 1
+    page.mouse.click(5, 5)
+    assert leave() == 0
+    page.mouse.click(5, 5)
+    write("Note 5", "Another one")  # nobody was asked about this text yet
+    assert leave() == 1
+    page.mouse.click(5, 5)
+    write("Note 3", "A long thought and more", close=False)  # what was added is kept nowhere
+    assert leave() == 1
+    page.mouse.click(5, 5)
+    start("Note 3")
     expect(body).to_have_value("A long thought")
+    assert leave() == 0  # open, but as it was kept
+
+
+def test_an_empty_list_of_sessions_does_not_say_that_one_has_ended(filled):
+    page, expect, _, _ = filled("messages")
+    page.locator("#new-item").click()
+    _pick(page, "Web task")
+    page.locator('#edit-fields [name="body"]').fill("Half a message")
+    page.keyboard.press("Escape")
+    page.route("**/api/recipients", lambda route: route.fulfill(json={"rows": []}))
+    page.locator("#new-item").click()
+    expect(page.locator("#edit-error")).to_be_visible()
+    expect(page.locator(".unsaved-note")).not_to_contain_text("ended")
+
+
+@pytest.mark.parametrize("view", ["messages", "memos"])
+def test_a_press_on_the_dispatcher_line_opens_no_row_below_it(filled, view):
+    page, expect, pane, titles = filled(view, 1000)
+    page.evaluate("scrollTo(0, 400)")
+    titles.nth(12).click()
+    expect(page.locator(".side-scrim").first).to_be_visible()
+    box = page.locator("#desk").bounding_box()
+    column = titles.nth(14).bounding_box()["x"] + 6
+    for y in range(int(box["y"]) + 2, int(box["y"] + box["height"]), 8):
+        page.mouse.click(column, y)
+        expect(pane).to_be_hidden()
+        titles.nth(12).click()
+        expect(pane).to_be_visible()
 
 
 @pytest.mark.parametrize("view", ["tasks", "messages", "memos"])

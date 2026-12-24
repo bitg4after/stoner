@@ -12,10 +12,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- A short text such as "allow" or "sounds good" that you send from a channel to an address that many sessions read (`/to agent:…`, `ticket:…`, `worktree:…`) now carries the subject "Not the answer to a permission prompt". It had none, so a session that read it later in front of a prompt could take it for permission. While one of the receivers is at a prompt, longer texts carry it too.
+- What you send from a channel to an address that many sessions read (`/to agent:…`, `ticket:…`, `worktree:…`) now carries the subject "Not the answer to a permission prompt". Even "allow" or "yes, please do that" had none, so a session that read it later in front of a prompt could take it for permission. Lists of messages leave such notices out and show the subject, the first line or the kind of the message.
 - In a narrow window one press on another row opens that row while the side pane is open. The first press used to close the pane only.
-- When you reopen a half-written message whose session has ended since, the window says so. The recipient used to be empty without a reason.
-- Text that waits in a closed editor asks only once before you leave the page, not every time.
+- When you reopen a half-written message whose session has ended since, or goes on as another one, the window says so. The recipient used to be empty without a reason.
+- Text that waits in a closed editor no longer asks at every reload. It asks once, and when you leave in spite of it, not again. Text in an open editor now asks before you leave. It used to be lost without a question.
 - The **Cleanup (AI)** and **Finished tabs** buttons follow when you change the language of an open dashboard.
 
 ## [0.2.27] - 2026-12-24

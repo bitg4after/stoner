@@ -41,13 +41,13 @@ const dispatcher = (() => {
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const clock = ts => new Date(ts * 1000).toLocaleTimeString(language, {hour:"2-digit", minute:"2-digit"});
   const statesKo = {
-    pending:"전달 대기", delivered:"전달됨", acknowledged:"수신 확인", answered:"회신 도착", expired:"기한 만료",
+    pending:"전달 대기", delivered:"전달됨", acknowledged:"확인함", answered:"회신 도착", expired:"기한 만료",
     submitted:"배정 · 수락 대기", accepted:"수락", working:"작업 중", review:"검토 중", idle:"멈춤",
     "waiting-user":"내 답 필요", "waiting-session":"세션 대기", "owner-ended":"세션 종료",
     completed:"완료", done:"완료", failed:"실패", declined:"거절", permission:"승인 필요", question:"질문 도착"
   };
   const statesEn = {
-    pending:"Queued", delivered:"Delivery recorded", acknowledged:"Acknowledged", answered:"Answered", expired:"Expired",
+    pending:"Queued", delivered:"Delivered", acknowledged:"Seen", answered:"Answered", expired:"Expired",
     submitted:"Awaiting acceptance", accepted:"Accepted", working:"Working", review:"Review", idle:"Stopped",
     "waiting-user":"Needs you", "waiting-session":"Waiting", "owner-ended":"Session ended",
     completed:"Completed", done:"Done", failed:"Failed", declined:"Declined", permission:"Approval needed", question:"Question"
@@ -439,7 +439,7 @@ const dispatcher = (() => {
       } else {
         draft.body = "";
         draft.request = draft.signature = null;
-        draft.feedback = tr("저장됨 · 수신 대기", "Saved · awaiting receipt");
+        draft.feedback = tr("보냄 · 아직 확인 안 됨", "Sent · not confirmed yet");
         draft.error = false;
         draft.sent = result.id;
         draft.until = Date.now() + 45000;

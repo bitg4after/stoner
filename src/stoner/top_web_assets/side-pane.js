@@ -53,7 +53,7 @@ function sidePane(pane, {state, shown, behind, home, close, pick}) {
   // Another row can be seen beside the pane. A press on it shows that row, and does not only close the pane.
   function under({clientX, clientY}) {
     scrim.hidden = true;
-    for (const el of behind()) if (el) el.inert = false;  // what is inert is not found
+    for (const el of [...always(), ...behind()]) if (el) el.inert = false;  // what is inert is not found, but what lies below it is
     const el = document.elementFromPoint(clientX, clientY);
     fit();
     return el;

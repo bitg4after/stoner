@@ -571,19 +571,18 @@ def test_a_message_that_waits_for_codex_says_that_it_is_no_answer(owner):
 
 
 @pytest.mark.parametrize("to", ["agent:codex", "ticket:WEB-1", "worktree:/r/web"])
-def test_an_address_that_many_read_says_that_a_short_text_is_for_no_prompt(telegram, to):
+def test_an_address_that_many_read_says_that_no_prompt_is_answered(telegram, to):
     conn, channel = telegram
     last = "SELECT to_type, subject FROM message ORDER BY rowid DESC LIMIT 1"
     kind = to.partition(":")[0]
     long = "dist 는 남겨 두고 build 만 지워 줘"
-    for n, text in enumerate(("허용", "응", "1", "좋습니다", "sounds good")):  # nobody asks now, but a reader may later
+    for n, text in enumerate(("허용", "응", "1", "좋습니다", "네 좋습니다 그렇게 하시죠", "yes please go ahead with that", long)):  # nobody asks now, but a reader may later
         (_, routed), = ingest(conn, channel, msg(n, f"/to {to} {text}", author="42"), now=time.time())
         assert routed.status == "routed" and conn.execute(last).fetchone() == (kind, "확인창의 답이 아님"), text
-    ingest(conn, channel, msg(10, f"/to {to} {long}", author="42"), now=time.time())
-    assert conn.execute(last).fetchone() == (kind, None)
     prompt(conn)
     ingest(conn, channel, msg(11, f"/to {to} {long}", author="42"), now=time.time())
     assert conn.execute(last).fetchone() == (kind, "확인창의 답이 아님")
+    assert top.message_title("확인창의 답이 아님", long) == long  # the list names the message
     assert top_message.own_subject("확인창의 답이 아님 · Order") == "Order" and top_message.own_subject("확인창의 답이 아님") is None
 
 

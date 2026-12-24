@@ -1406,7 +1406,7 @@ def _messages(conn, now, _root, *, writable=False):
         audience = top.message_audience(sender, to_type)
         route = f"{top.party(sender, names)} → {top.party(target, names, to_type)}"
         label = _message_label(kind, sender, audience)
-        subject, topic = (_FOCUS_SUBJECT.sub(lambda m: t("디스패처 문답 · #{n}", n=m[1]), (text or "").strip()) for text in (subject, topic))
+        subject, topic = (_FOCUS_SUBJECT.sub(lambda m: t("디스패처 문답 · #{n}", n=m[1]), (top_message.own_subject(text) or "").strip()) for text in (subject, topic))
         title = subject or " · ".join(filter(None, (t(label), topic or key)))
         path = _thread_path(conn, mid)
         if path[-1] not in threads:

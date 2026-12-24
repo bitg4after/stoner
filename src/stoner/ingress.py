@@ -807,8 +807,8 @@ def _to_session(conn, m: Inbound, to_type: str, to_value: str, text: str, now: f
     asks = _asks_permission(conn, m, to_type, to_value)
     if to_type in ("session", "role"):
         subject = top_message.not_the_answer() if asks else None
-    else:  # 여럿이 읽는 주소(agent·ticket·worktree): 지금 아무도 묻지 않아도, 나중에 확인창 앞에서 읽는 세션이 짧은 동의를 허락으로 읽을 수 있음
-        subject = top_message.not_for_a_prompt() if asks or top_message.decides(text) or top_message.brief(text) else None
+    else:  # 여럿이 읽는 주소(agent·ticket·worktree): 지금 아무도 묻지 않아도, 나중에 확인창 앞에서 읽는 세션이 동의를 허락으로 읽을 수 있음.
+        subject = top_message.not_for_a_prompt()  # "네 좋습니다 그렇게 하시죠" 처럼 긴 동의도 있어 길이로 가르지 않음
     msg_id = _send(conn, m, to_type, to_value, text, now, subject=subject)
     still = _still_open(conn, m, text)
     if asks and not still and not m.forwarded and top_message.brief(text):

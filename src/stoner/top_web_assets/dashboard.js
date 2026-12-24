@@ -301,7 +301,11 @@ function takeDrafts() {  // the page has them now: a copy of this tab must not s
   }
 }
 document.addEventListener("visibilitychange", () => { if (document.hidden) keepDrafts(); else takeDrafts(); });
-addEventListener("pagehide", keepDrafts);
+let agreed = [];  // the texts that the last question before leaving was about
+addEventListener("pagehide", () => {
+  agreed.forEach(text => { text.agreed = true; });
+  keepDrafts();
+});
 if (personal) try {
   const kept = takeDrafts();
   board.restore(kept.board || []);
@@ -312,10 +316,12 @@ if (personal) try {
 } catch { /* written by another version */ }
 addEventListener("beforeunload", event => {
   const texts = [...unsavedText.values()];
-  if (!conversation.unsent() && !board.unsent() && texts.every(text => text.asked)) return;
+  agreed = [];
+  if (!conversation.unsent() && !board.unsent() && !openText() && texts.every(text => text.agreed)) return;
   event.preventDefault();
-  // Text that waits in a closed editor asks once. It also stays through a reload. A page that nobody touched yet shows no question.
-  if (navigator.userActivation?.hasBeenActive !== false) texts.forEach(text => { text.asked = true; });
+  // Text that waits in a closed editor asks until the user leaves in spite of it (pagehide), and then no more. To stay is no such answer.
+  // A page that nobody touched yet shows no question.
+  if (navigator.userActivation?.hasBeenActive !== false) agreed = texts;
 });
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".
 addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });
@@ -2808,6 +2814,9 @@ function taskMessageButton({to, replyTo, reason}) {
 // Escape closes the editor, also by accident. The text of a memo or a message waits for the next time that it is opened (unsavedText).
 const typedFields = () => [...ui["edit-fields"].querySelectorAll('[name="title"], [name="subject"], [name="body"]')];
 const typedText = () => Object.fromEntries(typedFields().map(field => [field.name, field.value]));
+// Whether the open editor has text that is kept nowhere yet.
+const openText = () => Boolean(ui.editor.open && editContext?.textKey) &&
+  JSON.stringify(typedText()) !== JSON.stringify(editContext.shown?.values || editContext.written);
 // The window comes back as it was left, with the recipient and also without one. An entry may hold an older one that was not used yet.
 function settle(context) {  // the text that came back was used, or is not wanted
   if (!context.shown || unsavedText.get(context.textKey) !== context.shown) return;
@@ -2830,7 +2839,7 @@ function keepTyping(context, id) {
     context.shown = kept;
     context.startTo = kept.to ?? null;
     said.textContent = inLanguage("저장하지 않은 글을 되살렸습니다.", "Your unsaved text is back.");
-    context.recipientGone = () => { said.textContent = inLanguage("저장하지 않은 글을 되살렸습니다. 받을 세션이 끝났으니 다른 세션을 고르세요.", "Your unsaved text is back. The session it was for has ended, so pick another one."); };
+    context.recipientGone = () => { said.textContent = inLanguage("저장하지 않은 글을 되살렸습니다. 받을 세션이 끝났거나 다른 세션으로 이어졌으니 다시 고르세요.", "Your unsaved text is back. The session it was for has ended or goes on as another one. Pick a session."); };
     fill(kept.values);
   };
   note.className = "unsaved-note";
@@ -2940,7 +2949,7 @@ async function openEditor(view, row, editingState = false, replyTo = null) {
     if (editContext !== context || !ui.editor.open) return;
     context.restart = () => { if (context.startTo) setRecipients(rows, context.startTo); };
     setRecipients(rows, context.startTo);
-    if (context.startTo && !rows.some(item => item.id === context.startTo)) context.recipientGone?.();
+    if (rows.length && context.startTo && !rows.some(item => item.id === context.startTo)) context.recipientGone?.();
     if (!rows.length) editError("noSessions");
   } catch {
     if (editContext === context && ui.editor.open) editError("offline");

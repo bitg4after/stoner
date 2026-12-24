@@ -109,7 +109,7 @@ _EN = {
     "맡은 세션 없음": "no owner session", "f 거르기": "f filter", "t 태그": "t tag",
     "태그        {tags}": "tags        {tags}",
     "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
-    "목표 {n}": "Goals {n}", "목표 담당": "Goal lead", "목표 워커": "Goal worker", "워커": "Worker",
+    "목표 {n}": "Goals {n}", "목표 담당": "Goal lead", "워커": "Worker",
     "목표 #{name}": "Goal #{name}", "미배정": "Unassigned", "담당 미접속": "Lead offline",
     "핵심 결과 {done}/{total} · 기한 {due}": "Key results {done}/{total} · Due {due}",
     "완료": "done", "승인": "Approval", "완료 기록": "Record", "기록": "Note", "대기 작업": "Pending",
@@ -1237,7 +1237,8 @@ def event_detail(conn, ref: str, root: str, cols: int) -> tuple[str, list]:
 
 
 def message_title(subject: str | None, body: str) -> str:
-    for text in (subject or "", body):
+    from stoner import top_message
+    for text in (top_message.own_subject(subject) or "", body):
         for line in text.splitlines():
             if title := " ".join(line.split()):
                 return title
