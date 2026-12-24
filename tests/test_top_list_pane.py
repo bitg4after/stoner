@@ -5,7 +5,7 @@ import time
 import pytest
 
 from stoner import agents, lanes, mailbox, memo, store, tasks, waittab
-from tests.test_top_board_answers import _ask, _close, delivered  # noqa: F401  (fixture)
+from tests.test_top_board_answers import _ask, _close, _transcript, delivered  # noqa: F401  (fixture)
 from tests.test_top_web import _open_wait, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
 
 # ruff: noqa: F811  (fixtures)
@@ -405,3 +405,29 @@ def test_back_gives_the_focus_to_the_row(filled, width):
     page.go_back()
     expect(pane).to_be_hidden()
     expect(title).to_be_focused()
+
+
+@pytest.mark.parametrize("size", [(390, 700), (1280, 650), (1440, 700)])
+def test_the_field_stays_where_it_is_when_the_agent_says_more(filled, seeded, size):
+    page, expect, pane, _ = filled("tasks", *size)
+    conn, _ = seeded
+    said = [("user", "x"), ("assistant", "one")]
+    _transcript("a", said)
+    _ask(conn, "a", "a-1", 60, summary="git push --force origin main && " + " && ".join(f"echo step-{n} >> /var/log/some/path/{n}.log" for n in range(16)))
+    page.reload()
+    page.locator("#rows .row-title", has_text="Work of a").first.click()
+    expect(pane.locator("#reply-history")).to_contain_text("one")
+    assert page.evaluate("document.querySelector('#detail').scrollTop") == 0  # the command first
+    field = page.locator("#reply-body")
+    field.click()
+    page.keyboard.type("leave the dist folder and only push the tag")
+    at = field.bounding_box()["y"]
+    _transcript("a", [*said, ("assistant", "two")])
+    page.evaluate("stopPolling(); poll()")
+    expect(pane.locator("#reply-history")).to_contain_text("two")
+    page.wait_for_timeout(200)
+    assert abs(field.bounding_box()["y"] - at) < 2
+    page.keyboard.press("Enter")
+    expect(field).to_have_value("")
+    page.wait_for_timeout(300)
+    assert field.evaluate(SHARE_IN_VIEW) > .95 and page.locator("#reply-status").evaluate(SHARE_IN_VIEW) > .95

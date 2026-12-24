@@ -364,7 +364,8 @@ const conversation = (() => {
     else history.scrollTop = position;
     latest.hidden = !timeline || bottom;
     if (initial && taskList()) revealTask(row.id);
-    else if (bottom && !composing && document.activeElement === field) revealInput();
+    // In the pane a new line moves nothing above it, and the field that is being written in must stay.
+    else if (bottom && !composing && document.activeElement === field && !form.closest(".side-pane")) revealInput();
   }
   async function refresh() {
     if (!current || !writable || document.hidden) return;
@@ -683,7 +684,7 @@ const conversation = (() => {
         update();
         // Never onto the buttons of the prompt: a second Enter after "no" would press Allow.
         if (form.contains(document.activeElement)) field.focus({preventScroll:true});
-        if (draft.error && info.closest(".side-pane")) info.scrollIntoView({block:"nearest"});  // a low pane ends right below the field
+        if (draft.feedback && info.closest(".side-pane")) info.scrollIntoView({block:"nearest"});  // a low pane ends right below the field
         // A lost response may have left a receipt placeholder in the history. A cached retry
         // has no new dashboard revision, so replace it with the original text from this tab.
         if (retry && !draft.error && !row.managed && !direct) {
