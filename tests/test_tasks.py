@@ -236,7 +236,7 @@ def test_board_groups_waiting_stale_and_done(conn):
     lines = text.splitlines()
     assert lines[0] == "요청 할 일 3건 진행 중 · 최근 완료 1건"
     assert lines[1] == "[내 답 필요] 1" and f"#{a} 권한 확인 기다림 ({WORK[:8]})" in lines[2] and "권한 확인 대기 3분" in lines[2]
-    assert "⚠ 2시간 조용" in text and "다음: 테스트 돌리기" in text
+    assert "⚠ 2시간째 소식 없음" in text and "다음: 테스트 돌리기" in text
     assert f"✓ #{d} 끝난 일" in text and "오래전" not in text
     data = json.loads(tasks.as_json(conn, NOW))
     assert [x["id"] for x in data["open"]] == [a, b, c] and data["open"][0]["shown_state"] == "waiting-user"
@@ -268,6 +268,53 @@ def test_ended_owner_is_grouped_apart_from_saved_state(conn):
     assert section.meta["waiting"] == 1 and len(section.items) == 1
 
 
+def test_the_last_reply_is_the_one_after_my_answer(conn):
+    """회신으로 물은 질문에 답하면 다음 회신은 내 답에 달림. 처음 배정에 온 것만 세어, 답한 뒤에도 옛 질문이 '마지막 회신' 이었음."""
+    order = handoff(conn, channel_request(conn))
+    with conn:
+        asked = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, body="24 와 48 중 무엇으로 할까요?", reply_to=order, now=NOW - 400)
+        mine = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=WORK, body="24", reply_to=asked, now=NOW - 300)
+    assert tasks.detail(conn, only(conn).id, NOW).reply.startswith("24 와 48")
+    with conn:
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, body="24개로 만들었습니다", reply_to=mine, now=NOW - 200)
+        mailbox.send(conn, kind="reply", sender=OTHER, to_type="session", to_value=DISP, body="남의 회신", reply_to=mine, now=NOW - 100)
+    assert tasks.detail(conn, only(conn).id, NOW).reply == "24개로 만들었습니다"
+
+
+def test_a_stopped_task_says_why(conn):
+    """새 눈은 '유휴·조용' 만 보고 끝난 일인지 막힌 일인지 몰라 하나씩 열어 봤음. 아는 것만 적고 끝났다고 단정하지 않음."""
+    task_id = handoff(conn, channel_request(conn)) and only(conn).id
+
+    def line(started, ended, seen):
+        with conn:
+            conn.execute("UPDATE task SET state = 'working', updated_at = ? WHERE id = ?", (started, task_id))
+            conn.execute("UPDATE agent_session SET last_prompt_at = ?, turn_ended_at = ?, last_seen_at = ? WHERE session_id = ?", (started, ended, seen, WORK))
+        row = tasks.detail(conn, task_id, NOW)
+        return row.shown_state, tasks.quiet_label(row, NOW)
+
+    assert line(NOW - 900, NOW - 600, NOW - 600) == (tasks.IDLE, "턴을 끝내고 10분째 멈춤 · 회신 없음")
+    assert line(NOW - 9000, NOW - 7200, NOW - 7200) == (tasks.IDLE, "⚠ 턴을 끝내고 2시간째 멈춤 · 회신 없음")
+    request = only(conn).handoff_id
+    with conn:
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, body="다 했습니다", reply_to=request, now=NOW - 660)
+    assert line(NOW - 900, NOW - 600, NOW - 600) == (tasks.IDLE, "턴을 끝내고 10분째 멈춤 · 11분 전에 회신함 · 완료 표시 없음")
+    with conn:
+        conn.execute("UPDATE task SET created_at = ? WHERE id = ?", (NOW - 9999, task_id))
+        conn.execute("INSERT INTO session_pr (session_id, url, created_at) VALUES (?, 'u18', ?)", (WORK, NOW - 700))
+        conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+                     "VALUES ('u18', 'o/r', 18, 'h', 'main', 'MERGED', 'w', ?, ?)", (NOW - 700, NOW - 620))
+    assert line(NOW - 900, NOW - 600, NOW - 600) == (tasks.IDLE, "턴을 끝내고 10분째 멈춤 · PR #18 머지됨 · 완료 표시 없음")
+    with conn:  # 다른 열린 일도 맡고 있으면 어느 일의 PR 인지 모름
+        other = tasks.add(conn, "다른 일", NOW - 650, owner=WORK)
+    assert "PR #18" not in line(NOW - 900, NOW - 600, NOW - 600)[1]
+    with conn:
+        conn.execute("UPDATE task SET state = 'done', done_at = ? WHERE id = ?", (NOW, other))
+        conn.execute("UPDATE pull_request SET state = 'OPEN'")
+    assert "11분 전에 회신함" in line(NOW - 900, NOW - 600, NOW - 600)[1]
+    assert line(NOW - 7200, NOW - 9000, NOW - 7200) == (tasks.IDLE, "⚠ 턴을 안 끝낸 채 2시간째 소식 없음 (오래 도는 명령일 수 있음)")
+    assert line(NOW - 60, NOW - 900, NOW - 30) == ("working", "")
+
+
 def test_saved_waiting_user_gets_quiet_mark(conn):
     # 권한·질문 창 없이 저장 상태만 waiting-user 인 줄도 오래 조용하면 표시, 창이 떠 있으면 안 함
     with conn:
@@ -275,7 +322,7 @@ def test_saved_waiting_user_gets_quiet_mark(conn):
         conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (NOW - 7200, WORK))
     row = tasks.detail(conn, tid, NOW)
     assert (row.shown_state, row.quiet_since) == ("waiting-user", NOW - 7200)
-    assert "조용" in tasks.render(conn, NOW)
+    assert "소식 없음" in tasks.render(conn, NOW)
     with conn:
         conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')",
                      (WORK, NOW - 60))
@@ -748,3 +795,26 @@ def test_board_migrates_ack_and_title_provenance_and_indexes_replies(conn):
         assert all("TEMP B-TREE" not in row[-1] for row in plan)
         handoff(migrated, source, subject=None)
         assert tasks.board(migrated, NOW)[0][0].task.title == "Legacy explicit title"
+
+
+def test_a_finished_task_says_that_its_pull_request_is_still_open(conn):
+    """목록은 '완료', 보드는 '검토·머지 대기' 라 어느 쪽이 맞는지 몰랐음."""
+    task_id = handoff(conn, channel_request(conn)) and only(conn).id
+    with conn:
+        conn.execute("UPDATE task SET state = 'done', created_at = ?, done_at = ? WHERE id = ?", (NOW - 900, NOW - 600, task_id))
+        conn.execute("INSERT INTO session_pr (session_id, url, created_at) VALUES (?, 'u18', ?)", (WORK, NOW - 700))
+        conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+                     "VALUES ('u18', 'o/r', 18, 'h', 'main', 'OPEN', 'w', ?, ?)", (NOW - 700, NOW - 620))
+
+    def line():
+        row = next(r for r in tasks.board(conn, NOW)[1] if r.task.id == task_id)
+        return row.shown_state, tasks.quiet_label(row, NOW)
+
+    assert line() == ("done", "PR #18 검토·머지 대기")
+    with conn:  # 같은 때 다른 일도 했으면 어느 일의 PR 인지 모름
+        other = tasks.add(conn, "다른 일", NOW - 800, owner=WORK)
+    assert line() == ("done", "")
+    with conn:
+        conn.execute("DELETE FROM task WHERE id = ?", (getattr(other, "id", other),))
+        conn.execute("UPDATE pull_request SET state = 'MERGED'")
+    assert line() == ("done", "")

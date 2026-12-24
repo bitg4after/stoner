@@ -9,7 +9,11 @@ _EN = {
     "채널": "channel",
     "dispatcher": "dispatcher",
     "웹 탭 화면": "web tab screen",
-    "{who} 에서 {name} 의 확인창에 답함: {answer} → {result}": "Answered {name}'s prompt from {who}: {answer} → {result}",
+    "확인창 답 실패": "Prompt not answered",
+    "{who}에서 {name} 의 확인창에 답하려 했으나 넣지 못함: {result}\n창은 아직 답을 기다릴 수 있음. 이 알림은 허락이나 거부가 아님 (고른 답: {answer})":
+        "An answer to {name}'s prompt from {who} could not be entered: {result}\n"
+        "The prompt may still be waiting. This notice neither allows nor denies anything (answer picked: {answer})",
+    "{answer} → {result} · {name} 의 확인창 ({who}에서 답함)": "{answer} → {result} · {name}'s prompt (answered from {who})",
 }
 t = i18n.translator(_EN)
 
@@ -18,21 +22,29 @@ TTL = 6 * 3600   # 알림이라 오래 둘 필요 없음
 WHAT_MAX = 160
 
 
-def announce(conn, sid: str, source: str, answer: str, result: str, now: float, what: str = "") -> list[str]:
-    """그 세션과 (살아 있고 답한 쪽이 아니면) dispatcher 에 결과 event. 보낸 메시지 ID 목록 (실패하면 빈 목록)."""
+def subjects() -> list[str]:
+    """이 알림의 제목들 (두 언어). 웹이 이 글만 골라 보임."""
+    return [text for key in ("확인창 답", "확인창 답 실패") for text in (key, _EN[key])]
+
+
+def announce(conn, sid: str, source: str, answer: str, result: str, now: float, what: str = "", *,
+             entered: bool = True) -> list[str]:
+    """그 세션과 (살아 있고 답한 쪽이 아니면) dispatcher 에 결과 event. 보낸 메시지 ID 목록 (실패하면 빈 목록).
+    entered=False: 답이 창에 들어가지 않음 → 그 세션에는 안 보냄. '허용' 이 적힌 글을 작업 세션이 허락으로 읽지 않게."""
     try:
         from stoner import remote  # 제목은 채널 글과 같은 규칙으로 가림: 이 글은 dispatcher 가 채널로 옮길 수 있음
-        body = t("{who} 에서 {name} 의 확인창에 답함: {answer} → {result}", who=t(SOURCES.get(source, source)),
+        body = t("{answer} → {result} · {name} 의 확인창 ({who}에서 답함)" if entered else
+                 "{who}에서 {name} 의 확인창에 답하려 했으나 넣지 못함: {result}\n창은 아직 답을 기다릴 수 있음. 이 알림은 허락이나 거부가 아님 (고른 답: {answer})", who=t(SOURCES.get(source, source)),
                  name=remote._name(conn, sid), answer=answer, result=result)
         what = " ".join((what or "").split())
         if what:
             body += "\n" + incident.scrub_credentials(what)[:WHAT_MAX]
-        targets = [sid]
+        targets = [sid] if entered else []
         dispatcher = remote.live_dispatcher(conn)
         if dispatcher and dispatcher != sid and source != "dispatcher":
             targets.append(dispatcher)
         return [mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=target, now=now,
-                             subject=t("확인창 답"), body=body, ttl=TTL) for target in targets]
+                             subject=t("확인창 답" if entered else "확인창 답 실패"), body=body, ttl=TTL) for target in targets]
     except Exception:  # 알림 실패가 답 처리를 되돌리지 않게
         incident.record_exc("answer-notice")
         return []

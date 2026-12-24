@@ -97,8 +97,15 @@ def test_a_card_moves_with_what_the_ledger_records(browser_api, seeded):
     with conn:
         conn.execute("UPDATE pull_request SET state='MERGED'")
     data, cards = _board(browser_api)
-    assert "session:web-sid" not in cards and data["resting"] == 1
     assert (cards[f"task:{tid}"]["column"], cards[f"task:{tid}"]["status"]) == (DONE, "done")
+    free = cards["session:web-sid"]  # the agent is still open: it stays in sight, without the work
+    assert (free["column"], free["status"], free["busy"]) == (DONE, "free", False) and "task" not in free and "prs" not in free
+    with conn:  # written to without a task
+        _turn(conn, "web-sid", now - 5)
+    assert _board(browser_api)[1]["session:web-sid"]["busy"] is True
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (now,))
+    assert "session:web-sid" not in _board(browser_api)[1]
 
 
 @pytest.mark.parametrize("browser_api", [False, True], indirect=True)
@@ -391,7 +398,8 @@ def test_a_lead_can_hand_out_work_without_a_task(browser_api, seeded):
         conn.execute("UPDATE message SET state='working' WHERE id=?", (handoff,))
     data, cards = _board(browser_api)
     assert (cards["session:helper"]["column"], cards["session:helper"]["status"]) == (WORK, "running")
-    assert cards["session:helper"]["goals"] == ["ship"] and cards["session:lead"]["status"] == "crew" and data["resting"] == 0
+    assert cards["session:helper"]["goals"] == ["ship"] and cards["session:lead"]["status"] == "crew"
+    assert not [card for card in cards.values() if card["status"] == "free"]
 
 
 def test_a_starting_lead_is_shown_once_until_its_launch_fails(browser_api, seeded):
@@ -446,7 +454,7 @@ def test_a_pull_request_is_shown_once_while_its_state_is_known(browser_api, seed
         _claude_session(conn, "long", now, "Opened weeks ago")
         _pr(conn, "long", 9, now - 20 * 86400)
     cards = _board(browser_api)[1]
-    assert cards["session:web-sid"]["prs"] and "session:closed" not in cards and "session:long" not in cards
+    assert cards["session:web-sid"]["prs"] and "session:closed" not in cards and cards["session:long"]["status"] == "free"
     with conn:
         conn.execute("UPDATE pull_request SET updated_at=? WHERE number=9", (now,))
     assert _board(browser_api)[1]["session:long"]["column"] == REVIEW
@@ -510,7 +518,7 @@ def test_a_prompt_that_is_over_does_not_count_as_another_open_one(browser_api, s
             _closed_prompt(conn, now, token=key, command=f"echo {key}", summary=f"echo {key}", danger=None, state="recorded",
                            created_at=now - 50, wait_key=key)
         conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - 50,))
-    note = lambda: next(row["ask"].get("note") for row in _rows(browser_api, "responses") if "tab-sid" in row["id"])  # noqa: E731
+    note = lambda: next(row["ask"].get("note") for row in _rows(browser_api, "responses") if row["ask"].get("path", "").startswith("/api/sessions/tab-sid"))  # noqa: E731
     assert note() == "tabMany"
     with conn:
         conn.execute("UPDATE remote_ask SET closed_at = ? WHERE token = 'A'", (now,))

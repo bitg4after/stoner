@@ -223,9 +223,10 @@ def test_a_key_of_the_screen_view_takes_its_turn_too(asked, pair, gap):
     answer_together(asked, pair, gap)
 
 
-def test_two_screen_keys_at_the_same_moment_are_one(asked):
-    """Two windows of the same dashboard: the same process, so the same tag."""
-    answer_together(asked, (screen_key, screen_key), 0)
+@pytest.mark.parametrize("gap", [0, .12, .3])
+def test_a_second_screen_key_waits_until_the_screen_had_time_to_change(asked, gap):
+    """Two windows of the dashboard, or a quick double press, while the terminal still shows the prompt that was answered."""
+    answer_together(asked, (screen_key, screen_key), gap)
 
 
 def test_keys_of_the_screen_view_follow_each_other(asked):
@@ -291,3 +292,29 @@ def test_a_kind_is_not_allowed_after_the_web_denied(asked, monkeypatch):
     monkeypatch.setattr(remote, "_grantable", deny_first)
     remote.answer_button(conn, CHAT, ext, f"ra:{token}:g", time.time(), author=f"telegram:{OWNER}")
     assert conn.execute("SELECT COUNT(*) FROM remote_grant").fetchone()[0] == 0 and len(calls["keys"]) == 1
+
+
+@pytest.mark.parametrize("pair", [(web, web), (web, auto_deny), (auto_deny, web)], ids=lambda pair: "+".join(f.__name__ for f in pair))
+def test_a_web_answer_after_the_channel_buttons_expired_is_one_key_too(asked, pair):
+    conn, _, token, _ = asked
+    with conn:  # the prompt is still on the screen, only the buttons in the channel are too old
+        conn.execute("UPDATE remote_ask SET state = 'expired', created_at = created_at - 7200, sent_at = sent_at - 7200 WHERE token = ?", (token,))
+        conn.execute("UPDATE session_wait SET since = since - 7200")
+    answer_together(asked, pair, .02)
+
+
+@pytest.mark.parametrize("entered", [True, False])
+def test_the_notice_of_an_answer_hides_a_secret_in_the_session_title(asked, monkeypatch, entered):
+    from stoner import answered
+    conn, *_ = asked
+    secret = "ghp_" + "a1B2" * 9
+    with conn:
+        conn.execute("UPDATE agent_session SET title = ? WHERE session_id = 's1'", (f"deploy with {secret}",))
+        conn.execute("INSERT OR REPLACE INTO agent_session (session_id, agent, title, started_at, last_seen_at) VALUES ('d1', 'claude', 'dispatcher', 1, ?)",
+                     (time.time(),))
+    monkeypatch.setattr(remote, "live_dispatcher", lambda conn: "d1")
+    with conn:
+        sent = answered.announce(conn, "s1", "web", "허용", "✅ 허용함", time.time(), entered=entered)
+    bodies = [conn.execute("SELECT body FROM message WHERE id = ?", (i,)).fetchone()[0] for i in sent]
+    assert len(bodies) == (2 if entered else 1)
+    assert all("deploy with" in body and secret not in body for body in bodies), bodies

@@ -1133,6 +1133,22 @@ def test_auto_deny_does_not_need_to_tell_two_edits_of_one_file_apart(env, monkey
     assert not remote._is_open(conn, left, SCREENS["edit"])
 
 
+def test_auto_deny_does_not_pick_the_request_it_already_denied(env, monkeypatch):
+    """가릴 수 없는 위험 명령 짝: 거부한 요청이 '답한 때' 없이 열린 채 남아, 짝의 창이 뜰 때마다 같은 요청을 또 거부했다고 알렸음."""
+    from stoner import remote
+    pressed = []
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row, shared=False: shared and (pressed.append(row["token"]) or True))
+    conn = env["conn"]
+    dispatcher(conn)
+    for token in ("a", "b"):
+        with conn:
+            conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, command, danger, state, created_at) "
+                         "VALUES (?, 'disp', 'permission', 'Bash', 'rm -rf x', 'rm -rf x', '삭제', 'recorded', ?)", (token, T0))
+    for minute in (10, 11, 12):
+        failover.auto_deny(conn, env["ch"], T0 + minute * MIN, log=lambda *_: None)
+    assert sorted(pressed) == ["a", "b"]
+
+
 def test_auto_deny_still_works_after_listen_expired_the_buttons(env, monkeypatch):
     """listen 이 버튼 만료(state expired)를 감시기보다 먼저 해도 창은 열려 있으므로 자동 거부함."""
     from stoner import remote
