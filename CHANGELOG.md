@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- Work that only you can do has its **Mark as done** button where you open it. It was behind the "•••" menu and the task information.
+- Escape no longer throws away the text of a memo or a message that you are writing. The next time you open it, the text is back, and you can discard it.
+- A task with a half-written question for the dispatcher opens at that question.
+- A task that you have just answered is shown as "Answered", not as "Stopped".
+- A message between two sessions of this computer can be read where you open it, in a paired browser. Messages from a channel, from another computer, from an unverified sender or of a protected session stay hidden.
+- An open memo shows the exact time it was written, also on a phone.
+
 ## [0.2.26] - 2026-12-24
 
 Permission buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones with `/pending`. Run requests that still have 10 minutes are posted again on their own; for the others use `/run again` in the approval chat.
@@ -40,12 +49,6 @@ Permission buttons sent before the upgrade no longer allow anything once `stoner
 - The channels say that nothing was allowed when you reply "allow" or "ok" to a permission message that still waits, or to what the dispatcher wrote about it, and ask for the buttons. They said "received → dispatcher", as if the reply had worked. A longer reply still goes to the dispatcher, with the same note. A prompt that you answered with a button says whether it was allowed or denied. A bare "yes" to the dispatcher says how many prompts still wait.
 - An answer key that you press twice in the terminal view of the web goes in once for a recorded permission request. The second press could allow the prompt that comes next. The arrow keys still repeat.
 - A permission or a question that appears by itself in an open task takes no press for 0.8 seconds. A click that was meant for the last request could allow the one that took its place.
-- Work that only you can do has its **Mark as done** button where you open it. It was behind the "•••" menu and the task information.
-- Escape no longer throws away the text of a memo or a message that you are writing. The next time you open it, the text is back, and you can discard it.
-- A task with a half-written question for the dispatcher opens at that question.
-- A task that you have just answered is shown as "Answered", not as "Stopped".
-- A message between two sessions of this computer can be read where you open it, in a paired browser. Messages from a channel, from another computer, from an unverified sender or of a protected session stay hidden.
-- An open memo shows the exact time it was written, also on a phone.
 
 ## [0.2.25] - 2026-12-24
 
