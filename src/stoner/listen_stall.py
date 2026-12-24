@@ -71,6 +71,9 @@ def check(conn, now: float, resumed: float, notify) -> str:
         return "skip"  # 내려가 있으면 launchd KeepAlive 몫
     pid, started = running
     if now - max(last, started, resumed) < STALL_SEC:
+        if now - last < STALL_SEC:
+            from stoner import news
+            news.check_health(conn, now, max(started, resumed))
         return "ok"
     if now - float(store.get_setting(conn, RESTARTED_KEY, "0") or 0) < RESTART_GAP_SEC:
         return "wait"

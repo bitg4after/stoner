@@ -316,3 +316,67 @@ def test_listener_prunes_even_without_source_polling(db):
         store.set_setting(db, "news_digest", "off")
     watchdog.prune(db, news.RETENTION + 10)
     assert not news.counts(db)
+
+
+def test_stalled_poll_once_recovery_and_sleep(db):
+    watcher._report(["slack"], {}, {"slack"}, 10)
+    news.check_health(db, 3610, 3600)
+    assert not messages(db)
+    news.check_health(db, 7200, 3600)
+    news.check_health(db, 7260, 3600)
+    assert len(messages(db)) == 1 and "수집" in messages(db)[0] and "요약" not in messages(db)[0]
+    watcher._report(["slack"], {}, {"slack"}, 7300)
+    news.check_health(db, 7300, 3600)
+    news.check_health(db, 10900, 3600)
+    assert len(messages(db)) == 2
+
+
+def test_summary_requires_backlog_and_does_not_repeat_failure(db, monkeypatch):
+    queue(db)
+    watcher._report(["slack"], {}, {"slack"}, 3500)
+    news.check_health(db, 3609, 0)
+    assert not messages(db)
+    news.check_health(db, 3610, 0)
+    assert len(messages(db)) == 1 and "요약" in messages(db)[0] and "수집" not in messages(db)[0]
+    monkeypatch.setattr(news.worklog, "run_summarizer", lambda *a, **kw: "")
+    news.refresh(db, 3611)
+    news.refresh(db, 5411)
+    news.check_health(db, 5412, 0)
+    assert len(messages(db)) == 1
+    monkeypatch.setattr(news.worklog, "run_summarizer", lambda *a, **kw: answer("work"))
+    news.refresh(db, 7211)
+    watcher._report(["slack"], {}, {"slack"}, 10812)
+    news.check_health(db, 10812, 0)
+    assert len(messages(db)) == 1
+
+
+def test_first_poll_missing_and_disabled(db):
+    news.check_health(db, 10, 0)
+    news.check_health(db, 3610, 0)
+    assert len(messages(db)) == 1
+    with db:
+        store.set_setting(db, "news_digest", "off")
+    news.check_health(db, 8000, 0)
+    assert not db.execute("SELECT 1 FROM watcher_state WHERE source LIKE 'news %'").fetchone()
+    assert len(messages(db)) == 1
+
+
+def test_already_reported_failures_are_not_duplicated(db, monkeypatch):
+    queue(db)
+    watcher._report(["slack"], {}, {"slack"}, 10)
+    watcher._report(["slack"], {"slack": (watcher.ALERT_AFTER, 0, "Error")}, set(), 3000)
+    monkeypatch.setattr(news.worklog, "run_summarizer", lambda *a, **kw: "")
+    news.refresh(db, 1810)
+    news.refresh(db, 3610)
+    assert len(messages(db)) == 2
+    news.check_health(db, 3700, 0)
+    assert len(messages(db)) == 2
+
+
+def test_poll_alert_followed_by_slack_errors_does_not_repeat(db):
+    watcher._report(["slack"], {}, {"slack"}, 10)
+    news.check_health(db, 3610, 0)
+    watcher._report(["slack"], {"slack": (watcher.ALERT_AFTER, 0, "Error")}, set(), 5000)
+    assert len(messages(db)) == 1
+    watcher._report(["slack"], {}, {"slack"}, 5100)
+    assert "working again" in messages(db)[1]
