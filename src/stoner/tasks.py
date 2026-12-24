@@ -828,11 +828,21 @@ def answer_label(row: "Row", now: float) -> str:
 RUN_WAIT = "run"  # wait_reason: 이 세션이 낸 실행·작업 요청이 사용자 승인을 기다림
 
 
+def current(conn, sid: str) -> int | None:
+    """세션이 지금 하는 일: 마지막에 바뀐 열린 할 일 (웹에서 보낸 답·말의 기록에 적는 이름)."""
+    return next(iter(conn.execute(
+        f"SELECT id FROM task WHERE owner = ? AND state IN ({','.join('?' * len(OPEN_STATES))}) ORDER BY updated_at DESC, id DESC LIMIT 1",
+        (sid, *OPEN_STATES)).fetchone() or ()), None)
+
+
 def question_since(conn, sid, now: float) -> float | None:
-    """채널에 올린 글 질문이 아직 답을 기다리면 그 시각 (웹 '내 응답' 과 같은 조건, top_web_data._open_asks)."""
-    from stoner import remote
-    return conn.execute("SELECT MIN(created_at) FROM remote_ask WHERE session_id = ? AND state IN ('sent', 'forwarded') AND kind = 'question' "
-                        "AND answered_at IS NULL AND created_at >= ?", (sid, now - remote.QUESTION_TTL)).fetchone()[0]
+    """채널에 올린 글 질문이 아직 답을 기다리면 그 시각 (웹 '내 응답' 과 같은 조건, top_web_data._open_asks).
+    디스패처의 질문은 어느 할 일의 것인지 모름 → approval_since 처럼 할 일에는 표시하지 않음."""
+    from stoner import mailbox, remote
+    return next((at for token, at in conn.execute(
+        "SELECT token, created_at FROM remote_ask WHERE session_id = ? AND state IN ('sent', 'forwarded') AND kind = 'question' "
+        "AND answered_at IS NULL AND created_at >= ? ORDER BY created_at", (sid, now - remote.QUESTION_TTL))
+        if not remote.went_on(conn, sid, at) and not mailbox.is_dispatcher(conn, sid)), None)
 
 
 def approval_since(conn, sid, now: float) -> float | None:

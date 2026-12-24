@@ -144,9 +144,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger and not hook_wait and not late:
         raise Rejected(409, "conflict")
     # The page of a session names no task. The record says which work it was for (top_history.given).
-    work = ref if isinstance(ref, int) else next(iter(conn.execute(
-        f"SELECT id FROM task WHERE owner = ? AND state IN ({','.join('?' * len(tasks.OPEN_STATES))}) ORDER BY updated_at DESC, id DESC LIMIT 1",
-        (owner, *tasks.OPEN_STATES)).fetchone() or ()), None)
+    work = ref if isinstance(ref, int) else tasks.current(conn, owner)
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError
@@ -236,10 +234,15 @@ def _message(conn, payload: dict, now: float, request_id=None):
                               or type(bound["task"]) is not int or not 0 < bound["task"] < 2**63
                               or bound["epoch"] is not None and type(bound["epoch"]) is not int):
         raise ValueError
-    return _enqueue(conn, payload, now, request_id, lambda receipt: top_message.send(
-        conn, recipient, body, now, subject=subject.strip() or None, reply_to=reply_to, bound=bound,
-        quote=quote, note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside="aside" in payload),
-        bound is not None or since is not None)
+
+    def send(receipt):
+        from stoner import top_web_data
+        aside = "aside" in payload
+        # The agent would take "yes, looks good" for the answer to what it is asking.
+        title = subject.strip() or (top_web_data.t("지금 묻고 있는 것의 답이 아님") if aside and top_web_data.asking(conn, recipient, now) else None)
+        return top_message.send(conn, recipient, body, now, subject=title, reply_to=reply_to, bound=bound, quote=quote,
+                                note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside=aside)
+    return _enqueue(conn, payload, now, request_id, send, bound is not None or since is not None)
 
 
 def _enqueue(conn, payload, now, request_id, send, pinned):

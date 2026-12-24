@@ -5,7 +5,7 @@
 const board = (() => {
   const {add, make, button} = boardParts, answers = boardAnswers;
   const root = document.getElementById("board"), stage = document.getElementById("board-stage");
-  const pane = document.getElementById("board-pane"), scrim = document.getElementById("board-scrim");
+  const pane = document.getElementById("board-pane");
   const skip = document.getElementById("board-skip"), news = document.getElementById("board-new"), heard = document.getElementById("board-heard"), history = document.getElementById("board-log");
   const talk = document.getElementById("conversation"), talkHome = talk.previousElementSibling;
   const layout = document.getElementById("task-layout");
@@ -35,9 +35,9 @@ const board = (() => {
         codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "답을 기다립니다. 질문은 대화에 있습니다.",
         run: via => via ? `${via}에서 실행 승인을 기다립니다.` : "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
       close: "대화 닫기", next: title => `다음 질문: ${title}`, fresh: n => `새 질문 ${n}개 보기`, few: n => `새 질문 ${n}개`, gone: "이 카드는 보드에서 내려갔습니다.",
-      noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 세션이 끝나 쓰던 말을 보내지 않음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
+      noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 에이전트가 보드에서 사라져 쓰던 말을 보내지 않음. "${body}"`, unsure: (title, body) => `${title}: 에이전트가 보드에서 사라져, 마지막 말이 갔는지 알 수 없음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
       other: "다르게 하라고 쓰기", otherText: "그 명령은 실행하지 말고 다른 방법으로 이어서 해 주세요.",
-      sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
+      after: "그 뒤에 말을 더 보냈습니다.", unread: "보낸 말을 아직 읽지 않았습니다.", sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
       result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
         silent: "답한 뒤 소식이 없습니다. 오래 걸리는 명령이거나, 터미널에 확인 창이 남아 있을 수 있습니다."},
       log: "기록", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
@@ -71,9 +71,9 @@ const board = (() => {
         decisions: n => `${n} decision${n > 1 ? "s" : ""} to make.`, chore: "It did not say what you need to do."},
       close: "Close chat", next: title => `Next question: ${title}`, fresh: n => `Show ${n} new question${n > 1 ? "s" : ""}`, few: n => `${n} new question${n > 1 ? "s" : ""}`,
       gone: "This card has left the board.", noTalk: "The chat of this session cannot be opened here.",
-      unsaid: (title, body) => `${title}: the session ended, so your message was not sent. "${body}"`, nudge: "Ask it to continue",
+      unsaid: (title, body) => `${title}: the agent left the board, so your message was not sent. "${body}"`, unsure: (title, body) => `${title}: the agent left the board, and it is unknown whether your last message arrived. "${body}"`, nudge: "Ask it to continue",
       nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
-      sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
+      after: "You wrote to it after that.", unread: "It has not read your message yet.", sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
       result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
         silent: "Nothing has happened since your answer. The command may take long, or the prompt may still be open in the terminal."},
       log: "History", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
@@ -84,7 +84,7 @@ const board = (() => {
     },
   };
   const text = () => labels[language], howToConnect = () => words().askNotes.connect;
-  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = 0, rolling, left = null, from = null;
+  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = -Infinity, rolling, left = null, from = null;
   let places = new Map(), arrived = new Set();
   const unfolded = new Set();
   // Answering. Every question shows its buttons at once: nothing unfolds, so nothing moves under the pointer. said: cards answered here,
@@ -94,12 +94,15 @@ const board = (() => {
   let answered = false;  // something was answered here since the page opened
   const said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set(), log = [];
   const passed = new Set();  // the cards seen since the chat opened
-  const gave = new Map(), RECENT = 3600;  // the last answer to each agent, which can still be corrected: [question, answer line, answer]
+  const gave = new Map(), RECENT = 3600;  // the last answer to each agent, which can still be corrected: [question, answer line, answer, when]
+  function learn(id, asked, said, at) {  // the server may not know the newest one yet
+    if (!(gave.get(id)?.[3] > at)) gave.set(id, [asked, answers.saidText({said}), said, at]);
+  }
   let open = null, shown = null, told = "", picked = null, answeredIn = false, coming = null, asking = 0;  // the chat next to the board; told: what became of the last answer, coming: the card that "next question" opens
-  let talking = null, missed = false, stacked = false;  // the session whose conversation is shown; whether Back closes the chat
+  let talking = null, missed = false;  // the session whose conversation is shown
 
   // A command keeps its own scroll position, like a column.
-  const code = (key, command) => make("code", {"data-scroll": "code:" + key}, command);
+  const code = (key, command) => make("code", {"data-scroll": "code:" + key, id: "board-code-" + key}, command);
   // Too long for a card. Such a text is cut short there, so its answer is given in the chat, below the whole text.
   const twice = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7ff\uf900-\ufaff\uff00-\uff60]/g;
   const long = says => (says || "").split("\n").reduce((lines, line) => lines + Math.max(1, Math.ceil((line.length + (line.match(twice) || []).length) / 38)), 0) > 6;
@@ -199,9 +202,10 @@ const board = (() => {
       // The next question of the same agent does not take the place of the one just answered: the hand is still there.
       const row = more > 0 && !last?.sent && waiting(card)[0], shown = last?.sent ? last.row : row || first(card);
       const [says, command, detail] = shown ? question(shown, card.via) : [card.chores[0].text || words.ask.chore], cut = long(command || says);
+      const left = answers.left(card.id), ended = left.length > 0 && !isNow(card) && !last;
       el.classList.toggle("long", cut);
-      add(el, make("div", {class: "line"}, title, clock(during, card.since)),
-        make("p", {class: "ask", id, tabindex: "-1", "data-key": "ask:" + card.id}, says),
+      add(el, make("div", {class: "line"}, title, !ended && clock(during, card.since)), open !== card.id && left.map(state => answers.remains(state, carrier(card.id))));
+      if (!ended) add(el, make("p", {class: "ask", id, tabindex: "-1", "data-key": "ask:" + card.id}, says),
         shown?.decisions ? make("ol", {}, shown.decisions.map(item => make("li", {}, item))) : command && code(card.id, command),
         detail && make("p", {class: "now"}, detail),
         shown?.says && make("p", {class: "says"}, shown.says),
@@ -210,7 +214,11 @@ const board = (() => {
         last && make("p", {class: last.sent ? "said ok" : "said", role: "status", tabindex: "-1", "data-key": "state:" + card.id}, last.text,
           rested(card) && {running: make("span", {class: "live"}, words.back), stopped: make("span", {class: "halt"}, words.status.stopped)}[data.cards.find(({id}) => id === card.id)?.status]));
       if (tall.has(card.id)) el.style.minHeight = tall.get(card.id) + "px";
-      if (row && open !== card.id && !answers.unconnected(row)) el.append(answers.controls(row, card, {cut, open: () => visit(card.id)}));
+      if (row && open !== card.id && !answers.unconnected(row)) {
+        const box = answers.controls(row, card, {cut, asked: says, open: () => visit(card.id)});
+        box.setAttribute("aria-describedby", command ? `${id} board-code-${card.id}` : id);  // what an "Allow" allows
+        el.append(box);
+      }
       if (last?.sent && more) {
         el.append(make("div", {class: "row"}, button("another:" + card.id, words.another(more), () => {
           said.delete(card.id);
@@ -281,13 +289,14 @@ const board = (() => {
   const riskyIn = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).filter(row => row.ask.danger).length : 0), 0) : 0;
 
   // A card answered here stays where it was, also while the answer is on its way. It is counted out at once, and leaves when the pointer rests.
-  const flying = new Map(), kept = id => said.has(id) || flying.has(id);
+  const flying = new Map(), kept = id => said.has(id) || flying.has(id) || answers.left(id).length > 0;
   function cardsOf(column) {
     const cards = data.cards.filter(card => card.column === column && (column === "mine" || !kept(card.id)));
     if (column !== "mine") return cards;
     for (const {id, since} of cards) if (!rank.has(id)) rank.set(id, since || 0);
     const here = new Set(cards.map(card => card.id));
-    const others = new Map([...[...flying].map(([id, {card}]) => [id, card]), ...[...said].map(([id, {card}]) => [id, card])]);
+    for (const {card} of answers.left()) if (!rank.has(card.id)) rank.set(card.id, card.since || 0);
+    const others = new Map([...answers.left().map(({card}) => [card.id, card]), ...[...flying].map(([id, {card}]) => [id, card]), ...[...said].map(([id, {card}]) => [id, card])]);
     return [...cards, ...[...others.values()].filter(card => !here.has(card.id))]
       .sort((a, b) => rank.get(a.id) - rank.get(b.id) || (a.id < b.id ? -1 : 1));
   }
@@ -400,11 +409,13 @@ const board = (() => {
   }
   // While a button is held down or a syllable is being composed, nothing is drawn. A field that left the page never ends its composition.
   const ours = new WeakMap();  // where this page put each list: only another place was the user's doing
-  const busy = () => held || Boolean(composing?.isConnected) || Date.now() - rolled < ROLLS;
+  const busy = () => held || Boolean(composing?.isConnected) || performance.now() - rolled < ROLLS;
   // What the user looks at stays where it is on the screen when cards above it come, go or grow: the card with the
-  // focus, or else under the mouse, or else the first visible one that is still there. Other columns that show their top go on showing it.
+  // focus, or else under the mouse, or else the first visible one that is still there. A mouse that rests on a card without
+  // buttons must not make the ones with buttons move. Other columns that show their top go on showing it.
   function anchors(at) {
-    const aimed = pointer && document.elementFromPoint(...pointer);
+    const under = pointer && document.elementFromPoint(...pointer);
+    const aimed = under?.closest(".mine .body") && !under.closest("[data-card]")?.querySelector(".answer :is(button, textarea, input)") ? null : under;
     return [...root.querySelectorAll(".body")].filter(body => body.scrollTop > 0 || body.dataset.scroll === "mine").map(body => {
       const box = body.getBoundingClientRect(), top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
       const cards = [...body.querySelectorAll("[data-card]")].map(el => [el.dataset.card, el.getBoundingClientRect(), 2 * el.contains(at) + el.contains(aimed)])
@@ -476,7 +487,7 @@ const board = (() => {
   root.addEventListener("scroll", event => {
     if (ours.get(event.target) === event.target.scrollTop) return;
     ours.delete(event.target);
-    rolled = Date.now();
+    rolled = performance.now();
     clearTimeout(rolling);
     rolling = setTimeout(resume, ROLLS + 20);
   }, {capture: true, passive: true});
@@ -499,7 +510,7 @@ const board = (() => {
   skip.addEventListener("click", () => {
     if (limit === 1) tab = "mine";
     paint(true);
-    root.querySelector(".column.mine .answer")?.closest(".card").querySelector(".ask").focus();
+    root.querySelector(".column.mine .answer:not(.left)")?.closest(".card").querySelector(".ask")?.focus();
   });
   answers.protect(root);
   answers.protect(pane);
@@ -514,12 +525,36 @@ const board = (() => {
   }
   // The question closed before the answer arrived. Say so on the card and in the log; nothing is sent anywhere else.
   function miss(state) {
-    const line = answers.missed(state), typed = state.body.trim();
-    if (typed && typed !== state.said) note(text().lost(state.title, typed));  // written after the answer that was refused
+    const line = answers.missed(state);
     answered = false;
     note(`${state.title}: ${line}`);
-    keep(state.card, line);
-    Object.assign(state, {error: "", body: ""});
+    if (state.body.trim()) strand(state, line);
+    else keep(state.card, line);
+    state.error = "";
+  }
+  // Text for a question that closed stays on the card, where it was being written, until it is sent in the chat or thrown away.
+  function strand(state, why = "") {
+    if (!state.card) return note(text().lost(state.title, state.body.trim()));
+    const given = !why && knownAnswers().find(item => item.card === state.card.id && item.asked && item.kind !== "said" && item.at > state.born && Date.now() / 1000 - item.at < 60 && (item.asked.length < 200 ? state.asked === item.asked : state.asked.startsWith(item.asked.slice(0, 200))));
+    Object.assign(state, {closed: Date.now(), why: given ? answers.answeredElsewhere(state.asked, given.said) : why});
+    if (!rank.has(state.card.id)) rank.set(state.card.id, state.card.since || 0);
+    answered = false;
+  }
+  let carried = null;  // [card, words, text that was left]: on the way to the field of the chat
+  const carrier = id => data.cards.some(card => card.id === id && chats(card)) && ((state, words) => {
+    if (open !== id) show(id);
+    carried = [id, words, state];
+    handOver();
+  });
+  function handOver() {
+    if (!carried || !talking || carried[0] !== open) return;
+    // The chat opened late, and meanwhile the user writes elsewhere or has thrown the text away: no key goes into another field.
+    const at = document.activeElement;
+    if (!answers.left(open).includes(carried[2]) || at.matches("textarea, input") && at.id !== "reply-body") carried = null;
+    if (!carried || !conversation.suggest(carried[1](), true)) return;
+    answers.drop(carried[2]);
+    carried = null;
+    paint(true);
   }
   answers.onchange((card, state) => {
     const el = root.querySelector(`[data-card="${CSS.escape(card.id)}"]`), here = el?.contains(document.activeElement);
@@ -530,8 +565,8 @@ const board = (() => {
     if (state.done) {
       const row = (card.requests || []).find(row => answers.key(row) === state.key), [asked, command] = row ? question(row) : [state.title];
       picked = null;
-      gave.set(card.id, [row?.ask.kind === "reply" && !row.questionLine && !row.ask.summary ? "" : command || asked, answers.saidText(state), state.said]);
-      note(text().gave(name(card), ...gave.get(card.id)), "answer", card.id, state.said);
+      learn(card.id, row?.ask.kind === "reply" && !row.questionLine && !row.ask.summary ? "" : command || asked, state.said, Date.now() / 1000);
+      note(text().gave(name(card), ...gave.get(card.id)), "answer", card.id, state.said, gave.get(card.id));
       keep(card, answers.saidText(state), true, row);
       answeredIn ||= open === card.id;
     }
@@ -559,7 +594,7 @@ const board = (() => {
     if (calm(cardsOf("mine"))) return idle >= 1500 ? ids : [];
     const at = document.activeElement, typing = at.matches("textarea, input") && at.value && at.closest(".column.mine");
     const aims = pointer && document.elementFromPoint(...pointer)?.closest(".column.mine") || at.matches(":focus-visible") && at.closest(".column.mine");
-    const stays = body && !layered() && (touch || typing || aims);  // a finger does not show where it aims
+    const stays = body && !side.covers() && (touch || typing || aims);  // a finger does not show where it aims
     if (!stays && idle >= SETTLE) return ids;
     if (!body || idle < 1000) return [];
     const box = body.getBoundingClientRect(), top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
@@ -584,25 +619,17 @@ const board = (() => {
   }, 500);
 
   /* The chat next to the board: the card's requests, and the conversation that the other pages use (conversation.js). */
-  const layered = () => !pane.hidden && getComputedStyle(pane).position === "fixed";
-  function shade() {
-    const on = layered();
-    scrim.hidden = !on;
-    for (const el of [root, skip, document.querySelector(".shell"), document.querySelector("main > header"), document.getElementById("views"),
-      document.getElementById("desk")]) el.inert = on;
-    if (!open) return;
-    // Where the chat covers the board, Back closes it. The window may also become narrow while the chat is open.
-    const chat = window.history.state?.chat;
-    if (on && chat !== open) window.history[chat ? "replaceState" : "pushState"]({...window.history.state, chat: open}, "");
-    stacked = Boolean(window.history.state?.chat);
-  }
+  const side = sidePane(pane, {state: "chat", shown: () => active === "board" ? open : null, behind: () => [root, skip], close: () => hide(),
+    home: id => root.querySelector(`[data-key="${CSS.escape("card:" + id)}"]`) || root.querySelector("h2, .tabs button")});
   const head = make("header"), asks = make("div", {class: "requests"});
   pane.append(head, asks);
   const last = id => picked || gave.get(id);
+  // What was written to the agent after that answer may have taken it back.
+  const wroteAfter = id => last(id) && (data?.given || []).some(item => item.kind === "said" && item.card === id && item.at > last(id)[3]);
   function show(id, answer = null) {  // answer: an earlier one from the history, which can be corrected too
     if (open !== id || answer) {
       open = id;
-      shown = null;
+      shown = carried = null;
       picked = answer;
       told = last(id)?.slice(0, 2).filter(Boolean).join(" ") || "";
       answeredIn = false;
@@ -611,12 +638,11 @@ const board = (() => {
       answers.forget();
     }
     passed.add(id);
-    pane.hidden = false;
     if (talk.parentElement !== pane) {
       pane.append(talk);
       document.getElementById("reply-latest").after(asks);  // the keyboard goes through the chat in the order that it is seen
     }
-    shade();
+    side.open();
     paint(true);
     load();
     (asks.querySelector(".ask") || head.querySelector("h2")).focus({preventScroll: true});
@@ -625,20 +651,25 @@ const board = (() => {
     if (!open) return;
     const id = open;
     passed.clear();
-    open = shown = talking = picked = null;
+    open = shown = talking = picked = carried = null;
     asking++;
     answers.forget();
     pane.hidden = true;
     conversation.render();
     head.after(asks);
     talkHome.after(talk);
-    shade();
-    if (stacked && active === "board" && window.history.state?.chat) window.history.back();
-    stacked = false;
-    if (!back) return;
-    paint(true);
-    const card = root.querySelector(`[data-key="${CSS.escape("card:" + id)}"]`);
-    (card || root.querySelector("h2, .tabs button"))?.focus({preventScroll: true});
+    if (back) paint(true);
+    side.closed(back ? id : null, active === "board");
+    unsaid();
+  }
+  // What was written to an agent that has left the board, or has gone on under another ID, goes into the log: from there it can be copied.
+  function unsaid(gone = null) {
+    if (!data) return;
+    const here = new Set([...data.cards.filter(chats).map(card => card.session), talking]);
+    here.delete(gone);
+    const lines = conversation.strays(here).map(([title, body, unsure]) => text()[unsure ? "unsure" : "unsaid"](title, body));
+    for (const line of lines) note(line);
+    if (lines.length) paintLog();
   }
   // The same row as on the session page, without its question: what is typed here is a message, never an answer.
   async function load() {
@@ -660,19 +691,17 @@ const board = (() => {
       return;
     }
     if (open !== id || turn !== asking) return;
-    const field = document.getElementById("reply-body"), typed = talking && field.value.trim();
-    if (row) conversation.render({...row, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: true, aside: waiting(shown).length > 0});
+    if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: name(shown), aside: waiting(shown).length > 0});
     else conversation.render();
     talking = row ? sid : null;
     pane.classList.remove("loading");
-    if (!row && typed) {
-      note(text().unsaid(name(shown), typed));
-      paintLog();
-    }
+    if (!row) unsaid(sid);
     pane.querySelector(".no-talk").hidden = Boolean(row);
     for (const el of pane.querySelectorAll(".quick")) el.hidden = !row?.message?.to;
+    handOver();
   }
 
+  let serial = 0;
   function paintPane() {
     if (!open) return;
     const words = text(), now = data.cards.find(card => card.id === open);
@@ -687,26 +716,28 @@ const board = (() => {
     // What the button said stays true: the answered card leaves the column, and with it the place to go on from.
     if (!others.some(card => card.id === coming)) coming = (others.find(card => !passed.has(card.id)) || others[0])?.id;
     const next = (answeredIn || now?.column === "mine") && others.find(card => card.id === coming), rest = answeredIn && !(now && waiting(now).length);
-    const quick = (key, label, says) => button("quick:" + key, label, () => conversation.suggest(says), {class: "quick", hidden: true});
+    const quick = (key, label, says) => button("quick:" + key, label, () => conversation.suggest(typeof says === "string" ? says : says()), {class: "quick", hidden: true});
     const task = shown.task && button("task", words.task(shown.task), () => openView("tasks", String(shown.task)), {class: "link"});
     const view = [make("div", {class: "top"}, make("h2", {id: "board-pane-title", tabindex: "-1"}, name(shown)),
+      side.covers() && button("fresh", words.few(Math.max(unseen.size, 1)), reveal, {class: unseen.size ? "news" : "news idle"}),  // its place is kept: nothing moves when one comes
       button("close", "×", () => hide(), {class: "x", "aria-label": words.close})),
     make("div", {class: "line"}, make("span", {class: mark}, label), time),
     shown.crew ? make("p", {class: "now"}, words.crew(shown.crew)) : shown.note && make("p", {class: "now"}, shown.note),
     make("div", {class: "foot"}, [...shown.goals.map(goal => make("span", {}, "#" + goal)), shown.agent && make("span", {}, agents[shown.agent] || shown.agent),
       shown.repo && make("span", {}, shown.repo), ...(shown.prs || []).map(([pr, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "pane:" + href}, pr + " ↗")), task]),
     (shown.chores || []).map(item => make("p", {class: "chore"}, item.text || words.ask.chore)),
-    now?.answered && !(now.answered === "refused" && now.sent) && make("p", {class: "now"}, words.result[now.answered]), shown.sent && make("p", {class: "now"}, words.sent[shown.sent.read]),
+    now?.answered && !shown.sent && make("p", {class: "now"}, words.result[now.answered]),
+    shown.sent && make("p", {class: "now"}, now?.status === "running" && !shown.sent.read ? words.unread : words.sent[shown.sent.read]),
     make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : quick("nudge", words.nudge, words.nudgeText)),
-      shown.chores?.length && quick("did", words.did, words.didText(shown.chores[0].title)),
-      last(open) && quick("change", words.change, words.changeText(...last(open))),
-      unseen.size > 0 && layered() && button("fresh", words.fresh(unseen.size), reveal)),
+      shown.chores?.length && quick("did", words.did, () => words.didText(shown.chores[0].title)),
+      last(open) && quick("change", words.change, () => words.changeText(...last(open)))),
     make("p", {class: "no-talk", hidden: true}, words.noTalk)].flat().filter(Boolean);
     const loaded = [...head.querySelectorAll(".quick")].some(el => !el.hidden), without = head.querySelector(".no-talk")?.hidden === false;
     if (loaded) for (const el of view.flatMap(part => [...part.querySelectorAll(".quick")])) el.hidden = false;
     if (without) view.at(-1).hidden = false;
     const fresh = make("header", {}, view);
     if (fresh.innerHTML !== head.innerHTML) head.replaceChildren(...view);
+    Object.assign(pane.dataset, {chat: open, to: shown.session || ""});  // whose name is on the screen
 
     // The line about the last answer stays until the chat closes; the question itself leaves with its answer.
     const rows = now ? waiting(now) : [], was = [...asks.children];
@@ -715,21 +746,29 @@ const board = (() => {
       const old = was.find(el => el.dataset.sign === sign);
       if (old) return old;
       const [says, command, detail] = question(row, shown.via, true);
-      const full = row.question || says;
-      return make("section", {class: "request", "data-sign": sign}, make("p", {class: "ask", tabindex: "-1", "data-key": "ask:" + answers.key(row)}, full),
-        row.decisions && make("ol", {}, row.decisions.map(item => make("li", {}, item))), command && make("code", {}, command),
+      const full = row.question || says, box = answers.controls(row, shown, {pane: true, asked: says}), about = "board-asked-" + ++serial;
+      box.setAttribute("aria-describedby", command ? `${about} ${about}-code` : about);
+      return make("section", {class: "request", "data-sign": sign}, make("p", {class: "ask", id: about, tabindex: "-1", "data-key": "ask:" + answers.key(row)}, full),
+        row.decisions && make("ol", {}, row.decisions.map(item => make("li", {}, item))), command && make("code", {id: about + "-code"}, command),
         detail && make("p", {class: "now"}, detail), !row.question && row.says && make("p", {class: "says"}, row.says),
-        answers.controls(row, shown, {pane: true}));
+        box);
     });
+    blocks.unshift(...answers.left(shown.id).map(state => {
+      const sign = JSON.stringify([language, "left", state.key, state.why, Boolean(now)]);
+      return was.find(el => el.dataset.sign === sign) || make("section", {class: "request", "data-sign": sign}, answers.remains(state, carrier(shown.id)));
+    }));
     if (told) {
-      blocks.unshift(was.find(el => el.dataset.sign === told) ||
-        make("p", {class: "said", role: "status", tabindex: "-1", "data-key": "state:" + shown.id, "data-sign": told}, told));
+      const line = told + (wroteAfter(open) ? " " + words.after : "");
+      blocks.unshift(was.find(el => el.dataset.sign === line) ||
+        make("p", {class: "said", role: "status", tabindex: "-1", "data-key": "state:" + shown.id, "data-sign": line}, line));
     }
     // Where the answer was: the hand is there. It takes a press like an answer does, so a double click does not go on.
     if (next) {
       const sign = JSON.stringify(["next", next.id, name(next), rest]);
       blocks.push(was.find(el => el.dataset.sign === sign) || make("div", {class: "answer next", "data-sign": sign},
         button("next", words.next(name(next)), () => show(next.id), {class: rest ? "main" : "link"})));
+    } else if (rows.length) {  // the place of the line, so that the answers stay where they are when it comes
+      blocks.push(was.find(el => el.dataset.sign === "next") || make("div", {class: "answer next idle", "data-sign": "next"}, make("button", {class: "link", type: "button", disabled: true}, "\u00a0")));
     }
     if (blocks.length !== was.length || blocks.some((el, i) => el !== was[i])) {
       asks.replaceChildren(...blocks);
@@ -742,19 +781,12 @@ const board = (() => {
     (same || pane.querySelector(`[data-key="${CSS.escape("state:" + shown.id)}"]`) || asks.querySelector(".ask") || head.querySelector("h2")).focus({preventScroll: true});
     if (same && caret) same.setSelectionRange?.(...caret);
   }
-  scrim.addEventListener("click", () => hide());
-  document.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || !open || active !== "board" || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
-    if (document.getElementById("desk").contains(event.target)) return;
-    event.preventDefault();
-    hide();
-  });
 
   /* New questions and moves are listed in the page header. Nothing pops up over an answer. */
   const requestsOf = cards => cards.flatMap(card => (card.requests || []).map(row => [answers.key(row), card]));
   function seen() {
     const list = root.querySelector(".column.mine .body");
-    if (unseen.size && list && !document.hidden && !layered()) {
+    if (unseen.size && list && !document.hidden && !side.covers()) {
       const box = list.getBoundingClientRect(), bottom = Math.min(box.bottom, innerHeight);
       for (const [key, card] of requestsOf(data.cards)) {
         const at = unseen.has(key) && list.querySelector(`[data-card="${CSS.escape(card.id)}"]`)?.getBoundingClientRect();
@@ -767,7 +799,7 @@ const board = (() => {
   }
   function reveal() {
     const [key, card] = requestsOf(data.cards).find(([key]) => unseen.has(key)) || [];
-    if (layered()) hide(false);
+    if (side.covers()) hide(false);
     if (!card) return paint(true);
     unseen.delete(key);
     if (limit === 1) tab = "mine";
@@ -781,11 +813,17 @@ const board = (() => {
   document.addEventListener("visibilitychange", () => { if (data && !root.hidden) seen(); });
   // Moves are many and soon old. What the user answered or wrote stays for the day. Text that was not sent is marked until read:
   // a phone shows only the name of this list.
-  function note(line, kind = "lost", card, said) {
-    log.unshift([Date.now() / 1000, line, kind, card, said]);
+  function note(line, kind = "lost", card, said, answer) {
+    log.unshift([Date.now() / 1000, line, kind, card, said, answer]);
     const old = log.filter(entry => entry[2] === "move")[30] || log[200];
     if (old) log.splice(log.indexOf(old), 1);
     if (kind === "lost") history.classList.add("lost");
+  }
+  // Unsent words that are only in the log stay in this tab like those in a field.
+  const lost = () => log.filter(([at, , kind]) => kind === "lost" && Date.now() / 1000 - at < 86400).slice(0, 30);
+  function relog(entries) {
+    log.push(...entries);
+    if (entries.length) history.classList.add("lost");
   }
   history.addEventListener("keydown", event => {
     if (event.key !== "Escape" || !history.open) return;
@@ -793,7 +831,13 @@ const board = (() => {
     history.open = false;
     history.querySelector("summary").focus();
   });
-  history.addEventListener("toggle", () => { if (history.open) history.classList.remove("lost"); });
+  history.addEventListener("toggle", () => {
+    if (!history.open) return;
+    history.classList.remove("lost");
+    const list = history.lastElementChild;  // it opens under its name, or as far to the left as it must to fit
+    list.style.translate = "";
+    list.style.translate = Math.min(0, document.documentElement.clientWidth - 8 - list.getBoundingClientRect().right) + "px";
+  });
   document.addEventListener("click", event => {  // a press beside the open list closes it, and does nothing else
     if (!history.open || history.contains(event.target) || !event.detail) return;  // no detail: a key pressed this button
     history.open = false;
@@ -802,17 +846,22 @@ const board = (() => {
   }, true);
   // The server knows what was answered here in the last day: after a reload and from another window too. An answer that it has not
   // told of yet comes from this page.
+  const knownAnswers = () => (data?.given || []).map(item => ({...item, said: answers.label(item)}));
   function answersGiven() {
-    const known = (data?.given || []).map(item => ({...item, said: answers.label(item)}));
-    for (const {card, asked, said, at} of [...known].reverse()) if (Date.now() / 1000 - at < RECENT) gave.set(card, [asked, answers.saidText({said}), said]);
+    const known = knownAnswers();
     const mine = log.filter(([at, , kind, card, said]) => kind !== "answer" || !known.some(item => item.card === card && item.said.slice(0, 60) === said.slice(0, 60) && Math.abs(item.at - at) < 120));
-    return [...mine, ...known.map(({at, card, title, asked, said}) => [at, text().gave(title, asked, answers.saidText({said})), "answer", card, said, [asked, answers.saidText({said}), said]])].sort((a, b) => b[0] - a[0]);
+    return [...mine, ...known.map(({at, card, title, asked, said, kind}) => kind === "said" ? [at, `${title}: ${answers.wrote(said)}`, "said", card] :
+      [at, text().gave(title, asked, answers.saidText({said})), "answer", card, said, [asked, answers.saidText({said}), said, at]])].sort((a, b) => b[0] - a[0]);
   }
   function paintLog() {
     const lines = answersGiven();
     history.hidden = root.hidden || !lines.length;
     if (!lines.length) return;
     const [summary, list] = history.children;
+    const sign = JSON.stringify([language, lines.map(([at, line, , id]) => [Math.round(at / 60), line, Boolean(id && data.cards.some(card => card.id === id && chats(card)))])]);
+    if (list.dataset.sign === sign) return;
+    list.dataset.sign = sign;
+    const on = list.contains(document.activeElement) && document.activeElement.textContent;
     summary.replaceChildren(make("span", {}, lines[0][1]), make("b", {}, text().log));
     list.replaceChildren(...lines.map(([at, line, , id, , answer]) => {
       const card = id && data.cards.find(card => card.id === id);
@@ -822,6 +871,7 @@ const board = (() => {
           show(id, answer);
         }) : line);
     }));
+    if (on) ([...list.querySelectorAll("button")].find(el => el.textContent === on) || summary).focus({preventScroll: true});
   }
 
   function update(next) {
@@ -834,15 +884,16 @@ const board = (() => {
     for (const card of next.cards) if (data && arrived.has(card.id) && places.has(card.id) && !kept(card.id)) note(text().moved(name(card), text().columns[card.column]), "move");
     places = now;
     data = next;
+    for (const {card, asked, said, at, kind} of knownAnswers()) if (kind !== "said" && Date.now() / 1000 - at < RECENT) learn(card, asked, said, at);
     if (before) for (const key of keys) if (!before.has(key)) unseen.add(key);
     for (const key of unseen) if (!keys.has(key)) unseen.delete(key);
-    answers.reconcile(next.cards.flatMap(card => card.requests || []), state => state.error ? miss(state) : note(text().lost(state.title, state.body.trim())));
+    answers.reconcile(next.cards.flatMap(card => card.requests || []), state => state.error ? miss(state) : strand(state));
     for (const id of rank.keys()) if (now.get(id) !== "mine" && !kept(id)) rank.delete(id);
     for (const id of tall.keys()) if (now.get(id) !== "mine" && !kept(id)) tall.delete(id);
   }
   new ResizeObserver(() => {
     if (!data || root.hidden) return;
-    shade();
+    side.fit();
     if (fit() !== limit) requestAnimationFrame(() => paint());
   }).observe(root);
 
@@ -878,7 +929,7 @@ const board = (() => {
     stage.hidden = root.hidden = !here;
     if (!here) {
       hide(false);
-      scrim.hidden = news.hidden = history.hidden = skip.hidden = true;
+      news.hidden = history.hidden = skip.hidden = true;
       return;
     }
     if (remembered() !== "board") remember("board");  // opened from a link: "Tasks" comes back here as well
@@ -889,11 +940,12 @@ const board = (() => {
       return;
     }
     if (next !== data) update(next);
+    unsaid();
     paint(back);
     paintLog();
     // On a phone the chat covers the board, and Back closes it.
     const chat = window.history.state?.chat, there = back && !open && chat && data.cards.find(card => card.id === chat);
-    if (open && stacked && !chat) hide();
+    if (side.left()) hide();
     else if (there && chats(there)) show(chat);
     else if (open) load();
     if (!back || !left) return;
@@ -902,5 +954,5 @@ const board = (() => {
     if (at === document.body || !at.getClientRects().length) root.querySelector(`[data-key="${CSS.escape(left)}"]`)?.focus({preventScroll: true});
     left = null;
   }
-  return {render, backFrom, home: remembered, unsent: answers.unsent, store: answers.store, restore: answers.restore, chatting: () => Boolean(open), refresh: () => missed && open ? load() : conversation.refresh()};
+  return {render, backFrom, home: remembered, unsent: answers.unsent, store: answers.store, restore: answers.restore, lost, relog, chatting: () => Boolean(open), chatWith: () => !pane.hidden && pane.dataset.to, refresh: () => missed && open ? load() : conversation.refresh()};
 })();

@@ -127,7 +127,7 @@ def question_handoff(conn, sid, question):
     return row[0] if row else None
 
 
-def check(conn, sid, reply_to=None, bound=None, quote=None):
+def check(conn, sid, reply_to=None, bound=None, quote=None, aside=False):
     agent = live(conn, sid)
     if not agent:
         raise StaleTarget
@@ -153,7 +153,8 @@ def check(conn, sid, reply_to=None, bound=None, quote=None):
             or task.state not in tasks.OPEN_STATES
             or task.owner != sid
             or task.handoff_id != reply_to
-            or binding(conn, task) != bound
+            # A question that comes or goes changes nothing for words that do not answer it.
+            or binding(conn, task) | ({"question": None} if aside else {}) != bound | ({"question": None} if aside else {})
         ):
             raise StaleTarget
     elif reply_to is not None:
@@ -168,7 +169,10 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
          dispatch=None, wait_since=None, aside=False):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
     assignment.begin(conn)
-    agent = check(conn, sid, reply_to, bound, quote)
+    # Beside a question (the board), a quote only names a message: it is no thread, so it may be from work that has ended.
+    if aside and quote is not None and quote_target(conn, quote) != sid:
+        raise StaleTarget
+    agent = check(conn, sid, reply_to, bound, None if aside else quote, aside)
     if not body.strip() or len(body) > mailbox.BODY_LIMIT:
         raise ValueError
     if note and mailbox.is_dispatcher(conn, sid):  # the dispatcher always wakes on events
@@ -179,8 +183,8 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     implied = wait_since is None and not note and not aside and (not quote or quote == (bound or {}).get("question"))
     if implied:
         wait_since = asked_since(conn, sid, bound)
-    parent = reply_to or quote
-    reference = None if aside else question
+    parent = reply_to or (None if aside else quote)
+    reference = quote if aside else question  # a message that the user chose to reply to stays named
     if wait_since is not None:
         wait = conn.execute("SELECT reason,reply_id FROM session_wait WHERE session_id=? AND since=? AND cleared_at IS NULL",
                             (sid, wait_since)).fetchone()
@@ -215,6 +219,7 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     payload = {"id": mid, "digest": digest}
     if wait_since is not None:  # what this message answered (answers.recent)
         payload["answered"] = {"since": wait_since, "task": bound["task"] if bound else None}
+    payload["work"] = bound["task"] if bound else tasks.current(conn, sid)  # its name in the record (top_history.given)
     if dispatch is not None:
         payload["dispatch"] = {**dispatch, "to": sid, "topic": dispatch["topic"] or "d:" + mid}
     conn.execute(

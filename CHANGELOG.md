@@ -11,7 +11,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - **Needs you** follows a permission you allowed or denied, also in a Codex prompt, the way it follows an answer: delivered, command running, working again. A request shows what the worker said just before it asked and the folder where the command runs.
 - **Needs you** shows what you answered next to how far the work got, in a connected browser.
 - **Messages** shows the message you open, and a line of each reply in the list. It used to open the chat of the recipient, where the reply could not be read. Only a connected browser gets the text, and only of verified assignments and their replies. Values that look like secrets stay hidden.
-- Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
+- Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered, and what you were writing stays on the card, to send in the chat. A message to the agent in that chat stays whole when its work changes or a question comes or goes, and the agent is told when it does not answer what it is asking. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press, and neither does one whose question was not on the screen from its beginning. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
 
 ### Changed
 
@@ -19,9 +19,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - **Messages** also shows what you sent, the replies to it, and what became of your answers to prompts. It says how far the list goes back and links to older questions.
 - A stopped task says why: its session finished its turn, you denied it, or its turn is still open with no news. For delegated work it also says whether a reply came and only the done mark is missing. The list, `stoner task` and `stoner top` now use the word of the board, "Stopped", for what they called "Idle".
 - Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
-- The web no longer allows a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `<U+202E>`.
 - A finished task whose pull request is still open says so in the list ("PR #18 in review"). The board already showed that work under review, so the two seemed to disagree.
 - **Cleanup (AI)** in the web opens with what it does and starts only when you press **Start looking**. The button used to start the AI at once.
+- The web has no Allow button for a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `<U+202E>`.
 
 ### Fixed
 

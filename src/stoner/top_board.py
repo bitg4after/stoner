@@ -205,8 +205,8 @@ def snapshot(conn, now, responses) -> dict:
             made["prs"] = web._related_urls([url for url, _ in links], [], "")
         if crew and crew["total"]:
             made["crew"] = crew
-        if status in ("stopped", "chore") and (sent := _sent(
-                conn, sid, now, chores[0]["since"] if status == "chore" else answered or info.get("turn_ended") or 0)):
+        if status in ("stopped", "chore", "running") and (sent := _sent(
+                conn, sid, now, chores[0]["since"] if status == "chore" else max(answered or info.get("turn_ended") or 0, now - 3600 if status == "running" else 0))):
             made["sent"] = sent
             if status == "stopped" and not sent["read"] and now - sent["at"] < UNREAD:
                 made.update(status="unread", since=sent["at"])
