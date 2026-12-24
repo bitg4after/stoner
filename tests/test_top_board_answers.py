@@ -2418,6 +2418,7 @@ def test_text_stays_in_view_when_its_question_was_answered_elsewhere(dispatcher_
     _refresh(page)
     expect(_card(page, "session:a", "mine").locator(".answer.left textarea")).to_be_focused()
     expect(page.locator('[data-column="mine"] .name span')).to_have_text("1")  # only what waits is counted
+    expect(page.locator('#board [data-card="session:a"]')).to_have_count(1)  # not in "Working" as well
     page.wait_for_timeout(6000)
     expect(card.locator("textarea")).to_have_value("a long answer")
     page.locator("#board-skip").focus()
@@ -2504,6 +2505,10 @@ def test_the_history_opens_inside_the_window(dispatcher_page, seeded, delivered,
     conn, _ = seeded
     _ask(conn, "a", "a-1", 90, summary="a rather long command --with=" + "x" * 60)
     _open(page, width, 533)
+    for n in range(4):
+        _ask(conn, f"n{n}", f"n{n}-1", 9 - n)
+    _refresh(page)
+    expect(page.locator("#board-new")).to_be_visible()  # it pushes the history to the right
     deny = _button(_card(page, "session:a"), "Deny")
     deny.scroll_into_view_if_needed()
     page.wait_for_timeout(QUIET)
@@ -2519,7 +2524,7 @@ def test_a_message_beside_a_question_is_confirmed_where_it_was_written(dispatche
     conn, _ = seeded
     _ask(conn, "a", "a-1", 90)
     _transcript("a", [("assistant", "I need the network for this")])
-    _open(page, 1280, 800)
+    _open(page, 1440, 1000)
     _card(page, "session:a").locator(".open").click()
     pane, line = page.locator("#board-pane"), page.locator("#reply-quote")
     page.locator("#reply-body").fill("Use the other branch")
