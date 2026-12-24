@@ -118,6 +118,22 @@ def test_a_press_never_answers_the_question_that_took_its_place(dispatcher_page,
         assert delivered == [("a-2", "y")]
 
 
+def test_an_answer_that_meets_a_permission_prompt_says_that_the_question_closed(dispatcher_page, seeded, delivered):
+    """The server may take a short answer for a yes or a no (maybeDecision). To press Send again, as in a chat, would never end."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    since = time.time() - 60
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, since, move=False)
+    _open(page)
+    card = page.locator("#board [data-card]").filter(has=page.locator("textarea")).first
+    card.locator("textarea").fill("blue")
+    page.wait_for_timeout(QUIET)
+    waittab.mark(conn, "web-sid", "permission", time.time(), move=False, tool_use_id="x")
+    card.locator("textarea").press("Enter")
+    expect(page.locator("#board")).to_contain_text("The question closed or changed in the meantime.")
+    assert conn.execute("SELECT COUNT(*) FROM message WHERE sender='user' AND body='blue'").fetchone()[0] == 0
+
+
 def test_text_for_a_closed_question_is_kept_but_never_sent_to_the_next_one(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
