@@ -7,7 +7,9 @@ import unicodedata
 
 from stoner import assignment, i18n, lanes, mailbox, shared, tasks, waittab
 
-t = i18n.translator({"지금 묻고 있는 것의 답이 아님": "Not the answer to what you are asking"})
+_NOTICES = {"지금 묻고 있는 것의 답이 아님": "Not the answer to what you are asking",
+            "방금 닫힌 확인창의 답이 아님": "Not the answer to the prompt that just closed"}
+t = i18n.translator(_NOTICES)
 DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
 
 
@@ -23,6 +25,7 @@ _REPEATED = re.compile(r"\b(네|예|응|넵|ㅇㅋ)\1+\b")
 
 # What a request says of its writer, not of the message (check_decision). A retry may differ in it.
 WRITER = ("prompted", "sure")
+JUST_CLOSED = 600  # seconds in which a message that was written at a prompt is told apart from its answer
 
 
 class DecideInPrompt(Exception):
@@ -53,6 +56,20 @@ def brief(text):
 def not_the_answer():
     """The subject of a message that arrives while the agent asks something else. It would take "yes, looks good" for the answer."""
     return t("지금 묻고 있는 것의 답이 아님")
+
+
+def own_subject(subject):
+    """A subject without that notice: it is for the agent that reads the message, and no name for the work."""
+    for notice in (text for pair in _NOTICES.items() for text in pair):
+        if subject and (subject + " · ").startswith(notice + " · "):
+            return subject[len(notice) + 3:] or None
+    return subject
+
+
+def prompt_after(conn, sid, at):
+    """Whether a permission prompt opened after that. A prompt that no channel was told of has only its wait."""
+    return conn.execute("SELECT 1 FROM remote_ask WHERE session_id=?1 AND kind='permission' AND created_at>?2 UNION ALL "
+                        "SELECT 1 FROM session_wait WHERE session_id=?1 AND reason='permission' AND since>?2", (sid, at)).fetchone() is not None
 
 
 def at_prompt(conn, sid):
@@ -262,10 +279,12 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     # The dispatcher asks its own yes/no questions in chat, so what is sent through its panel stays a message.
     if dispatch is None:
         check_decision(conn, sid, body, prompted, sure)
-        if at_prompt(conn, sid):  # read after a denial, it must not pass for a permission
-            said = not_the_answer()
-            own = subject and subject != said and not body.strip().startswith(subject)  # `stoner top` gives the first words
-            subject = f"{said} · {subject}" if own else said
+        # Read after a denial, it must not pass for a permission. The prompt may have closed while it was written.
+        said = not_the_answer() if at_prompt(conn, sid) else \
+            t("방금 닫힌 확인창의 답이 아님") if (prompted or sure) and prompted_since(conn, sid, now - JUST_CLOSED) else None
+        if said:
+            own = own_subject(subject)
+            subject = f"{said} · {own}" if own else said
     question = (quote or bound.get("question")) if bound else None
     # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
     # aside: the board shows the question in its own box, and says that this text is not the answer.

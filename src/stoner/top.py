@@ -2843,13 +2843,12 @@ class App:
         """Whether a permission prompt was open while this was written, unless the notice about it was already shown for these words
         and no other prompt came since."""
         told, at = self.told_closed
-        return (text != told or conn.execute("SELECT 1 FROM remote_ask WHERE session_id=? AND kind='permission' AND created_at>?", (sid, at)).fetchone()
-                is not None) and top_message.prompted_since(conn, sid, self.writing_since)
+        return (text != told or top_message.prompt_after(conn, sid, at)) and top_message.prompted_since(conn, sid, self.writing_since)
 
     def sure(self, conn, sid: str, text: str) -> bool:
         """Whether the user was asked about these words, and no other prompt came since."""
         told, at = self.told_closed
-        return text == told and not conn.execute("SELECT 1 FROM remote_ask WHERE session_id=? AND kind='permission' AND created_at>?", (sid, at)).fetchone()
+        return text == told and not top_message.prompt_after(conn, sid, at)
 
     def send_compose(self) -> None:
         c = self.compose

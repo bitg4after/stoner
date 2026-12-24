@@ -137,7 +137,7 @@ const boardAnswers = (() => {
       if (ok && result.answered !== false) Object.assign(state, {done: Date.now(), body: "", confirm: "", unsure: ""});
       // A server error can follow the key that it could not record.
       else if (status >= 500) Object.assign(state, {error: text().check, unsure: state.unsure || said});
-      else Object.assign(state, {signature: null, error: ok ? [result.result, result.unsure && text().check].filter(Boolean).join(". ") : ["conflict", "missingRow", "targetChanged"].includes(result.error) ?
+      else Object.assign(state, {signature: null, error: ok ? [result.result, result.unsure && text().check].filter(Boolean).join(". ") : ["conflict", "missingRow", "targetChanged", "maybeDecision"].includes(result.error) ?
         text().closed : words()[result.error] || words().saveFailed, unsure: state.unsure || (result.unsure ? said : "")});
     } catch {
       Object.assign(state, {error: text().retry, unsure: state.unsure || said});  // the same answer keeps its request ID

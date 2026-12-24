@@ -670,7 +670,7 @@ const conversation = (() => {
         if (["decideInPrompt", "promptClosed"].includes(result.error)) {
           draft.prompted = result.error === "decideInPrompt";  // once it is closed, the same words again are a message
           draft.payload = draft.signature = null;
-          if (!draft.prompted) draft.closedAt = Date.now();
+          if (!draft.prompted) Object.assign(draft, {closedAt: Date.now(), sure: true});
         }
         if (result.error === "maybeDecision") Object.assign(draft, {sure: true, payload: null, signature: null, closedAt: Date.now()});
         draft.feedback = words()[result.error] || words().saveFailed;

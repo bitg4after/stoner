@@ -559,3 +559,86 @@ def test_an_address_that_many_read_has_no_such_title(telegram):
 def test_a_short_text_in_decomposed_hangul():
     import unicodedata
     assert top_message.brief(unicodedata.normalize("NFD", "그대로 진행하시면 됩니다"))
+
+
+CLOSED = "Not the answer to the prompt that just closed"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("asked", ["좋습니다", "허용", None])
+def test_what_was_written_at_a_prompt_does_not_pass_for_consent_after_it_was_denied(browser_api, seeded, dispatcher_page, asked):
+    """asked: the text was held back once before the prompt closed. None: the prompt closes while the text is written."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    prompt(conn)
+    page.reload()
+    page.locator(f'#rows [data-id="{tid}"] .row-title').click()
+    field = page.locator("#reply-body")
+    text = asked or "좋습니다"
+    field.fill(text)
+    if asked:
+        field.press("Enter")
+        expect(page.locator("#reply-status")).to_contain_text("Not sent")
+        page.wait_for_timeout(1600)
+    close(conn)
+    field.press("Enter")
+    if asked == "허용":
+        expect(page.locator("#reply-status")).to_contain_text("the prompt has closed")
+        page.wait_for_timeout(1600)
+        field.press("Enter")
+    expect(field).to_have_value("")
+    assert conn.execute("SELECT body, subject FROM message WHERE sender='user'").fetchall() == [(text, CLOSED)]
+
+
+def test_only_a_text_that_was_written_at_the_prompt_says_so(seeded):
+    conn, _ = seeded
+    prompt(conn)
+    close(conn)
+    now, subject = time.time(), "SELECT subject FROM message ORDER BY rowid DESC LIMIT 1"
+    top_message.send(conn, "web-sid", "The next one", now)
+    assert conn.execute(subject).fetchone()[0] is None
+    top_message.send(conn, "web-sid", "Written long ago", now + 700, prompted=True)
+    assert conn.execute(subject).fetchone()[0] is None
+    top_message.send(conn, "web-sid", "Written at the prompt", now, prompted=True)
+    assert conn.execute(subject).fetchone()[0] == CLOSED
+
+
+def test_the_terminal_dashboard_sees_a_prompt_that_no_channel_was_told_of(terminal):
+    conn, app, _ = terminal
+
+    def opened(at):
+        with conn:
+            conn.execute("INSERT INTO session_wait(session_id, reason, since, tool_use_id) VALUES('web-sid', 'permission', ?1, 'k' || ?1) "
+                         "ON CONFLICT(session_id) DO UPDATE SET since=excluded.since, tool_use_id=excluded.tool_use_id, cleared_at=NULL", (at,))
+    opened(time.time() - 5)
+    app.message_session("web-sid")
+    for key in "lgtm\n":
+        app.compose_key(key)
+    app.told_closed = ("lgtm", time.time() - 2)
+    opened(time.time() - 1)
+    app.compose_key("\n")
+    assert not mail(conn) and "send again" in app.message
+
+
+def test_the_notice_names_no_work(telegram):
+    from stoner import direct, lanes, mailbox
+    conn, channel = telegram
+    with conn:
+        direct.link(conn, "telegram", "55", "web-sid", time.time())
+        mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid", subject="Fix the login page", body="b",
+                     sender_verified=True, now=time.time() - 60)
+    prompt(conn)
+    ingest(conn, channel, msg(1, "dist 는 남겨 두고 build 만 지워 줘", author="42"), now=time.time())
+    assert lanes.summary(conn, "web-sid") == "dist 는 남겨 두고 build 만 지워 줘"  # as without the notice
+    assert top_message.own_subject("지금 묻고 있는 것의 답이 아님 · Order") == "Order" and top_message.own_subject(CLOSED) is None
+    assert top_message.own_subject("Order") == "Order" and top_message.own_subject(None) is None
+
+
+def test_a_message_of_the_terminal_dashboard_keeps_its_first_words_in_the_list(terminal):
+    conn, app, _ = terminal
+    prompt(conn)
+    app.message_session("web-sid")
+    for key in "Please keep the dist folder\n":
+        app.compose_key(key)
+    assert conn.execute("SELECT subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone()[0] \
+        == "Not the answer to what you are asking · Please keep the dist folder"
