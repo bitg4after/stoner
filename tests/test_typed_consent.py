@@ -2,7 +2,6 @@
 import json
 import time
 import unicodedata
-from types import SimpleNamespace
 
 import pytest
 
@@ -236,7 +235,7 @@ def test_a_reply_to_the_prompt_of_another_session_goes_nowhere(telegram):
         direct.link(conn, "telegram", "55", "web-sid", time.time())
     prompt(conn, sid="other-sid", token="p2")
     ingest(conn, channel, msg(1, "허용", author="42", reply_to="ask-p2"), now=time.time())
-    assert "그 글의 버튼" in channel.sent[-1][1] and mail(conn) == []
+    assert "버튼이나 컴퓨터에서" in channel.sent[-1][1] and mail(conn) == []
 
 
 @pytest.mark.parametrize("text", ["허용", "응", "ok"])
@@ -246,11 +245,11 @@ def test_a_reply_of_yes_to_a_prompt_is_not_received_as_if_it_had_worked(telegram
     prompt(conn)
     (_, routed), = ingest(conn, channel, msg(1, text, author="42", reply_to="ask-p1"), now=time.time())
     assert routed.status == "command" and not routed.react
-    assert "허용·거부되지 않음" in channel.sent[-1][1] and "/pending" in channel.sent[-1][1]
+    assert "허용·거부되지 않으니" in channel.sent[-1][1] and "/pending" in channel.sent[-1][1]
     assert conn.execute("SELECT COUNT(*) FROM message WHERE body LIKE ?", (f"%{text}",)).fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("answer, said", [("y", "이미 허용한 확인임"), ("n", "이미 거부한 확인임"), (None, "이미 끝난 확인임")])
+@pytest.mark.parametrize("answer, said", [("y", "이미 허용한 확인임"), ("n", "이미 거부한 확인임"), (None, "이 답장으로는 허용·거부되지 않음 (열린")])
 def test_a_reply_of_yes_to_a_prompt_that_is_over(telegram, answer, said):
     """In a Slack thread every message is a reply to the prompt, also the answer to what the dispatcher asks there later."""
     conn, channel = telegram
@@ -277,7 +276,7 @@ def test_a_sentence_in_reply_to_a_prompt_arrives_and_says_that_the_prompt_waits(
     prompt(conn)
     (_, routed), = ingest(conn, channel, msg(1, "좋습니다 그렇게 진행해 주시면 됩니다", author="42", reply_to="ask-p1"), now=time.time())
     assert routed.status == "routed" and not routed.react
-    assert "접수" in channel.sent[-1][1] and "이 답장으로는 허용·거부되지 않음" in channel.sent[-1][1]
+    assert "접수" in channel.sent[-1][1] and "이 답장으로는 허용·거부되지 않으니" in channel.sent[-1][1]
     ingest(conn, channel, msg(2, "내일 할 일도 정리해 줘", author="42"), now=time.time())
     assert "허용" not in channel.sent[-1][1] and "확인창" not in channel.sent[-1][1]
 
@@ -290,30 +289,6 @@ def test_yes_to_the_dispatcher_arrives_and_says_that_the_prompt_waits(telegram):
     close(conn)
     (_, routed), = ingest(conn, channel, msg(2, "네", author="42"), now=time.time())
     assert routed.react and "확인창" not in routed.reply
-
-
-@pytest.mark.parametrize("card", ["run", "work", "batch"])
-def test_a_reply_of_yes_to_other_approval_cards(telegram, monkeypatch, card):
-    from stoner import batch
-    conn, channel = telegram
-    now = time.time()
-    with conn:
-        if card == "run":
-            fill(conn, "user_run", external_id="card-1", thread_ref="55", state="announced", created_at=now, expires_at=now + 600)
-        elif card == "work":
-            fill(conn, "operation_request", external_id="card-1", thread_ref="55", state="announced", created_at=now, expires_at=now + 600)
-    if card == "batch":
-        monkeypatch.setattr(batch, "_card", SimpleNamespace(external_id="card-1", thread_ref="55", channel="telegram"))
-    (_, routed), = ingest(conn, channel, msg(1, "승인", author="42", reply_to="card-1"), now=now)
-    assert routed.status == "command" and "허용·거부되지 않음" in channel.sent[-1][1]
-
-
-def fill(conn, table, **values):
-    """A row with something in every required column."""
-    for _, name, kind, required, default, key in conn.execute(f"PRAGMA table_info({table})"):
-        if required and default is None and name not in values:
-            values[name] = f"{name}-1" if kind == "TEXT" else 1
-    conn.execute(f"INSERT INTO {table}({','.join(values)}) VALUES({','.join('?' * len(values))})", list(values.values()))
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

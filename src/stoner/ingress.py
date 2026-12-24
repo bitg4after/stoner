@@ -91,13 +91,12 @@ _EN = {
     "메모 #{id} 남김": "memo #{id} saved",
     "열린 메모 없음": "no open memos",
     "#{id} → {to}": "#{id} → {to}",
-    "이 답장으로는 허용·거부되지 않음 — 그 글의 버튼이나 컴퓨터에서 답해 주세요 (버튼 다시 받기: /pending)":
-        "This reply allows or denies nothing: use the buttons of that message, or the computer (get the buttons again: /pending)",
+    "이 답장으로는 허용·거부되지 않으니 버튼이나 컴퓨터에서 답해 주세요 (버튼 다시 받기: /pending)":
+        "This reply allows or denies nothing: use the buttons, or the computer (get the buttons again: /pending)",
     "이미 허용한 확인임": "That prompt was already allowed",
     "이미 거부한 확인임": "That prompt was already denied",
-    "이미 끝난 확인임 — 이 답장으로는 허용·거부되지 않음 (열린 확인 보기: /pending)":
-        "That prompt is over: this reply allows or denies nothing (see the open ones: /pending)",
-    "보내지 않음 — {why}. 다른 할 말이면 새 글로 보내 주세요": "Not sent. {why}. To say something else, send a new message",
+    "이 답장으로는 허용·거부되지 않음 (열린 확인 보기: /pending)": "This reply allows or denies nothing (see the open prompts: /pending)",
+    "보내지 않음. {why}. 다른 할 말이면 새 글로 보내 주세요": "Not sent. {why}. To say something else, send a new message",
     "보낸 글로는 허용·거부되지 않음 — 떠 있는 확인창은 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
         "This message allows or denies nothing. Answer the open prompt with its buttons (get them again: /pending)",
     "열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
@@ -755,26 +754,41 @@ def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float, 
     return msg_id
 
 
-def _approval_card(conn, m: Inbound) -> tuple[bool, str]:
-    """허용·거부 버튼이 있는(있던) 글에 단 답장이면 (아직 기다리는지, 사용자에게 할 안내): 권한 확인, 실행·작업 승인, 묶음 승인. 아니면 안내가 빈 글."""
+def _still_waits(conn, row: dict) -> bool:
+    """그 확인창이 아직 답을 기다리는지, 기록만 보고. state 로는 모름: 버튼만 만료됐거나(expired) 버튼 없이 알린(done) 창도 열려 있을 수 있음."""
+    from stoner import remote, top_message
+    if row["closed_at"] or row["answered_at"] and row["state"] == "done":
+        return False
+    if row.get("mode") or row.get("screen_hash"):  # hook·디스패처가 올린 Codex 창은 대기(session_wait) 기록이 없을 수 있음
+        if row["state"] in ("queued", "sent"):
+            return True
+    return top_message.at_prompt(conn, row["session_id"]) and not remote._moved_on(conn, row)
+
+
+def _replied_ask(conn, m: Inbound) -> tuple[bool, bool, str]:
+    """권한 확인에 단 답장이면 (버튼 글에 바로 단 것인지, 아직 기다리는지, 사용자에게 할 안내). 아니면 안내가 빈 글.
+    디스패처가 확인을 올리며 쓴 글(ask_msg)이나 버튼 글이 있는 Slack 스레드에 단 답장은 다른 말일 수 있어 기다릴 때만."""
+    from stoner import remote
     if not m.reply_to_ext:
-        return False, ""
-    from stoner import batch
-    chat, card = m.thread_ref.partition(":")[0], batch._card
-    row = conn.execute(
-        "SELECT state = 'done' AND answered_at IS NOT NULL, answer, closed_at IS NOT NULL OR state IN ('stale', 'expired') FROM remote_ask "
-        "WHERE kind = 'permission' AND external_id = ? AND thread_ref IN (?, ?) ORDER BY created_at DESC",
-        (m.reply_to_ext, m.thread_ref, chat)).fetchone()
-    if row and row[0] and row[1] in ("y", "n"):
-        return False, t("이미 허용한 확인임") if row[1] == "y" else t("이미 거부한 확인임")
-    if row and row[2]:
-        return False, t("이미 끝난 확인임 — 이 답장으로는 허용·거부되지 않음 (열린 확인 보기: /pending)")
-    if row or card and card.external_id == m.reply_to_ext and card.channel == m.channel and card.thread_ref in (m.thread_ref, chat) or conn.execute(
-            "SELECT 1 FROM user_run WHERE external_id = ?1 AND thread_ref IN (?2, ?3) "
-            "UNION ALL SELECT 1 FROM operation_request WHERE external_id = ?1 AND thread_ref IN (?2, ?3)",
-            (m.reply_to_ext, m.thread_ref, chat)).fetchone():
-        return True, t("이 답장으로는 허용·거부되지 않음 — 그 글의 버튼이나 컴퓨터에서 답해 주세요 (버튼 다시 받기: /pending)")
-    return False, ""
+        return False, False, ""
+    rows = remote._rows(conn, "kind = 'permission' AND external_id = ? AND thread_ref IN (?, ?)",
+                        (m.reply_to_ext, m.thread_ref, m.thread_ref.partition(":")[0]))
+    card = bool(rows)
+    if not card:
+        rows = remote._rows(conn, "kind = 'permission' AND ask_msg = ?", (message_for_external(conn, m.channel, m.reply_to_ext),))
+        if m.channel == "slack" and ":" in m.thread_ref:
+            rows += remote._rows(conn, "kind = 'permission' AND thread_ref = ?", (m.thread_ref,))
+    # 다시 발급한 버튼은 새 행이 이어받음 (remote.reissue)
+    rows = [max(remote._rows(conn, "kind = 'permission' AND session_id = ? AND wait_key IS ? AND COALESCE(origin_at, created_at) = ?",
+                             (row["session_id"], row["wait_key"], row["origin_at"] or row["created_at"])), key=lambda new: new["created_at"])
+            if row["state"] == "reissued" else row for row in rows]
+    if any(_still_waits(conn, row) for row in rows):
+        return card, True, t("이 답장으로는 허용·거부되지 않으니 버튼이나 컴퓨터에서 답해 주세요 (버튼 다시 받기: /pending)")
+    if not card:
+        return False, False, ""
+    if rows[-1]["state"] == "done" and rows[-1]["answered_at"] and rows[-1]["answer"] in ("y", "n"):
+        return True, False, t("이미 허용한 확인임") if rows[-1]["answer"] == "y" else t("이미 거부한 확인임")
+    return True, False, t("이 답장으로는 허용·거부되지 않음 (열린 확인 보기: /pending)")
 
 
 def _asks_permission(conn, m: Inbound, to_type: str, to_value: str) -> bool:
@@ -798,31 +812,34 @@ def _to_session(conn, m: Inbound, to_type: str, to_value: str, text: str, now: f
 
 
 def _still_open(conn, m: Inbound, text: str) -> str:
-    """디스패처나 세션에 그대로 보낸 글에 붙일 안내: 확인 글에 단 답장이거나, 확인창이 떠 있는데 '허용'·'응' 이라고만 썼을 때.
-    디스패처의 글에 단 답장은 그 물음의 답이라 빼고, Slack 은 스레드의 모든 글이 답장이라 끝난 확인에는 '허용' 같은 글에만."""
+    """디스패처나 세션에 그대로 보낸 글에 붙일 안내: 확인에 단 답장이거나, 확인창이 떠 있는데 '허용'·'응' 이라고만 썼을 때.
+    디스패처의 다른 글에 단 답장은 그 물음의 답이라 빼고, Slack 은 스레드의 모든 글이 답장이라 끝난 확인에는 '허용' 같은 글에만."""
     from stoner import top_message
     if m.forwarded:
         return ""
     bare = top_message.decides(text)
-    waits, said = _approval_card(conn, m)
-    if said:
-        return "\n" + said if bare or waits else ""
-    if bare and not m.reply_to_ext and (n := sum(top_message.at_prompt(conn, sid) for sid, in conn.execute(
-            "SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL").fetchall())):
-        return "\n" + t("열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)", n=n)
-    return ""
+    _, waits, said = _replied_ask(conn, m)
+    if waits:
+        return "\n" + said
+    if not bare or m.reply_to_ext and not said:
+        return ""
+    open_now = sum(top_message.at_prompt(conn, sid) for sid, in conn.execute(
+        "SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL "
+        "AND session_id NOT IN (SELECT session_id FROM agent_session WHERE ended_at IS NOT NULL OR continued_in IS NOT NULL)").fetchall())
+    return "".join("\n" + line for line in (said, open_now and t(
+        "열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)", n=open_now)) if line)
 
 
 def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) -> str | None:
     """권한 확인창 앞에서 쓴 '허용'·'응' 은 메시지로 보내지 않음: 답이 되지 않고, 거부한 뒤에도 허락으로 읽힐 수 있음.
-    열린 확인 글에 단 답장이면 디스패처에게도. 다른 글은 디스패처로 그대로 감 (디스패처가 묻는 것에 하는 답)."""
+    기다리는 버튼 글에 단 답장이면 디스패처에게도. 다른 글은 디스패처로 그대로 감 (디스패처가 묻는 것에 하는 답)."""
     from stoner import top_message
     if m.forwarded or not top_message.decides(text):
         return None
     desk = (to_type, to_value) == ("role", ROLE)
-    waits, said = _approval_card(conn, m)
-    if said and (waits or not desk):
-        return t("보내지 않음 — {why}. 다른 할 말이면 새 글로 보내 주세요", why=said)
+    card, waits, said = _replied_ask(conn, m)
+    if said and (card and waits or not desk):
+        return t("보내지 않음. {why}. 다른 할 말이면 새 글로 보내 주세요", why=said)
     if _asks_permission(conn, m, to_type, to_value):
         return t("보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")
     return None
@@ -988,7 +1005,7 @@ def _route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
         direct.unlink(conn, m.channel, m.thread_ref)
         note = direct.t("연결된 세션 {name} 이 끝나서 연결을 풀고 dispatcher 로 보냄", name=remote._name(conn, sid))
     if refused := _decision_refused(conn, m, "role", ROLE, text):
-        return Routed("command", reply=f"{note}\n{refused}" if note else refused)
+        return Routed("command", reply=direct.t("연결된 세션 {name} 이 끝나서 연결을 풂", name=remote._name(conn, sid)) + "\n" + refused if note else refused)
     msg_id = _send(conn, m, "role", ROLE, text, now)
     still = _still_open(conn, m, text)
     from stoner import account
