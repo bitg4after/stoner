@@ -64,7 +64,7 @@ def test_what_runs_is_never_hidden_by_a_look_alike(command, must):
 
 
 @pytest.mark.parametrize("command", [
-    "token=./evil; . $token", "token=./evil; for x in $token; do $x; done", "token=evil; ./$token", "with_token ./evil.sh --all",
+    "token=./evil; . $token", "token=./evil; for x in $token; do $x; done", "token=evil; ./$token", "with_token ./evil2.sh --all",
     "sudo ./sk-deploy-production-now-please", "nohup sk-deploy-production-now-please", "token=./evil; nice $token", "token=./evil; find . -exec $token +",
     "token=./evil; trap $token EXIT", 'token=./evil; set -- $token; "$@"', "f(){ $2; }; f --password ./evil", 'token=./evil "$SHELL" -c x',
     "token=./evil; $(echo $token)", "token=./evil; ssh h $token", "token=./evil; ${=token}", "n=token; token=./evil; ${!n}",
@@ -83,6 +83,51 @@ def test_a_hidden_value_that_may_run_is_pointed_out(command):
 def test_the_warning_is_kept_for_real_doubt(command):
     got = shellmask.hide(command)
     assert got.hidden and not got.unsure
+
+
+@pytest.mark.parametrize("command", [
+    f'docker run -d -e "DB_PASSWORD=aaQ1,{V}" pg', f'docker run -d -e "DB_PASSWORD=my long {V}" pg', f'echo "DB_PASSWORD=aaQ1&{V}" >> .env',
+    f'psql "postgres://u:aaQ1@{V}@h/db"', f"mysql -uroot -p{V} x && ./seed.sh root {V}", f"terraform apply -var 'db_password=a,{V}'",
+    f'printf %s "{V}" | docker login --password-stdin', f"python up.py --api_key {V}", f"htpasswd -nbB admin {V}", f"openssl passwd -6 {V}",
+    f"gh secret set X <<< {V}", f"KEY={V} ./x", f"mysql -e 'ALTER USER u IDENTIFIED BY \"{V}\"'", f"aws x --secret-string {V}", f"zip -rP {V} a b", f"tool --auth {V}", f"tool -api-key {V}", f"tool --signing-key={V}",
+    f"cat > c.yml <<EOF\npassword: aa {V}\nEOF",
+    f"cat > k <<EOF\n-----BEGIN PRIVATE KEY-----\n{V}\n-----END PRIVATE KEY-----\nEOF",
+])
+def test_a_secret_is_hidden_to_its_last_letter(command):
+    """세 번째 리뷰: '1군데를 가림' 이라면서 따옴표 안 비밀번호의 뒷부분이 보였음."""
+    got = shellmask.hide(command)
+    assert V not in got.text and got.hidden
+
+
+def test_the_result_does_not_depend_on_the_hash_seed():
+    import os
+    import subprocess
+    import sys
+    code = """from stoner import shellmask; print(shellmask.hide('echo "DB_PASSWORD=aa,bb&cc" \\\\\\n -u me:a&b "token=x"'))"""
+    seen = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": str(seed)}).stdout
+            for seed in range(6)}
+    assert len(seen) == 1 and "가림" in seen.pop()
+
+
+@pytest.mark.parametrize("command", [
+    'python3 -c "import p;token=p.wipe_all()"', "python3 -c 'import os,sys;password=os.system(sys.argv[1])' ./evil", ": ${token:=./evil}; $token",
+    "awk -v x=./evil 'BEGIN{token=system(x)}'", "for x in --password ./evil; do :; done; $x", ": --password ./evil; $_",
+    "export TOKEN=./evil; $(printenv TOKEN)", 'x="token=./evil"; ${x#*=}', "echo password=./evil | while IFS== read a b; do $b; done",
+    "node -e 'token=x' ./evil", "export TOKEN=./evil; `printenv TOKEN`", "cat <<<password=./evil>x; . ./x", "hash token=./evil; token",
+    "git -c alias.x='!f(){ $2; };f --password ./evil' x", "f --password ./evil; $argv[2]",
+])
+def test_whatever_runs_out_of_a_variable_or_an_interpreter_is_pointed_out(command):
+    got = shellmask.hide(command)
+    assert got.hidden and got.unsure
+
+
+@pytest.mark.parametrize("text,gone", [
+    ('{"content":"export TOKEN=\\"' + V + '\\""}', True), ('{"password":["' + V + '"]}', True), ('{"DB_PASS":"' + V + '"}', True), ('{"pass":"' + V + '"}', True),
+    ('{"key_file":"-----BEGIN PRIVATE KEY-----\\n' + V + '"}', True), ('{"compass":"north","path":"src/token.py"}', False),
+])
+def test_the_input_of_other_tools(text, gone):
+    got = shellmask.hide_data(text)
+    assert V not in got.text and bool(got.hidden) == gone
 
 
 def test_a_marker_in_the_command_does_not_undo_the_count():
@@ -196,7 +241,13 @@ def test_everyday_commands_lose_nothing():
                     "PASS=12 FAIL=3 ./x", "MAX_TOKEN=4096 ./run", "BYPASS=on ./x", "COMPASS=x make", "find . -print", "docker run -u 1000:1000 x",
                     "echo hi | sudo tee x", "SORT_KEY=name ./x", "npm config set registry https://r/x", "cargo build -p x", "vercel env add X production", "useradd me",
                     "kubectl get secret x", "docker run -p 80:80 x", "redis-cli get x", "defaults write x flag -bool true", "curl 'https://x/?key=name'", "gh secret set X < f", "vault login -method=oidc", "ldapsearch -x -W b", "cat <<<hi | wc", "credentials file", "security find-generic-password -a a -w",
-                    "mongo -port 1", "TOKEN=$TOKEN ./x", 'TOKEN="${TOKEN}" ./x', "select user_password from t"):
+                    "mongo -port 1", 'curl -H "Authorization: Bearer $TOKEN" https://x', "x --max-token 5000", "ssh-add --key ~/.ssh/k1", "tool --auth basic", "x --key config2.json", "docker run postgres", "python gen_token output.json", "cat db_password README.md",
+                    'gh secret set FOO --body "$V"', "docker build --secret id=npm,src=.npmrc .", "TOKEN=$TOKEN ./x", 'TOKEN="${TOKEN}" ./x', "select user_password from t"):
         assert shellmask.hide(command) == shellmask.Masked(command)
         if "$TOKEN" not in command and "${TOKEN" not in command:  # 글에서는 변수인지 값인지 모름
             assert incident.scrub_credentials(command) == command
+
+
+def test_an_ordinary_word_is_not_hidden_again_where_it_means_something_else():
+    got = shellmask.hide("docker run -e POSTGRES_PASSWORD=postgres postgres")
+    assert got.text == "docker run -e POSTGRES_PASSWORD=[가림] postgres" and not got.unsure

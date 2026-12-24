@@ -154,7 +154,7 @@ def items(conn, cfg, now: float) -> list[Item]:
                         created[p.id][0], p.expires_at))
     for a in asks:
         rows = remote._rows(conn, "token = ?", (a.token,))
-        what = _short(rows[0]["command"] or "", 50) if rows else ""
+        what = _short(remote.shown(rows[0]), 50) if rows else ""
         out.append(Item("risky", a.token, runsummary.HIGH if a.armed else a.level,
                         f"{remote._name(conn, rows[0]['session_id']) if rows else a.token[:8]} · `{what}`",
                         rows[0]["created_at"] if rows else now, a.expires_at))
@@ -164,8 +164,9 @@ def items(conn, cfg, now: float) -> list[Item]:
                             (now - remote.ttl(conn),)):
         if row["token"] in offered or remote._away_deferred(row) or row.get("mode") not in (None, "away"):
             continue
-        what = row["command"] if row.get("command") else (row["summary"] or "").strip().splitlines()[0:1]
-        what = what if isinstance(what, str) else (what[0] if what else "")
+        if remote.hidden(row).hidden or remote.too_long(row):  # 가린 곳이 있으면 두 번 눌러야 하고, 긴 명령은 여기 다 안 보임 → 개별 글에서만
+            continue
+        what = remote.shown(row) if row.get("command") else "".join(remote.shown(row).strip().splitlines()[:1])
         out.append(Item("ask", row["token"], _ask_level(row),
                         f"{remote._name(conn, row['session_id'])} · {row['tool_name'] or ''} `{_short(what, 50)}`",
                         row["created_at"], row["created_at"] + remote.ttl(conn)))

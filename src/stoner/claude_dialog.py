@@ -95,6 +95,21 @@ def read(screen: str) -> Dialog | None:
     return Dialog(title, head, body, question, True, _width(block[marks[0]]))
 
 
+_PERMISSION = re.compile(r"(?:^|\s)(?:Do you want to (?:proceed|(?:make this edit|create|overwrite|allow|insert|delete|replace)\b[^?]*)|Would you like to proceed)\?$")
+
+
+def asks_permission(screen: str) -> bool:
+    """떠 있는 창이 권한 확인 창인지 (AskUserQuestion 의 질문이 아니라)."""
+    dialog = read(screen)
+    return dialog is not None and (dialog.framed or dialog.card or bool(
+        _KNOWN_TITLE.match(dialog.title) or _FILE_TITLE.match(dialog.title) or dialog.title.startswith("Tool use")))
+
+
+def asks_like_permission(prompt: str, options: list) -> bool:
+    """물음과 첫 보기가 권한 확인 창과 똑같은 질문. 창 위쪽이 잘려 무슨 창인지 모를 때도 가를 수 없어, 채널에서 답하지 않음."""
+    return bool(_PERMISSION.search(prompt)) and bool(options) and str(options[0]).strip() == "Yes"
+
+
 def _width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
 

@@ -2497,6 +2497,23 @@ def test_batch_includes_channel_permission_buttons(benv, monkeypatch):
     assert (DM, f"{DM}:5", "원래 글\n\n✅ 허용함") in env.ch.edits  # 개별 버튼 글도 고침
 
 
+def test_batch_neither_shows_nor_offers_a_command_with_hidden_parts(benv):
+    """세 번째 리뷰: 개별 글은 가렸는데 묶음 글에 비밀값이 원문으로 나갔음. 가린 곳이 있으면 개별 글에서 두 번 눌러야 함."""
+    env = benv
+    register(env, script(env, "a.sh"))
+    for token, command in (("tok1", "DEPLOY_KEY=hunter2Zq9 make x"), ("tok2", "echo " + "x " * 900), ("tok3", "git status")):
+        with env.conn:
+            env.conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, "
+                             "sent_at, thread_ref, external_id, command) VALUES (?, 'agent-1', 'permission', 'Bash', "
+                             "?, 'sent', ?, ?, ?, ?, ?)", (token, command, T0, T0, DM, f"{DM}:5", command))
+    register(env, script(env, "b.sh"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    members_checked(env)
+    batch_flush(env)
+    card = env.ch.sent[-1][1]
+    assert "git status" in card and "make x" not in card and "x x" not in card and "hunter2Zq9" not in card
+
+
 def test_batch_does_not_allow_a_request_that_changed_after_it_was_posted(benv, monkeypatch):
     from stoner import hiddenask, remote
     env = benv

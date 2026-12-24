@@ -115,7 +115,7 @@ _ARGS = tuple((re.compile(pattern), r"\1[가림]") for pattern in (
     r"((?<![\w.-])(?:curl|wget|http|https|xh)\s(?:" + _WITHIN + r")??(?:-[a-zA-Z]{0,8}[uU]|--(?:proxy-)?user|--auth)[\s=]*[\"']?)(?![$\"'\[])[^\s:\"'$|;&]+(?=:(?:\s|$|[\"'](?:\s|$)))",
     # 비밀번호만 따옴표로 감싼 것: -u 이름:'값'
     r"((?<![\w.-])(?:curl|wget|http|https|xh)\s(?:" + _WITHIN + r")??(?:-[a-zA-Z]{0,8}[uU]|--(?:proxy-)?user|--auth)[\s=]*[^\s:\"'$|;&]+:)(?:'[^'\n]+'|\"[^\"\n]+\")",
-    r"((?<![\w-])--(?:[a-z]+-)*(?:password|passwd|passphrase|pass|token|secret|api-?key|access-key|secret-key|private-key)[ \t]+)(?!-)" + _VALUE,
+    r"((?<![\w-])--(?:[a-z]+-)*(?:password|passwd|passphrase|pass|token|secret|api-?key|access-key|secret-key|private-key)[ \t]+)(?!-|\d{1,6}(?!\S)|id=)" + _VALUE,
     r"((?<![\w-])--(?:[a-z]+-)*(?:password|passwd|passphrase|pass|token|secret|api-?key|access-key|secret-key|private-key)=)" + _VALUE,
     r"((?i:(?<![\w-])(?:[a-z0-9]+_)*(?:pass|passphrase))\+?=)" + _PLAIN + _VALUE,
     r"((?<![A-Za-z0-9])[a-z][A-Za-z0-9]{0,40}(?:Token|Secret|Password|Passwd|ApiKey|AccessKey|SecretKey|PrivateKey)[\"']?\s*[=:]\s*[\"']?)" + _PLAIN + _DONE + r"[^\s\"',;&]+",
@@ -123,7 +123,7 @@ _ARGS = tuple((re.compile(pattern), r"\1[가림]") for pattern in (
     r"((?i:aws_(?:secret_access_key|session_token))[ \t]+)" + _DONE + r"[!-~]{8,}",
     r"((?i:authorization)[\"']?\s*[=:]\s*[\"']?[A-Za-z][\w-]{0,30}\s+)(?!\[)[^\s\"']+",
     r"((?<![\w.-])(?:echo|printf)\s+(?:-n\s+)?)" + _VALUE + r"(?=\s*\|[^|;&\n]{0,400}--password-stdin)",
-    r"(\b[a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^\s:/@\"']{0,200}:)(?![$\[])[^\s@/\"']+(?=@)",
+    r"(\b[a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^\s:/@\"']{0,200}:)(?![$\[])[^\s/\"']+(?=@)",
 ))
 _SEG = r"[^\s'\"<>:,()\[\]{}]"
 _SEG_NS = r"[^\s'\"<>:,()\[\]{}/]"

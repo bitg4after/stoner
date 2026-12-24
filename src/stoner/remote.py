@@ -122,6 +122,8 @@ _EN = {
         "⚠️ Risky pattern ({kind}) — answered with buttons during the remote approval session (/revoke ends it)",
     "이 버튼으로는 허용할 수 없음 (보낸 뒤 요청이 바뀌었거나 listen 이 다시 뜸). /pending 으로 새 버튼을 받아 주세요":
         "This button can no longer allow it (the request changed after the message, or listen restarted). Send /pending for new buttons",
+    "⚠️ {name}: 위험 작업({kind}) — 화면의 창이 이 요청인지 확인하지 못함. 컴퓨터에서 확인해 주세요":
+        "⚠️ {name}: risky action ({kind}) — could not tell whether the prompt on the screen is this one. Check on the computer",
     "명령을 올리지 못해 버튼을 내림 — 컴퓨터에서 확인해 주세요":
         "The command could not be posted, so the buttons were removed — check on the computer",
     "🙈 비밀값 {n}군데를 가림. [허용]을 누르면 한 번 더 확인함": "🙈 {n} secret(s) hidden. Allow asks once more",
@@ -516,7 +518,7 @@ def classify(tool: str, data: dict, cwd: str | None, work, display: str | None =
 def _confined(tool: str, data: dict, summary: str, cwd: str | None, work) -> bool:
     from stoner import confine
     from stoner.channels import redact
-    if runask.has_secret(summary) or redact(summary) != summary or masks(summary):
+    if runask.mask(summary) != summary or redact(summary) != summary or masks(summary):
         return False
     if tool in SAFE_EDIT_TOOLS:
         return confine.edit(tool, data, cwd, work)
@@ -987,6 +989,7 @@ def _on_screen(row: dict, screen: str) -> bool:
     if row["kind"] == "permission":
         return _shows(row, screen)
     if row["kind"] == "choice":
+        from stoner import claude_dialog
         options = json.loads(row["options"]) if row["options"] else []
         prompt = " ".join((row.get("full_summary") or row["summary"] or "").split())
         lines = [line.strip(" │┃|") for line in screen.splitlines()]
@@ -995,8 +998,8 @@ def _on_screen(row: dict, screen: str) -> bool:
         active = next((i for i in reversed(range(len(lines))) if numbered[i] and numbered[i][1]), None)
         if active is None or not prompt or not options:
             return False
-        if str(options[0]).lower().startswith("yes") and any(mark in prompt for mark in DIALOG_MARKS):  # 권한 확인 창의 물음. 질문으로 꾸민 기록이 그 창을 허용하지 않게
-            return False
+        if claude_dialog.asks_permission(screen) or claude_dialog.asks_like_permission(prompt, options):
+            return False  # 질문으로 꾸민 기록이 권한 확인 창을 허용하지 않게
         start = active
         while start and numbered[start - 1]:
             start -= 1
@@ -2136,6 +2139,10 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
         try:
             reissue(conn, row, now)  # route 가 연 트랜잭션 안 (reissue 는 거절할 때 아무것도 안 씀)
         except Closed:
+            surface = _surface(conn, row["session_id"], row) if row.get("waived") else None
+            if surface and dialog_shown(_screen(surface)):  # 창은 떠 있는데 이 요청의 것인지 화면으로 확인하지 못함 (길어서 위쪽이 잘림 등)
+                lines.append(t("⚠️ {name}: 위험 작업({kind}) — 화면의 창이 이 요청인지 확인하지 못함. 컴퓨터에서 확인해 주세요",
+                               name=name, kind=t(row["waived"])))
             continue
         except ValueError as e:
             lines.append(t("⚠️ {name}: {why}", name=name, why=str(e).partition(": ")[2] or e))

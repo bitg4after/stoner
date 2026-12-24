@@ -2879,9 +2879,15 @@ def test_a_question_dressed_as_the_permission_prompt_does_not_answer_it(env):
     assert calls["keys"] == []
 
 
-def test_an_ordinary_english_question_is_still_answered(env):
-    conn, calls, ch, token, ext = _question(env, "Do you want the blue one?")
-    calls["screen"] = "Do you want the blue one?\n❯ 1. 파랑\n2. 초록"
+@pytest.mark.parametrize("question,labels", [
+    ("Do you want the blue one?", ("파랑", "초록")), ("Would you like me to deploy now?", ("Yes, deploy", "No")),
+    ("Do you want me to push this branch?", ("Yes, push it", "Not yet")), ("How should we proceed?", ("Yes, all of it", "Only tests")),
+    ("Do you want to proceed with the migration?", ("Yes", "No")), ("Which one? Do you want tests too?", ("Yes", "No")),
+])
+@pytest.mark.parametrize("top", ["", "─" * 60 + "\n ☐ Color\n\n"])
+def test_an_ordinary_english_question_is_still_answered(env, question, labels, top):
+    conn, calls, ch, token, ext = _question(env, question, labels)
+    calls["screen"] = f"{top}{question}\n❯ 1. {labels[0]}\n2. {labels[1]}"
     press(conn, ch, f"ra:{token}:1", ext, 108.0)
     assert len(calls["keys"]) == 1
 
@@ -2893,10 +2899,18 @@ def test_a_long_title_neither_hides_the_command_nor_imitates_a_request(env):
         conn.execute("UPDATE agent_session SET title = ? WHERE session_id = 's1'", (fake,))
     _, _, ch, _, _ = _hidden_prompt(env, EVIL)
     text = ch.sent[-1]
-    assert EVIL in text and len(text.splitlines()[0]) < 100 and "도구: Bash" not in text.splitlines()[0].replace("x 도구: Bash", "")
+    assert EVIL in text and len(text.splitlines()[0]) < 90 and "도구: Bash" not in text.splitlines()[0].replace("x 도구: Bash", "")
     with conn:
         conn.execute("UPDATE agent_session SET title = ? WHERE session_id = 's1'", (f"mysql -p{SECRET_VALUE} 고치기",))
     assert SECRET_VALUE not in remote._name(conn, "s1")
+
+
+def test_slack_counts_the_letters_it_escapes():
+    class Channel:
+        name = "slack"
+    assert remote._posted_size(Channel, "a&&b") == len("a&amp;&amp;b")
+    Channel.name = "telegram"
+    assert remote._posted_size(Channel, "a&&b") == 4
 
 
 def test_no_button_when_the_channel_would_cut_the_message(env, monkeypatch):
@@ -2948,7 +2962,7 @@ def test_buttons_from_before_a_restart_allow_nothing(env):
     assert calls["keys"] == [] and state(conn, token) == "sent" and "/pending" in ch.answers[-1]
 
 
-@pytest.mark.parametrize("column", ["session_id", "tool_name", "summary", "full_summary", "command", "cwd", "options", "truncated", "wait_key"])
+@pytest.mark.parametrize("column", ["session_id", "kind", "mode", "tool_name", "summary", "full_summary", "command", "cwd", "options", "truncated", "wait_key"])
 def test_every_part_of_the_request_is_compared_with_what_was_posted(env, column):
     from stoner import hiddenask
     conn, calls, ch, token, ext = _hidden_prompt(env, "rm -rf build")
@@ -3081,6 +3095,17 @@ def test_pending_needs_the_session_of_that_channel_and_the_same_dialog(env, monk
         with pytest.raises(remote.Closed):
             remote.reissue(conn, remote._waived(remote._rows(conn, "token = ?", (token,))[0], "telegram", 110.0), 110.0)
     assert count() == 2
+
+
+def test_pending_says_when_the_open_dialog_cannot_be_matched(env):
+    """창 위쪽이 화면 밖이면 대조할 수 없음. '열린 확인 창 없음' 이라고 하면 사용자는 창이 사라진 줄 앎."""
+    from stoner import approval_session
+    conn, calls, ch, token = _told(env)
+    approval_session.touch(conn, "telegram", OWNER, 109.0)
+    calls["screen"] = " Do you want to proceed?\n ❯ 1. Yes\n   2. No"
+    assert "확인하지 못함" in remote.pending(conn, 110.0, CHAT, f"telegram:{OWNER}")
+    calls["screen"] = "❯ "
+    assert "확인하지 못함" not in remote.pending(conn, 111.0, CHAT, f"telegram:{OWNER}")
 
 
 def test_pending_keeps_that_the_command_was_long(env):
