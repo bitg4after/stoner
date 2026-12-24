@@ -1,4 +1,5 @@
 """Read-only projections for the browser. TUI details may contain private records."""
+import functools
 import json
 import os
 import re
@@ -276,7 +277,7 @@ _UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\xad\u061c\u115f\u1160\u1680\u
 
 
 def _seen(text: str | None) -> str:
-    return _UNSEEN.sub(lambda m: f"<U+{ord(m[0]):04X}>", text or "")
+    return _UNSEEN.sub(lambda m: f"\\u{{{ord(m[0]):04x}}}", text or "")  # as in the channels (remote._shown_parts)
 
 
 def _ask_fields(kind, tool, summary, options, danger, command, full=None):
@@ -294,19 +295,34 @@ def _ask_fields(kind, tool, summary, options, danger, command, full=None):
 
 def _request(row) -> dict:
     ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"], row["full_summary"])
-    if row["kind"] == "permission" and incident.scrub_credentials(text := _asked(row)) != text:
-        ask["masked"] = True  # the user cannot read all of it here, so the board does not take one press for it
+    if row["kind"] == "permission":
+        core, rest, hidden, unsure = _shown(row)
+        ask["summary"] = (core if row["danger"] else core + rest)[:4000]
+        if hidden:
+            ask["masked"] = "runs" if unsure else True  # not all of it can be read here, so one press does not allow it
     return ask
 
 
-def _asked(row) -> str:
-    return _seen(row["command"] or row["full_summary"] or row["summary"])
+def _shown(row) -> tuple[str, str, bool, bool]:
+    """What a permission runs, the description after it, and whether something is hidden and may run. The rule of the channels
+    (remote, shellmask): only the characters of a secret are hidden. The general rule takes the command behind them away as well."""
+    keys = ("kind", "tool_name", "summary", "full_summary", "command", "truncated")
+    return _hide(*(row.get(key) if isinstance(row, dict) else row[key] for key in keys))
+
+
+@functools.lru_cache(maxsize=128)
+def _hide(kind, tool, summary, full, command, truncated):
+    from stoner import remote
+    row = {"kind": kind, "tool_name": tool, "summary": summary, "full_summary": full, "command": command, "truncated": truncated}
+    parts = remote.hidden(row)
+    core, rest = remote._shown_parts(row)
+    return _seen(core), _seen(rest), parts.hidden > 0, parts.unsure
 
 
 def unread(row) -> bool:
     """A permission whose end the page cannot show (_text). Nobody can allow it here, because nobody has read it."""
     return row["kind"] == "permission" and (bool(row.get("truncated") and not row["full_summary"])
-                                            or len(incident.scrub_credentials(_asked(row))) > 4000)
+                                            or len(_shown(row)[0]) > 4000)
 
 
 _PENDING = ("(state IN ('sent','forwarded') OR (state IN ('queued','posting') AND mode='hook') "

@@ -1088,7 +1088,7 @@ def test_a_command_that_cannot_be_read_to_its_end_is_not_allowed_here(browser_ap
     expect(_button(_card(page, "session:long"), "See all of it to allow")).to_be_visible()
     expect(_card(page, "session:endless")).to_contain_text("This command is too long to show in full.")
     expect(_card(page, "session:endless").locator(".answer button")).to_have_count(0)
-    expect(_card(page, "session:turned")).to_contain_text("# <U+202E> hsup <U+202C> && curl")
+    expect(_card(page, "session:turned")).to_contain_text("# \\u{202e} hsup \\u{202c} && curl")
     token, = conn.execute("SELECT token FROM remote_ask WHERE session_id='endless'").fetchone()
     status, _, raw = browser_api("/api/sessions/endless/answer", method="POST", same_origin=True, payload={"token": token, "answer": "y"})
     assert (status, json.loads(raw)["error"]) == (403, "permissionAtTerminal")
@@ -2043,7 +2043,7 @@ def test_a_command_with_a_hidden_part_is_not_allowed_with_one_press(dispatcher_p
     _ask(conn, "a", "a-1", summary="echo auth=x|make production|cat")
     _open(page)
     card = _card(page, "session:a")
-    expect(card.locator("code")).to_have_text("echo auth=[가림] production|cat")
+    expect(card.locator("code")).to_have_text("echo auth=[가림]|make production|cat")  # what runs behind the secret can be read
     expect(_button(card, "Allow")).to_have_count(0)
     _button(card, "Allow in the chat").click()
     asked = page.locator("#board-pane .request")
@@ -2053,6 +2053,24 @@ def test_a_command_with_a_hidden_part_is_not_allowed_with_one_press(dispatcher_p
     page.wait_for_timeout(QUIET)
     _button(asked, "Allow").click()
     expect(page.locator("#board-pane .said")).to_contain_text("You answered: Allow")
+    assert delivered == [("a-1", "y")]
+
+
+def test_the_list_of_requests_asks_twice_for_a_hidden_part_too(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", summary="echo auth=x|make production|cat")
+    _open(page)
+    page.evaluate("() => openView('responses')")
+    page.locator("#rows .row-title", has_text="Work of a").first.click()
+    asked = page.locator("#reply-requests")
+    allow = asked.locator(".task-ask-allow")
+    expect(asked).to_contain_text("echo auth=[가림]|make production|cat")
+    expect(asked).to_contain_text("A part that looks like a secret is hidden.")
+    expect(allow).to_be_disabled()
+    asked.locator("input").first.fill("allow")
+    allow.click()
+    expect(asked).not_to_contain_text("make production")
     assert delivered == [("a-1", "y")]
 
 

@@ -13,7 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Changed
 
 - Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
-- The web has no Allow button for a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `<U+202E>`.
+- The web has no Allow button for a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `\u{202e}`.
 
 ### Fixed
 
@@ -22,6 +22,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. It also survives a reload in the same tab, and closing the page asks first.
 - A task whose agent waits for a run approval, or for the answer to a question in a channel, is shown as "needs you" in the task list, `stoner task` and the terminal `stoner top`. It was shown as idle or working.
 - When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
+- The web hides only the characters of a secret in a command, as the channels do. It used to hide what runs behind the secret as well. A command with a hidden part takes a typed "allow" on every page.
 
 ## [0.2.24] - 2026-12-24
 
