@@ -216,3 +216,88 @@ def test_only_what_was_found_is_a_stop(backlog):  # noqa: F811
     b = f"task:{ids['B']}"
     assert _at(page) == b
     assert (_press(page, "ArrowDown"), _press(page, "ArrowUp")) == (b, b)  # C and A are hidden
+
+
+HINT = "↑↓←→ between cards · Enter opens · M moves · / finds · ? shows this"
+PLACES = """() => [...document.querySelectorAll('#board [data-card], main > header > *:not(#board-keys, #board-log)')].map(el => {
+    const {x, y, width, height} = el.getBoundingClientRect();
+    return [el.dataset.card || el.id, x, y, width, height].join();
+})"""
+
+
+def test_the_keys_are_named_until_one_was_used(board):  # noqa: F811
+    page, expect, conn, ids = board
+    hint, was = page.locator("#board-keys"), page.evaluate(PLACES)
+    _card(page, "session:b").locator(".open").click()  # with the mouse
+    page.locator("#board-pane .x").click()
+    expect(page.locator("#board-pane")).to_be_hidden()
+    expect(hint).to_have_text("")
+    page.locator("#board-skip").focus()
+    page.keyboard.press("Enter")  # to the first question
+    expect(hint).to_have_text(HINT)
+    assert page.evaluate(PLACES) == was  # nothing moves for it
+    page.locator("#find-words").focus()
+    expect(hint).to_have_text("")
+    page.keyboard.press("ArrowDown")
+    expect(hint).to_have_text(HINT)
+    page.keyboard.press("ArrowRight")
+    _refresh(page)
+    expect(hint).to_have_text(HINT)  # it can be read to the end
+    page.mouse.click(5, 300)
+    expect(hint).to_have_text("")
+    page.reload()
+    _open(page)
+    _title(page, "session:a")
+    page.keyboard.press("ArrowRight")
+    assert _at(page) == "session:b"
+    expect(hint).to_have_text("")  # known by now
+
+
+def test_a_question_mark_names_the_keys_again(board):  # noqa: F811
+    page, expect, conn, ids = board
+    page.evaluate("localStorage.setItem('stoner-top-board-keys', '1')")
+    page.reload()
+    _open(page)
+    expect(_card(page, "session:a")).to_be_visible()
+    hint = page.locator("#board-keys")
+    for text in (HINT, "", HINT):
+        page.keyboard.press("?")
+        expect(hint).to_have_text(text)
+    page.keyboard.press("?")
+    for width, rails in ((1440, 0), (900, 2), (760, 2)):  # it takes only the room that is free
+        page.set_viewport_size({"width": width, "height": 800})
+        expect(page.locator("#board .rail")).to_have_count(rails)
+        was = page.evaluate(PLACES)
+        page.keyboard.press("?")
+        expect(hint).to_have_text(HINT)
+        assert page.evaluate(PLACES) == was, width
+        page.keyboard.press("?")
+    page.locator("#find-words").focus()
+    page.keyboard.press("?")
+    expect(hint).to_have_text("")
+    assert page.locator("#find-words").input_value() == "?"
+    page.locator("#find-words").fill("")
+    _title(page, "session:a")
+    page.keyboard.press("?")
+    expect(hint).to_have_text(HINT)
+    page.locator('#task-layout [data-layout="tasks"]').click()
+    expect(hint).to_be_hidden()
+    page.keyboard.press("?")
+    expect(hint).to_have_text("")
+
+
+@pytest.mark.parametrize("width,rails", [(1440, 0), (1080, 2), (900, 2), (600, 0)])
+def test_the_button_that_moves_a_card_covers_neither_the_time_nor_the_state(board, width, rails):  # noqa: F811
+    page, expect, conn, ids = board
+    page.set_viewport_size({"width": width, "height": 800})
+    expect(page.locator("#board .rail")).to_have_count(rails)
+    for key in ("session:a", "session:c"):
+        if width == 600:
+            page.locator("#board .tabs ." + {"a": "work", "c": "review"}[key[-1]]).click()
+        _title(page, key)
+        page.keyboard.press("Shift")
+        card = _card(page, key)
+        assert card.locator(".handle").evaluate("el => getComputedStyle(el).opacity") == "1"
+        handle, clock, state = (card.locator(part).bounding_box() for part in (".handle", ".line time", ".line > span"))
+        assert clock["x"] + clock["width"] <= handle["x"] + .5 and state["x"] + state["width"] <= clock["x"]
+        assert handle["width"] >= 24 and handle["height"] >= 24

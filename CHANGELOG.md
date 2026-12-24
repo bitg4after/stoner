@@ -8,7 +8,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
-- Arrow keys go from card to card on the **Board**: up and down in a column, left and right to the card at the same height in the next one. They only move the focus, and never to a button that answers. `Alt+↑↓` still changes the order of the backlog.
+- Arrow keys go from card to card on the **Board**: up and down in a column, left and right to the card at the same height in the next one. They only move the focus, and never to a button that answers. `Alt+↑↓` still changes the order of the backlog. The keys are named in one line when the keyboard first comes to a card, and again for `?`.
+
+### Fixed
+
+- The **⋯** button of a **Board** card no longer covers the time.
 
 ## [0.2.28] - 2026-12-25
 

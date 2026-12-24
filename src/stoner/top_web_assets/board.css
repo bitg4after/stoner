@@ -1,12 +1,12 @@
 /* The agent board (board.js). Orange marks only what the user has to do, and only as an area, a dot or a line:
    --wait is too weak for small text in most light palettes, so text uses mixes with --fg. */
-#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find {
+#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find, #board-keys {
   --ink: var(--fg); --strong: color-mix(in srgb, var(--accent) var(--lean, 65%), var(--ink)); --soft: color-mix(in srgb, var(--muted) 60%, var(--ink));
   --tray: color-mix(in srgb, var(--wait) 9%, var(--bg)); --rim: color-mix(in srgb, var(--muted) 75%, var(--line));
   --small: .88rem;
 }
 /* The text of these two is close to their background. */
-html:is([data-palette="rosédawn"], [data-palette="solarized"]) :is(#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find) { --lean: 40%; --ink: color-mix(in srgb, var(--fg) 72%, #000); }
+html:is([data-palette="rosédawn"], [data-palette="solarized"]) :is(#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find, #board-keys) { --lean: 40%; --ink: color-mix(in srgb, var(--fg) 72%, #000); }
 #task-layout { display: inline-flex; border: 1px solid var(--rim); border-radius: .45rem; overflow: hidden; margin-inline-end: auto; }
 #task-layout button { border: 0; background: none; white-space: nowrap; padding: .3rem .85rem; min-height: 2.15rem; color: var(--soft); outline-offset: -3px; }
 #task-layout [aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); color: var(--ink); font-weight: 650; }
@@ -104,11 +104,12 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 .answer > .opens { justify-self: start; }
 :is(#board, .side-pane) .row { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; }
 #board .card > .row { margin-top: .5rem; }
-/* Moving (board-move.js). The title of a card lies over all of it, so what can be pressed is above that. The handle covers the time while
-   the mouse is there: nothing shifts when it shows. */
+/* Moving (board-move.js). The title of a card lies over all of it, so what can be pressed is above that. The handle has
+   a place of its own beside the time, also while it is not shown: nothing shifts, and the time can always be read. */
 #board .card > :is(.handle, .moving) { z-index: 1; }
-#board .card > .handle { position: absolute; top: .3rem; inset-inline-end: .35rem; min-width: 1.9rem; min-height: 1.6rem; padding: 0; border: 0; border-radius: .35rem; background: var(--surface); color: var(--soft); line-height: 1; opacity: 0; }
+#board .card > .handle { position: absolute; top: .3rem; inset-inline-end: 0; min-width: 1.6rem; min-height: 1.6rem; padding: 0; border: 0; border-radius: .35rem; background: var(--surface); color: var(--soft); line-height: 1; opacity: 0; }
 #board .card:is(:hover, :focus-within) > .handle, #board .card > .handle:focus-visible { opacity: 1; }
+#board .card:has(> .handle) .line { padding-inline-end: .85rem; }
 #board .card.done:has(> .handle) h3 { padding-inline-end: 2.2rem; }
 @media (hover: none) {
   #board .card > .handle { opacity: 1; min-width: 2.75rem; min-height: 2.75rem; top: 0; inset-inline-end: 0; }
@@ -188,6 +189,12 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board-log li button { border: 0; padding: 0; background: none; color: inherit; font: inherit; text-align: start; overflow-wrap: anywhere; }
 #board-log li button:hover { color: var(--strong); text-decoration: underline; text-underline-offset: .2em; }
 #board-log time { flex: none; color: var(--soft); }
+/* The keys (board-keys.js), for whoever comes to the cards with a keyboard. It takes only room that is free: nothing in the line moves for it. */
+#board-keys { flex: 0 1 0; min-width: 0; margin-inline-start: -.7rem; padding: .4rem 0; text-indent: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--soft); font-size: var(--small); }
+#board-keys:not(:empty) { flex-grow: 1; }
+body:not([data-page="board"]) #board-keys { display: none; }
+header:has(> #board-keys:not(:empty)) #board-log { flex: none; }
+header:has(> #board-keys:not(:empty)) #board-log summary span { display: none; }
 body[data-page="board"] main > header { flex-wrap: wrap; }
 body[data-page="board"] #controls { margin-inline-start: 0; }
 
@@ -233,6 +240,8 @@ body[data-page="board"] #controls { margin-inline-start: 0; }
   body[data-page="board"] main > header { flex-wrap: nowrap; gap: .5rem; min-height: 3.1rem; align-items: center; }
   body[data-page="board"] #heading { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   body[data-page="board"] #show-goals { margin-inline-end: auto; white-space: nowrap; }
+  #board-keys { margin-inline-start: -.5rem; }
+  .finding #board-keys { display: none; }
   #board-new { white-space: nowrap; font-variant-numeric: tabular-nums; }
   #board-log { flex: none; }
   /* The glass opens the field, which takes the place of the line. New questions stay in it. */
