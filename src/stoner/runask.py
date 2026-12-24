@@ -176,7 +176,8 @@ def mask(text: str) -> str:
 
 
 def has_secret(command: str) -> bool:
-    return mask(command) != command
+    from stoner import shellmask
+    return mask(command) != command or shellmask.hide(command).hidden > 0  # 채널에서 가리는 명령은 승인 대화에도 원문을 안 올림
 
 
 def _hidden(command: str) -> bool:

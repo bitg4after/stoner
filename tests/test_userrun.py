@@ -2471,13 +2471,14 @@ def test_batch_skips_items_that_expired_or_were_handled(benv):
 
 
 def test_batch_includes_channel_permission_buttons(benv, monkeypatch):
-    from stoner import remote
+    from stoner import hiddenask, remote
     env = benv
     register(env, script(env, "a.sh"))
     with env.conn:
         env.conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, "
                          "sent_at, thread_ref, external_id, command) VALUES ('tok1', 'agent-1', 'permission', 'Bash', "
                          "'git status', 'sent', ?, ?, ?, ?, 'git status')", (T0, T0, DM, f"{DM}:5"))
+    hiddenask.posted(remote._rows(env.conn, "token = 'tok1'")[0], "telegram")
     userrun.flush(env.conn, env.ch, T0, log=quiet)
     members_checked(env)
     batch_flush(env)
@@ -2496,14 +2497,36 @@ def test_batch_includes_channel_permission_buttons(benv, monkeypatch):
     assert (DM, f"{DM}:5", "원래 글\n\n✅ 허용함") in env.ch.edits  # 개별 버튼 글도 고침
 
 
-def test_batch_count_excludes_prompts_not_actually_answered(benv, monkeypatch):
-    from stoner import remote
+def test_batch_does_not_allow_a_request_that_changed_after_it_was_posted(benv, monkeypatch):
+    from stoner import hiddenask, remote
     env = benv
     register(env, script(env, "a.sh"))
     with env.conn:
         env.conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, "
                          "sent_at, thread_ref, external_id, command) VALUES ('tok1', 'agent-1', 'permission', 'Bash', "
                          "'git status', 'sent', ?, ?, ?, ?, 'git status')", (T0, T0, DM, f"{DM}:5"))
+    hiddenask.posted(remote._rows(env.conn, "token = 'tok1'")[0], "telegram")
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    members_checked(env)
+    batch_flush(env)
+    ext, data = batch_card(env)
+    with env.conn:
+        env.conn.execute("UPDATE remote_ask SET command = 'git push', summary = 'git push' WHERE token = 'tok1'")
+    calls = []
+    monkeypatch.setattr(remote, "_answer", lambda *a: calls.append(a) or ("✅ 허용함", None))
+    press(env, data, ext)
+    assert calls == []
+
+
+def test_batch_count_excludes_prompts_not_actually_answered(benv, monkeypatch):
+    from stoner import hiddenask, remote
+    env = benv
+    register(env, script(env, "a.sh"))
+    with env.conn:
+        env.conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, "
+                         "sent_at, thread_ref, external_id, command) VALUES ('tok1', 'agent-1', 'permission', 'Bash', "
+                         "'git status', 'sent', ?, ?, ?, ?, 'git status')", (T0, T0, DM, f"{DM}:5"))
+    hiddenask.posted(remote._rows(env.conn, "token = 'tok1'")[0], "telegram")
     userrun.flush(env.conn, env.ch, T0, log=quiet)
     members_checked(env)
     batch_flush(env)

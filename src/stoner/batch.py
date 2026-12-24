@@ -315,6 +315,10 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
             if row is None or row["state"] != "sent" or row["danger"] or row["kind"] != "permission" \
                     or _ask_level(row) == runsummary.HIGH:
                 result = t("⏭ 이미 처리됐거나 만료됨")
+            elif why := remote.refused(row, "n" if decline else "y", now):
+                result = "⏭ " + why
+            elif not decline and remote.hidden(row).hidden:  # 두 번 눌러야 하는 것은 묶어서 허용하지 않음
+                result = t("⏭ 높음 — 따로 승인")
             else:
                 result, edit = remote._answer(conn, row, "n" if decline else "y", now)
                 if edit and row.get("external_id") and row.get("thread_ref"):

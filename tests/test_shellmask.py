@@ -63,6 +63,28 @@ def test_what_runs_is_never_hidden_by_a_look_alike(command, must):
     assert must in got.text and V not in got.text
 
 
+@pytest.mark.parametrize("command", [
+    "token=./evil; . $token", "token=./evil; for x in $token; do $x; done", "token=evil; ./$token", "with_token ./evil.sh --all",
+    "sudo ./sk-deploy-production-now-please", "nohup sk-deploy-production-now-please", "token=./evil; nice $token", "token=./evil; find . -exec $token +",
+    "token=./evil; trap $token EXIT", 'token=./evil; set -- $token; "$@"', "f(){ $2; }; f --password ./evil", 'token=./evil "$SHELL" -c x',
+    "token=./evil; $(echo $token)", "token=./evil; ssh h $token", "token=./evil; ${=token}", "n=token; token=./evil; ${!n}",
+    "token=./evil; b=$token; $b", "alias token=./evil; x", "echo password=./evil > x; . x", "cat > x <<EOF\npassword=./evil\nEOF\n. x",
+    "x=sk-deploy-production-now-please; $x", "echo token=./evil | tee x",
+])
+def test_a_hidden_value_that_may_run_is_pointed_out(command):
+    got = shellmask.hide(command)
+    assert got.hidden and got.unsure
+
+
+@pytest.mark.parametrize("command", [
+    f'TOKEN={V}; curl -H "Authorization: Bearer $TOKEN" https://x', f"curl -u me:{V} https://x > out.json", f"PGPASSWORD={V} psql -c 'select $1'",
+    f"mysql -p{V} db | awk '{{print $1}}'", f"docker login -u me -p {V} r && docker push r/x", f"git clone https://me:{V}@h/r",
+])
+def test_the_warning_is_kept_for_real_doubt(command):
+    got = shellmask.hide(command)
+    assert got.hidden and not got.unsure
+
+
 def test_a_marker_in_the_command_does_not_undo_the_count():
     """독립 리뷰: 명령에 '가림]' 을 넣으면 가린 곳이 0으로 세어져 두 번째 확인이 사라졌음."""
     for command in (f"curl https://가림]:{V}@h", f"token={V} 가림] [가림] 가림]", f"[가림] token={V}"):
@@ -148,7 +170,13 @@ def test_every_shape_a_reviewer_got_past_the_old_rules(command):
     f"curl -X POST https://api.x \\\n  -u me:{V}", f"curl 'https://x?a=1&b=2' -u me:{V}", "curl -H 'A: " + "b" * 900 + f"' -u me:{V} x",
     f"docker login \\\n -p {V} r", f"mysql \\\n -p{V}", f"mysql --password \\\n {V}", f"password=${{P:-my {V}}} x", f"password=\\\n{V} x",
     f"curl -H 'Authorization: Digest username=\"a\", response=\"{V}\"' x", f"curl -H 'Cookie: a=1; session={V}' x", f"unknown -u me:{V}",
-    f"curl 'https://x/?a=1&key={V}'", f"X_KEY={V} ./x", f"credentials={V}", f"passphrase: {V}", f"SECRET_KEY_BASE={V}", f"PGPASSWORD=${{X}}{V}", f"echo '{V}' | sudo -S ls",
+    f"curl 'https://x/?a=1&key={V}'", f"X_KEY={V} ./x", f"twine upload -u me -p {V} d/*", f"ssh-keygen -p -P {V} -N {V} -f k", f"npm config set //r/:_authToken {V}",
+    f"cargo login {V}", f"redis-cli AUTH {V}", f"sqlplus u/{V}@db", f"defaults write x token -string {V}", f"kubectl create secret generic s --from-literal=pw={V}",
+    f"heroku config:set KEY={V}", f"echo 'h:5432:db:me:{V}' > x", f"python -c \"os.environ['API_KEY']='{V}'\"", f"echo {V} | wrangler secret put X",
+    f"dscl . -passwd /Users/me old {V}", f"credentials={V}", f"az login -u me -p {V}", f"SSHPASS={V} sshpass -e ssh h",
+    f"security unlock-keychain -p {V} x", f"echo {V} | gh secret set X", f"mysql -e \"ALTER USER u IDENTIFIED BY '{V}'\"", f"curl -x u:{V}@p:1 https://x",
+    f"curl --oauth2-bearer {V} https://x", f"curl -b 'session={V}' https://x", f"x --user_pass={V}",
+    f"passphrase: {V}", f"SECRET_KEY_BASE={V}", f"PGPASSWORD=${{X}}{V}", f"echo '{V}' | sudo -S ls",
     f"echo {V} | gh auth login --with-token", f"docker login --password-stdin <<<{V}", f"cat <<<{V} | docker login --password-stdin",
     f"gh secret set X --body {V}", f"gh secret set X -b {V}", f"vault login {V}", f"ldapsearch -x -w {V} b", f"sqlcmd -S h -P {V}",
     f"security add-generic-password -a a -w {V}", f"smbclient -U u%{V} //h/s",
@@ -166,7 +194,8 @@ def test_everyday_commands_lose_nothing():
                     "rg 'api_key' --glob '*.py'", "python -m http.server --bind 127.0.0.1", "sed -i '' 's/token/key/' a.txt",
                     "docker compose -p shop up", "git commit -m 'feat: token refresh'", "psql -h db -U me -c 'select 1'",
                     "PASS=12 FAIL=3 ./x", "MAX_TOKEN=4096 ./run", "BYPASS=on ./x", "COMPASS=x make", "find . -print", "docker run -u 1000:1000 x",
-                    "echo hi | sudo tee x", "SORT_KEY=name ./x", "curl 'https://x/?key=name'", "gh secret set X < f", "vault login -method=oidc", "ldapsearch -x -W b", "cat <<<hi | wc", "credentials file", "security find-generic-password -a a -w",
+                    "echo hi | sudo tee x", "SORT_KEY=name ./x", "npm config set registry https://r/x", "cargo build -p x", "vercel env add X production", "useradd me",
+                    "kubectl get secret x", "docker run -p 80:80 x", "redis-cli get x", "defaults write x flag -bool true", "curl 'https://x/?key=name'", "gh secret set X < f", "vault login -method=oidc", "ldapsearch -x -W b", "cat <<<hi | wc", "credentials file", "security find-generic-password -a a -w",
                     "mongo -port 1", "TOKEN=$TOKEN ./x", 'TOKEN="${TOKEN}" ./x', "select user_password from t"):
         assert shellmask.hide(command) == shellmask.Masked(command)
         if "$TOKEN" not in command and "${TOKEN" not in command:  # 글에서는 변수인지 값인지 모름

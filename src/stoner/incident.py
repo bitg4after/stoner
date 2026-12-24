@@ -98,7 +98,7 @@ _TOKENS = (
 # 명령 인자로 준 비밀값. 이름이 비밀번호처럼 생기지 않아 (-p, -u 사용자:값) 위 모양으로는 못 잡음.
 # $변수는 값이 아니라 남김. 앞 토막 길이를 묶어 둔 것은 긴 글에서 느려지지 않게
 _VALUE = r"(?!\"?\$(?!'))(?![\"']?\[(?:토큰 |비밀값 )?가림\])(?:\$'(?:[^'\\\n]|\\.)*'|'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"|;&<>()]+)"
-_PLAIN = r"(?!(?:\d{1,4}|true|false|on|off|yes|no|ok|none|null)(?![^\s\"',;&|)]))"  # PASS=12 · MAX_TOKEN=4096 은 비밀값이 아님
+_PLAIN = r"(?!(?:\d{1,4}|true|false|on|off|yes|no|ok|none|null|string|boolean|number|undefined|str|bool|int)(?![^\s\"',;&|)]))"  # PASS=12 · MAX_TOKEN=4096 은 비밀값이 아님
 _WITHIN = r"[^|;&\n]{0,400}?\s"
 _ARGS = tuple((re.compile(pattern), r"\1[가림]") for pattern in (
     r"((?<![\w.-])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlsh|mariadb|mariadb-dump|7z|7za)\s(?:" + _WITHIN + r")??-p)" + _VALUE,

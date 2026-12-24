@@ -5,11 +5,12 @@ incident.scrub_credentials 는 글(보고서·메시지)용이라 token=x|./depl
 - 모든 규칙은 원문의 자리(span)만 정하고 글은 마지막에 한 번 만듦 → 가린 곳 수는 실제로 지운 곳의 수.
 - 따옴표 밖의 값은 그 낱말의 끝까지. 큰따옴표 안의 $(…)·백틱은 실행되므로 보임.
 - 어디서 끝나는지 모르면(더 큰 따옴표 안·heredoc·짝이 안 맞음) 넓게 가림.
-- unsure: 가린 글에 실행될 만한 글자가 있거나, 가린 값이 뒤에서 명령으로 쓰이거나(token=…; $token), 셸로 들어가면.
+- unsure: 가린 글에 실행될 만한 글자가 있거나, 가린 값을 담은 변수가 어디서든 다시 쓰이거나(token=…; . $token. curl 에 넘기는 것은 뺌),
+  셸·파일로 들어가거나, 비밀값인지 프로그램 이름인지 모양으로 못 가리면. 확실한 것만 빼고 알림.
 비밀값이 보이는 쪽과 덜 보이는 쪽 중 고를 때는 늘 덜 보이는 쪽. 보이는 것만으로 허용하지 않게 막는 것은 부르는 쪽(hiddenask) 몫."""
 import functools
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 HIDE = "[가림]"
 _ENDS = " \t\n|;&<>()"
@@ -23,8 +24,11 @@ _SHELLS = r"(?:\S*/)?(?:ba|z|da|k|a|fi)?sh"
 # 가린 글이 셸·실행기로 들어가는 명령: … | sh · bash -c · bash <(…) · eval · xargs
 _INTO = re.compile(r"\|&?\s*(?:(?:\S*/)?(?:sudo|env|nohup|time|command|exec)\s+(?:-\S+\s+|\w+=\S*\s+)*)*"
                    r"(?:" + _SHELLS + r"|(?:\S*/)?(?:python[\d.]*|perl|ruby|node|php|xargs|parallel|osascript))(?![\w.-])"
-                   r"|(?<![\w./-])" + _SHELLS + r"\s+(?:-\S+\s+)*(?:-\w*[cs]\w*(?![\w-])|<)|(?<![\w./-])(?:eval|xargs)(?![\w.-])")
-_BEFORE = r"(?:^|[|;&\n(`{!]|(?<![\w.-])(?:eval|exec|sudo|env|source|command|nohup|time|xargs|then|do|else|if|while|(?:ba|z|da|k)?sh)(?![\w.-])[^|;&\n]{0,200}?|\w=)"
+                   r"|(?<![\w./-])" + _SHELLS + r"\s+(?:-\S+\s+)*(?:-\w*[cs]\w*(?![\w-])|<)|(?<![\w./-])(?:eval|xargs|alias|source)(?![\w.-])"
+                   r"|\$\{?SHELL\b|(?:echo|printf)\b[^|;&\n]*>(?!\s*/dev/null|&)|(?<![\w-])tee(?![\w.-])")
+_PARAMS = re.compile(r"\$(?:[@*1-9]|\{[@*1-9!])")   # 함수·set -- 의 인자
+# 받은 값을 주소·머리말로만 쓰는 프로그램
+_CARRIES = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:curl|http|https|xh)\s")
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,7 @@ class Masked:
     text: str
     hidden: int = 0       # 가린 곳 수
     unsure: bool = False  # 가린 자리에서 무언가 실행될 수 있음
+    values: tuple = field(default=(), repr=False, compare=False)  # 가린 글. 같은 값이 설명·제목에도 있으면 거기서도 지움
 
 
 class _Shell:
@@ -162,7 +167,8 @@ class _Shell:
 
 @functools.cache
 def _rules():
-    """(규칙, 값의 끝을 아는 법). exact: 뒤에 이어질 글(@호스트)로 끝이 정해짐 · header: 따옴표가 닫힐 때까지."""
+    """(규칙, 값의 끝을 아는 법). exact: 뒤에 이어질 글(@호스트)로 끝이 정해짐 · header: 따옴표가 닫힐 때까지 ·
+    word: 앞 낱말이 프로그램 이름이고 값이 그 인자(실행할 파일)일 수 있음."""
     from stoner import incident, runask
 
     value = r"(?:\$?'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"|;&<>()$]+)"
@@ -171,9 +177,9 @@ def _rules():
     return [(re.compile(header), "header"), *((rx, "") for rx, _ in runask._KO_SECRETS), *rules, *((re.compile(p), kind) for p, kind in (
         # "{\"password\":\"값\"}" 처럼 역슬래시가 붙은 따옴표
         (r"(?i)((?<![a-z0-9])(?:[\w-]{0,40}(?:key|password|passwd|pwd|secret|token)|authorization|auth)\\[\"']\s*[=:]\s*\\[\"'])[^\"'\\\n]+", "exact"),
-        (r"((?i:(?<![a-z0-9])(?:bearer|basic))\s+)[A-Za-z0-9._~+/=-]{12,}", ""),
+        (r"((?i:(?<![a-z0-9])(?:bearer|basic))\s+)[A-Za-z0-9._~+/=-]{12,}", "word"),
         # 이름_token 값 (글에서는 '비밀번호 얘기' 와 못 가려 명령에서만)
-        (r"((?i:(?<![\w-])(?:[a-z0-9]+_)+(?:secret_access_key|access_key|secret_key|password|secret|token))[ \t]+)(?![-=:])[!-~]{6,}", ""),
+        (r"((?i:(?<![\w-])(?:[a-z0-9]+_)+(?:secret_access_key|access_key|secret_key|password|secret|token))[ \t]+)(?![-=:])[!-~]{6,}", "word"),
         # 모르는 프로그램의 -u 이름:값 (docker run -u 1000:1000 은 아님)
         (r"((?:^|\s)(?:-u|--user)(?:=|\s+)[\"']?(?!\d+:)[^\s:'\"$]+:)(?![$\"'\s])[^\s'\"@]+", ""),
         (r"((?:^|\s)(?:-u|--user)(?:=|\s+)(?!\d+:)[^\s:'\"$]+:)(?:'[^'\n]+'|\"[^\"\n]+\")", ""),
@@ -183,9 +189,21 @@ def _rules():
         # 주소의 ?key=값, X_KEY=값 (짧은 낱말은 정렬 기준 같은 것일 수 있어 숫자가 섞인 8글자부터)
         (r"((?i:[?&](?:key|sig|signature|code|[a-z_]*(?:api_?key|token|secret))=))[^\s&'\"|;<>()$]{6,}", ""),
         (r"((?<![\w$])(?:[A-Z0-9]+_)+KEY=[\"']?)(?=[^\s'\"]*\d)[^\s'\"|;&<>()$]{8,}", ""),
+        (r"((?<![\w.-])az\s+login\s(?:[^|;&\n]{0,400}?\s)??-p\s*)" + value, ""),
+        (r"((?<![\w.-])security\s+(?:unlock|create|set)-keychain(?:-password)?\s(?:[^|;&\n]{0,400}?\s)??-p\s*)" + value, ""),
+        (r"((?<![\w$])SSHPASS\+?=)" + value, ""),
+        (r"((?i:identified\s+(?:with\s+\S+\s+)?by|password)\s+')[^'\"\n]+", ""),
+        (r"((?<![\w.-])curl\s(?:[^|;&\n]{0,400}?\s)??(?:-x|--proxy)[\s=]*[\"']?[^\s:/@\"']+:)[^\s@\"'$|;&]+(?=@)", "exact"),
+        (r"((?<![\w.-])curl\s(?:[^|;&\n]{0,400}?\s)??--oauth2-bearer[\s=]+)" + value, ""),
+        (r"((?<![\w.-])curl\s(?:[^|;&\n]{0,400}?\s)??(?:-b|--cookie)[\s=]*[\"']?[^\s=\"';|&]+=)[^\"'\s|&]+", ""),
+        (r"((?<![\w-])--(?:[a-z]+[-_])*(?:password|passwd|passphrase|pass|token|secret|api_key)=)" + value, ""),
+        *((place + value, "") for place in _PLACES),
+        # os.environ['API_KEY']='값' · {"ansible_ssh_pass":"값"} · .pgpass 한 줄
+        (r"((?i:(?:password|passwd|_pass|secret|token|api_?key))[\"'\]]{1,3}\s*[=:]\s*[\"'])[^\"'\n]+", ""),
+        (r"((?<![\w.*-])[\w.*-]+:(?:\d{2,5}|\*):[^\s:]+:[^\s:]+:)[^\s:'\"]+", ""),
         # 표준 입력으로 주는 비밀번호
         (r"((?<![\w.-])(?:echo|printf)\s+(?:-\w+\s+)*(?:['\"]%s(?:\\n)?['\"]\s+)?)" + value
-         + r"(?=\s*\|[^|;&\n]{0,400}(?:--password-stdin|--with-token|--passphrase-fd|(?<![\w-])sudo\s+(?:-\w+\s+)*-\w*S|(?<![\w-])(?:passwd|chpasswd)(?![\w-])))", "exact"),
+         + r"(?=\s*\|[^|;&\n]{0,400}(?:--password-stdin|--with-token|--passphrase-fd|(?<![\w-])sudo\s+(?:-\w+\s+)*-\w*S|(?<![\w-])(?:gh|wrangler)\s+secret\s+(?:set|put)|(?<![\w-])vercel\s+env\s+add|(?<![\w-])(?:passwd|chpasswd)(?![\w-])))", "exact"),
         (r"((?:--password-stdin|--with-token|--passphrase-fd\s+\d+|(?<![\w-])sudo\s+-\w*S)[^|;&\n<]{0,200}<<<\s*)" + value, ""),
         (r"(<<<\s*)" + value + r"(?=\s*\|[^|;&\n]{0,400}(?:--password-stdin|--with-token))", "exact"),
         # 비밀값을 받는 옵션이 정해진 프로그램
@@ -195,6 +213,20 @@ def _rules():
         (r"((?<![\w.-])(?:sqlcmd|bcp)\s(?:[^|;&\n]{0,400}?\s)??-P\s*)" + value, ""),
         (r"((?<![\w.-])(?:smbclient|rpcclient|net)\s(?:[^|;&\n]{0,400}?\s)??(?:-U|--user)[\s=]*[^\s%'\"]+%)" + value, ""),
     ))]
+
+
+# 프로그램마다 비밀값이 오는 자리: (프로그램, 그 앞까지의 인자)
+_PLACES = tuple(rf"((?<![\w.-]){program}\s(?:[^|;&\n]{{0,400}}?\s)??{before})" for program, before in (
+    (r"(?:twine|altool|usermod|useradd|unrar|rar|age)", r"-h?p\s*"), (r"ssh-keygen", r"-N\s*"), (r"ssh-keygen", r"-P\s*"), (r"security\s+import", r"-P\s*"),
+    (r"(?:doctl|vercel)", r"-t\s+"), (r"(?:http|https|xh)", r"-a\s*[^\s:'\"]+:"), (r"lftp", r"-u\s*[^\s,'\"]+,"),
+    (r"(?:npm|pnpm|yarn|poetry)", r"(?:config\s+set\s+|config\s+)\S*(?i:auth|token|password)\S*\s+"), (r"npm\s+login", r"--auth[\s=]+"),
+    (r"poetry\s+config", r"http-basic\.\S+\s+\S+\s+"), (r"cargo", r"login\s+"), (r"gem\s+push", r"--key[\s=]+"), (r"bw", r"unlock\s+"),
+    (r"bw", r"login\s+[^\s-]\S*\s+"), (r"ansible-vault", r"encrypt_string\s+(?:--\S+\s+\S+\s+)*"), (r"redis-cli", r"(?i:auth|requirepass)\s+"),
+    (r"sqlplus", r"[^\s/]+/"), (r"dscl", r"-passwd\s+\S+\s+(?:\S+\s+(?=[^\s|;&]))?"), (r"networksetup", r"-setairportnetwork\s+\S+\s+\S+\s+"),
+    (r"defaults\s+write", r"\S*(?i:token|password|secret|api_?key)\S*\s+(?:-string\s+)?"), (r"kubectl", r"--from-literal[=\s][^\s=]+="),
+    (r"heroku\s+config:set", r"[A-Z_][A-Z0-9_]*="), (r"(?:fly|flyctl)\s+secrets\s+set", r"[A-Z_][A-Z0-9_]*="), (r"vercel\s+env\s+add", r"\S+\s+(?!(?:production|preview|development)\b)"),
+    (r"\S+", r"-password\s+"), (r"(?:wrangler\s+secret|pass\s+insert|cryptsetup)", r"<<<\s*"),
+))
 
 
 def _joined(sh: _Shell) -> str:
@@ -266,7 +298,7 @@ def hide(command: str) -> Masked:
                     continue  # token= ./x 는 빈 값을 주고 ./x 를 실행함. 줄이 바뀌면 다음 명령
                 if at != "s" and _VAR.match(command, s):
                     continue  # $변수는 값이 아님
-                unsure |= empty or not sh.whole
+                unsure |= empty or not sh.whole or at == "h" or kind == "word"
                 if name := _NAME.search(command, max(m.start(), s - 80), s):
                     names.add(name[1])
                 show: list = []
@@ -294,18 +326,49 @@ def hide(command: str) -> Masked:
                 cover(s, max(end, s), show)
     for a, b in _chunks(sh):
         for s, e in _shapes(command, a, b):
-            # 명령 이름 자리의 글자가 토큰처럼 생겼을 뿐일 수 있음 (./sk-deploy-production)
-            unsure |= "=" not in command[a:s] and re.search(r"(?:^|[|;&\n(`{!])\s*$", command[max(0, a - 80):a]) is not None
+            # 이름=·주소 뒤가 아니면 토큰처럼 생긴 프로그램 이름일 수 있음 (sudo ./sk-deploy-production)
+            unsure |= not re.search(r"[=:]", command[a:s])
+            if name := _NAME.search(command, max(a, s - 80), s):
+                names.add(name[1])
             cover(s, e)
-    out, hidden, i = [], 0, 0
+    out, values, i = [], [], 0
     while i < n:
         j = i
         while j < n and gone[j] == gone[i]:
             j += 1
         out.append(HIDE if gone[i] else command[i:j])
-        hidden += gone[i]
+        if gone[i]:
+            values.append(command[i:j])
         i = j
-    if hidden and not unsure:
-        unsure = _INTO.search(command) is not None or any(
-            re.search(_BEFORE + r"\s*[\"']?\$\{?" + name + r"(?!\w)", command) for name in names)
-    return Masked("".join(out), hidden, unsure)
+    if values and not unsure:
+        unsure = (_INTO.search(command) is not None or any(sh.at[m.start()] != "s" for m in _PARAMS.finditer(command))
+                  or bool(names) and _reused(command, names))
+    return Masked("".join(out), len(values), unsure, tuple(values))
+
+
+def _reused(command: str, names: set) -> bool:
+    """가린 값을 담은 변수가 다시 나옴. 어떻게 쓰이면 실행되는지는 다 셀 수 없어, 실행하지 않는 것이 분명한 자리만 뺌."""
+    for m in re.finditer(r"\$\{?[=~^!#]*(\w+)", command):
+        if m[1] in names and not _CARRIES.match(command, max(command.rfind(c, 0, m.start()) for c in "|;&\n(`") + 1):
+            return True
+    return False
+
+
+# 셸이 아닌 도구의 입력 (JSON·주소). 키 이름으로 값 전체를 가림
+_DATA = (
+    re.compile(r"""((?i:"[^"\\]{0,60}(?:password|passwd|passphrase|pwd|secret|token|credentials?|cookie|authorization|api[_-]?key|access[_-]?key"""
+               r"""|private[_-]?key|x-[\w-]{0,40}key|[_-]key|auth)"\s*:\s*))(?:"(?:[^"\\]|\\.)*(?:"|\\?$)|\d+)"""),
+    re.compile(r"(?i)((?<![\w-])(?:(?:proxy-)?authorization|(?:set-)?cookie|x-(?:[\w-]{0,40}-)?(?:key|token|secret|auth))\s*:\s*)(?![\"\s])[^\"\n]+"),
+    re.compile(r"((?i:[?&](?:key|sig|signature|code|[a-z_]*(?:api_?key|token|secret|password))=))[^\s&'\"]+"),
+    re.compile(r"((?<![\w$])(?:[A-Z0-9]+_)+KEY=)[^\s\"\\]+"),
+)
+
+
+def hide_data(text: str) -> Masked:
+    """셸로 읽지 않는 도구의 요청 글. 무엇이 실행되는지 모르므로 가린 곳이 있으면 늘 unsure."""
+    from stoner import incident
+    out = text
+    for rx in _DATA:
+        out = rx.sub(lambda m: m[1] + HIDE, out)
+    out = incident.scrub_credentials(out)
+    return Masked(out, max(1, out.count(HIDE) - text.count(HIDE)) if out != text else 0, out != text)
