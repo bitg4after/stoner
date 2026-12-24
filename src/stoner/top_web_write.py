@@ -177,12 +177,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         if answer == "y" and (row["danger"] or top_web_data._shown(row)[2]) and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")
         result = report(remote._answer(conn, row, answer, now, source="web")[0])
-        what = top_web_data._shown(row)[0][:200]  # as the person who allowed it read it
-        conn.execute(
-            "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
-            (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
-             json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "work": work, "answer": answer,
-                         "danger": row["danger"], "result": result["result"], "answered": result["answered"]}, ensure_ascii=False)))
+        _log_permission(conn, row, answer, result, now, ref, work)
         return result
     if row["danger"]:
         raise Rejected(403, "permissionAtTerminal")
@@ -197,6 +192,16 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'web_answer', '', ?, 'web')",
                      (now, json.dumps({"token": row["token"], "session": row["session_id"], "work": work})))
     return result
+
+
+def _log_permission(conn, row, answer: str, result: dict, now: float, ref, work) -> None:
+    from stoner import top_web_data
+    what = top_web_data._shown(row)[0][:200]  # as the person who allowed it read it
+    conn.execute(
+        "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
+        (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
+         json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "work": work, "answer": answer,
+                     "danger": row["danger"], "result": result["result"], "answered": result["answered"]}, ensure_ascii=False)))
 
 
 def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> int:
@@ -348,8 +353,8 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     기록(event_log)·알림만 짧은 트랜잭션으로 남김.
     쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
     dispatcher·보호 중인 세션 탭에는 넣지 않음."""
-    from stoner import answered, guard, remote, tabscreen
-    if payload.keys() - {"waitSince"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in ("hash", "key")):
+    from stoner import answered, guard, remote, tabscreen, top_web_data
+    if payload.keys() - {"waitSince", "confirm"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in payload.keys() - {"waitSince"}):
         raise ValueError
     if "waitSince" in payload and type(payload["waitSince"]) not in (float, int):
         raise ValueError
@@ -371,7 +376,10 @@ def _screen_keys(sid: str, payload: dict) -> dict:
             "AND reason IN ('permission','question') AND since=?", (sid, payload["waitSince"]),
         ).fetchone():
             raise Rejected(409, "targetChanged")
-        result = tabscreen.press(conn, sid, payload["hash"], key)
+        risky = any(ask["kind"] == "permission" and (ask.get("danger") or ask.get("masked"))
+                    for _, ask, _ in top_web_data._open_asks(conn, sid, time.time()))
+        result = tabscreen.press(conn, sid, payload["hash"], key, payload.get("confirm", "").strip() in ("허용", "allow"), risky)
+        row = result.pop("row", None)
         if not result["sent"]:
             return result
         now = time.time()
@@ -381,11 +389,14 @@ def _screen_keys(sid: str, payload: dict) -> dict:
                 "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "
                 "VALUES (?, NULL, 'web_screen_key', ?, ?, 'web')",
                 (now, f"웹 탭 화면에서 키: {label}", json.dumps({
-                    "session": sid, "key": label, **({"decision": result["decision"], "wait": payload.get("waitSince")} if "decision" in result else {}),
+                    "session": sid, "key": label, **({"decision": result["decision"], "wait": payload.get("waitSince")} if "decision" in result and not row else {}),
                 }, ensure_ascii=False)))
             if key not in ("up", "down"):  # Keep an audit row for navigation without waking anyone.
                 said = remote._answer_label({"kind": "permission"}, result["decision"]) if "decision" in result else label
-                answered.announce(conn, sid, "screen", said, result["result"], now)
+                answered.announce(conn, sid, "screen", said, result["result"], now,
+                                  what=" ".join(filter(None, (row["tool_name"], remote.shown(row)))) if row else "")
+            if row:
+                _log_permission(conn, row, result["decision"], {**result, "answered": True}, now, None, tasks.current(conn, sid))
     return result
 
 

@@ -2592,6 +2592,17 @@ def release_screen(conn, held: list[dict], linger: bool = False) -> None:
         _release(conn, row, row["claim"], linger)
 
 
+def keyed(conn, row: dict, choice: str) -> bool:
+    """화면 키(tabscreen)로 답한 요청을 _answer 와 같게 적음. 안 적으면 허용한 명령이 도는 동안 아직 답을 기다리는 것처럼 보임."""
+    now = time.time()
+    done = conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = ? WHERE token = ? AND answer = ?",
+                        (now, choice, row["token"], row["claim"])).rowcount
+    if done:
+        _ledger(conn, now, row["token"])
+    _commit(conn)
+    return bool(done)
+
+
 def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -> tuple[str, str | None]:
     """_press_answer 를 부름. 화면에 키를 넣는 권한 답은 먼저 차례를 잡음: 웹과 채널에서 거의 동시에 답하면 키가 두 번 나가,
     둘째 키가 바로 뒤에 뜬 다른 확인 창을 허용할 수 있었음."""

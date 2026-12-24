@@ -231,9 +231,9 @@ def test_a_second_screen_key_waits_until_the_screen_had_time_to_change(asked, ga
 
 def test_keys_of_the_screen_view_follow_each_other(asked):
     conn, calls, token, ext = asked
-    for key in ("down", "up", "2"):
+    for key in ("down", "up", "y"):  # what "y" does here is not certain, so it is no answer on record
         assert screen_key(token, ext, key) == "✅"
-        assert (claimed(conn, token)[1] is None) == (key != "2")  # an arrow closes no prompt: a code of the channel works at once
+        assert (claimed(conn, token)[1] is None) == (key != "y")  # an arrow closes no prompt: a code of the channel works at once
     assert len(calls["keys"]) == 3
     assert "이미 답함" in telegram(token, ext)  # the screen may not have changed yet
     time.sleep(remote.LINGER_SEC + .1)

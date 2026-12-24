@@ -47,7 +47,7 @@ const labels = {
       run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다."},
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
-    askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
+    responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
     askMasked: runs => "비밀값 같은 부분을 가렸습니다. " + (runs === "runs" ? "가린 곳 안에서도 명령이 실행될 수 있습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요." : "명령을 확인하고 '허용'을 입력하세요."),
     askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 이 컴퓨터의 세션이 보낸 것으로 확인된 글만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
@@ -149,7 +149,7 @@ const labels = {
       run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it."},
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
-    askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
+    responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
     askMasked: runs => "A part that looks like a secret is hidden. " + (runs === "runs" ? "A command may run inside it. Check the whole command in the tab of that session, then type 'allow'." : "Check the command, then type 'allow'."),
     askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only text that is confirmed to come from a session on this computer is.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
@@ -1747,12 +1747,17 @@ async function poll() {
       const data = await response.json();
       if (request.signal.aborted) return;
       if (taskList()) dispatchInbox.observeTasks(state.data?.previews, data.previews);
+      const opened = chosen(state);
       state.data = data;
       responseCount = data.responseCount ?? responseCount;
       language = data.lang;
       if (view === "responses") {
         conversation.reconcileResponses(data.rows);
-        if (state.selected && !chosen(state)) state.selected = null;
+        if (state.selected && !chosen(state)) {
+          if (performance.now() - noticedAt > 3000) responseNotice([opened && rowTitle(opened), words().responseClosed].filter(Boolean).join(" · "));
+          state.selected = null;
+          cameBack();
+        }
       }
       if (document.documentElement.dataset.palette !== data.palette) {
         document.documentElement.dataset.palette = data.palette;
@@ -2194,7 +2199,23 @@ function recipientPicker(context) {
 }
 
 // The response list owns its receipt so it remains visible after the answered row disappears.
+let noticedAt = -Infinity;
+const listBox = element("list");
+let settledList;
+// The open request ended, so the list is under a finger that was on its way to a button. It takes no press until it was seen.
+function cameBack() {
+  clearTimeout(settledList);
+  listBox.classList.add("settling");
+  settledList = setTimeout(() => listBox.classList.remove("settling"), 800);
+}
+listBox.addEventListener("click", event => {
+  if (!listBox.classList.contains("settling")) return;
+  event.preventDefault();
+  event.stopPropagation();
+}, true);
+
 function responseNotice(message, body = "") {
+  noticedAt = performance.now();
   const notice = element("response-notice");
   const item = node("div");
   const close = node("button", "×");
@@ -2305,6 +2326,23 @@ function dangerNote(text) {
   const warn = node("p", text);
   warn.className = "task-ask-danger";
   return warn;
+}
+
+// Consent to a risky command. It is for now: it must not stay armed next to Deny, or for whoever picks up the phone later.
+function typedConsent(changed) {
+  const typed = node("input");
+  let armed;
+  typed.placeholder = words().typeAllow;
+  typed.setAttribute("aria-label", words().typeAllow);
+  typed.autocomplete = "off";
+  typed.autocapitalize = "none";
+  const clear = () => { clearTimeout(armed); typed.value = ""; changed(false); };
+  typed.addEventListener("input", () => {
+    changed(["허용", "allow"].includes(typed.value.trim().toLowerCase()));
+    clearTimeout(armed);
+    if (typed.value) armed = setTimeout(clear, 60000);
+  });
+  return {typed, clear};
 }
 
 function askPanel(row) {
@@ -2471,18 +2509,9 @@ function askPanel(row) {
     allow.className = "task-ask-allow";
     deny.addEventListener("click", () => send("n"));
     if (ask.danger || ask.masked) {
-      const typed = node("input");
-      typed.placeholder = words().typeAllow;
-      typed.setAttribute("aria-label", words().typeAllow);
+      const {typed, clear} = typedConsent(given => { allow.disabled = !given; });
       allow.disabled = true;
-      // Consent is for now. It must not stay armed next to Deny, or for whoever picks up the phone later.
-      let armed;
-      box.withdraw = () => { clearTimeout(armed); typed.value = ""; allow.disabled = true; };
-      typed.addEventListener("input", () => {
-        allow.disabled = !["허용", "allow"].includes(typed.value.trim().toLowerCase());
-        clearTimeout(armed);
-        if (typed.value) armed = setTimeout(box.withdraw, 60000);
-      });
+      box.withdraw = clear;
       allow.addEventListener("click", () => send("y", typed.value.trim().toLowerCase()));
       actions.append(typed);
     } else {
@@ -2515,7 +2544,16 @@ function askPanel(row) {
     updates.hidden = true;
     box.append(updates);
   }
-  if (writable && ask.screen) box.append(screenPanel(ask));
+  if (writable && ask.screen) {
+    const screen = screenPanel(ask, async result => {
+      if (focused) responseNotice(target + " · " + result.result);
+      stopPolling();
+      await poll();
+    });
+    const withdraw = box.withdraw;
+    box.withdraw = () => { withdraw?.(); screen.withdraw(); };
+    box.append(screen);
+  }
   box.append(status);
   askPanels.clear();
   askPanels.set(key, box);
@@ -2720,7 +2758,8 @@ function markReviewed(ask, view) {
   });
 }
 
-function screenPanel(ask) {
+// answered: called when a key was a clear answer to the request of this panel.
+function screenPanel(ask, answered) {
   const box = node("div");
   box.className = "tab-screen";
   const open = node("button", words().showScreen);
@@ -2728,6 +2767,25 @@ function screenPanel(ask) {
   const pre = node("pre");
   const keys = node("div");
   keys.className = "task-ask-actions";
+  // With buttons of its own above, the request is read here and answered there. The keys stay for a terminal that these do not reach.
+  const manual = ask.kind === "permission" && ask.token && node("details");
+  if (manual) {
+    manual.className = "screen-keys";
+    manual.append(node("summary", language === "ko" ? "직접 키 선택" : "Choose a key manually"), keys);
+    manual.hidden = true;
+  }
+  // The same step as the button Allow. The server asks for it too (tabscreen.allows).
+  let risky = ask.kind === "permission" && Boolean(ask.danger || ask.masked);
+  const {typed, clear} = typedConsent(gate);
+  const mayAllow = button => !["up", "down", "n"].includes(button.dataset.key) && !/^[1-9]\. No\b/.test(button.textContent);
+  function gate(given) {
+    if (risky) for (const button of keys.querySelectorAll("button")) button.disabled = !given && mayAllow(button);
+  }
+  const free = () => {
+    controls().forEach(el => { el.disabled = false; });
+    gate(["허용", "allow"].includes(typed.value.trim().toLowerCase()));
+  };
+  box.withdraw = clear;
   const status = node("span");
   status.setAttribute("role", "status");
   let hash = "", waitSince, quiet = 0;
@@ -2741,6 +2799,8 @@ function screenPanel(ask) {
     if (pre.textContent && pre.textContent !== view.screen) quiet = performance.now() + 500;
     pre.textContent = view.screen;
     keys.replaceChildren();
+    clear();
+    if (manual) manual.hidden = true;
     if (!ask.keys || !view.screen?.trim() || (ask.note === "codex" && !waitSince)) return;
     if (ask.kind === "question" && ask.token && !ask.note) return;
     const options = new Map();
@@ -2748,6 +2808,8 @@ function screenPanel(ask) {
       const found = SCREEN_OPTION.exec(line);
       if (found) options.set(found[1], found[2]);
     });
+    if (manual) manual.hidden = false;
+    if (risky) keys.append(typed);
     options.forEach((label, digit) => keys.append(keyButton(`${digit}. ${label}`, digit)));
     // 확인창 답에 필요한 키만 (서버도 y·n·숫자·방향키·Enter 만 받음, 자유 글 없음)
     [["y", "y"], ["n", "n"], ["↑", "up"], ["↓", "down"], ["Enter", "enter"]]
@@ -2756,6 +2818,7 @@ function screenPanel(ask) {
   function keyButton(label, value) {
     const button = node("button", label);
     button.type = "button";
+    button.dataset.key = value;
     button.addEventListener("click", () => { if (performance.now() >= quiet) press(value); });
     return button;
   }
@@ -2774,35 +2837,40 @@ function screenPanel(ask) {
         waitSince = view.waitSince;
         show(view);
         open.textContent = words().refreshScreen;
-
       }
     } catch {
       status.textContent = words().offline;
     }
-    controls().forEach(el => { el.disabled = false; });
+    free();
   }
   async function press(key) {
     controls().forEach(el => { el.disabled = true; });
     status.textContent = words().saving;
     try {
-      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince}, crypto.randomUUID());
+      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince, ...(risky && typed.value ? {confirm: typed.value.trim().toLowerCase()} : {})}, crypto.randomUUID());
       if (!ok) status.textContent = words()[result.error] || words().saveFailed;
       else {
         status.textContent = result.sent ? result.result : words()[result.error] || result.result;
+        if (result.error === "confirmDanger" && !risky) {  // one of several prompts: only the server saw which one is shown
+          risky = true;
+          keys.prepend(typed);
+        }
         if (result.screen !== undefined) show(result);  // 화면이 바뀌었으면 새 화면을 보여 주고 다시 누르게
         else if (result.sent) {
           keys.replaceChildren();
           hash = "";
+          clear();
           setTimeout(() => { if (box.isConnected) load(); }, 700);
+          if (result.decision) await answered?.(result);
         }   // 보낸 뒤 화면이 어떻게 바뀌었는지 다시 읽음
       }
     } catch {
       status.textContent = words().offline;
     }
-    controls().forEach(el => { el.disabled = false; });
+    free();
   }
   open.addEventListener("click", load);
-  box.append(open, checked, pre, keys, status);
+  box.append(open, checked, pre, manual || keys, status);
   return box;
 }
 
