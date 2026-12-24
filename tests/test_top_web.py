@@ -3530,7 +3530,9 @@ def test_a_workers_reply_can_be_read_where_it_is_listed(browser_api, seeded, dis
     said = json.loads(browser_api(f"/api/messages/{reply}")[2])
     assert said["text"].startswith("Moved the limit.") and "abc_credential" not in said["text"]
     assert json.loads(browser_api(f"/api/messages/{order}")[2])["text"] == "PRIVATE_ORDER"
-    for hidden in (doubtful, aside):
+    assert json.loads(browser_api(f"/api/messages/{aside}")[2])["text"] == "ASIDE_BODY"  # between two sessions of this computer
+    assert b"ASIDE_BODY" not in raw  # only where the message is opened
+    for hidden in (doubtful,):
         assert json.loads(browser_api(f"/api/messages/{hidden}")[2]) == {"id": hidden, "text": None}
     assert browser_api("/api/messages/missing")[0] == 404
     # 내가 보낸 말, 그 회신, 확인창에 답한 결과도 여기서 읽음. 발신을 확인하지 못한 회신은 빼고
@@ -3562,10 +3564,13 @@ def test_a_workers_reply_can_be_read_where_it_is_listed(browser_api, seeded, dis
     row.locator(".row-title").click()
     expect(page.locator("#message-text")).to_contain_text("Moved the limit.")
     page.locator(f'#rows tr[data-id="{aside}"] .row-title').click()
+    expect(page.locator("#message-text")).to_contain_text("ASIDE_BODY")
+    page.locator(f'#rows tr[data-id="{doubtful}"] .row-title').click()
     expect(page.locator("#message-text")).to_contain_text("The text of this message is not available here.")
     with conn:
         conn.execute("INSERT INTO session_guard VALUES ('web-sid','other',?)", (now,))
-    assert json.loads(browser_api(f"/api/messages/{reply}")[2])["text"] is None
+    for hidden in (reply, aside):
+        assert json.loads(browser_api(f"/api/messages/{hidden}")[2])["text"] is None
     assert b"Should it be 5?" not in browser_api("/api/messages")[2]
 
 

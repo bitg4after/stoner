@@ -26,6 +26,12 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- Work that only you can do has its **Mark as done** button where you open it. It was behind the "•••" menu and the task information.
+- Escape no longer throws away the text of a memo or a message that you are writing. The next time you open it, the text is back, and you can discard it.
+- A task with a half-written question for the dispatcher opens at that question.
+- A task that you have just answered is shown as "Answered", not as "Stopped".
+- A message between two sessions of this computer can be read where you open it, in a paired browser. Messages from a channel, from another computer, from an unverified sender or of a protected session stay hidden.
+- An open memo shows the exact time it was written, also on a phone.
 - A permission or a question that appears by itself in an open task takes no press for 0.8 seconds. A click that was meant for the last request could allow the one that took its place.
 - A web answer to a permission that did not go in says so: "Not delivered. The worker is still waiting." It was a small grey line that looked the same for allow and deny, and the event list said that it was allowed. The typed `allow` is cleared after each press and after a minute.
 - The worker no longer gets a message that says "allowed" when that answer never reached its prompt. The dispatcher is told that nothing was allowed or denied.

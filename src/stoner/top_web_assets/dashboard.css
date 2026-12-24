@@ -438,6 +438,8 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .task-ask-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
 .task-ask-actions input { flex: 0 1 9rem; }
 .task-ask.settling button { opacity: .5; }
+.unsaved-note { display: flex; align-items: center; justify-content: space-between; gap: .6rem; margin: 0 0 .8rem; }
+.unsaved-note button { padding: .35rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: transparent; color: inherit; font: inherit; }
 .task-ask-allow { border: 1px solid var(--accent); background: var(--sunken); font-weight: 650; }
 /* --wait is too weak for text in most light palettes (1.9:1 at worst), so a bar carries the colour. */
 .task-ask-danger { color: var(--fg); font-weight: 650; border-inline-start: 4px solid var(--wait); padding-inline-start: .5rem; }

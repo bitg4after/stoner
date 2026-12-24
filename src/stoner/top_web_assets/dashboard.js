@@ -50,7 +50,7 @@ const labels = {
     askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
     askMasked: runs => "비밀값 같은 부분을 가렸습니다. " + (runs === "runs" ? "가린 곳 안에서도 명령이 실행될 수 있습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요." : "명령을 확인하고 '허용'을 입력하세요."),
-    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 확인된 작업 배정과 그 회신만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
+    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 이 컴퓨터의 세션이 보낸 글만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
     screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "이 작업자의 탭을 찾지 못해 여기서는 답할 수 없습니다. 컴퓨터에서 그 탭을 열어 답하세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
@@ -150,7 +150,7 @@ const labels = {
     askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
     askMasked: runs => "A part that looks like a secret is hidden. " + (runs === "runs" ? "A command may run inside it. Check the whole command in the tab of that session, then type 'allow'." : "Check the command, then type 'allow'."),
-    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only verified assignments and their replies are.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
+    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only what the sessions on this computer wrote is.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
     openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", focusSession: "⇥ Go to session tab", focusFailed: "Could not focus", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
     screenChanged: "The screen changed — check the new screen and press again", noTerminal: "The tab of this worker was not found, so it cannot be answered here. Open that tab on the computer and answer there.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
@@ -444,6 +444,12 @@ function taskState(row) {
   return taskStateGroups[row.state] || row.state;
 }
 
+// What the user has just answered is on its way back to work. "Stopped" next to it read as if the answer had failed.
+const stateText = row => {
+  const state = taskState(row);
+  return state === "idle" && row.answered === "ok" ? inLanguage("답함", "Answered") : words().stateLabels[state] || "";
+};
+
 function taskMatches(row, key) {
   return !key || (key === "quiet" ? row.quiet : taskState(row) === key);
 }
@@ -555,6 +561,9 @@ function selectRow(id) {
 
 function chooseRow(id, openDesk = false) {
   selectRow(id);
+  // A question for the dispatcher that was left half written: open it, unless the agent waits for an answer.
+  const row = taskList() && chosen(states.tasks);
+  if (row && !row.ask && row.binding?.task && !row.managed && dispatcher.taskActivity(row.id).draft && !conversation.hasDraft(row)) openDesk = true;
   if (openDesk) dispatcher.ask();
   else topNav.save();
 }
@@ -823,7 +832,7 @@ function renderRows(state, preserveSelect = true) {
       if (index === 0) td.dataset.tone = row.tone;
       if (active === "tasks" && index === 0) {
         const status = taskState(row);
-        td.textContent = words().stateLabels[status] || text;
+        td.textContent = stateText(row) || text;
         if (status !== row.state || row.ask?.kind === "action") {
           const note = node("small", text);
           note.className = "task-status-note";
@@ -1276,9 +1285,8 @@ async function renderMessage(row) {
   const box = element("message-text");
   if (active === "memos") {  // what was written comes first; when and where it belongs take one line
     const [state, , work, when] = row.cells;
-    const head = node("p", [state, when, work].filter(Boolean).join(" · "));
+    const head = node("p", [state, when, memoFact(row, "정확한 시각", "Exact time"), work].filter(Boolean).join(" · "));
     head.className = "message-route";
-    head.title = memoFact(row, "정확한 시각", "Exact time");
     const text = memoFact(row, "내용", "Content");
     const body = node("p", text || inLanguage("적은 내용이 더 없습니다.", "Nothing else was written."));
     body.className = text ? "message-body" : "message-note";
@@ -1361,6 +1369,7 @@ function renderDetail() {
   const previous = ui.detail.dataset.workerTask;
   const taskId = taskList() && row ? row.id : "";
   ui.detail.dataset.workerTask = taskId;
+  ui.detail.classList.toggle("no-talk", Boolean(taskList() && row && !row.message?.to));  // nobody to talk to: show what is known
   if (active === "tasks" && previous !== taskId && (taskId || previous)) revealTask(taskId || previous);
   const more = element("session-info");
   const menu = element("task-more");
@@ -1503,8 +1512,8 @@ function placePane(row) {
   const line = element("detail-line"), owner = element("detail-owner");
   line.hidden = owner.hidden = !(open && active === "tasks");
   if (line.hidden) return;
-  const state = taskState(row), what = node("span", (words().stateLabels[state] || row.cells[0]) + " " + row.cells[1]);
-  what.className = state === "working" ? "live" : state === "idle" ? "halt" : "";
+  const state = taskState(row), what = node("span", (stateText(row) || row.cells[0]) + " " + row.cells[1]);
+  what.className = state === "working" ? "live" : state === "idle" && row.answered !== "ok" ? "halt" : "";
   // The first part of the reason says how long it has waited: "Reply question waiting 38m · …"
   line.replaceChildren(what, node("time", row.reason?.split(" · ")[0].replace(/^⚠ /, "") || row.cells[4]));
   owner.textContent = row.cells[3];
@@ -2271,7 +2280,8 @@ function dangerNote(text) {
 
 function askPanel(row) {
   const {ask} = row;
-  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, row.says, row.folder, ask]);
+  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, row.says, row.folder, ask,
+    ask.kind === "action" && [row.stateEdit?.version, quickTaskDone?.id === row.id && quickTaskDone, Boolean(quickTaskDone?.pending)]]);
   if (askPanels.has(key)) {
     const panel = askPanels.get(key);
     if (!panel.isConnected) panel.withdraw?.();  // consent typed before the panel was closed
@@ -2382,7 +2392,19 @@ function askPanel(row) {
     if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
     if (ask.note === "tabMany" && !ask.screen) box.append(node("p", words().askMany));
     const elsewhere = ["tab", "tabMany"].includes(ask.note) && !ask.screen;  // read-only: there is no tab screen to open here
-    if (ask.note !== "reply" || !said) box.append(node("p", elsewhere ? words().askElsewhere : words().askNotes[ask.note] || ask.note));
+    const alone = ask.kind === "action" && paned && !row.message?.to;  // the button below says it all
+    if (!alone && (ask.note !== "reply" || !said)) box.append(node("p", elsewhere ? words().askElsewhere : words().askNotes[ask.note] || ask.note));
+    if (ask.kind === "action" && paned && writable && row.stateEdit) {  // its own work: there is nobody to answer
+      const actions = node("div"), done = node("button", "✓ " + words().taskDone);
+      actions.className = "task-ask-actions";
+      done.type = "button";
+      done.className = "task-ask-done";
+      done.disabled = Boolean(quickTaskDone?.pending);
+      done.onclick = () => ui["task-quick-done"].click();
+      if (quickTaskDone?.id === row.id) status.textContent = words()[quickTaskDone.error || "saving"] || words().saveFailed;
+      actions.append(done, status);
+      box.append(actions);
+    }
     const reply = ask.note === "reply" && writable && row.message?.to ? row.message : null;
     ask.options.forEach((label, index) => {
       if (!reply) {
@@ -2755,6 +2777,37 @@ function taskMessageButton({to, replyTo, reason}) {
   return button;
 }
 
+// Escape closes the editor, also by accident. The text of a memo or a message waits for the next time that it is opened.
+const unsavedText = new Map();
+const typedFields = () => [...ui["edit-fields"].querySelectorAll('[name="title"], [name="subject"], [name="body"]')];
+const typedText = () => Object.fromEntries(typedFields().map(field => [field.name, field.value]));
+function keepTyping(context, id) {
+  if (!["memos", "messages"].includes(context.view)) return;
+  context.textKey = JSON.stringify([context.view, id ?? null, context.replyTo, context.data?.dispatch ?? null]);
+  context.written = typedText();
+  const kept = unsavedText.get(context.textKey);
+  if (!kept) return;
+  const fill = values => typedFields().forEach(field => {
+    field.value = values[field.name] ?? field.value;
+    field.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  const note = node("p", inLanguage("저장하지 않은 글을 되살렸습니다. ", "Your unsaved text is back. "));
+  const drop = node("button", inLanguage("버리기", "Discard"));
+  note.className = "unsaved-note";
+  note.setAttribute("role", "status");
+  drop.type = "button";
+  drop.onclick = () => {
+    unsavedText.delete(context.textKey);
+    fill(context.written);
+    note.remove();
+    typedFields().at(-1).focus();
+  };
+  note.append(drop);
+  ui["edit-fields"].prepend(note);
+  fill(kept);
+  return typedFields().at(-1);
+}
+
 async function openEditor(view, row, editingState = false, replyTo = null) {
   if (!writable || ui.editor.open) return;
   const send = view === "messages";
@@ -2817,7 +2870,9 @@ async function openEditor(view, row, editingState = false, replyTo = null) {
     body.maxLength = 4000;
     body.required = true;
   }
+  const typing = keepTyping(context, row?.id);
   ui.editor.showModal();
+  typing?.focus();  // not on "Discard"
   if (send || view === "tasks") ui["edit-fields"].querySelector(send && row?.id ? "textarea" : editingState ? "select" : "input").focus();
   if (!send) return;
   try {
@@ -2871,8 +2926,18 @@ ui["task-quick-done"].addEventListener("click", async () => {
     if (active === "tasks" && quickTaskDone === progress) renderDetail();
   }
 });
-ui["cancel-edit"].addEventListener("click", () => ui.editor.close());
-ui.editor.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
+ui["cancel-edit"].addEventListener("click", () => {
+  unsavedText.delete(editContext.textKey);
+  ui.editor.close();
+});
+ui.editor.addEventListener("cancel", event => {
+  if (saving) return event.preventDefault();
+  const {textKey, written} = editContext;
+  if (!textKey) return;
+  const values = typedText();
+  if (JSON.stringify(values) === JSON.stringify(written)) unsavedText.delete(textKey);
+  else unsavedText.set(textKey, values);
+});
 ui["edit-form"].addEventListener("submit", async event => {
   event.preventDefault();
   if (!editContext || saving || ui["save-edit"].disabled) return;
@@ -2930,6 +2995,7 @@ ui["edit-form"].addEventListener("submit", async event => {
       return editError(result.error, view === "settings" && result.detail
         ? `${words()[result.error] || words().saveFailed} · ${result.detail}` : result.detail);
     }
+    unsavedText.delete(editContext.textKey);
     ui.editor.close();
     status(view === "messages" ? "sent" : "stored");
     if (savingNote) {

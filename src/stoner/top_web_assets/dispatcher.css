@@ -189,7 +189,7 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
 .worker-open #detail-title { margin: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #session-info { font-size: .83rem; color: var(--muted); padding: .42rem; background: none; border: none; border-radius: .4rem; }
 #session-info[aria-expanded="true"] { background: var(--tint); color: var(--accent-ink); }
-:is(.worker-open,.task-open) #detail:has(#session-info[aria-expanded="false"]) > :not(header,#conversation,#desk) { display: none; }
+:is(.worker-open,.task-open) #detail:not(.side-pane.no-talk):has(#session-info[aria-expanded="false"]) > :not(header,#conversation,#desk) { display: none; }
 :is(.worker-open,.task-open) #detail:has(#session-info[aria-expanded="true"]) #conversation { display: none; }
 .worker-open #detail:has(#session-info[aria-expanded="true"]) > #detail-body > * { margin: 1rem var(--edge); flex-shrink: 0; }
 .worker-open #results #detail #conversation {

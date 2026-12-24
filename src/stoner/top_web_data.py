@@ -109,6 +109,7 @@ TOP_REPLIES_VIEW = "_top_web_local_replies"
 TOP_OPERATOR_VIEW = "_top_web_operator_messages"
 WORKER_VIEW = "_top_web_worker_messages"
 NOTICE_VIEW = "_top_web_answer_notices"
+SESSIONS_VIEW = "_top_web_session_messages"
 
 
 def install_reply_projection(conn):
@@ -166,6 +167,18 @@ def install_reply_projection(conn):
         SELECT m.id, top_web_reply_text(m.body) AS text FROM message m
          WHERE m.sender='stoner' AND m.kind='event' AND m.subject IN ({subjects})
            AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id=m.id)
+    """)
+
+    # Any other message from one session of this computer to another. Not from a channel or another computer, nor from an
+    # unverified sender. For the operator's browser, and only for the one message that is open.
+    conn.execute(f"""
+        CREATE TEMP VIEW {SESSIONS_VIEW} AS
+        SELECT m.id, m.sender, m.to_value AS receiver, top_web_reply_text(m.body) AS text FROM message m
+         WHERE m.kind IN ('event','reply') AND m.to_type='session'
+           AND EXISTS (SELECT 1 FROM agent_session s WHERE s.session_id=m.sender)
+           AND NOT EXISTS (SELECT 1 FROM inbound i WHERE i.message_id=m.id)
+           AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id=m.id)
+           AND NOT EXISTS (SELECT 1 FROM message_unverified_sender u WHERE u.message_id=m.id)
     """)
 
 
