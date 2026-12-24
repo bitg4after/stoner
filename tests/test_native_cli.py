@@ -213,6 +213,10 @@ def test_native_manual_status_board(cli_pair):
                          " VALUES (last_insert_rowid(),1,'previous-owner',?,?)", (now - 30, now))
     output = compare(["status", "--board"], language="ko")
     assert "수동 할 일" in output and "끝난 할 일" in output
+    for database in databases:  # put in order on the web board: Python writes that line
+        with sqlite3.connect(database) as conn:
+            store.set_setting(conn, "board_backlog_order", '["task:1"]')
+    assert "맡길 순서 (보드에서 정함): #1" in compare(["status", "--board"], language="ko", native=False)
 
 
 @pytest.mark.parametrize("address", ["session:recipient", "channel:telegram", "channel:sender"])

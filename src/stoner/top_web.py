@@ -345,7 +345,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._json(401, {"error": "auth"})
             return
-        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest", TABS_CLOSE) and not self._operator():
+        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest", "/api/board/order", TABS_CLOSE) and not self._operator():
             return
         if self.path in OPERATOR_POSTS and self.path != "/api/operator/claim" and not self._operator():
             return

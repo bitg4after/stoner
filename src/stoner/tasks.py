@@ -26,6 +26,7 @@ _EN = {
     "진행 중": "running", "리뷰": "review", "내 답 필요": "needs you", "멈춤": "stopped", "다른 세션 대기": "waiting for session",
     "완료": "done", "실패": "failed", "거절됨": "declined",
     "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
+    "맡길 순서 (보드에서 정함)": "Hand out in this order (set on the board)", "외 {n}건": "{n} more",
     "{days}일째 대기": "waiting for {days} days",
     "메모": "memo", "할 일": "task",
     "승인 대기": "awaiting approval",
@@ -994,6 +995,37 @@ def _open_pr(conn, task: Task) -> int | None:
     return found and found[0]
 
 
+BACKLOG_ORDER = "board_backlog_order"  # setting: ids of the backlog cards of the web board, what to do first at the top
+
+
+def backlog_order(conn: sqlite3.Connection) -> list[str]:
+    """What the user put in order on the web board (top_web_write._board_order): "task:12", "goal:name"."""
+    try:
+        ids = json.loads(store.get_setting(conn, BACKLOG_ORDER, "[]"))
+    except ValueError:
+        return []
+    return ids if isinstance(ids, list) and all(isinstance(key, str) for key in ids) else []
+
+
+def to_hand_out(conn: sqlite3.Connection, open_rows: list[Row]) -> list[int]:
+    """Tasks that wait for an agent, in the order of the board: new work before what the user put in order, and work that an
+    agent left after both. Empty until the user has put something in order."""
+    from stoner import mailbox
+    ranks = {key: at for at, key in enumerate(backlog_order(conn))}
+    if not any(f"task:{row.task.id}" in ranks for row in open_rows):
+        return []
+    dispatchers = {store.resolve_session(conn, sid) for (sid,) in conn.execute(mailbox.DISPATCHERS)}
+    waiting = [row for row in open_rows if row.shown_state != "waiting-user" and (not row.task.owner or row.owner_ended or row.task.owner in dispatchers)]
+    waiting.sort(key=lambda row: (row.owner_ended, ranks.get(f"task:{row.task.id}", -1), -(row.active_at or row.task.updated_at), row.task.id))
+    return [row.task.id for row in waiting]
+
+
+def hand_out_line(conn: sqlite3.Connection, open_rows: list[Row]) -> str:
+    ids = to_hand_out(conn, open_rows)
+    return ids and t("맡길 순서 (보드에서 정함)") + ": " + " → ".join(f"#{key}" for key in ids[:10]) + (
+        " · " + t("외 {n}건", n=len(ids) - 10) if len(ids) > 10 else "") or ""
+
+
 def _dur(sec: float) -> str:
     """'3분'·'2시간'·'1일' (얼마 동안). report.ago 는 '… 전' 이라 '대기 3분 전' 처럼 읽혀서 따로."""
     for ko, en, size in (("{n}일", "{n}d", 86400), ("{n}시간", "{n}h", 3600), ("{n}분", "{n}m", 60)):
@@ -1090,6 +1122,8 @@ def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
     if not open_rows and not done_rows:
         return "\n".join(out + [t("요청 할 일 없음")])
     out.append(t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows)))
+    if line := not tag and hand_out_line(conn, open_rows):
+        out.append(line)
     for state in VIEW_STATES:
         group = [r for r in open_rows if r.shown_state == state]
         if group:
@@ -1117,6 +1151,7 @@ def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str
     # M1a 그림자 비교: 검증 못 한 handoff 연결과 배정·주인 차이. 보기만 하고 고치지 않음 (docs/design/m1.md)
     # M1b: 지난 배정 세션의 늦은 회신 (전달 안 함, dispatcher 검토용)
     return json.dumps({"open": [item(r) for r in open_rows], "recent_done": [item(r) for r in done_rows],
+                       "backlog_order": to_hand_out(conn, open_rows),
                        "stale_min": stale_sec(conn) / 60, "now": now,
                        "assignment_conflicts": assignment.conflicts(conn),
                        "assignment_mismatches": assignment.mismatches(conn),

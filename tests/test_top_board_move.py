@@ -278,6 +278,24 @@ def test_a_computer_that_slept_moves_nothing(board, menu):
     assert _state(conn, ids["a"]) == "done"
 
 
+@pytest.mark.parametrize("height", [900, 500])
+def test_a_folded_column_takes_a_card_down_to_its_lower_edge(board, height):
+    page, expect, conn, ids = board
+    page.set_viewport_size({"width": 1000, "height": height})
+    rail = page.locator("#board [data-key='rail:done']")
+    expect(rail).to_be_visible()
+    before = rail.bounding_box()
+    _drag(page, "session:a", "done", drop=False)
+    at, grid = rail.bounding_box(), page.locator("#board .columns").bounding_box()
+    assert abs(at["y"] + at["height"] - grid["y"] - grid["height"]) <= 1 and at["y"] == before["y"]
+    page.mouse.move(at["x"] + at["width"] / 2, at["y"] + at["height"] - 6, steps=4)
+    expect(rail).to_have_class(re.compile("aim"))
+    page.mouse.up()
+    expect(_card(page, "session:a", "done")).to_contain_text("Finishing the task.")
+    page.get_by_role("button", name="Undo").click()
+    expect(_card(page, "session:a", "work")).to_be_visible()
+
+
 def test_a_short_stall_does_not_stop_a_move(board):
     page, expect, conn, ids = board
     _drag(page, "session:a", "done")

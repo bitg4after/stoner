@@ -272,10 +272,12 @@ def snapshot(conn, now, responses) -> dict:
                 session=sid, agent=web._text(info["agent"]), repo=_repo(conn, sid), busy=lanes.view_state(conn, sid, now) == lanes.RUNNING)
     for made in cards.values():
         made["goals"] = [web._text(name) for name in made["goals"]]
+    ranks = {key: at for at, key in enumerate(tasks.backlog_order(conn))}
     return {
         # An agent whose work was finished just now is what the user looks for next, however long it has been silent.
+        # Backlog cards that nobody has put in order yet come first: they are new.
         "cards": sorted(cards.values(), key=lambda made: (
-            COLUMNS.index(made["column"]), max(made["since"] or 0, ready.get(made["id"], 0) if made["status"] == "free" else 0) *
+            COLUMNS.index(made["column"]), ranks.get(made["id"], -1) if made["column"] == BACKLOG else 0, max(made["since"] or 0, ready.get(made["id"], 0) if made["status"] == "free" else 0) *
             (1 if made["column"] == MINE else -1), made["id"])),
         "goals": [web._text(group["name"]) for group in groups],
         "ownActions": len(own),
