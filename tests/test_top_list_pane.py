@@ -261,25 +261,107 @@ def test_the_session_is_named_while_a_message_is_written(filled, seeded, size):
         expect(page.locator("#close")).to_be_in_viewport(ratio=1)
 
 
-def test_a_new_request_takes_no_press_that_was_meant_for_the_last(filled, seeded, delivered):
+PRESS_AS_IT_APPEARS = """([button, text]) => new Promise(done => {
+  const timer = setInterval(() => {
+    const press = document.querySelector("#reply-requests " + button);
+    if (!press || !document.querySelector("#reply-requests").textContent.includes(text)) return;
+    clearInterval(timer);
+    press.click();
+    done();
+  }, 5);
+  stopPolling(); poll();
+})"""
+
+
+@pytest.mark.parametrize("first", ["permission", "question"])
+def test_a_new_request_takes_no_press_that_was_meant_for_the_last(filled, seeded, delivered, first):
     page, expect, pane, _ = filled("tasks")
     conn, _ = seeded
-    _ask(conn, "a", "a-1", 90, summary="first command")
+    _ask(conn, "a", "a-1", 90, kind=first, summary="first command")
     page.reload()
     page.locator("#rows .row-title", has_text="Work of a").first.click()
-    allow = pane.locator(".task-ask-allow")
-    allow.hover()
+    expect(pane.locator(".task-ask")).to_have_count(1)
     _close(conn, "a-1")
     _ask(conn, "a", "a-2", 1, summary="second command")
-    page.evaluate("stopPolling(); poll()")
-    expect(pane.locator(".task-ask")).to_contain_text("second command")
-    allow.click()
-    page.wait_for_timeout(200)
+    page.evaluate(PRESS_AS_IT_APPEARS, [".task-ask-allow", "second command"])
+    page.wait_for_timeout(1000)
     assert delivered == []
-    page.wait_for_timeout(700)
-    allow.click()
+    pane.locator(".task-ask-allow").click()
     expect(pane.locator(".task-ask-allow")).to_have_count(0)
     assert delivered == [("a-2", "y")]
+
+
+def test_a_codex_command_that_was_read_late_takes_no_press_at_once(dispatcher_page, seeded, monkeypatch):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    now, reads, keys = time.time(), [], []
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
+    with conn:
+        _open_wait(conn, "web-sid", now - 30)
+
+    def screen(route):
+        reads.append(1)
+        if len(reads) > 1:
+            time.sleep(1.2)
+        route.fulfill(json={"screen": f"command {len(reads)}\n1. Yes\n2. No", "hash": f"h{len(reads)}", "waitSince": now, "terminal": "cmux",
+                            "approval": {"command": f"command {len(reads)}", "reason": "r", "deny": "3", "prefix": ""}})
+    page.route("**/api/sessions/web-sid/screen", screen)
+    page.route("**/api/sessions/web-sid/keys", lambda route: (keys.append(1), route.fulfill(json={"sent": True})))
+    page.goto(page.url.split("?")[0].split("#")[0] + "?view=tasks")
+    page.locator(f'#rows [data-id="{tid}"] .row-title').click()
+    expect(page.locator("#detail .approval-summary")).to_contain_text("command 1")
+    with conn:
+        conn.execute("DELETE FROM session_wait WHERE session_id = 'web-sid'")
+        _open_wait(conn, "web-sid", now - 2)
+    page.evaluate(PRESS_AS_IT_APPEARS, [".approval-once", "command 2"])
+    page.wait_for_timeout(1000)
+    assert keys == []
+    page.locator("#detail .approval-once").click()
+    page.wait_for_timeout(200)
+    assert keys == [1]
+
+
+LOW = [(390, 664), (390, 700), (1000, 700), (1280, 650), (1280, 720), (1440, 700), (1440, 860)]
+
+
+@pytest.mark.parametrize("steps", [16, 34])
+def test_a_long_command_opens_at_its_first_line(filled, seeded, steps):
+    """The head stays while the pane scrolls. It covered "git push --force", and Allow was in view below."""
+    page, expect, pane, _ = filled("tasks")
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 60, summary="git push --force origin main && " + " && ".join(f"echo step-{n} >> /var/log/some/path/{n}.log" for n in range(steps)))
+    hidden = {}
+    for width, height in LOW:
+        page.set_viewport_size({"width": width, "height": height})
+        page.goto(page.url.split("?")[0].split("#")[0] + "?view=tasks")
+        page.locator("#rows .row-title", has_text="Work of a").first.click()
+        expect(pane.locator("#reply-requests code")).to_be_visible()
+        page.wait_for_timeout(250)
+        hidden[width, height] = page.evaluate("""() => document.querySelector("#detail > header").getBoundingClientRect().bottom
+            - document.querySelector("#reply-requests code").getBoundingClientRect().top""")
+    assert all(pixels <= 0 for pixels in hidden.values()), hidden
+
+
+@pytest.mark.parametrize("size", [(390, 646), (390, 700), (1200, 646), (1440, 700)])
+def test_what_has_the_focus_or_was_just_said_is_in_view(filled, seeded, size):
+    page, expect, pane, _ = filled("tasks", *size)
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 540, summary="rm -rf build && " + " && ".join(f"echo {n} >> /var/log/some/long/path/{n}.log" for n in range(14)), danger="rm -rf")
+    page.reload()
+    page.locator("#rows .row-title", has_text="Work of a").first.click()
+    page.locator("#reply-body").click()
+    page.keyboard.type("yes")
+    page.keyboard.press("Enter")
+    status = page.locator("#reply-status")
+    expect(status).to_contain_text("Not sent")
+    assert status.evaluate(SHARE_IN_VIEW) > .95
+    page.evaluate("document.querySelector('#detail').scrollTop = 1e6")
+    page.locator("#reply-body").focus()
+    for _ in range(6):
+        page.keyboard.press("Shift+Tab")
+        page.wait_for_timeout(50)
+        name, share = page.evaluate(f"() => [document.activeElement.outerHTML.slice(0, 80), ({SHARE_IN_VIEW})(document.activeElement)]")
+        assert share > .8, name
 
 
 def test_the_question_stays_when_the_other_source_does_not_have_it(filled, seeded):
