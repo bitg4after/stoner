@@ -163,7 +163,7 @@ def snapshot(conn, now, responses) -> dict:
         chores = [chore(row) for row in rows if row.task.id in own]
         links = prs.get(sid, [])
         # An answered prompt keeps its wait until the tool ends. Allowed: it runs. Refused with Esc: the agent stopped there.
-        done = None if waits else waittab.answered(conn, sid)
+        done = None if waits else waittab.answered(conn, sid) or waittab.refused(conn, sid)
         answered, refused = (done["at"], done["refused"]) if done else (None, False)
         lane, began = lanes.view_state(conn, sid, now) if not done else lanes.IDLE if refused else lanes.RUNNING, answered or info.get("prompt")
         if not done and lane != lanes.RUNNING and answers.woken(conn, sid, now):  # a message woke it: no prompt hook, so the lane says idle
@@ -216,7 +216,11 @@ def snapshot(conn, now, responses) -> dict:
         if answered and status in ("running", "stopped"):
             silent = now - answered >= UNREAD and (info.get("seen") or 0) <= answered + UNREAD / 10
             made["answered"] = "refused" if refused else "silent" if silent else "given"
-        if made["status"] == "stopped" and not refused:
+        if made["status"] == "stopped" and rows and rows[0].stopped and rows[0].stopped.merged:
+            made["merged"] = rows[0].stopped.merged  # its work looks finished, and only the mark is missing
+        if made["status"] == "stopped" and refused:
+            made["why"] = "refused"
+        elif made["status"] == "stopped":
             # Why it stands still, as far as the ledger knows. The end of its record may say more (top_history._why_stopped).
             # A failed request leaves no end of its turn. One that ended after the limit began has gone on since, while the ledger
             # keeps the limit until the next look at it. Most turns of Codex end without a word, so their end alone does not tell
@@ -265,7 +269,8 @@ def snapshot(conn, now, responses) -> dict:
         if not group["owner"] and name not in covered and not starting:  # covered: its lead's own work is here to hand out again
             key = f"goal:{name}"
             cards[key] = card(key, BACKLOG, "goal", None, title=web._text(name), goals=[name], due=group["due"],
-                              results=[group["done"], group["total"]], workers=len(group["workers"]))
+                              results=[group["done"], group["total"]], workers=len(group["workers"]),
+                              halted=sum(cards.get(f"session:{sid}", {}).get("status") in HALTED for sid in group["workers"]))
 
     shown, ready = {made.get("task") for made in cards.values() if made["column"] != DONE}, {}
     for row in finished:

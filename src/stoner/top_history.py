@@ -273,7 +273,7 @@ def _why_stopped(conn, card):
     if why == "said" and not ended:
         why = "unknown"  # no limit either, whatever the ledger still keeps: a failed request would be the last thing here
     says = _shorten(text) if text else ""
-    return {**card, **({"why": why} if why and card.get("why") else {}), **({"says": says} if says else {})}
+    return {**card, **({"why": why} if why and card.get("why") not in (None, "refused") else {}), **({"says": says} if says else {})}
 
 
 def task_previews(conn, rows):

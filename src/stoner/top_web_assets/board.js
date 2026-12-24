@@ -18,7 +18,7 @@ const board = (() => {
       list: "목록", board: "보드", layout: "보는 방법", loading: "불러오는 중입니다.",
       columns: {backlog: "백로그", work: "진행 중", mine: "내 답 필요", review: "검토·머지 대기", done: "끝"},
       empty: {backlog: "맡길 일이 없습니다.", work: "맡은 일을 하는 에이전트가 없습니다.", mine: "나를 기다리는 에이전트가 없습니다.",
-        review: "열린 PR이 없습니다.", done: "하루 안에 끝난 일이 없습니다."},
+        review: "검토를 기다리는 PR이 없습니다.", done: "하루 안에 끝난 일이 없습니다."},
       now: "방금", unit: ["일", "시간", "분"], during: span => span + "째", ago: span => span + " 전",
       status: {running: "일하는 중", starting: "시작하는 중", stopped: "멈춤", unread: "멈춤: 보낸 말을 읽기 전", waiting: "기다리는 중", crew: "기다리는 중",
         review: "검토 기다리는 중", ended: "맡았던 에이전트가 끝남", dispatcher: "디스패처가 맡고 있음", unassigned: "맡은 에이전트 없음",
@@ -30,7 +30,7 @@ const board = (() => {
       rail: (name, n) => `${name} ${n}건, 펴기`, others: n => `다른 일 ${n}개`, asks: n => `질문 ${n}개 중 1`, another: n => `이 에이전트의 다음 질문 보기 (${n})`, lead: "목표 담당",
       crew: ({total, asking}) => asking ? `맡긴 일 ${total}개 중 ${asking}개가 내 답을 기다립니다.` : `맡긴 일 ${total}개의 결과를 기다립니다.`,
       results: ([done, total]) => `핵심 결과 ${done}/${total}`, left: n => n < 0 ? `${-n}일 지남` : n ? `${n}일 남음` : "오늘까지",
-      workers: n => `일하는 에이전트 ${n}명`, dispatcher: "디스패처",
+      workers: (n, still) => `맡은 에이전트 ${n}명` + (still ? `(멈춤 ${still})` : ""), dispatcher: "디스패처",
       ask: {permission: "명령 실행을 허용할까요?", tool: name => `${name} 사용을 허용할까요?`, danger: "위험한 명령을 허용할까요?",
         codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "답을 기다립니다. 질문은 대화에 있습니다.",
         run: via => via ? `${via}에서 실행 승인을 기다립니다.` : "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
@@ -38,7 +38,8 @@ const board = (() => {
       noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 에이전트가 보드에서 사라져 쓰던 말을 보내지 않음. "${body}"`, unsure: (title, body) => `${title}: 에이전트가 보드에서 사라져, 마지막 말이 갔는지 알 수 없음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
       other: "다르게 하라고 쓰기", otherText: "그 명령은 실행하지 말고 다른 방법으로 이어서 해 주세요.",
       after: "그 뒤에 말을 더 보냈습니다.", unread: "보낸 말을 아직 읽지 않았습니다.", sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
-      why: {said: "말을 마침", limit: "사용 한도", login: "로그인 만료", error: "오류", cut: "터미널에서 Esc", unknown: "까닭 모름"},
+      why: {said: "말을 마침", limit: "사용 한도", login: "로그인 만료", error: "오류", cut: "터미널에서 Esc", unknown: "까닭 모름", refused: "내가 거부함"},
+      merged: n => `PR #${n}은 머지됐는데 완료 표시가 없습니다.`, finish: "마무리하라고 쓰기", finishText: "PR이 머지됐습니다. 남은 일이 없으면 이 일을 완료로 표시해 주세요.",
       result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
         silent: "답한 뒤 소식이 없습니다. 오래 걸리는 명령이거나, 터미널에 확인 창이 남아 있을 수 있습니다."},
       log: "기록", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
@@ -52,7 +53,7 @@ const board = (() => {
       list: "List", board: "Board", layout: "Layout", loading: "Loading…",
       columns: {backlog: "Backlog", work: "Working", mine: "Needs you", review: "Review or merge", done: "Finished"},
       empty: {backlog: "Nothing to hand out.", work: "No agent is working on a task.", mine: "No agent is waiting for you.",
-        review: "No open pull requests.", done: "Nothing finished in the last day."},
+        review: "No pull request is waiting for review.", done: "Nothing finished in the last day."},
       now: "just now", unit: ["d", "h", "m"], during: span => "for " + span, ago: span => span + " ago",
       status: {running: "Working", starting: "Starting", stopped: "Stopped", unread: "Stopped: has not read your message", waiting: "Waiting", crew: "Waiting",
         review: "Waiting for review", ended: "Its agent ended", dispatcher: "With the dispatcher", unassigned: "No agent",
@@ -67,7 +68,7 @@ const board = (() => {
         `Waiting for ${total} agent${total > 1 ? "s" : ""}.`,
       results: ([done, total]) => `Key results ${done}/${total}`,
       left: n => n < 0 ? `${-n} day${n < -1 ? "s" : ""} overdue` : n ? `${n} day${n > 1 ? "s" : ""} left` : "due today",
-      workers: n => `${n} agent${n > 1 ? "s" : ""} working`, dispatcher: "Dispatcher",
+      workers: (n, still) => `${n} agent${n > 1 ? "s" : ""}` + (still ? ` (${still} stopped)` : ""), dispatcher: "Dispatcher",
       ask: {permission: "Allow this command?", tool: name => `Allow ${name}?`, danger: "Allow this risky command?",
         codex: "Codex is waiting for a confirmation.", tab: "Waiting for a confirmation in its terminal tab.",
         reply: "It is waiting for your answer. The question is in the chat.", run: via => `Waiting for run approval${via ? " in " + via : ""}.`,
@@ -77,7 +78,8 @@ const board = (() => {
       unsaid: (title, body) => `${title}: the agent left the board, so your message was not sent. "${body}"`, unsure: (title, body) => `${title}: the agent left the board, and it is unknown whether your last message arrived. "${body}"`, nudge: "Ask it to continue",
       nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
       after: "You wrote to it after that.", unread: "It has not read your message yet.", sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
-      why: {said: "finished talking", limit: "usage limit", login: "login expired", error: "an error", cut: "Esc in its terminal", unknown: "reason unknown"},
+      why: {said: "finished talking", limit: "usage limit", login: "login expired", error: "an error", cut: "Esc in its terminal", unknown: "reason unknown", refused: "you denied it"},
+      merged: n => `PR #${n} is merged, but this is not marked done.`, finish: "Ask it to finish", finishText: "The pull request is merged. If nothing is left, please mark this work as done.",
       result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
         silent: "Nothing has happened since your answer. The command may take long, or the prompt may still be open in the terminal."},
       log: "History", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
@@ -278,10 +280,10 @@ const board = (() => {
     }
     const [mark, label, time] = status(card);
     const says = card.crew ? words.crew(card.crew) : card.note || (card.results && [words.results(card.results),
-      card.workers && words.workers(card.workers)].filter(Boolean).join(", "));
+      card.workers && words.workers(card.workers, card.halted)].filter(Boolean).join(", "));
     add(el, make("div", {class: "line", id}, make("span", {class: mark}, label), time), title,
       says && make("p", {class: "now"}, says), card.answered && !(card.answered === "refused" && card.sent) && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]),
-      card.says && make("p", {class: "says"}, card.says));
+      card.merged && make("p", {class: "now"}, words.merged(card.merged)), card.says && make("p", {class: "says"}, card.says));
     if (card.status === "goal") about[0] = "";
     foot(...about, ...(card.prs || []).map(([name, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": `pr:${card.id}:${href}`}, name + " ↗")));
     add(el, moves.line(card.id), moves.handle(card));
@@ -808,9 +810,10 @@ const board = (() => {
     make("div", {class: "foot"}, [...shown.goals.map(goal => make("span", {}, "#" + goal)), shown.agent && make("span", {}, agents[shown.agent] || shown.agent),
       shown.repo && make("span", {}, shown.repo), ...(shown.prs || []).map(([pr, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "pane:" + href}, pr + " ↗")), task]),
     (shown.chores || []).map(item => make("p", {class: "chore"}, item.text || words.ask.chore)),
+    now?.merged && make("p", {class: "now"}, words.merged(now.merged)),
     now?.answered && !shown.sent && make("p", {class: "now"}, words.result[now.answered]),
     shown.sent && make("p", {class: "now"}, now?.status === "running" && !shown.sent.read ? words.unread : words.sent[shown.sent.read]),
-    make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : quick("nudge", words.nudge, words.nudgeText)),
+    make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : now.merged ? quick("finish", words.finish, words.finishText) : quick("nudge", words.nudge, words.nudgeText)),
       shown.chores?.length && quick("did", words.did, () => words.didText(shown.chores[0].title)),
       last(open) && quick("change", words.change, () => words.changeText(...last(open))), now && moves.handle(now, "pane:")),
     moves.line(open),
@@ -833,7 +836,7 @@ const board = (() => {
       const full = row.question || says, box = answers.controls(row, shown, {pane: true, asked: says}), about = "board-asked-" + ++serial;
       box.setAttribute("aria-describedby", command ? `${about} ${about}-code` : about);
       return make("section", {class: "request", "data-sign": sign}, make("p", {class: "ask", id: about, tabindex: "-1", "data-key": "ask:" + answers.key(row)}, full),
-        row.decisions && make("ol", {}, row.decisions.map(item => make("li", {}, item))), command && make("code", {id: about + "-code"}, command),
+        row.decisions && !row.decisions.every(item => full.includes(item)) && make("ol", {}, row.decisions.map(item => make("li", {}, item))), command && make("code", {id: about + "-code"}, command),
         detail && make("p", {class: "now"}, detail), !row.question && row.says && make("p", {class: "says"}, row.says),
         box);
     });

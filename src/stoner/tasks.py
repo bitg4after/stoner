@@ -915,7 +915,8 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
         shown, given = OWNER_ENDED, None
     else:
         # An answered prompt keeps its wait until the tool ends. Refused with Esc: the agent stopped there.
-        given = reason in ("permission", "question") and waittab.answered(conn, task.owner)
+        # The end of its turn clears the wait, and the denial is still why it stands still.
+        given = waittab.answered(conn, task.owner) if reason in ("permission", "question") else None if reason else waittab.refused(conn, task.owner)
         if given:
             reason = since = None
         shown = "waiting-user" if reason else IDLE if given and given["refused"] and task.state == "working" else task.state

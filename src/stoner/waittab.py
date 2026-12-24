@@ -129,6 +129,28 @@ def _answered_by_key(conn: sqlite3.Connection, session_id: str | None) -> dict |
     return row and {"at": row[0], "reason": "permission", "refused": row[1] == "n"}
 
 
+REFUSED_END = 30  # seconds in which a turn that a denial cancelled ends, or falls silent
+
+
+def refused(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
+    """The same for a wait that is over: the denial, while it is still the last thing that happened in the session. The end of the turn clears
+    the wait, and without this the agent looked busy for a moment, and later as if nobody knew why it had stopped."""
+    from stoner import remote
+    row = conn.execute(
+        "SELECT s.at FROM (SELECT w.session_id, MAX(COALESCE((SELECT MAX(r.answered_at) FROM remote_ask r WHERE r.session_id = w.session_id "
+        "AND r.kind = 'permission' AND r.state = 'done' AND r.answer = 'n' AND COALESCE(r.mode, '') NOT IN (?, 'away') "
+        "AND r.answered_at BETWEEN w.since AND w.cleared_at), 0), "
+        "COALESCE((SELECT MAX(e.ts) FROM event_log e WHERE e.ts BETWEEN w.since AND w.cleared_at + ? AND e.kind = 'web_screen_key' AND e.source = 'web' "
+        "AND json_extract(e.payload, '$.session') = w.session_id AND json_extract(e.payload, '$.wait') = w.since "
+        "AND json_extract(e.payload, '$.decision') = 'n'), 0)) AS at "
+        "FROM session_wait w WHERE w.session_id = ? AND w.cleared_at IS NOT NULL AND w.reason = 'permission') s "
+        "JOIN agent_session a USING (session_id) WHERE s.at > 0 AND a.ended_at IS NULL AND COALESCE(a.last_prompt_at, 0) <= s.at "
+        "AND (a.turn_ended_at BETWEEN s.at - 1 AND s.at + ? OR COALESCE(a.last_seen_at, 0) <= s.at + ?) "
+        "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.session_id = a.session_id AND d.adapter = 'claude-rewake' AND d.status = 'delivered' "
+        "AND d.delivered_at > s.at)", (remote.HOOK, LATE_SEC, session_id, REFUSED_END, REFUSED_END)).fetchone()
+    return row and {"at": row[0], "reason": "permission", "refused": True}
+
+
 # ---------- 기록·풂 ----------
 
 LATE_SEC = 10        # 푼 뒤 이 안에 온 Notification 은 이미 답한 창의 늦은 알림으로 봄 (async hook 순서 경쟁)
