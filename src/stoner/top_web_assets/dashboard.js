@@ -281,7 +281,7 @@ const draftKey = "stoner-top-unsent";
 function keepDrafts() {
   if (!personal) return;
   try {
-    const kept = {board: board.store(), talk: conversation.keep(), lost: board.lost()};
+    const kept = {board: board.store(), talk: conversation.keep(), lost: board.lost(), moves: boardMoves.store()};
     if (Object.values(kept).some(list => list.length)) sessionStorage.setItem(draftKey, JSON.stringify(kept));
     else sessionStorage.removeItem(draftKey);
   } catch { /* no storage: leaving still asks */ }
@@ -302,6 +302,7 @@ if (personal) try {
   board.restore(kept.board || []);
   conversation.restore(kept.talk || []);
   board.relog(kept.lost || []);
+  boardMoves.restore(kept.moves || []);
 } catch { /* written by another version */ }
 addEventListener("beforeunload", event => { if (conversation.unsent() || board.unsent()) event.preventDefault(); });
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".

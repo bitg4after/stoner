@@ -101,6 +101,47 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 .answer > .opens { justify-self: start; }
 :is(#board, .side-pane) .row { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; }
 #board .card > .row { margin-top: .5rem; }
+/* Moving (board-move.js). The title of a card lies over all of it, so what can be pressed is above that. The handle covers the time while
+   the mouse is there: nothing shifts when it shows. */
+#board .card > :is(.handle, .moving) { z-index: 1; }
+#board .card > .handle { position: absolute; top: .3rem; inset-inline-end: .35rem; min-width: 1.9rem; min-height: 1.6rem; padding: 0; border: 0; border-radius: .35rem; background: var(--surface); color: var(--soft); line-height: 1; opacity: 0; }
+#board .card:is(:hover, :focus-within) > .handle, #board .card > .handle:focus-visible { opacity: 1; }
+#board .card.done:has(> .handle) h3 { padding-inline-end: 2.2rem; }
+@media (hover: none) {
+  #board .card > .handle { opacity: 1; min-width: 2.75rem; min-height: 2.75rem; top: 0; inset-inline-end: 0; }
+  #board .card:has(> .handle) :is(h3, .line) { padding-inline-end: 2.4rem; }
+}
+:is(#board, .side-pane) .moving { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; margin-top: .45rem; padding: .35rem .55rem; border-radius: .4rem; background: color-mix(in srgb, var(--strong) 12%, var(--surface)); color: var(--ink); font-size: var(--small); }
+:is(#board, .side-pane) .moving span { flex: 1 1 9rem; min-width: 0; }
+:is(#board, .side-pane) .moving.failed span { flex-basis: 100%; }
+:is(#board, .side-pane) .moving button { min-height: 2rem; padding: .2rem .7rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }
+#board.dragging { cursor: grabbing; user-select: none; }
+#board.dragging * { cursor: inherit; }
+#board .card.leaving { opacity: .35; }
+#board .card.lifted { opacity: .96; box-shadow: 0 10px 28px rgb(0 0 0 / .3); border: 1px solid var(--strong); background: var(--surface); }
+#board .card.lifted > .handle { display: none; }
+#board .says-drop { margin: .5rem 0 0; min-height: 1.4em; font-size: var(--small); font-weight: 600; color: var(--strong); }
+#board.dragging :is(.column, .rail) { position: relative; border-radius: .5rem; }
+#board.dragging .can { outline: 2px dashed var(--strong); outline-offset: 2px; }
+#board.dragging .can.aim { outline-style: solid; background: color-mix(in srgb, var(--strong) 12%, transparent); }
+#board.dragging .cannot > * { opacity: .45; }
+#board .drop { position: absolute; z-index: 2; inset: 3rem .5rem auto; margin: 0; padding: .6rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--surface); color: var(--ink); font-size: var(--small); text-align: center; pointer-events: none; }
+#board.dragging .cannot > .drop { opacity: 1; color: var(--soft); }
+#board.dragging .can > .drop { border-color: var(--strong); font-weight: 600; }
+.board-move { width: min(27rem, calc(100vw - 2rem)); box-sizing: border-box; max-height: calc(100dvh - 2rem); overflow: auto; padding: 1.1rem 1.2rem; border: 1px solid var(--line); border-radius: .6rem; background: var(--surface); color: var(--ink); word-break: keep-all; overflow-wrap: anywhere; }
+.board-move::backdrop { background: rgb(8 10 20 / .5); }
+.board-move h2 { margin: 0 0 .5rem; font-size: 1.05rem; line-height: 1.4; }
+.board-move p { margin: 0 0 .6rem; }
+.board-move ul { list-style: none; margin: 0 0 .8rem; padding: 0; display: grid; gap: .4rem; }
+.board-move li { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); gap: .7rem; align-items: center; color: var(--soft); font-size: var(--small); }
+.board-move button { min-height: 2.5rem; padding: .35rem .8rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }
+.board-move button[aria-disabled="true"] { border-style: dashed; color: var(--soft); cursor: default; }
+.board-move .main { border-color: var(--strong); background: var(--strong); color: var(--surface); font-weight: 600; }
+.board-move .main:disabled { opacity: .45; }
+.board-move label { display: flex; gap: .55rem; align-items: center; min-height: 2.4rem; }
+.board-move textarea { width: 100%; box-sizing: border-box; padding: .5rem .6rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); font: inherit; }
+.board-move .note { margin-top: .7rem; color: var(--soft); font-size: var(--small); }
+.board-move .row { display: flex; gap: .5rem; }
 :is(#board-stage, .side-pane) :is(.answer, .row) > button, .write > button { min-height: 2.3rem; padding: .35rem .85rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }
 :is(#board-stage, .side-pane) :is(.answer, .row) > button:hover:not(:disabled) { border-color: var(--strong); }
 :is(#board-stage, .side-pane) .answer .main, :is(#board-stage, .side-pane) .row > .main { background: var(--strong); border-color: var(--strong); color: var(--bg); font-weight: 650; }

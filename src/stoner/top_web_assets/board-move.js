@@ -1,0 +1,362 @@
+"use strict";
+
+// Moving a card by hand or with its "Move" menu. A move is a wish: it finishes a task, puts finished work back, or asks the dispatcher.
+// It never allows a command and never merges. For the first seconds nothing is sent, so that a move can be taken back: a task that is
+// finished and opened again gets a new assignment, and a request to the dispatcher cannot be unsent.
+// The table of the moves is in docs/spec/agent-board.md, "끌어서 옮기기".
+const boardMoves = (() => {
+  const {make, button} = boardParts;
+  const WAIT = 8000, FAR = 6, SHOWN = 10000, COLUMNS = ["backlog", "work", "mine", "review", "done"];
+  const labels = {
+    ko: {
+      move: "옮기기", of: title => `${title} 옮기기`, where: "어느 칸으로 옮길까요?", undo: "되돌리기", cancel: "취소", retry: "다시 하기", close: "닫기",
+      can: {undo: "되돌리기", finish: "할 일 끝내기", again: "다시 맡길 일로 두기", merge: "머지 요청하기", assign: "배정 요청하기"},
+      no: {here: "지금 있는 칸입니다.", mine: "답하면 옮겨집니다.", asks: "에이전트가 물으면 들어옵니다.", pr: "에이전트가 PR을 열면 들어옵니다.",
+        goal: "목표는 담당을 정하면 시작됩니다.", given: "맡긴 일은 되돌릴 수 없습니다. 대화에서 멈추라고 해 주세요.", first: "백로그로 먼저 옮겨 주세요.",
+        nothing: "끝낼 할 일이 없습니다. 맡은 일은 이미 끝났습니다.", connect: "연결한 브라우저에서 할 수 있습니다.", dispatcher: "디스패처는 옮길 수 없습니다.", busy: "앞서 옮긴 것을 처리하는 중입니다."},
+      wait: {finish: "곧 할 일을 끝냅니다. 에이전트는 멈추지 않습니다.", leaves: "곧 할 일을 끝냅니다. 에이전트는 멈추지 않지만 보드에서 내려갑니다.", again: "곧 맡은 에이전트 없이 백로그에 둡니다.",
+        merge: "곧 디스패처에게 머지를 요청합니다.", assign: "곧 디스패처에게 배정을 요청합니다."},
+      sending: "보내는 중입니다.", asked: {merge: "디스패처에게 머지를 요청했습니다. 승인은 지금처럼 따로 합니다.", assign: "디스패처에게 배정을 요청했습니다."},
+      failed: {changed: "그사이 카드가 바뀌어 옮기지 않았습니다.", conflict: "그사이 할 일이 바뀌어 옮기지 않았습니다.", offline: "연결이 끊겨 갔는지 알 수 없습니다.", dispatcher: "디스패처를 찾을 수 없어 요청하지 못했습니다.", other: "옮기지 못했습니다."},
+      ask: {finish: "무엇을 끝낼까요?", merge: "어느 PR을 머지해 달라고 할까요?", assign: "더 전할 말이 있나요? (선택)"},
+      note: {finish: "할 일만 끝냅니다. 에이전트는 멈추지 않습니다.", merge: "디스패처에게 요청만 보냅니다. 머지 승인은 지금처럼 승인 대화에서 합니다.",
+        assign: "디스패처가 에이전트를 골라 맡깁니다. push, PR, 머지 승인은 들어 있지 않습니다."},
+      left: title => `${title}: 그사이 카드가 바뀌어 옮기지 않음`, changed: "보고 있던 사이에 이 카드가 바뀌었습니다. 아무것도 하지 않았습니다.",
+      did: {finish: title => `${title}: 할 일을 끝냄`, again: title => `${title}: 백로그에 다시 둠`, merge: title => `${title}: 머지를 요청함`, assign: title => `${title}: 배정을 요청함`},
+      merge: list => `[보드] PR 머지 요청\n${list}\n\n이 메시지는 머지 승인이 아닙니다. 지금 절차대로 승인 대화를 열어 주세요.`,
+      assign: (task, more) => `[보드] 배정 요청: 할 일 #${task}번을 에이전트에게 맡겨 주세요.${more && `\n\n전할 말: ${more}`}\n\n이 메시지에는 push, PR, 머지 승인이 들어 있지 않습니다.`,
+    },
+    en: {
+      move: "Move", of: title => `Move ${title}`, where: "Where should it go?", undo: "Undo", cancel: "Cancel", retry: "Try again", close: "Close",
+      can: {undo: "Undo", finish: "Finish the task", again: "Hand out again later", merge: "Ask for the merge", assign: "Ask for an agent"},
+      no: {here: "It is here now.", mine: "It moves when you answer.", asks: "A card comes here when its agent asks.", pr: "A card comes here when its agent opens a pull request.",
+        goal: "A goal starts when it has a lead.", given: "Work that was handed out cannot be taken back. Tell the agent to stop in the chat.", first: "Move it to the backlog first.",
+        nothing: "It has no task to finish. Its work is done.", connect: "Only in a connected browser.", dispatcher: "The dispatcher cannot be moved.", busy: "Its last move is still on the way."},
+      wait: {finish: "Finishing the task. The agent is not stopped.", leaves: "Finishing the task. The agent is not stopped, but leaves the board.", again: "Going back to the backlog without an agent.",
+        merge: "Asking the dispatcher for the merge.", assign: "Asking the dispatcher for an agent."},
+      sending: "Sending…", asked: {merge: "The dispatcher was asked for the merge. The approval is separate, as always.", assign: "The dispatcher was asked for an agent."},
+      failed: {changed: "The card changed meanwhile, so it was not moved.", conflict: "The task changed meanwhile, so it was not moved.", offline: "The connection broke. It is unknown whether this arrived.", dispatcher: "There is no dispatcher to ask.", other: "It could not be moved."},
+      ask: {finish: "What is finished?", merge: "Which pull requests?", assign: "Anything to add? (optional)"},
+      note: {finish: "Only the task is finished. The agent is not stopped.", merge: "This only asks the dispatcher. The merge is approved separately, as always.",
+        assign: "The dispatcher picks an agent. This does not approve a push, a pull request or a merge."},
+      left: title => `${title}: the card changed meanwhile, so it was not moved`, changed: "This card changed while you were looking at it. Nothing was done.",
+      did: {finish: title => `${title}: task finished`, again: title => `${title}: back in the backlog`, merge: title => `${title}: merge requested`, assign: title => `${title}: agent requested`},
+      merge: list => `[Board] Merge request\n${list}\n\nThis message does not approve the merge. Please open the usual approval.`,
+      assign: (task, more) => `[Board] Please hand out task #${task} to an agent.${more && `\n\nTo add: ${more}`}\n\nThis message does not approve a push, a pull request or a merge.`,
+    },
+  };
+  const text = () => labels[language];
+  const moves = new Map();  // by card: what was wished, and how far it got: wait, sending, sent, asked or failed
+  let hooks = null, stage = null, box = null;
+
+  const held = card => card.past ? [] : [card.task, ...(card.more || []).map(item => item.task)].filter(Boolean);
+  const links = card => (card.prs || []).map(([, href]) => href);
+  // What was picked: the same card can hold other work a moment later.
+  const sign = card => JSON.stringify([card.column, held(card), links(card)]);
+  // Whether the card still has what a move is about. A card that asks, or that went elsewhere, is not what was moved.
+  const still = ({kind, from, tasks, prs}, card) => card?.column === from && (kind === "merge" ? prs.every(([, href]) => links(card).includes(href)) : tasks.every(task => held(card).includes(task)));
+  // What a move means, or why it cannot be. "mine" has only questions, and nothing here answers one.
+  function rule(card, to) {
+    const {no} = text(), move = moves.get(card.id), asks = kind => personal ? {kind} : {why: no.connect};
+    if (card.column === to) return {why: no.here};
+    if (move?.state === "wait" && move.lands && to === move.from) return {kind: "undo"};
+    if (card.dispatcher) return {why: no.dispatcher};
+    if (card.column === "mine") return {why: no.mine};
+    if (to === "mine") return {why: no.asks};
+    if (to === "review") return {why: no.pr};
+    if (move && ["wait", "sending", "sent"].includes(move.state)) return {why: no.busy};
+    if (card.status === "goal") return {why: no.goal};
+    if (to === "done") return card.column === "review" && card.prs?.length ? asks("merge") : held(card).length ? {kind: "finish"} : {why: no.nothing};
+    if (to === "backlog") return card.column === "done" ? {kind: "again"} : {why: no.given};
+    return card.column === "backlog" ? asks("assign") : {why: card.column === "done" ? no.first : no.given};
+  }
+  const movable = card => writable && !card.managed && !card.dispatcher && card.column !== "mine";
+
+  /* Sending. */
+  const read = async path => {
+    const response = await fetch(path, {headers: apiHeaders(true), cache: "no-store"});
+    if (!response.ok) throw response.status === 404 ? "conflict" : "offline";
+    return response.json();
+  };
+  // Asked for at once: the page may close before the seconds are over, and then there is no time to ask.
+  async function prepare(move) {
+    const {kind, card} = move;
+    if (kind === "finish" || kind === "again") {
+      const change = kind === "again" ? {state: "working", release: true} : {state: "done"};
+      return Promise.all(move.tasks.map(async task => {
+        const {stateEdit} = await read(`/api/linked/tasks/${task}`);
+        if (!stateEdit || (kind === "finish") === ["done", "failed", "declined"].includes(stateEdit.state)) throw "conflict";
+        return [`/api/tasks/${task}/state`, {version: stateEdit.version, ...change}, crypto.randomUUID()];
+      }));
+    }
+    const {target} = await read("/api/dispatcher");
+    if (!target) throw "dispatcher";
+    const body = kind === "merge" ? text().merge(move.prs.map(([pr, href]) => `- ${pr} ${href}`).join("\n")) : text().assign(move.tasks[0], move.more);  // no title: an agent wrote it, and this is the word of the user
+    return [["/api/dispatcher", {target, topic: null, focus: null, body}, crypto.randomUUID()]];
+  }
+  const ready = move => {
+    Object.assign(move, {posts: null, tried: false});
+    move.prepared = prepare(move).then(posts => { move.posts = posts; }, why => { move.why = typeof why === "string" ? why : "offline"; });
+  };
+  async function deliver(move) {
+    clearTimeout(move.timer);
+    if (move.state === "wait" && document.querySelector(`[data-key="${CSS.escape("undo:" + move.card.id)}"]:active`)) {
+      move.timer = setTimeout(() => deliver(move), 200);  // the hand is on "Undo"
+      return;
+    }
+    move.state = "sending";
+    hooks.changed();
+    await move.prepared;
+    let why = move.why;
+    try {
+      // The page may be on another view, or have heard nothing for some seconds: a question may have come.
+      // Not when it was sent before: then the card may have changed because it arrived.
+      if (!why && !move.tried && !still(move, (await read("/api/board")).cards.find(card => card.id === move.card.id))) {
+        leave(move);
+        return hooks.changed(null, true);
+      }
+      move.tried = true;
+      while (!why && move.posts.length) {
+        const {ok, status, result} = await postWrite(...move.posts[0]);
+        if (ok) {
+          move.posts.shift();
+          if (move.kind === "finish") move.tasks.shift();
+        }
+        else move.detail = result.error, why = result.error === "writeBusy" ? "other" : status >= 500 ? "offline" : result.error === "conflict" || result.error === "missingRow" ? "conflict" : result.error === "targetChanged" ? "dispatcher" : "other";
+      }
+    } catch { why = "offline"; }
+    Object.assign(move, why ? {state: "failed", why} : {state: ["merge", "assign"].includes(move.kind) ? "asked" : "sent", at: Date.now()});
+    if (!why) hooks.note(text().did[move.kind](move.card.title));
+    hooks.changed(null, true);
+  }
+  // The card is not any more what was moved. It says so where it is now, and the log says it too.
+  function leave(move) {
+    clearTimeout(move.timer);
+    Object.assign(move, {state: "failed", why: "changed", lands: false});
+    hooks.note(text().left(move.card.title), "lost");
+  }
+  function hold(card, kind, to, more = {}) {
+    const move = {card, kind, to, from: card.column, tasks: [card.task], more: "", ...more, state: "wait", at: Date.now()};
+    // It lands where it was dropped when nothing else keeps it: no other work, no goal to lead, no pull request.
+    move.lands = kind === "again" || kind === "finish" && move.tasks.length === held(card).length && !card.lead && !card.prs?.length;
+    ready(move);
+    moves.set(card.id, move);
+    move.timer = setTimeout(() => deliver(move), WAIT);
+    hooks.changed(card.id);
+  }
+  function undo(id) {
+    clearTimeout(moves.get(id)?.timer);
+    moves.delete(id);
+    hooks.changed(id);
+  }
+  // After a broken connection the same request goes again, which the server takes only once.
+  function retry(id) {
+    const move = moves.get(id);
+    const again = move.why === "offline" && move.posts;
+    move.why = "";
+    if (!again) ready(move);
+    deliver(move);
+  }
+  // The page closes: what was still waiting goes out now, as its card said that it would. Nobody hears whether it arrived, so it is kept
+  // and sent once more when the page is back. The server takes a request once, and a task only as it was.
+  addEventListener("pagehide", () => {
+    for (const move of moves.values()) {
+      if (move.state !== "wait" || !move.posts) continue;
+      clearTimeout(move.timer);
+      for (const [path, payload, id] of move.posts) {
+        fetch(path, {method: "POST", keepalive: true, headers: {...apiHeaders(true), "X-Stoner-Request": id, "Content-Type": "application/json"}, body: JSON.stringify(payload)}).catch(() => {});
+      }
+      Object.assign(move, {state: "left", tried: true});
+    }
+  });
+  addEventListener("pageshow", event => { if (event.persisted) resume(); });  // "Back" can bring the same page again
+  function resume() {
+    for (const move of moves.values()) {
+      if (move.state !== "left") continue;
+      move.state = "sending";
+      if (!move.posts) ready(move);
+      setTimeout(() => deliver(move));
+    }
+  }
+
+  // What the ledger says goes first.
+  function follow(cards) {
+    const now = new Map(cards.map(card => [card.id, card]));
+    for (const [id, move] of moves) {
+      const here = still(move, now.get(id));
+      if (!here && move.state === "wait") leave(move);
+      if (!now.has(id) ? move.state !== "sending" : !here && !["sending", "failed"].includes(move.state) || move.state === "sent" && Date.now() - move.at > SHOWN) moves.delete(id);
+    }
+    resume();
+  }
+  function shown(card, wide) {
+    const move = moves.get(card.id);
+    if (!wide || !move?.lands || move.state === "failed" || card.column !== move.from) return card;
+    return {...card, note: "", column: move.to, status: move.kind === "finish" ? "done" : "unassigned", since: move.at / 1000};
+  }
+
+  // The line on the card.
+  function line(id) {
+    const move = moves.get(id), say = text();
+    if (!move || move.state === "sent") return null;
+    const says = {wait: say.wait[move.kind === "finish" && move.lands && move.from === "work" ? "leaves" : move.kind], sending: say.sending, asked: say.asked[move.kind], failed: [say.failed[move.why], move.why === "other" && words()[move.detail]].filter(part => typeof part === "string").join(" ")}[move.state];
+    return make("div", {class: "moving " + move.state}, make("span", {role: "status"}, says,
+      move.state === "asked" && " " + new Date(move.at).toLocaleTimeString(language, {hour: "2-digit", minute: "2-digit"})),
+      move.state === "wait" && button("undo:" + id, say.undo, () => undo(id)),
+      move.state === "failed" && move.why !== "changed" && button("retry:" + id, say.retry, () => retry(id)),
+      ["failed", "asked"].includes(move.state) && button("drop:" + id, say.close, () => undo(id)));
+  }
+  const handle = (card, where = "") => movable(card) && button(`move:${where}${card.id}`, where ? text().move : "⋯", () => menu(card.id),
+    {class: where ? "" : "handle", "aria-haspopup": "dialog", "aria-label": text().of(card.title)});
+
+  /* The menu, for a finger, for the keyboard, and for whoever cannot drag. It says why a column is closed, too. */
+  function dialog(...content) {
+    box?.remove();
+    const el = box = make("dialog", {class: "board-move", "aria-labelledby": "board-move-title"}, ...content);
+    el.addEventListener("click", event => { if (event.target === el) el.close(); });
+    el.addEventListener("close", () => el.remove());  // told later, when the next one may be open
+    stage.append(el);
+    el.showModal();
+  }
+  const title = says => make("h2", {id: "board-move-title"}, says);
+  function menu(id) {
+    const card = hooks.find(id), say = text();
+    if (!card) return;
+    dialog(title(say.of(card.title)), make("p", {}, say.where), make("ul", {}, COLUMNS.map(column => {
+      const {kind, why} = rule(card, column);
+      return make("li", {}, button("to:" + column, hooks.name(column), () => { if (kind) go(card, column); }, {"aria-disabled": why && "true", "aria-describedby": "board-to-" + column}),
+        make("span", {id: "board-to-" + column}, why || say.can[kind]));
+    })), button("cancel", say.cancel, () => box.close(), {class: "link"}));
+  }
+  // seen: the card as it was when it was picked up, or when its menu opened.
+  function now(seen) {
+    const card = hooks.find(seen.id);
+    if (card && sign(card) === sign(seen)) return card;
+    dialog(title(text().of(seen.title)), make("p", {role: "status"}, text().changed), button("cancel", text().close, () => box.close()));
+    return null;
+  }
+  function go(seen, to) {
+    box?.close();
+    const card = now(seen), {kind} = card ? rule(card, to) : {};
+    if (!kind) return;
+    if (kind === "undo") return undo(card.id);
+    const several = kind === "finish" && held(card).length > 1;
+    if (kind === "again" || kind === "finish" && !several) return hold(card, kind, to);
+    const say = text(), check = (name, value, on, ...label) => make("label", {}, make("input", {type: "checkbox", name, value, checked: on}), ...label);
+    const choice = kind === "merge" ? card.prs.map(([pr, href], i) => check("pr", String(i), card.prs.length === 1, pr, make("a", {href, target: "_blank", rel: "noopener noreferrer"}, "GitHub ↗"))) :
+      kind === "finish" ? [{task: card.task, title: card.title}, ...card.more].map(item => check("task", String(item.task), false, `#${item.task} ${item.title}`)) :
+      make("textarea", {name: "more", rows: "3", maxlength: "2000", "aria-labelledby": "board-move-ask"});
+    const ok = make("button", {type: "submit", class: "main"}, say.can[kind]);
+    const form = make("form", {method: "dialog"}, make("p", {id: "board-move-ask"}, say.ask[kind]), choice, make("p", {class: "note"}, say.note[kind]),
+      make("div", {class: "row"}, ok, button("cancel", say.cancel, () => box.close())));
+    const picked = name => [...form.querySelectorAll(`[name="${name}"]:checked`)].map(el => Number(el.value));
+    const check1 = () => { ok.disabled = kind !== "assign" && !form.querySelector(":checked"); };
+    form.addEventListener("change", check1);
+    check1();
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const more = kind === "merge" ? {prs: picked("pr").map(i => card.prs[i])} : kind === "finish" ? {tasks: picked("task")} : {more: form.elements.more.value.trim()};
+      box.close();
+      if (now(card)) hold(card, kind, to, more);
+    });
+    dialog(title(say.of(card.title)), form);
+  }
+
+  /* The hand. Only a mouse or a pen drags: a finger scrolls, and has the menu. */
+  let grip = null;
+  function begin(root) {
+    const {card, el} = grip, rect = el.getBoundingClientRect(), copy = el.cloneNode(true);
+    for (const part of [copy, ...copy.querySelectorAll("*")]) for (const name of ["id", "data-card", "data-key", "data-scroll", "aria-describedby"]) part.removeAttribute(name);
+    copy.classList.add("ghost", "lifted");
+    copy.style.width = rect.width + "px";
+    copy.inert = true;
+    const says = make("p", {class: "says-drop"});
+    copy.append(says);
+    root.append(copy);
+    Object.assign(grip, {copy, says, dx: grip.x - rect.left, dy: grip.y - rect.top});
+    el.classList.add("leaving");
+    root.classList.add("dragging");
+    getSelection().removeAllRanges();
+    for (const at of root.querySelectorAll("[data-column], .rail")) {
+      const column = at.dataset.column || at.dataset.key.slice(5), {kind, why} = rule(card, column);
+      at.classList.add(kind ? "can" : "cannot");
+      if (column !== card.column && at.dataset.column) at.append(make("p", {class: "drop"}, kind ? text().can[kind] : why));
+    }
+  }
+  function over(event) {
+    const at = document.elementFromPoint(event.clientX, event.clientY)?.closest("#board :is([data-column], .rail)");
+    const column = at && (at.dataset.column || at.dataset.key.slice(5)), {kind, why} = column ? rule(grip.card, column) : {};
+    for (const el of document.querySelectorAll("#board .aim")) if (el !== at) el.classList.remove("aim");
+    if (kind) at.classList.add("aim");
+    grip.to = kind ? column : null;
+    const says = column === grip.card.column ? "" : kind ? text().can[kind] : why || "";
+    if (grip.says.textContent !== says) grip.says.textContent = says;
+    grip.copy.style.left = event.clientX - grip.dx + "px";
+    grip.copy.style.top = event.clientY - grip.dy + "px";
+  }
+  function end(root) {
+    const {copy, el} = grip;
+    grip = null;
+    if (!copy) return;
+    copy.remove();
+    el.classList.remove("leaving");
+    root.classList.remove("dragging");
+    for (const part of root.querySelectorAll(".drop")) part.remove();
+    for (const part of root.querySelectorAll(".can, .cannot, .aim")) part.classList.remove("can", "cannot", "aim");
+    hooks.changed();
+  }
+  function start(root, given) {
+    hooks = given;
+    stage = root.parentElement;
+    root.addEventListener("pointerdown", event => {
+      const el = event.target.closest("[data-card]"), card = el && hooks.find(el.dataset.card);
+      if (event.button || event.pointerType === "touch" || !card || !writable || card.managed || el.classList.contains("ghost")) return;
+      if (event.target.closest("a, input, textarea, .answer, .row, .moving, .handle")) return;
+      if (card.column === "mine" && !event.target.closest(".open")) return;  // its text can be selected
+      grip = {card, el, x: event.clientX, y: event.clientY, id: event.pointerId};
+    });
+    document.addEventListener("pointermove", event => {
+      if (!grip || event.pointerId !== grip.id) return;
+      if (!event.buttons) return end(root);  // it was released outside the window
+      if (!grip.copy) {
+        if (Math.hypot(event.clientX - grip.x, event.clientY - grip.y) < FAR) return;
+        root.setPointerCapture(event.pointerId);
+        begin(root);
+      }
+      over(event);
+    });
+    document.addEventListener("pointerup", event => {
+      if (!grip || event.pointerId !== grip.id) return;
+      const {copy, to, card} = grip;
+      end(root);
+      if (!copy) return;
+      // The press began on the title of the card: it was no click. Chromium gives the click to the board, which has the pointer.
+      // Not every browser does.
+      const stop = click => { click.preventDefault(); click.stopPropagation(); };
+      document.addEventListener("click", stop, {capture: true, once: true});
+      setTimeout(() => document.removeEventListener("click", stop, true));
+      if (to) go(card, to);
+    });
+    for (const what of ["pointercancel", "contextmenu"]) document.addEventListener(what, () => { if (grip) end(root); }, true);
+    window.addEventListener("blur", () => { if (grip) end(root); });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape" && grip?.copy) {
+        event.preventDefault();
+        event.stopPropagation();
+        end(root);
+      }
+    }, true);
+    root.addEventListener("keydown", event => {
+      if (event.key.toLowerCase() !== "m" || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.target.matches("input, textarea, select")) return;
+      const card = hooks.find(event.target.closest("[data-card]")?.dataset.card);
+      if (!card || !movable(card)) return;
+      event.preventDefault();
+      menu(card.id);
+    });
+  }
+  // After a reload the card still says what was asked, and what nobody heard of goes out once more.
+  const store = () => [...moves].filter(([, {state}]) => !["sent", "failed"].includes(state))
+    .map(([id, {kind, from, to, at, card, tasks, prs, more, posts, tried, state}]) => [id, {kind, from, to, at, tasks, prs, more, posts, tried, state: state === "asked" ? state : "left", card: {id, title: card.title}}]);
+  const restore = list => { for (const [id, move] of list) if (Date.now() - move.at < 864e5) moves.set(id, move); };
+  return {start, follow, shown, line, handle, store, restore, dragging: () => Boolean(grip?.copy)};
+})();

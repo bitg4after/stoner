@@ -188,7 +188,7 @@ def snapshot(conn, now, responses) -> dict:
         if rows:
             made.update(task=rows[0].task.id, title=title(rows[0].task.title))
         elif past:
-            made.update(task=past[0], title=title(past[1]))
+            made.update(task=past[0], title=title(past[1]), past=True)  # it is over: nothing is left to finish
         else:
             made["title"] = web._text(leads.get(sid) or info.get("title") or sid[:8])
         if len(rows) > 1:

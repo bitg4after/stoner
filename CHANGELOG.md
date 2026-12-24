@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered, and what you were writing stays on the card, to send in the chat. A message to the agent in that chat stays whole when its work changes or a question comes or goes, and the agent is told when it does not answer what it is asking. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press, and neither does one whose question was not on the screen from its beginning. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
+- Drag a card on the **Board** to finish a task, to put finished work back into the backlog, or to ask the dispatcher for an agent or a merge. Columns light up where the card can go and say why not elsewhere. Nothing is sent for 8 seconds, so **Undo** leaves no trace. The **⋯** menu and `M` do the same without a mouse. A drag never allows a command and never merges.
 
 ### Changed
 
