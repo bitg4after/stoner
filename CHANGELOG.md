@@ -35,6 +35,9 @@ Approval buttons sent before the upgrade no longer allow anything once `stoner l
 - The web hides only the characters of a secret in a command, as the channels do. It used to hide what runs behind the secret as well. A command with a hidden part takes a typed "allow" on every page.
 - A secret in a session title is hidden in the notice that a prompt was answered.
 - The record of a permission answered on the web hides every secret that the page hides. It used an older rule, so a password after `vault login` or `sqlcmd -P` stayed in the local history.
+- A bare "allow", "yes", "ok" or "1" typed into the message box while a session waits for a permission is no longer sent as a message. It never answered the prompt, but the agent read it afterwards, even when the prompt had been denied. The web, `stoner top` and Telegram (`/to …` and direct links) now say to answer in the prompt. In the web and `stoner top` the text stays in the box, also when the prompt closes while you write. Ordinary sentences are sent as before.
+- The list of tasks says "Denied" or "Allowed" after such an answer. It kept showing the last message, so a denied task could read "You → worker · allow".
+- The web says which answer it sent to a Codex prompt. Allow and deny showed the same line.
 
 ## [0.2.24] - 2026-12-24
 
