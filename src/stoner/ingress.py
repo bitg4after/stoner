@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from stoner import i18n, mailbox, reply_choices, store, timing
-from stoner.channels import LANE, Channel, ChannelError, Inbound, TokenConflict, redact
+from stoner.channels import LANE, Channel, ChannelError, Inbound, TokenConflict, literal, redact
 
 ROLE = "dispatcher"
 POLL_HEARTBEAT = "stoner-poll-ok"
@@ -1280,7 +1280,8 @@ CONFIRM_MAX = 2500  # 버튼 글 하나에 담을 글자. 채널이 button_fits 
 
 def post_confirm(ch: Channel, thread_ref: str, head: str, body: str, note: str, buttons: list) -> str | None:
     """확인받을 본문과 버튼. 채널이 버튼 글을 잘라 낼 길이면 본문 전체를 먼저 올리고 그 글의 스레드에 버튼을 올림
-    (못 본 뒷부분까지 승인하지 않게). 스레드가 없는 채널(Telegram)은 바로 아래에."""
+    (못 본 뒷부분까지 승인하지 않게). 스레드가 없는 채널(Telegram)은 바로 아래에. 본문은 서식 없이 글자 그대로."""
+    body = literal(body)
     text = head + "\n\n" + body
     if getattr(ch, "button_fits", lambda s: len(s) <= CONFIRM_MAX)(text):
         return ch.send_buttons(thread_ref, text, buttons)

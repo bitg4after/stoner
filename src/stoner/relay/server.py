@@ -21,7 +21,7 @@ import urllib.parse
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from stoner.channels import ChannelError, Inbound
+from stoner.channels import ChannelError, Inbound, literal
 from stoner.channels.slack import app as slack_mod
 from stoner.relay.db import Database
 
@@ -673,8 +673,8 @@ class Relay:
         except RelayError:
             email = None
         who = f"{user_id}, {email}" if email else user_id
-        # 본문은 마크다운 → mrkdwn 변환을 거치므로 <@ID> 멘션 대신 이름·ID 를 글자로 씀
-        ext, ts = self._slack(self.slack.post, dm, f"📨 {sender_name} ({who}) 이 stoner 로 보냄\n{text}", None, footer)
+        # 머리는 마크다운 → mrkdwn 변환을 거치므로 <@ID> 멘션 대신 이름·ID 를 글자로 씀. 본문은 보고 승인할 글이라 글자 그대로
+        ext, ts = self._slack(self.slack.post, dm, f"📨 {sender_name} ({who}) 이 stoner 로 보냄\n{literal(text)}", None, footer)
         item = Inbound(channel="slack", external_id=ext, thread_ref=ext, author_id=user_id, author_name=sender_name,
                        text=text, reply_to_ext=None, forwarded=False, private=True, home_ref=dm, peer=True, approved=True)
         hold_id = secrets.token_hex(8)

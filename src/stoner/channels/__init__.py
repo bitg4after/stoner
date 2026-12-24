@@ -41,6 +41,17 @@ def split_text(text: str, limit: int) -> list[str]:
     return parts
 
 
+LITERAL_MARK = "\u2060"  # 보이지 않고 줄도 안 바꾸는 글자
+
+
+def literal(text: str) -> str:
+    """승인받을 본문처럼 글자 그대로 보여야 하는 글: 채널 렌더러가 서식으로 읽는 기호(``` · ** · 줄 앞의 # · -) 사이에 보이지 않는
+    글자를 넣어 이스케이프만 되게 함 (``` 로 시작하는 줄은 렌더러가 버려서, 화면에 없는 글을 승인하게 됨).
+    값이 아니라 글에 표시하므로 relay 가 올리는 경우(옛 버전 포함)와 길이로 나눠 올린 조각에도 통함. 전달하는 글에는 쓰지 말 것."""
+    text = re.sub(r"([`*])(?=\1)", rf"\1{LITERAL_MARK}", text)
+    return re.sub(r"(?m)^(?=[^\S\n]*(?:#{1,6}|[-*])\s)", LITERAL_MARK, text)
+
+
 # 주소 속 비밀값: user:pass@ 와, 경로·쿼리의 긴 토큰 (RPC API 키·webhook 주소 등). 호스트는 남김
 _URL_RE = re.compile(r"(https?://)([^\s/'\"<>]+)(/[^\s'\"<>]*)?")
 _URL_KEY_RE = re.compile(r"[A-Za-z0-9_-]{20,}")

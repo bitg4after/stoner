@@ -9,6 +9,7 @@ import pytest
 from stoner import channels, hook, ingress, mailbox, remote, store
 from stoner.channels import Inbound, keychain
 from stoner.channels.slack import app as slack, cli as slack_cli, relay as slack_relay
+from stoner.channels.telegram import bot as telegram
 from tests.slack_fake import APP, BOT, FakeSlack, dm
 from tests.test_relay import Server, _hold_buttons, fake, no_launchd, server, wait_for  # noqa: F401 (fixture)
 
@@ -314,6 +315,58 @@ def test_text_that_grows_when_rendered_is_shown_whole(which, request, server, mi
     assert "끝표시" in whole["text"] and "blocks" in button and "보낼 메시지 전체" in button["text"]
     ext, = conn.execute("SELECT external_id FROM outbound WHERE message_id = ?", (msg_id,)).fetchone()
     assert button["thread_ts"] and button["thread_ts"] != ext.partition(":")[2]  # 본문 글의 스레드 안에 버튼
+
+
+HIDING = ["앞\n```숨은 명령```\n뒤", "```숨은 명령", "가" * 2800 + "```숨은 명령```\n뒤",  # 나눠 올릴 때 조각의 첫 글자가 됨
+          "```\n```숨은 명령```\n```"]
+
+
+def _shown(posts) -> str:
+    return slack.unescape("\n".join(p["text"] for p in posts)).replace(channels.LITERAL_MARK, "")
+
+
+@pytest.mark.parametrize("body", HIDING)
+@pytest.mark.parametrize("which", ["both", "relay_only"])
+def test_text_before_send_is_shown_letter_by_letter(which, body, request, server, mine):  # noqa: F811
+    """렌더러는 ``` 로 시작하는 줄을 구분자로 보고 버림 → 승인 화면에는 없는 글이 상대에게 나감."""
+    got = request.getfixturevalue(which)
+    conn, main, lane = got if which == "both" else (got, channels.get("slack", got), None)
+    server.link(UB)
+    fake_slack = mine if which == "both" else server.fake
+    if which == "both":
+        talk(conn, mine, main)
+    else:
+        with conn:
+            store.set_setting(conn, "slack_chat", f"D{UA}")
+        server.fake.sock.push_event(dm(UA, "안녕", "1700000001.000100", channel=f"D{UA}"), "Ev-hi")
+        wait_for(lambda: ingress.step(conn, main, 1, **QUIET))
+    before = len(fake_slack.methods("chat.postMessage"))
+    send_user(conn, body + " # **굵게** <@U1>")
+    ingress.flush_peer(conn, main, time.time(), lane=lane, **QUIET)
+    posts = fake_slack.methods("chat.postMessage")[before:]
+    shown = _shown(posts)
+    assert shown.count("숨은 명령") == 1 and "**굵게** <@U1>" in shown and shown.count("`") == body.count("`")
+    assert len(posts) > 1 or json.loads(posts[0]["blocks"])[0]["text"]["text"] == posts[0]["text"]  # 화면에 보이는 것은 blocks
+
+
+@pytest.mark.parametrize("body", HIDING)
+def test_request_in_the_shared_app_is_shown_letter_by_letter(server, body):  # noqa: F811
+    ta, tb = server.link(UA), server.link(UB)
+    assert server.http("POST", "/v1/send", token=tb, body={"to": UA, "text": body})[0] == 200
+    posts = server.fake.methods("chat.postMessage")
+    assert _shown(posts).count("숨은 명령") == 1 and _shown(posts).count("`") == body.count("`")
+    _, hold = _hold_buttons(server.fake)
+    server.fake.sock.push_action(UA, f"D{UA}", "1.0", f"pq:{hold}:a", envelope_id="env-lit")
+    item, = wait_for(lambda: server.http("GET", "/v1/inbox", token=ta, params={"cursor": 0})[1]["items"])
+    assert item["text"] == body  # 전달되는 글은 원문 그대로
+
+
+@pytest.mark.parametrize("render", [slack.render, telegram.render])
+def test_literal_text_survives_both_renderers(render):
+    text = "# 제목\n- 항목\n  * 항목\n**굵게** ***셋***\n\n```py\ncode\n```\n끝"
+    out = render(channels.literal(text)).replace(channels.LITERAL_MARK, "")
+    for word in ("# 제목", "- 항목", "  * 항목", "**굵게** ***셋***", "py", "code", "끝"):
+        assert word in out
 
 
 def test_reply_to_a_request_goes_back_to_its_sender_without_confirmation(server, mine, both):  # noqa: F811
