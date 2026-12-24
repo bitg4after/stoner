@@ -108,7 +108,7 @@ class PC:
         return self.conn.execute("SELECT status, text FROM inbound WHERE channel = 'relay' ORDER BY received_at, rowid").fetchall()
 
     def dispatched(self):
-        return [r[0] for r in self.conn.execute("SELECT body FROM message WHERE sender = 'external:relay' ORDER BY created_at, rowid")]
+        return [r[0] for r in self.conn.execute("SELECT body FROM message WHERE sender LIKE 'external:%' ORDER BY created_at, rowid")]
 
     def fingerprint(self):
         return relay_trust.published(self.conn)["fingerprint"]
@@ -520,6 +520,138 @@ def test_card_is_closed_when_the_key_is_no_longer_trusted(pcs, monkeypatch, how)
         relay_trust.untrust(b.conn, UA, time.time())
         b.turn()
         assert "🚫" in b.main.edits[-1][1]
+    assert b.dispatched() == [] and b.inbound()[-1][0] == "rejected"
+
+
+def relay_only(pc):
+    """channel split --undo 뒤의 상태: 공유 relay 하나로 받음."""
+    with pc.conn:
+        for k, v in {"slack_mode": "relay", "relay_link": "off", "slack_chat": f"D{pc.user}"}.items():
+            store.set_setting(pc.conn, k, v)
+    ch = slack_relay.SlackRelay(pc.net.url, pc.token)
+    pc.net.relay.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (pc.user, f"D{pc.user}"))
+
+    def turn():
+        pc.here()
+        ingress.step(pc.conn, ch, 0, log=QUIET)
+        now = time.time()
+        ingress.flush_peer(pc.conn, ch, now, log=QUIET)
+        ingress.flush_relay(pc.conn, ch, now, log=QUIET)
+    return turn
+
+
+@pytest.mark.parametrize("received", [False, True])
+def test_local_request_never_goes_to_the_shared_app(net, pcs, received):  # noqa: F811
+    """local 로 보낸 글을 PC 가 받기 전에(또는 카드가 뜨기 전에) 승인 위치·채널을 relay 로 바꿈."""
+    a, b = pcs
+    a.say(UB, "공유 앱에 보이면 안 됨")
+    if received:
+        b.here()
+        ingress.step(b.conn, b.relay, 0, log=QUIET)
+    b.relay.approval("relay")
+    with b.conn:
+        store.set_setting(b.conn, relay_trust.APPROVAL, "relay")
+    turn, before = relay_only(b), len(net.slack.posts)
+    turn(), turn()
+    new = net.slack.posts[before:]
+    assert not [p for p in new if "공유 앱에 보이면 안 됨" in p[1] or p[2]] and len(new) == 1 and "개인 앱" in new[0][1]  # 본문 없는 안내 한 번
+    ref, = b.conn.execute("SELECT external_id FROM inbound WHERE status = 'held'").fetchone()
+    for kind in (peer.APPROVE, peer.DECLINE, peer.BLOCK):  # 공유 앱(relay)이 지어낸 버튼 누름
+        m = Inbound(channel="slack", external_id=f"cb-{kind}", thread_ref="D", author_id=UB, author_name="", text=f"{kind}:{ref}",
+                    reply_to_ext="D:1", forwarded=False, private=True, callback_id="D:x")
+        ingress.ingest(b.conn, [m], None, "slack", time.time())
+    turn()
+    assert b.dispatched() == [] and b.conn.execute("SELECT status FROM inbound WHERE external_id = ?", (ref,)).fetchone() == ("held",)
+    with b.conn:  # 개인 앱으로 돌아오면 거기에 카드가 뜨고 승인됨
+        for k, v in {"slack_mode": "app", "relay_link": "on", "slack_chat": "DMAIN"}.items():
+            store.set_setting(b.conn, k, v)
+    b.turn()
+    assert b.main.posts[-1][0].endswith("공유 앱에 보이면 안 됨")
+    b.approve()
+    assert len(b.dispatched()) == 1
+
+
+@pytest.mark.parametrize("old", ["pressed", "untouched", "offline"])
+def test_request_that_comes_back_to_a_pc_gets_a_new_card(net, pcs, b2, monkeypatch, old):  # noqa: F811
+    a, b = pcs
+    mid = a.say(UB, "돌아온 글")
+    b.turn()
+    first = b.main.posts[-1][1][0]
+    if old == "offline":  # 옮기기 전에 눌렀지만 relay 에 못 닿음 → 그 승인은 다시 쓰이지 않음
+        real = b.relay.set_message_state
+
+        def down(*_):
+            raise ChannelError("timeout")
+        monkeypatch.setattr(b.relay, "set_message_state", down)
+        b.approve()
+        b.relay.set_message_state = real
+    b2.local()
+    b2.turn()
+    if old == "pressed":
+        b.approve()
+        assert b.main.edits[-1][1].startswith("🚫")
+    b.local()
+    b.turn()
+    assert b.dispatched() == [] and server_state(net, a, mid) == "held"
+    card = next(p for p in reversed(b.main.posts) if p[1])
+    assert card[1][0] != first and card[0].endswith("돌아온 글")
+    if old != "pressed":
+        assert any(t.startswith("🚫") for _, t in b.main.edits)  # 옛 카드는 닫힘
+    b2.approve()
+    assert b2.dispatched() == []
+    b.approve(), b.turn()
+    assert len(b.dispatched()) == 1 and server_state(net, a, mid) == "accepted"
+
+
+@pytest.mark.parametrize("answer", [peer.APPROVE, peer.DECLINE])
+def test_answered_request_is_not_shown_again_by_a_new_delivery(net, pcs, answer):  # noqa: F811
+    """relay 가 이미 답한 글을 '다시 배달' 이라며 다른 번호로 또 줌."""
+    a, b = pcs
+    seen = []
+    b.relay.tamper = lambda items: seen.extend(items) or items
+    a.say(UB, "한 번만")
+    b.turn()
+    b.press(answer)
+    b.turn()
+    before = len(b.dispatched())
+    again = Inbound(**{**seen[0].__dict__, "external_id": seen[0].external_id + ":9", "relay": {**seen[0].relay, "round": 9}})
+    b.relay.tamper = lambda items: [again]
+    cards = [p for p in b.main.posts if p[1]]
+    b.turn(), b.turn()
+    assert len(b.dispatched()) == before and [p for p in b.main.posts if p[1]] == cards and b.inbound()[-1][0] == "rejected"
+
+
+def test_deadline_that_passes_while_asking_the_relay(pcs, monkeypatch):
+    a, b = pcs
+    a.say(UB, "아슬아슬한 글")
+    b.turn()
+    until, = b.conn.execute("SELECT expires_at FROM relay_message WHERE direction = 'in'").fetchone()
+    now, real = [until - 1], b.relay.set_message_state
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
+    def slow(*args):
+        real(*args)
+        now[0] += 2
+    monkeypatch.setattr(b.relay, "set_message_state", slow)
+    b.approve()
+    assert b.dispatched() == [] and b.main.edits[-1][1].startswith("🚫")
+
+
+def test_key_revoked_after_the_check_stops_a_relay_approved_request(pcs, monkeypatch):
+    """승인 위치가 relay 인 PC: 서명을 확인한 뒤 기록하기 전에 키를 폐기함."""
+    a, b = pcs
+    b.relay.approval("relay")
+    with b.conn:
+        store.set_setting(b.conn, relay_trust.APPROVAL, "relay")
+    a.say(UB, "승인된 글")
+    b.net.press(UB, "a")
+    real = relay_trust.prepare
+
+    def prepare(*args):
+        real(*args)
+        relay_trust.untrust(b.conn, UA, time.time())
+    monkeypatch.setattr(relay_trust, "prepare", prepare)
+    b.turn()
     assert b.dispatched() == [] and b.inbound()[-1][0] == "rejected"
 
 

@@ -77,6 +77,7 @@ Slack: /stoner-link (slash command, 아무 대화에서나)
 | 404 | `device_unknown` | 이 사용자의 기기 중에 그 id 없음 |
 | 400 | `payload_mismatch` | 서명한 글(`payload`)의 안쪽 값이 요청·토큰과 다름 |
 | 403 | `forbidden_agent` · `forbidden_device` | 에이전트 토큰(기기 토큰)으로는 못 쓰는 경로 |
+| 409 | `wrong_round` | 다른 기기에 다녀와 다시 배달된 메시지를 그 전 회차로 승인·거절함 |
 | 403 | `approval_required` · `wrong_device` · `forbidden_state` | 주인 승인 전인 메시지의 상태를 바꾸려 함 · 이 메시지를 승인하는 기기가 아님 · 그 쪽이 바꿀 수 없는 상태 |
 | 404 | `agent_unknown` · `message_unknown` · `key_unknown` | 없는 에이전트 · 내가 주고받지 않은 메시지 · 공개키가 없거나 볼 수 없는 상대 |
 | 409 | `id_conflict` · `final` · `loop_limit` | 같은 `id` 로 다른 내용 · 이미 끝난(또는 지나간) 상태 · 답장이 8번 넘게 이어짐 |
@@ -247,7 +248,7 @@ bob 이 relay 버튼을 누름 (relay 가 직접 판정, 누른 사람 = 받는 
 | `GET /v1/agents[?user=<ID>]` | 둘 다 | 내 에이전트 전부, 또는 보낼 수 있는 상대의 이름·설명 |
 | `POST /v1/agents` `{name, kind, description}` · `POST /v1/agents/revoke` `{name}` | 기기 | 등록 · 폐기. 사람당 10개, 폐기한 이름은 90일 동안 다시 못 씀 |
 | `POST /v1/messages` | 둘 다 | 보내기 → `{"id", "state"}` |
-| `GET /v1/messages/<id>` · `POST /v1/messages/<id>/state` `{state}` | 둘 다 | 상태 보기 · 바꾸기. 주고받은 당사자가 아니면 404 |
+| `GET /v1/messages/<id>` · `POST /v1/messages/<id>/state` `{state, round?}` | 둘 다 | 상태 보기 · 바꾸기. 주고받은 당사자가 아니면 404 |
 | `GET /v1/agent/inbox?cursor=&timeout=` | 에이전트 | 자기 대기열 롱폴링 (`/v1/inbox` 와 같은 규칙) |
 | `POST /v1/keys` `{sign, seal}` · `GET /v1/keys?user=<ID>[&agent=<이름>]` | 둘 다 | 내 공개키 올리기 · 상대 공개키 받기 |
 | `POST /v1/approval` `{place}` | 기기 | 승인 위치 `relay`(기본)·`local`. 빈 요청이면 보기만 |
@@ -264,8 +265,10 @@ bob 이 relay 버튼을 누름 (relay 가 직접 판정, 누른 사람 = 받는 
 **승인 위치 `local`**: relay 는 공유 앱에 본문도 버튼도 올리지 않고, 고른 기기의 `/v1/inbox` 로만 `approved: false` 로 넘김. 그 PC 가 개인 앱·Telegram 에 본문과 [승인]·[거절]·[차단]을 올리고 결과를 상태로 알림. `relay_link` 를 쓸 때만 켤 수 있음 (`stoner peer approval local`). 이때 PC 는 `approved: true` 로 온 항목과 relay 로 온 버튼 누름도 승인으로 치지 않음. `direct` 에이전트 앞 메시지는 늘 공유 앱에서 승인함
 
 - 메시지마다 승인할 기기가 정해짐. 다른 기기에는 보이지 않고, 그 기기의 연결이 끊기면 아무도 승인하지 못한 채 만료됨
-- 다른 PC 에서 `local` 을 고르면 기다리던 메시지를 그 PC 로 다시 배달하고, 앞 PC 의 승인은 403 `wrong_device`. `relay` 로 바꾸면 이미 온 것은 그 PC 에서만 승인하고 새 메시지부터 공유 앱으로 감
+- 다른 PC 에서 `local` 을 고르면 기다리던 메시지를 그 PC 로 다시 배달하고, 앞 PC 의 승인은 403 `wrong_device`. 다시 배달할 때마다 회차(`relay.round`, `external_id` 뒤의 번호)가 커지고, `accepted`·`declined` 는 받은 회차를 함께 보내야 함 (다르면 409 `wrong_round`) — 처음 PC 로 돌아온 메시지는 새 승인 글로 뜨고, 그 전에 누른 승인은 안 통함. 그 PC 에서 이미 전달했거나 거절한 메시지는 다시 와도 받지 않음. `relay` 로 바꾸면 이미 온 것은 그 PC 에서만 승인하고 새 메시지부터 공유 앱으로 감
 - [승인] 을 누르면 PC 가 먼저 `accepted` 를 보내고, relay 가 받아들인 뒤에만 dispatcher 로 넘김 (거둔 글·만료된 글·다른 PC 로 옮긴 글은 닫힘). relay 의 응답만으로는 승인되지 않음 — 누른 기록, 기한, 키 상태를 PC 가 다시 확인함
+- PC 의 대화 창구가 공유 relay 하나뿐이면 (`channel split --undo` 등) `local` 로 받은 메시지는 본문 없이 있다는 것만 알리고 둠. 공유 앱으로 온 버튼 누름도 안 통함. 개인 앱·Telegram 을 연결하면 그쪽에 승인 글이 뜸
+- 보내는 사이에 받는 쪽이 승인 위치·기기를 바꾸거나 주소를 폐기하거나 상대를 막으면, 메시지를 저장하는 순간의 설정을 따름
 
 ### 서명과 키 확인
 

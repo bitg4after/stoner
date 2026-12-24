@@ -318,7 +318,7 @@ def test_local_approval_goes_to_one_device_without_slack(net):
     path = f"/v1/messages/{m['id']}/state"
     assert net.http("POST", path, tb2, {"state": "accepted"})[1]["error"] == "wrong_device"
     assert net.http("POST", path, tb, {"state": "completed"})[1]["error"] == "approval_required"
-    net.ok("POST", path, tb, {"state": "accepted"})
+    net.ok("POST", path, tb, {"state": "accepted", "round": items[0]["relay"]["round"]})
     assert net.ok("GET", f"/v1/messages/{m['id']}", ta)["state"] == "accepted"
     assert "승인함" in net.slack.posts[-1][1] and "리뷰" not in net.slack.posts[-1][1]
 
@@ -409,7 +409,7 @@ def test_moving_approval_delivers_waiting_messages_to_the_new_pc_only(net):
     net.ok("POST", "/v1/approval", tb2, {"place": "local"})
     assert [i["text"] for i in net.inbox(tb2, cursor=cursor)] == ["리뷰 부탁"] and net.inbox(tb) == []
     assert net.http("POST", f"/v1/messages/{m['id']}/state", tb, {"state": "accepted"})[0] == 403
-    net.ok("POST", f"/v1/messages/{m['id']}/state", tb2, {"state": "accepted"})
+    net.ok("POST", f"/v1/messages/{m['id']}/state", tb2, {"state": "accepted", "round": 2})
     # 새 PC 가 승인한 뒤에도 옛 PC 는 '승인됨' 을 확인받지 못함 (두 번 전달되지 않게)
     assert net.http("POST", f"/v1/messages/{m['id']}/state", tb, {"state": "accepted"})[0] == 403
 
@@ -502,6 +502,211 @@ def test_button_pressed_after_the_deadline_does_nothing(net):
     net.press(UB, "a")
     assert net.relay.db.execute("SELECT state FROM agent_message").fetchone() == ("declined",)
     assert net.relay.db.execute("SELECT COUNT(*) FROM item").fetchone() == (0,)
+
+
+# ---------- 확인과 쓰기 사이에 상태가 바뀜 ----------
+
+def device(net, token):
+    return net.relay.auth(token)[1]
+
+
+def during(monkeypatch, net, method, act):
+    """Slack 호출 하나가 도는 사이에 한 번 act 를 함 (다른 요청이 끼어든 것)."""
+    real, left = getattr(net.slack, method), [act]
+
+    def slow(*args, **kw):
+        out = real(*args, **kw)
+        if left:
+            left.pop()()
+        return out
+    monkeypatch.setattr(net.slack, method, slow)
+
+
+def rows(net, columns="state"):
+    return net.relay.db.execute(f"SELECT {columns} FROM agent_message").fetchall()
+
+
+def test_pc_changed_while_sending_gets_the_message(net, monkeypatch):
+    ta, tb, tb2 = net.link(UA), net.link(UB), net.link(UB)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    during(monkeypatch, net, "user_name", lambda: net.relay.messages.approval(messages.Caller(UB, None, device(net, tb2)), "local"))
+    net.ok("POST", "/v1/messages", ta, msg())
+    assert net.inbox(tb) == [] and len(net.inbox(tb2)) == 1
+
+
+@pytest.mark.parametrize("kind", ["stoner", "direct"])
+def test_address_revoked_while_sending_gets_nothing(net, monkeypatch, kind):
+    ta, tb = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/agents", tb, {"name": "helper", "kind": kind})
+    if kind == "stoner":
+        net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    during(monkeypatch, net, "user_name", lambda: net.relay.messages.revoke_agent(UB, "helper"))
+    status, r = net.http("POST", "/v1/messages", ta, msg(to_agent="helper"))
+    assert (status, r.get("error")) == (404, "agent_unknown") and rows(net) == [] and net.inbox(tb) == []
+    assert not [p for p in net.slack.posts if "리뷰 부탁" in p[1]]
+
+
+@pytest.mark.parametrize("who", ["device", "agent"])
+def test_sender_disconnected_while_sending_sends_nothing(net, monkeypatch, who):
+    ta, tb = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    token, dev = direct(net, ta) if who == "agent" else ta, device(net, ta)
+    real = net.relay.gate
+
+    def gate(*args):
+        real(*args)
+        net.relay.messages.revoke_agent(UA, "reviewer") if who == "agent" else net.relay.revoke(UA, "", dev)
+    monkeypatch.setattr(net.relay, "gate", gate)
+    assert net.http("POST", "/v1/messages", token, msg())[0] == 401 and rows(net) == [] and net.inbox(tb) == []
+
+
+def test_sender_blocked_while_sending_sends_nothing(net, monkeypatch):
+    ta, tb = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    during(monkeypatch, net, "user_name", lambda: net.relay.peer(UB, {"deny_add": [UA]}))
+    assert net.http("POST", "/v1/messages", ta, msg())[1]["error"] == "not_allowed" and rows(net) == [] and net.inbox(tb) == []
+
+
+def test_message_that_arrives_while_choosing_the_pc_is_moved_too(net, monkeypatch):
+    ta, tb, tb2 = net.link(UA), net.link(UB), net.link(UB)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    net.ok("POST", "/v1/messages", ta, msg())
+    real, left = net.relay.messages._rows, [1]
+    # 처음 조회 때는 아직 없던 글
+    monkeypatch.setattr(net.relay.messages, "_rows",
+                        lambda where, params: [] if "COALESCE(device" in where and left and left.pop() else real(where, params))
+    net.ok("POST", "/v1/approval", tb2, {"place": "local"})
+    assert net.inbox(tb) == [] and len(net.inbox(tb2)) == 1
+
+
+def test_disconnected_pc_cannot_choose_or_approve(net):
+    ta, tb = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    mid, old = net.ok("POST", "/v1/messages", ta, msg())["id"], messages.Caller(UB, None, device(net, tb))
+    round_ = net.inbox(tb)[0]["relay"]["round"]
+    net.relay.revoke(UB, "", old.device)  # 인증을 통과한 요청이 처리되기 직전에 끊김
+    for call in (lambda: net.relay.messages.set_state(old, mid, "accepted", round_), lambda: net.relay.messages.approval(old, "local"),
+                 lambda: net.relay.messages.approval(old, "relay")):
+        with pytest.raises(relay_server.RelayError) as e:
+            call()
+        assert e.value.status == 401
+    assert rows(net) == [("held",)] and net.relay.inbox(UB, "0", 0, old.device)["items"] == []
+
+
+def test_revoked_agent_cannot_store_a_key(net):
+    ta = net.link(UA)
+    direct(net, ta)
+    net.relay.messages.revoke_agent(UA, "reviewer")
+    with pytest.raises(relay_server.RelayError):
+        net.relay.messages.put_key(messages.Caller(UA, "reviewer"), b64(b"s" * 32), b64(b"b" * 32))
+    assert net.relay.db.execute("SELECT COUNT(*) FROM agent_key").fetchone()[0] == 0
+
+
+def test_agent_registration_is_all_or_nothing(net, monkeypatch):
+    ta = net.link(UA)
+    real = net.relay.db.execute
+
+    def broken(sql, params=()):
+        if sql.startswith("INSERT INTO agent_token"):
+            raise RuntimeError("disk")
+        return real(sql, params)
+    monkeypatch.setattr(net.relay.db, "execute", broken)
+    assert net.http("POST", "/v1/agents", ta, {"name": "reviewer", "kind": "direct"})[0] == 500
+    monkeypatch.undo()
+    assert direct(net, ta).startswith("srt_")
+
+
+@pytest.mark.parametrize("at", ["post", "post_buttons"])
+def test_message_canceled_while_being_posted_keeps_no_text_and_no_buttons(net, monkeypatch, at):
+    ta, tb = net.link(UA), net.link(UB)
+    m = msg()
+    during(monkeypatch, net, at, lambda: net.relay.messages.set_state(messages.Caller(UA, None, device(net, ta)), m["id"], "canceled"))
+    assert net.ok("POST", "/v1/messages", ta, m) == {"id": m["id"], "state": "canceled"}
+    assert rows(net, "state, data") == [("canceled", None)]
+    if at == "post":
+        assert not [v for p in net.slack.posts for v in p[2] if v.startswith("pm:")]
+    else:  # 이미 올라간 버튼은 내림
+        assert net.slack.edits[-1][1].startswith("↩")
+    assert net.inbox(tb) == []
+
+
+def test_answer_that_comes_before_the_post_fails_is_kept(net, monkeypatch):
+    """버튼은 올라갔는데 Slack 응답만 끊김 → 그사이 누른 승인을 지우지 않음."""
+    ta, tb = net.link(UA), net.link(UB)
+    real = net.slack.post_buttons
+
+    def lost(*args):
+        real(*args)
+        net.press(UB, "a")
+        from stoner.channels import ChannelError
+        raise ChannelError("timeout")
+    monkeypatch.setattr(net.slack, "post_buttons", lost)
+    assert net.ok("POST", "/v1/messages", ta, msg())["state"] == "accepted"
+    assert len(net.inbox(tb)) == 1 and rows(net) == [("accepted",)]
+
+
+def test_deadline_that_passes_while_answering_closes_the_message(net, monkeypatch):
+    ta, tb = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/messages", ta, msg())
+    net.now += net.relay.item_ttl - 1
+
+    def later():
+        net.now += 2
+    during(monkeypatch, net, "user_name", later)
+    net.press(UB, "a")
+    assert net.inbox(tb) == [] and rows(net) == [("declined",)]
+
+
+def test_answer_from_an_earlier_delivery_is_refused(net):
+    """A → B → A 로 옮긴 글: 처음 배달분의 승인·거절은 안 통하고, 다시 배달된 것만 통함."""
+    ta, tb, tb2 = net.link(UA), net.link(UB), net.link(UB)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    path = f"/v1/messages/{net.ok('POST', '/v1/messages', ta, msg())['id']}/state"
+    first, = net.inbox(tb)
+    net.ok("POST", "/v1/approval", tb2, {"place": "local"})
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    again, = net.inbox(tb)
+    assert again["external_id"] != first["external_id"] and again["relay"]["round"] > first["relay"]["round"]
+    for body in ({"state": "accepted"}, {"state": "accepted", "round": first["relay"]["round"]},
+                 {"state": "declined", "round": first["relay"]["round"]}):
+        assert net.http("POST", path, tb, body)[1]["error"] == "wrong_round"
+    net.ok("POST", path, tb, {"state": "accepted", "round": again["relay"]["round"]})
+    assert net.ok("POST", path, tb, {"state": "accepted", "round": again["relay"]["round"]})["state"] == "accepted"  # 응답을 못 받은 재시도
+    assert net.inbox(tb) == [] and net.inbox(tb2) == []
+
+
+def test_moving_back_and_forth_during_an_answer_is_noticed(net, monkeypatch):
+    """확인할 때도 쓸 때도 A 지만 그사이 B 에 다녀옴."""
+    ta, tb, tb2 = net.link(UA), net.link(UB), net.link(UB)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    mid = net.ok("POST", "/v1/messages", ta, msg())["id"]
+    first, = net.inbox(tb)
+    a, b = (messages.Caller(UB, None, device(net, t)) for t in (tb, tb2))
+    real, left = net.relay.messages.expire, [1]
+
+    def expire():
+        real()
+        if left:
+            left.pop()
+            net.relay.messages.approval(b, "local"), net.relay.messages.approval(a, "local")
+    monkeypatch.setattr(net.relay.messages, "expire", expire)
+    with pytest.raises(relay_server.RelayError):
+        net.relay.messages.set_state(a, mid, "accepted", first["relay"]["round"])
+    assert rows(net) == [("held",)] and len(net.inbox(tb)) == 1
+
+
+def test_local_choice_during_the_old_send_keeps_the_text_off_slack(net, monkeypatch):
+    ta, tb = net.link(UA), net.link(UB)
+    during(monkeypatch, net, "user_name", lambda: net.relay.messages.approval(messages.Caller(UB, None, device(net, tb)), "local"))
+    net.ok("POST", "/v1/send", ta, {"to": UB, "text": "비밀 요청"})
+    assert not [p for p in net.slack.posts if "비밀 요청" in p[1]] and net.inbox(tb)[0]["text"] == "비밀 요청"
+
+
+def test_text_to_approve_is_posted_letter_by_letter(net):
+    from stoner.channels.slack import app
+    ta, _ = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/messages", ta, msg(text="앞\n```숨은 명령```\n뒤"))
+    assert "숨은 명령" in app.render(next(p[1] for p in net.slack.posts if "📨" in p[1]))
 
 
 def test_mysql_group_of_writes_is_one_transaction():

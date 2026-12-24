@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS agent_message (
     id TEXT PRIMARY KEY, digest TEXT NOT NULL, from_user TEXT NOT NULL, from_agent TEXT, from_trust TEXT NOT NULL,
     to_user TEXT NOT NULL, to_agent TEXT, to_direct INTEGER NOT NULL, kind TEXT NOT NULL, context_id TEXT NOT NULL,
     reply_to TEXT, auto INTEGER NOT NULL, hops INTEGER NOT NULL, state TEXT NOT NULL, place TEXT NOT NULL,
-    device TEXT, hold_id TEXT NOT NULL, button_ext TEXT, data TEXT, created_at REAL NOT NULL, decided_at REAL, fetched_at REAL,
+    device TEXT, round INTEGER NOT NULL, hold_id TEXT NOT NULL, button_ext TEXT, data TEXT, created_at REAL NOT NULL, decided_at REAL, fetched_at REAL,
     expires_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_agent_message_to ON agent_message (to_user, state);

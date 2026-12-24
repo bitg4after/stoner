@@ -165,8 +165,9 @@ class SlackRelay:
     def message(self, message_id: str) -> dict:
         return self._call("GET", f"/v1/messages/{message_id}")
 
-    def set_message_state(self, message_id: str, state: str) -> None:
-        self._call("POST", f"/v1/messages/{message_id}/state", {"state": state})
+    def set_message_state(self, message_id: str, state: str, round_: int | None = None) -> None:
+        """round_: 내 PC 에서 승인하는 메시지를 승인·거절할 때, 받은 항목의 relay.round."""
+        self._call("POST", f"/v1/messages/{message_id}/state", {"state": state, "round": round_})
 
     def get_key(self, user: str, agent: str | None = None) -> dict:
         return self._call("GET", "/v1/keys", params={"user": user, **({"agent": agent} if agent else {})})

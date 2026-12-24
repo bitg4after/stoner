@@ -10,7 +10,7 @@ import re
 import secrets
 from dataclasses import dataclass
 
-from stoner.channels import ChannelError, Inbound
+from stoner.channels import ChannelError, Inbound, literal
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -28,7 +28,7 @@ MESSAGE_TTL = 3 * 86400
 HOPS_MAX = 8                 # 답장 줄기 길이. 에이전트끼리 끝없이 주고받지 않게
 TEXT_MAX = 4000              # /v1/send 와 같음
 ROW = ("id", "digest", "from_user", "from_agent", "from_trust", "to_user", "to_agent", "to_direct", "kind", "context_id",
-       "reply_to", "auto", "hops", "state", "place", "device", "hold_id", "button_ext", "data", "created_at", "decided_at",
+       "reply_to", "auto", "hops", "state", "place", "device", "round", "hold_id", "button_ext", "data", "created_at", "decided_at",
        "fetched_at", "expires_at")
 
 
@@ -86,9 +86,20 @@ class Messages:
     def agent(self, user: str, name: str) -> tuple[str, bool] | None:
         """등록된 에이전트 → (이름, direct 인지)."""
         with self.r.lock:
-            row = self.db.execute("SELECT name, kind FROM agent WHERE address = ? AND revoked_at IS NULL",
-                                  (address(user, name),)).fetchone()
+            return self._agent(user, name)
+
+    def _agent(self, user: str, name: str) -> tuple[str, bool] | None:
+        """agent 와 같음. lock 안에서."""
+        row = self.db.execute("SELECT name, kind FROM agent WHERE address = ? AND revoked_at IS NULL", (address(user, name),)).fetchone()
         return (row[0], row[1] == "direct") if row else None
+
+    def _connected(self, who: Caller) -> None:
+        """인증한 뒤 지금까지 토큰이 폐기되지 않았는지 (아니면 401). 쓰기와 같은 tx 안에서."""
+        if (who.agent and not self._agent(who.user, who.agent)) or (who.device and not self._linked(who.user, who.device)):
+            raise self._error(401, "unauthorized", "the token was revoked")
+
+    def _linked(self, user: str, device: str | None) -> bool:
+        return self.db.execute("SELECT 1 FROM device WHERE user_id = ? AND id = ?", (user, device)).fetchone() is not None
 
     def agents(self, who: Caller, user: str | None) -> dict:
         """내 것은 전부, 남의 것은 그 사람에게 보낼 수 있을 때만 이름·설명 (막혔으면 빈 목록 — 막혔는지 드러내지 않음)."""
@@ -107,7 +118,7 @@ class Messages:
         if not isinstance(name, str) or not NAME_RE.fullmatch(name) or kind not in AGENT_KINDS:
             raise self._error(400, "bad_request", "name [a-z0-9-] up to 32, kind stoner | direct")
         now, addr = self.r.clock(), address(user, name)
-        with self.r.lock:
+        with self.r.lock, self.db.tx():
             row = self.db.execute("SELECT revoked_at FROM agent WHERE address = ?", (addr,)).fetchone()
             if row and row[0] is None:
                 raise self._error(409, "name_taken", "agent name already registered")
@@ -172,7 +183,8 @@ class Messages:
         except ValueError:
             raise self._error(400, "bad_request", "sign and seal: base64url of 32 bytes") from None
         addr = address(who.user, who.agent)
-        with self.r.lock:
+        with self.r.lock, self.db.tx():
+            self._connected(who)
             self.db.execute("INSERT INTO agent_key (address, sign_pub, seal_pub, created_at) VALUES (?, ?, ?, ?) "
                             "ON CONFLICT(address) DO UPDATE SET sign_pub = excluded.sign_pub, seal_pub = excluded.seal_pub, "
                             "created_at = excluded.created_at", (addr, sign, seal, self.r.clock()))
@@ -207,10 +219,11 @@ class Messages:
             for user in names:
                 names[user] = self.r.slack.user_name(user)
             with self.r.cond, self.db.tx():
-                for row in self._rows(waiting, (who.user, who.device)) if names else []:
+                self._connected(who)
+                for row in self._rows(waiting, (who.user, who.device)) if place == "local" else []:  # 이름을 찾는 사이에 온 것도
                     self._drop_copies(row)
-                    row["device"] = who.device
-                    self.db.execute("UPDATE agent_message SET device = ? WHERE id = ?", (who.device, row["id"]))
+                    row["device"], row["round"] = who.device, row["round"] + 1
+                    self.db.execute("UPDATE agent_message SET device = ?, round = ? WHERE id = ?", (who.device, row["round"], row["id"]))
                     self._deliver(row, names.get(row["from_user"]) or row["from_user"])
                 self.r.cond.notify_all()
                 self.db.execute("INSERT INTO approval (user_id, place, device) VALUES (?, ?, ?) ON CONFLICT(user_id) "
@@ -224,16 +237,17 @@ class Messages:
         row = self.db.execute("SELECT place, device FROM approval WHERE user_id = ?", (user,)).fetchone()
         if not row or row[0] != "local":
             return "relay", None
-        alive = self.db.execute("SELECT 1 FROM device WHERE user_id = ? AND id = ?", (user, row[1])).fetchone()
-        return "local", row[1] if alive else None
+        return "local", row[1] if self._linked(user, row[1]) else None
 
     def deliverable(self, item: dict) -> bool:
-        """/v1/inbox 항목을 지금도 줄지: 그사이 거둬졌거나 만료된 메시지는 안 줌. lock 안에서."""
+        """/v1/inbox 항목을 지금도 줄지: 그사이 거둬졌거나 만료됐거나 다른 기기로 옮긴 메시지는 안 줌. lock 안에서."""
         info = item.get("relay") or {}
         if not info.get("id"):
             return True
-        row = self.db.execute("SELECT state FROM agent_message WHERE id = ?", (info["id"],)).fetchone()
-        return bool(row) and row[0] in (("held",) if info.get("local") else ("accepted", "working", "completed"))
+        row = self.db.execute("SELECT state, to_user, device, round FROM agent_message WHERE id = ?", (info["id"],)).fetchone()
+        if row and info.get("local"):
+            return row[0] == "held" and info.get("round") == row[3] and self._linked(row[1], row[2])
+        return bool(row) and row[0] in ("accepted", "working", "completed")
 
     # ---------- 보내기 ----------
 
@@ -297,7 +311,11 @@ class Messages:
 
     def _mine(self, who: Caller, mid) -> tuple[dict, str]:
         with self.r.lock:
-            row = self._row("id = ?", (mid,)) if isinstance(mid, str) else None
+            return self._mine_now(who, mid)
+
+    def _mine_now(self, who: Caller, mid) -> tuple[dict, str]:
+        """_mine 과 같음. lock 안에서."""
+        row = self._row("id = ?", (mid,)) if isinstance(mid, str) else None
         role = self._role(row, who) if row else None
         if not role:
             raise self._error(404, "message_unknown", "no message of yours by that id")
@@ -322,47 +340,53 @@ class Messages:
                 raise self._error(404, "user_unknown", "no linked user by that ID")
             self.r.throttle("send", who.user)  # 에이전트를 여럿 만들어도 늘지 않게 주인 단위로
             self.r.gate(who.user, m["to"])
-        direct = False
-        if m["to_agent"]:
-            if not (found := self.agent(m["to"], m["to_agent"])):
-                raise self._error(404, "agent_unknown", "no such agent")
-            direct = found[1]
         hops = 0
         if m["reply_to"]:
             parent, _ = self._mine(who, m["reply_to"])
             hops, m["context_id"] = parent["hops"] + 1, m["context_id"] or parent["context_id"] or parent["id"]
             if hops > HOPS_MAX:
                 raise self._error(409, "loop_limit", f"more than {HOPS_MAX} replies in a row")
-        now = self.r.clock()
-        with self.r.lock:
-            place, device = ("relay", None) if direct else self._place(m["to"])
-        name = self.r.slack.user_name(who.user) if place == "local" else ""
-        row = {"id": m["id"], "digest": digest, "from_user": who.user, "from_agent": m["from_agent"],
-               "from_trust": "agent" if who.agent else "claimed" if m["from_agent"] else "person",
-               "to_user": m["to"], "to_agent": m["to_agent"], "to_direct": int(direct), "kind": m["kind"],
-               "context_id": m["context_id"] or m["id"], "reply_to": m["reply_to"], "auto": int(m["auto"]), "hops": hops,
-               "state": "held", "place": place, "device": device, "hold_id": secrets.token_hex(8), "button_ext": None,
-               "data": json.dumps({"text": m["text"], **m.get("envelope", {})}, ensure_ascii=False),
-               "created_at": now, "decided_at": None, "fetched_at": None, "expires_at": now + MESSAGE_TTL}
+        name = self.r.slack.user_name(who.user)
         with self.r.cond, self.db.tx():
+            # 위에서 확인한 뒤(정책 조회·이름 찾기는 Slack 을 부름) 바뀌었을 수 있는 것은 넣으면서 다시 봄
+            self._connected(who)
+            if not self.r.allows_now(m["to"], who.user):
+                raise self._error(403, "not_allowed", "the recipient does not accept messages from you")
+            found = self._agent(m["to"], m["to_agent"]) if m["to_agent"] else ("", False)
+            if not found:
+                raise self._error(404, "agent_unknown", "no such agent")
+            row = self._new_row(who, m, digest, hops, found[1])
             if not self.db.execute(f"INSERT OR IGNORE INTO agent_message ({', '.join(ROW)}) VALUES ({', '.join('?' * len(ROW))})",
                                    tuple(row[k] for k in ROW)).rowcount:
                 raise self._error(409, "id_conflict", "the same id is being sent")
-            if device:
+            if row["device"]:
                 self._deliver(row, name)
                 self.r.cond.notify_all()
-        if place == "relay":
+        if row["place"] == "relay":
             try:
                 self._ask_owner(row, m["text"])
-            except Exception:  # 못 올렸으면 없던 일로 (같은 id 로 다시 보낼 수 있게)
+            except Exception:  # 못 올렸으면 없던 일로 (같은 id 로 다시 보낼 수 있게). 그사이 답이 정해졌으면 그대로 둠
                 with self.r.lock:
-                    self.db.execute("DELETE FROM agent_message WHERE id = ?", (row["id"],))
-                raise
-        elif not device:
+                    if self.db.execute("DELETE FROM agent_message WHERE id = ? AND state = 'held'", (row["id"],)).rowcount:
+                        raise
+        elif not row["device"]:
             self._dm(row["to_user"], "📥 요청이 왔지만 승인하기로 한 PC 의 연결이 끊겨 전달하지 못함 → 쓰는 PC 에서 `stoner peer approval local` "
                                      f"을 실행하면 그 PC 로 옴 ({int(self.r.item_ttl // 3600)}시간 뒤 자동 거절)")
         self._audit("held", who, row, m["text"])
-        return {"id": row["id"], "state": "held"}
+        with self.r.lock:
+            return {"id": row["id"], "state": self._row("id = ?", (row["id"],))["state"]}
+
+    def _new_row(self, who: Caller, m: dict, digest: str, hops: int, direct: bool) -> dict:
+        """보류로 넣을 줄. 승인 위치·기기는 지금 설정으로 정함 → lock 안에서."""
+        now = self.r.clock()
+        place, device = ("relay", None) if direct else self._place(m["to"])
+        return {"id": m["id"], "digest": digest, "from_user": who.user, "from_agent": m["from_agent"],
+               "from_trust": "agent" if who.agent else "claimed" if m["from_agent"] else "person",
+               "to_user": m["to"], "to_agent": m["to_agent"], "to_direct": int(direct), "kind": m["kind"],
+               "context_id": m["context_id"] or m["id"], "reply_to": m["reply_to"], "auto": int(m["auto"]), "hops": hops,
+               "state": "held", "place": place, "device": device, "round": 1, "hold_id": secrets.token_hex(8), "button_ext": None,
+               "data": json.dumps({"text": m["text"], **m.get("envelope", {})}, ensure_ascii=False),
+               "created_at": now, "decided_at": None, "fetched_at": None, "expires_at": now + MESSAGE_TTL}
 
     def _who(self, row: dict) -> str:
         name = self.r.slack.user_name(row["from_user"])
@@ -373,10 +397,11 @@ class Messages:
         """받는 사람의 공유 앱 DM 에 본문과 [승인]·[거절]·[차단]. 판정은 answer."""
         dm = self.r._dm(row["to_user"])
         to = f" → 에이전트 '{row['to_agent']}'" if row["to_agent"] else ""
-        ext, ts = self.r._slack(self.r.slack.post, dm, f"📨 {self._who(row)} 이 stoner 로 보냄{to}\n{text}", None, None)
+        ext, ts = self.r._slack(self.r.slack.post, dm, f"📨 {self._who(row)} 이 stoner 로 보냄{to}\n{literal(text)}", None, None)
         with self.r.lock:  # 승인하면 이 글의 스레드를 대화로 실어 보냄. 버튼이 올라가기 전에 기록
-            self.db.execute("UPDATE agent_message SET data = ? WHERE id = ?",
-                            (json.dumps({**json.loads(row["data"]), "thread": ext}, ensure_ascii=False), row["id"]))
+            if not self.db.execute("UPDATE agent_message SET data = ? WHERE id = ? AND state = 'held'",
+                                   (json.dumps({**json.loads(row["data"]), "thread": ext}, ensure_ascii=False), row["id"])).rowcount:
+                return  # 올리는 사이에 보낸 쪽이 거둠 → 지운 본문을 되살리거나 버튼을 올리지 않음
         note = ("승인하면 이 에이전트가 직접 읽음. stoner 의 도구 제한이 없으므로 내용을 확인할 것 · " if row["to_direct"]
                 else "승인 전에는 어느 에이전트 세션에도 전달하지 않음 · ")
         hid = row["hold_id"]
@@ -385,6 +410,9 @@ class Messages:
         row["button_ext"] = button
         with self.r.lock:
             self.db.execute("UPDATE agent_message SET button_ext = ? WHERE id = ?", (button, row["id"]))
+            state = self._row("id = ?", (row["id"],))["state"]
+        if state != "held":  # 버튼 글 ID 를 적기 전에 정해짐 → 그쪽은 이 글을 못 고쳤음
+            self._button(row, {"canceled": "↩ 보낸 쪽이 거둠", "declined": "✖ 받지 않음"}.get(state, "✅ 승인함"))
 
     def _view(self, row: dict) -> dict:
         """받는 쪽에 주는 메시지. from·from_agent·from_trust·auto·hops 는 relay 가 아는 값 (서명이 있으면 받는 쪽은 안쪽을 믿음)."""
@@ -405,29 +433,37 @@ class Messages:
         thread, local = json.loads(row["data"]).get("thread") or "", row["place"] == "local"
         dm = thread.partition(":")[0]
         self.r.put_item(row["to_user"], Inbound(
-            channel="slack", external_id=f"m:{row['id']}", thread_ref=thread, author_id=row["from_user"], author_name=name,
+            channel="slack", external_id=self._ext(row), thread_ref=thread, author_id=row["from_user"], author_name=name,
             text=view.pop("text"), reply_to_ext=None, forwarded=False, private=True, home_ref=dm or None, peer=True,
-            approved=not local, relay={**view, "local": local}), dm, device=row["device"] if local else None)
+            approved=not local, relay={**view, "local": local, **({"round": row["round"]} if local else {})}), dm, device=row["device"] if local else None)
+
+    @staticmethod
+    def _ext(row: dict) -> str:
+        """대기열 항목 번호. 다른 기기로 옮겨 다시 배달하면 회차가 붙음 → 처음 PC 로 돌아와도 이미 받은 것으로 건너뛰지 않게."""
+        return f"m:{row['id']}" + (f":{row['round']}" if row["round"] > 1 else "")
 
     def _drop_copies(self, row: dict) -> None:
         """대기열의 배달본을 거둠. lock 안에서."""
         self.db.execute("DELETE FROM agent_item WHERE message_id = ?", (row["id"],))
         self.db.execute("DELETE FROM item WHERE user_id IN (?, ?) AND external_id = ?",
-                        (row["to_user"], device_key(row["to_user"], row["device"] or ""), f"m:{row['id']}"))
+                        (row["to_user"], device_key(row["to_user"], row["device"] or ""), self._ext(row)))
 
     # ---------- 승인·상태 ----------
 
     def answer(self, presser: str, hold_id: str, choice: str) -> None:
         """공유 앱의 [승인]·[거절]·[차단]. 받는 사람 본인이 누른 것만, 승인 위치가 relay 인 것만."""
-        self.expire()  # 기한이 지난 버튼은 여기서 거절로 닫힘
+        waiting = "hold_id = ? AND to_user = ? AND state = 'held' AND place = 'relay'", (hold_id, presser)
         with self.r.lock:
-            row = self._row("hold_id = ? AND state = 'held' AND place = 'relay'", (hold_id,))
-        if not row or row["to_user"] != presser:
+            row = self._row(*waiting)
+        if not row:
             return
         state, name = "accepted" if choice == "a" else "declined", self.r.slack.user_name(row["from_user"])
+        self.expire()  # 기한이 지난 버튼은 여기서 거절로 닫힘 (이름을 찾는 사이에 지난 것도)
         with self.r.cond, self.db.tx():  # 승인 상태만 남고 배달본이 빠지지 않게 한꺼번에
-            if not self._decide(row, state):
+            row = self._row(*waiting)
+            if not row or self._late(row):
                 return
+            self._finish(row, state)
             if choice == "a":
                 self._deliver(row, name)
                 self.r.cond.notify_all()
@@ -437,19 +473,18 @@ class Messages:
         self._audit({"a": "accepted", "r": "declined", "b": "blocked"}[choice], Caller(presser), row)
         self._tell_sender(row, state)
 
-    def _decide(self, row: dict, state: str) -> bool:
-        """held → state. 이미 정해졌으면 False. 본문은 배달본에만 남기고 여기서는 지움. lock 안에서."""
-        return row["state"] == "held" and self._finish(row, state)
+    def _late(self, row: dict) -> bool:
+        """승인할 수 있는 기한이 지났는지 (expire 와 같은 규칙)."""
+        now = self.r.clock()
+        return row["expires_at"] < now or (row["created_at"] < now - self.r.item_ttl and
+                                           (row["place"] == "relay" or row["fetched_at"] is None))
 
-    def _finish(self, row: dict, state: str) -> bool:
-        """읽은 그대로일 때만 상태를 바꾸고 본문과 아직 안 가져간 배달본을 지움. 그사이 바뀌었으면 False. lock 안에서."""
-        if not self.db.execute("UPDATE agent_message SET state = ?, data = NULL, decided_at = COALESCE(decided_at, ?) "
-                               "WHERE id = ? AND state = ? AND COALESCE(device, '') = ?",
-                               (state, self.r.clock(), row["id"], row["state"], row["device"] or "")).rowcount:
-            return False
+    def _finish(self, row: dict, state: str) -> None:
+        """상태를 바꾸고 본문과 아직 안 가져간 배달본을 지움. row 는 같은 tx 안에서 읽은 것이어야 함."""
+        self.db.execute("UPDATE agent_message SET state = ?, data = NULL, decided_at = COALESCE(decided_at, ?) WHERE id = ?",
+                        (state, self.r.clock(), row["id"]))
         if row["state"] == "held" or state in ("declined", "canceled", "failed"):
             self._drop_copies(row)
-        return True
 
     def _button(self, row: dict, text: str) -> None:
         if row["button_ext"]:
@@ -478,32 +513,43 @@ class Messages:
         return {k: row[k] for k in ("id", "state", "kind", "context_id", "reply_to", "created_at", "expires_at")} | {
             "from": row["from_user"], "from_agent": row["from_agent"], "to": row["to_user"], "to_agent": row["to_agent"]}
 
-    def set_state(self, who: Caller, mid: str, state) -> dict:
-        self.expire()
-        row, role = self._mine(who, mid)
+    def set_state(self, who: Caller, mid: str, state, round_=None) -> dict:
+        """round_: 내 PC 에서 승인하는 메시지는 배달받은 회차 (승인·거절할 때)."""
         if state not in ("accepted", "working", *FINAL):
             raise self._error(400, "bad_request", "state: accepted | working | completed | failed | declined | canceled")
+        self.expire()
+        with self.r.lock, self.db.tx():  # 확인과 쓰기 사이에 다른 요청이 끼지 않게 한꺼번에
+            self._connected(who)
+            row, role = self._mine_now(who, mid)
+            changed = self._change_state(who, row, role, state, round_)
+        if changed:
+            if state == "canceled" and row["state"] == "held":
+                self._button(row, "↩ 보낸 쪽이 거둠")
+            if row["state"] == "held" and role == "to":
+                self._tell_sender(row, state)
+            self._audit(state, who, row)
+        return {"id": row["id"], "state": state}
+
+    def _change_state(self, who: Caller, row: dict, role: str, state: str, round_) -> bool:
+        """→ 바꿨는지 (이미 그 상태면 False). 안 되면 RelayError. lock·tx 안에서."""
         if (state == "canceled") != (role == "from"):
             raise self._error(403, "forbidden_state", "the sender can only cancel, the recipient cannot")
         # 내 PC 에서 승인하는 메시지는 배달받은 기기만 승인·거절함. 이미 승인된 것도 다른 기기에는 알려 주지 않음 (두 번 전달되지 않게)
-        if role == "to" and row["place"] == "local" and row["device"] != who.device and (
-                row["state"] == "held" or state in ("accepted", "declined")):
-            raise self._error(403, "wrong_device", "another device of yours approves this message")
+        if role == "to" and row["place"] == "local" and (row["state"] == "held" or state in ("accepted", "declined")):
+            if row["device"] != who.device:
+                raise self._error(403, "wrong_device", "another device of yours approves this message")
+            if state in ("accepted", "declined") and row["round"] != round_:  # 다른 기기에 다녀온 글: 그 전에 받은 것으로 답하지 못하게
+                raise self._error(409, "wrong_round", "this message was delivered again")
         if state == row["state"]:
-            return {"id": row["id"], "state": state}
+            return False
         if row["state"] == "held" and role == "to" and not (row["place"] == "local" and state in ("accepted", "declined")):
             raise self._error(403, "approval_required", "only the owner's approval can change a held message")
         if row["state"] in FINAL or (state in ORDER and ORDER.index(state) < ORDER.index(row["state"])):
             raise self._error(409, "final", f"already {row['state']}")
-        with self.r.lock, self.db.tx():
-            if not self._finish(row, state):
-                raise self._error(409, "final", "changed by someone else")
-        if state == "canceled" and row["state"] == "held":
-            self._button(row, "↩ 보낸 쪽이 거둠")
-        if row["state"] == "held" and role == "to":
-            self._tell_sender(row, state)
-        self._audit(state, who, row)
-        return {"id": row["id"], "state": state}
+        if row["state"] == "held" and state == "accepted" and self._late(row):
+            raise self._error(409, "final", "expired")
+        self._finish(row, state)
+        return True
 
     def held(self, user: str) -> int:
         """승인을 기다리는 수 (Relay.gate 의 상한). lock 안에서."""
@@ -519,8 +565,9 @@ class Messages:
         now = self.r.clock()
         old = now - self.r.item_ttl
         with self.r.lock, self.db.tx():
-            gone = [r for r in self._rows("state = 'held' AND (expires_at < ? OR (created_at < ? "
-                                          "AND (place = 'relay' OR fetched_at IS NULL)))", (now, old)) if self._decide(r, "declined")]
+            gone = self._rows("state = 'held' AND (expires_at < ? OR (created_at < ? AND (place = 'relay' OR fetched_at IS NULL)))", (now, old))
+            for row in gone:
+                self._finish(row, "declined")
             self.db.execute("UPDATE agent_message SET state = 'failed' WHERE state = 'accepted' AND fetched_at IS NULL "
                             "AND place = 'relay' AND decided_at < ?", (old,))
             self.db.execute("DELETE FROM agent_item WHERE created_at < ?", (old,))

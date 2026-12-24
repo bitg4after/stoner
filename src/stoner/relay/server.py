@@ -721,12 +721,8 @@ class Relay:
             raise RelayError(404, "user_unknown", "no linked user by that name or ID")
         rid, _ = target
         self.gate(user_id, rid)
-        with self.lock:
-            local = self.messages._place(rid)[0] == "local"
-        if local:  # 받는 사람이 자기 PC 에서 승인함 → Slack 에 본문을 올리지 않고 그 기기로
-            mid = self.messages.send(messages.Caller(user_id), {"id": str(uuid.uuid4()), "to": rid, "kind": "task", "text": text},
-                                     gated=True)["id"]
-            return {"external_id": f"m:{mid}", "user_id": rid}
+        if local := self._send_local(user_id, rid, text):
+            return local
         dm = self._dm(rid)
         sender_name = self.slack.user_name(user_id)
         try:  # 사칭을 알아보기 쉽게 이메일도 (users:read.email 스코프가 있을 때만 옴)
@@ -734,6 +730,8 @@ class Relay:
         except RelayError:
             email = None
         who = f"{user_id}, {email}" if email else user_id
+        if local := self._send_local(user_id, rid, text):  # Slack 을 부르는 사이에 바꿈
+            return local
         # 머리는 마크다운 → mrkdwn 변환을 거치므로 <@ID> 멘션 대신 이름·ID 를 글자로 씀. 본문은 보고 승인할 글이라 글자 그대로
         ext, ts = self._slack(self.slack.post, dm, f"📨 {sender_name} ({who}) 이 stoner 로 보냄\n{literal(text)}", None, footer)
         item = Inbound(channel="slack", external_id=ext, thread_ref=ext, author_id=user_id, author_name=sender_name,
@@ -750,6 +748,15 @@ class Relay:
         with self.lock:
             self.db.execute("UPDATE hold SET button_ext = ? WHERE id = ?", (button_ext, hold_id))
         return {"external_id": ext, "user_id": rid}
+
+    def _send_local(self, user_id: str, rid: str, text: str) -> dict | None:
+        """받는 사람이 자기 PC 에서 승인하면 Slack 에 본문을 올리지 않고 그 기기로. 아니면 None."""
+        with self.lock:
+            if self.messages._place(rid)[0] != "local":
+                return None
+        mid = self.messages.send(messages.Caller(user_id), {"id": str(uuid.uuid4()), "to": rid, "kind": "task", "text": text},
+                                 gated=True)["id"]
+        return {"external_id": f"m:{mid}", "user_id": rid}
 
     def _dm(self, user_id: str) -> str:
         with self.lock:
@@ -853,12 +860,14 @@ class Relay:
     def _recipient_allows(self, rid: str, sender: str) -> bool:
         """받는 사람 정책. blacklist(기본): deny 목록에 없으면 허용 / whitelist: allow 목록에 있어야 허용."""
         with self.lock:
-            row = self.db.execute("SELECT mode FROM peer_mode WHERE user_id = ?", (rid,)).fetchone()
-            if (row[0] if row else "blacklist") == "whitelist":
-                return bool(self.db.execute("SELECT 1 FROM allow WHERE user_id = ? AND allowed_user = ?",
-                                            (rid, sender)).fetchone())
-            return not self.db.execute("SELECT 1 FROM deny WHERE user_id = ? AND denied_user = ?",
-                                       (rid, sender)).fetchone()
+            return self.allows_now(rid, sender)
+
+    def allows_now(self, rid: str, sender: str) -> bool:
+        """_recipient_allows 와 같음. lock 안에서."""
+        row = self.db.execute("SELECT mode FROM peer_mode WHERE user_id = ?", (rid,)).fetchone()
+        if (row[0] if row else "blacklist") == "whitelist":
+            return bool(self.db.execute("SELECT 1 FROM allow WHERE user_id = ? AND allowed_user = ?", (rid, sender)).fetchone())
+        return not self.db.execute("SELECT 1 FROM deny WHERE user_id = ? AND denied_user = ?", (rid, sender)).fetchone()
 
     def _resolve_refs(self, refs) -> list[str]:
         if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
@@ -1175,7 +1184,8 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and found.group(2):
                 who = self._caller()
                 r.throttle("write", who.user)
-                return r.messages.set_state(who, found.group(1), self._json().get("state"))
+                d = self._json()
+                return r.messages.set_state(who, found.group(1), d.get("state"), d.get("round"))
         raise RelayError(404, "not_found", f"{method} {path}")
 
     @staticmethod

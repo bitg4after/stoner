@@ -288,6 +288,7 @@ CREATE TABLE IF NOT EXISTS relay_message (
     route           TEXT,               -- in: 받을 때 정한 승인 위치 relay | local. 설정을 바꿔도 이 글은 그대로
     key_fp          TEXT,               -- in: 서명을 확인한 키의 지문 (없으면 서명 없이 받음)
     expires_at      REAL,               -- in: 이 시각이 지나면 승인 안 됨
+    round           INTEGER,            -- in: local — 배달 회차. 다른 PC 에 다녀오면 새 회차로 다시 옴 (ref 도 다름)
     approved_at     REAL,               -- in: local — 사용자가 [승인] 을 누른 때 (relay 확인 전)
     card_thread     TEXT,               -- in: 주 채널에 올린 승인 글
     card            TEXT,

@@ -936,6 +936,9 @@ def _route_peer(conn: sqlite3.Connection, m: Inbound, text: str, now: float) -> 
         return Routed("ignored", reply=t("텍스트만 받음"))
     local = relay_trust.is_local(conn, m)
     if m.approved and not local:
+        if why := relay_trust.stale(conn, m.external_id, now):  # 서명을 확인한 뒤 키를 폐기했을 수 있음
+            relay_trust.close(conn, m.external_id, why)
+            return Routed("rejected")
         msg_id = peer.deliver_approved(conn, m.channel, m.author_name or m.author_id, relay_trust.sender_address(m, m.relay or {}),
                                        relay_trust.context(conn, m.external_id) + text, now, ROLE)
         return Routed("routed", message_id=msg_id)
@@ -1131,9 +1134,12 @@ def ingest(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, c
     """받은 말을 기록·분류하고 커서를 저장. 이미 받은 것(channel, external_id)은 건너뜀 → 몇 번을 다시 받아도 같은 결과.
     done: 같은 배치를 잠김 뒤 다시 적재할 때 넘김. 앞 회차에 커밋된 말의 결과(회신)가 여기 남아 있어야 함 —
     다시 적재하면 그 말은 이미 받은 것으로 건너뛰어 결과가 새로 생기지 않기 때문."""
+    from stoner.peer import is_button as is_peer_button
     done = [] if done is None else done
     for m in items:
         with conn:
+            if m.peer or (m.callback_id and is_peer_button(m.text)):  # 승인 판정(키·기한·상태)과 기록 사이에 다른 프로세스가 못 바꾸게
+                conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM inbound WHERE channel = ? AND external_id = ?",
                             (m.channel, m.external_id)).fetchone():
                 continue

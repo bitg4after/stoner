@@ -150,18 +150,18 @@ def answer_button(conn, channel: str, data: str, now: float, dispatcher: str
                        "AND external_id = ? AND status = ?", (channel, ref, HELD)).fetchone()
     if not row:
         return t("이미 처리됨"), None, None
-    from stoner import relay_trust
+    from stoner import ingress, relay_trust
     pressed, (uid, name, channel) = channel, row
     name, h = one_line(name or uid), relay_trust.held(conn, ref)
     local = bool(h) and h["route"] == "local"
-    if local and pressed == "relay":  # 받을 때 정한 승인 위치. relay 로 온 버튼 누름은 지어낼 수 있음
+    if local and ingress.relay_channel(conn, pressed):  # 받을 때 정한 승인 위치. relay 로 온 버튼 누름은 지어낼 수 있음
         return t("승인은 개인 대화 채널에서만 받음"), None, None
     if (h and h["approved_at"]) or (pressed != channel and not local):
         return t("이미 처리됨"), None, None
     if kind == APPROVE:
         if why := relay_trust.stale(conn, ref, now):
             done = relay_trust.close(conn, ref, why)
-        elif local and h["relay_id"]:  # relay 에서 이 PC 의 승인으로 확정한 뒤 전달 (relay_trust._settle)
+        elif local:  # relay 에서 이 PC 의 승인으로 확정한 뒤 전달 (relay_trust._settle)
             conn.execute("UPDATE relay_message SET approved_at = ? WHERE direction = 'in' AND ref = ?", (now, ref))
             return None, t("⏳ 승인 누름 — relay 에 확인한 뒤 dispatcher 로 전달"), None
         else:

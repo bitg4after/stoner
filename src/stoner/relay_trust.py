@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import re
+import time
 import secrets
 import uuid
 
@@ -53,6 +54,10 @@ _EN = {
     "보낸 사람의 키를 더는 믿지 않음": "the sender's key is no longer trusted",
     "기한이 지남": "expired",
     "보낸 쪽이 거뒀거나 기한이 지났거나 다른 PC 에서 처리함": "withdrawn by the sender, expired, or handled on another PC",
+    "다시 배달됨 → 새로 올라온 승인 글에서 처리": "delivered again → use the new approval post",
+    "📥 이 PC 에서 승인할 요청 {n}건이 있음. 지금 대화 창구가 공유 relay 뿐이라 본문과 버튼을 올리지 않음 → 개인 앱이나 Telegram 을 연결하면 그쪽에 승인 글이 뜸":
+        "📥 {n} request(s) to approve on this PC. Your only chat channel is the shared relay, so the text and buttons are not posted here "
+        "→ connect your own app or Telegram to get the approval posts there",
     "🚫 전달하지 않음: {why}": "🚫 Not delivered: {why}",
     "받는 에이전트": "to agent", "종류": "kind",
     "question": "question", "task": "task", "reply": "reply",
@@ -342,20 +347,32 @@ def _check(conn, ch, m: Inbound, info: dict, me: set[str], now: float) -> str:
 
 def record(conn, m: Inbound, now: float) -> str | None:
     """받은 글의 확인 결과를 남김 → 거부 이유 또는 None. ingest 의 트랜잭션 안 (중복 기록이 받은 기록과 함께 커밋되게)."""
-    info = m.relay or {}
+    info, local = m.relay or {}, is_local(conn, m)
     refused = info.get("refused")
-    if not refused and info.get("seen"):
-        conn.execute("DELETE FROM relay_seen WHERE expires_at < ?", (now,))
-        if not conn.execute("INSERT OR IGNORE INTO relay_seen (fingerprint, message_id, expires_at) VALUES (?, ?, ?)",
-                            info["seen"]).rowcount:
+    if not refused and info.get("id"):
+        # 다른 PC 에 다녀온 글(회차가 더 큼)은 다시 받음. 이 PC 에서 전달했거나 거절한 적이 있으면 안 받음 (relay 가 회차를 지어내도 한 번만)
+        before = conn.execute("SELECT i.status = 'held' OR r.state = 'gone', COALESCE(r.round, 0) FROM relay_message r JOIN inbound i ON i.external_id = r.ref "
+                              "AND i.peer = 1 WHERE r.direction = 'in' AND r.relay_id = ? AND r.ref <> ?", (info["id"], m.external_id)).fetchall()
+        again = bool(before) and local and all(undelivered and round_ < (_round(info) or 0) for undelivered, round_ in before)
+        new = not before
+        if info.get("seen"):
+            conn.execute("DELETE FROM relay_seen WHERE expires_at < ?", (now,))
+            new = conn.execute("INSERT OR IGNORE INTO relay_seen (fingerprint, message_id, expires_at) VALUES (?, ?, ?)",
+                               info["seen"]).rowcount and new
+        if not new and not again:
             refused = t("이미 받은 글이 다시 옴")
     until = info.get("expires_at")
     until = min(until, now + MESSAGE_TTL) if type(until) in (int, float) else now + MESSAGE_TTL
     conn.execute("INSERT OR IGNORE INTO relay_message (direction, ref, relay_id, address, sender, to_agent, kind, refused, route, key_fp, "
-                 "expires_at, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "expires_at, round, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (m.external_id, info.get("id"), sender_address(m, info), label(m, info), info.get("to_agent"), info.get("kind"), refused,
-                  "local" if is_local(conn, m) else "relay", info["seen"][0] if info.get("seen") else None, until, now))
+                  "local" if local else "relay", info["seen"][0] if info.get("seen") else None, until,
+                  _round(info), now))
     return refused
+
+
+def _round(info: dict) -> int | None:
+    return info["round"] if type(info.get("round")) is int else None
 
 
 def is_local(conn, m: Inbound) -> bool:
@@ -384,6 +401,12 @@ def stale(conn, ref: str, now: float) -> str | None:
     if not h["key_fp"] and keys:
         return t("서명이 없음 (이 상대는 서명해서 보내던 사람)")
     return None
+
+
+def _redelivered(conn, ref: str) -> bool:
+    """같은 글이 새 회차로 다시 와 있는지 → 이 승인 글과 여기서 누른 기록은 더 쓰지 않음."""
+    return conn.execute("SELECT 1 FROM relay_message old JOIN relay_message new ON new.direction = 'in' AND new.relay_id = old.relay_id "
+                        "AND new.rowid > old.rowid AND new.refused IS NULL WHERE old.direction = 'in' AND old.ref = ?", (ref,)).fetchone() is not None
 
 
 def close(conn, ref: str, why: str) -> str:
@@ -456,17 +479,18 @@ def _settle(conn, ch, relay, now: float, log) -> None:
     """주 채널에서 승인할 글: 사용자가 [승인] 을 누른 것은 relay 에서 이 PC 의 승인으로 확정한 뒤 전달하고 (거뒀거나 만료됐거나 다른 PC 로
     옮겨 간 글, 두 번 전달을 막음), 키가 폐기되거나 기한이 지난 글은 닫음. relay 의 답만으로는 승인되지 않음 — 누른 기록이 있어야 함."""
     from stoner import ingress, peer
-    for ref, relay_id, approved_at, card_thread, card in conn.execute(
-            "SELECT r.ref, r.relay_id, r.approved_at, r.card_thread, r.card FROM relay_message r JOIN inbound i ON i.external_id = r.ref "
+    for ref, relay_id, round_, approved_at, card_thread, card in conn.execute(
+            "SELECT r.ref, r.relay_id, r.round, r.approved_at, r.card_thread, r.card FROM relay_message r JOIN inbound i ON i.external_id = r.ref "
             "AND i.peer = 1 WHERE r.direction = 'in' AND r.route = 'local' AND i.status = ? ORDER BY r.created_at", (peer.HELD,)).fetchall():
-        why, gone = stale(conn, ref, now), False
+        gone = _redelivered(conn, ref)
+        why = t("다시 배달됨 → 새로 올라온 승인 글에서 처리") if gone else stale(conn, ref, now)
         if not why and not approved_at:
             continue
         if not why and relay_id:
             if now < _retry_at.get(ref, 0):
                 continue
             try:
-                relay.set_message_state(relay_id, "accepted")
+                relay.set_message_state(relay_id, "accepted", round_)
             except ChannelError as e:
                 if not _permanent(e):
                     _retry_at[ref] = now + 30
@@ -475,14 +499,18 @@ def _settle(conn, ch, relay, now: float, log) -> None:
                 why, gone = t("보낸 쪽이 거뒀거나 기한이 지났거나 다른 PC 에서 처리함"), True
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            why = why or stale(conn, ref, now)  # relay 에 묻는 사이에 폐기했을 수 있음
+            # relay 에 묻는 사이에 키를 폐기했거나 기한이 지났거나 다시 배달됐을 수 있음 → 쓰기 잠금을 잡은 뒤 지금 시각으로 다시 봄
+            now = time.time()
+            if not why and (gone := _redelivered(conn, ref)):
+                why = t("다시 배달됨 → 새로 올라온 승인 글에서 처리")
+            why = why or stale(conn, ref, now)
             if why:
                 text = close(conn, ref, why)
             else:
                 text = peer.approve(conn, ref, now, ingress.ROLE)
             if gone or not why:  # gone: relay 쪽은 이미 정해짐 → 더 알리지 않음
                 conn.execute("UPDATE relay_message SET state = ? WHERE direction = 'in' AND ref = ?", ("gone" if gone else "accepted", ref))
-        if card and (edit := getattr(ch, "edit_message", None)):
+        if card and not ingress.relay_channel(conn, ch.name) and (edit := getattr(ch, "edit_message", None)):
             try:
                 edit(card_thread, card, text)
             except ChannelError as e:
@@ -500,6 +528,14 @@ def _notify(conn, ch, now: float) -> None:
     thread, card = ingress.default_thread(conn, ch.name), None
     if not thread or not getattr(ch, "send_buttons", None):
         return
+    # 내 PC 에서 승인하는 글은 공유 relay 에 올리지 않음 (relay 가 본문을 보고 버튼 누름도 지어낼 수 있음) → 다른 창구가 생길 때까지 둠
+    if ingress.relay_channel(conn, ch.name):
+        kept = [w[0] for w in waiting if not w[4]]
+        waiting = [w for w in waiting if w[4]]
+        if set(kept) - _shared_told:
+            ch.reply(thread, t("📥 이 PC 에서 승인할 요청 {n}건이 있음. 지금 대화 창구가 공유 relay 뿐이라 본문과 버튼을 올리지 않음 → "
+                               "개인 앱이나 Telegram 을 연결하면 그쪽에 승인 글이 뜸", n=len(kept)), None)
+            _shared_told.update(kept)
     for ref, sender, to_agent, kind, refused, text, name in waiting:
         if refused:
             told = conn.execute("SELECT 1 FROM relay_message WHERE direction = 'in' AND sender = ? AND refused = ? AND notified_at > ?",
@@ -520,21 +556,24 @@ def _notify(conn, ch, now: float) -> None:
                          (now, thread, None if refused else card, ref))
 
 
+_shared_told: set[str] = set()  # 공유 앱에는 카드를 못 올린다고 알린 글
+
+
 _STATES = {"submitted": "accepted", "accepted": "accepted", "working": "working", "completed": "completed", "failed": "failed",
            "declined": "declined"}
 
 
 def _report(conn, relay, now: float) -> None:
     """받은 메시지가 여기서 어떻게 됐는지 relay 에 알림 (보낸 쪽이 GET /v1/messages/<id> 로 봄)."""
-    for ref, relay_id, told, status, state in conn.execute(
-            "SELECT r.ref, r.relay_id, r.state, i.status, m.state FROM relay_message r JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 "
+    for ref, relay_id, round_, told, status, state in conn.execute(
+            "SELECT r.ref, r.relay_id, r.round, r.state, i.status, m.state FROM relay_message r JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 "
             "LEFT JOIN message m ON m.id = i.message_id WHERE r.direction = 'in' AND r.relay_id IS NOT NULL AND r.created_at > ? "
             "AND COALESCE(r.state, '') NOT IN ('completed', 'failed', 'declined', 'canceled', 'gone')", (now - MESSAGE_TTL,)).fetchall():
         want = "declined" if status in ("rejected", "declined") else _STATES.get(state) if status == "routed" else None
         if not want or want == told or now < _retry_at.get(ref, 0):
             continue
         try:
-            relay.set_message_state(relay_id, want)
+            relay.set_message_state(relay_id, want, round_)
         except ChannelError as e:
             if not _permanent(e):
                 raise
