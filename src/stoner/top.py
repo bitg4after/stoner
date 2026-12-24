@@ -238,6 +238,8 @@ _EN = {
     "열 수 없는 항목": "nothing to open", "보내기 취소": "send cancelled", "빈 메시지": "empty message",
     "답 보냄 · 읽으면 할 일 목록에 표시됨": "Answer sent · the task list shows when it is read",
     "#{mid} 보냄 · 우편함 저장, 수신 미확인": "#{mid} queued · receipt pending",
+    "확인창이 닫혀 보내지 않음 · 다시 보내면 메시지로 감 · 초안 유지": "The prompt has closed · not sent · send again to send it as a message · draft kept",
+    "허용·거부는 메시지로 보낼 수 없음 · 확인창에서 답하세요 · 초안 유지": "Allow or deny cannot be sent as a message · answer in the prompt · draft kept",
     "대상 변경 또는 종료 · 전송 안 함 · 초안 유지": "Target changed or ended · not sent · draft kept",
     "저장 실패 · 초안 유지": "Could not save · draft kept",
     "초안 보관": "Draft kept", "Esc 초안 보관": "Esc keep draft",
@@ -2864,7 +2866,8 @@ class App:
                 if c["mode"] == "stoner":
                     with conn:
                         mid, wake = top_message.send(conn, c["sid"], text, time.time(), subject=text[:40],
-                                                     reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"))
+                                                     reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"),
+                                                     prompted=c.get("prompted", False))
                     answered = conn.execute("SELECT json_extract(payload, '$.answered.task') FROM event_log WHERE kind = 'top_message' "
                                             "AND summary = ? ORDER BY rowid DESC LIMIT 1", (mid,)).fetchone()[0]
                 else:
@@ -2877,6 +2880,14 @@ class App:
                     ).fetchone():
                         self.message = t("확인 대기·보호 세션에는 직접 입력할 수 없음")
                         return
+            except top_message.PromptClosed:
+                c["prompted"] = False  # the same words again are a message
+                self.message = t("확인창이 닫혀 보내지 않음 · 다시 보내면 메시지로 감 · 초안 유지")
+                return
+            except top_message.DecideInPrompt:
+                c["prompted"] = True
+                self.message = t("허용·거부는 메시지로 보낼 수 없음 · 확인창에서 답하세요 · 초안 유지")
+                return
             except top_message.StaleTarget:
                 self.message = t("대상 변경 또는 종료 · 전송 안 함 · 초안 유지")
                 return
@@ -2946,6 +2957,12 @@ class App:
         return (c["sid"], c.get("reply_to"), bound.get("task"), bound.get("epoch"), bound.get("question"), c.get("quote"))
 
     def message_session(self, sid, **extra):
+        conn = store.connect()
+        try:
+            prompted = conn.execute("SELECT 1 FROM session_wait WHERE session_id=? AND reason='permission' AND cleared_at IS NULL",
+                                    (sid,)).fetchone() is not None
+        finally:
+            conn.close()
         if not extra:
             conn = store.connect()
             try:
@@ -2956,7 +2973,7 @@ class App:
                     extra = {"reply_to": task.handoff_id, "binding": top_message.binding(conn, task)}
             finally:
                 conn.close()
-        c = {"sid": sid, "text": "", "mode": "stoner", **extra}
+        c = {"sid": sid, "text": "", "mode": "stoner", **({"prompted": True} if prompted else {}), **extra}
         c["text"] = self.drafts.pop(self.draft_key(c), "")
         self.compose = c
 

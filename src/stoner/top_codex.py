@@ -16,7 +16,7 @@ import subprocess
 import threading
 import time
 
-from stoner import codex_telegram as rpc, guard_exception, i18n, incident, readonly, top_web, top_web_write
+from stoner import codex_telegram as rpc, guard_exception, i18n, incident, readonly, top_message, top_web, top_web_write
 
 t = i18n.translator(
     {
@@ -138,6 +138,8 @@ class Thread:
         body, mode = data["body"], data["mode"]
         if not isinstance(body, str) or not body.strip() or len(body) > 4000:
             raise ValueError
+        if top_message.decides(body) and any(card["kind"] == "permission" for card in self.pending.values()):
+            raise top_web_write.Rejected(409, "decideInPrompt")  # queued, it would be read after the answer
         can_start = not self.turn and (mode == "start" or (mode == "plan" and self.model))
         can_steer = mode == "steer" and self.turn and not self.pending
         if mode == "queue" and self.turn and not self.queued:

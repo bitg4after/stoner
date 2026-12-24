@@ -67,7 +67,8 @@ const labels = {
     noWaitingNote: "대기 대상 미기록",
     availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
     recommendedSessions: "추천 세션", recentActivity: "최근 활동 순", searchResults: "검색 결과",
-    invalid: "입력값을 확인해 주세요.", conflict: "다른 곳에서 수정된 항목. 닫은 뒤 다시 열어 주세요.",
+    invalid: "입력값을 확인해 주세요.", decideInPrompt: "보내지 않았습니다. 허용과 거부는 메시지가 아니라 확인창에서 답하세요.",
+    promptClosed: "확인창이 닫혀 보내지 않았습니다. 다시 보내면 메시지로 갑니다.", conflict: "다른 곳에서 수정된 항목. 닫은 뒤 다시 열어 주세요.",
     missingRow: "해당 항목을 찾을 수 없음.", protected: "보호된 항목은 웹에서 편집할 수 없음.",
     writeDenied: "서버에 DB 쓰기 권한이 없어 저장하지 못함.",
     writeBusy: "DB를 다른 작업에서 사용 중. 잠시 후 다시 시도해 주세요.",
@@ -166,7 +167,8 @@ const labels = {
     noWaitingNote: "Waiting session not recorded",
     availableTags: "Available tags", noTagMatch: "No matching tags",
     recommendedSessions: "Suggested sessions", recentActivity: "By recent activity", searchResults: "Search results",
-    invalid: "Check the entered values.", conflict: "This item changed elsewhere. Close and reopen the editor.",
+    invalid: "Check the entered values.", decideInPrompt: "Not sent. Allow or deny in the prompt, not in a message.",
+    promptClosed: "Not sent: the prompt has closed. Send again to send it as a message.", conflict: "This item changed elsewhere. Close and reopen the editor.",
     missingRow: "This item is unavailable.", protected: "This item is protected from web edits.",
     writeDenied: "The server does not have permission to write to the database.",
     writeBusy: "The database is busy. Try again in a moment.",
@@ -484,7 +486,9 @@ function refreshTaskSummaries() {
       const person = latest === worker ? row.cells[3] : words().dispatcherRole;
       const by = latest.mine ? (language === "ko" ? "나" : "You") + " → " + person : person;
       const openDesk = latest === desk.last;
-      const snippet = node(openDesk ? "button" : "span", by + " · " + latest.text.replace(/\s+/g, " ").slice(0, 121));
+      const snippet = node(openDesk ? "button" : "span", latest.decision ? (language === "ko" ? "나 → " + person + " · " + (latest.decision === "allow" ? "✓ 허용함" : "✕ 거부함") :
+        "You → " + person + " · " + (latest.decision === "allow" ? "✓ Allowed" : "✕ Denied")) :
+        by + " · " + latest.text.replace(/\s+/g, " ").slice(0, 121));
       snippet.className = "task-snippet";
       if (openDesk) {
         snippet.type = "button";
@@ -2348,7 +2352,7 @@ function approvalPanel(ask) {
       if (!review.open || !consent.checked || confirm.disabled) return;
       confirm.disabled = true;
       review.close();
-      if (view === before && usable()) press("2");
+      if (view === before && usable()) press("2", true);
     };
     review.onclose = () => {
       if (review.open) return;
@@ -2398,8 +2402,8 @@ function approvalPanel(ask) {
     const command = node("pre", details.command);
     command.dir = "ltr";
     summary.append(reason, heading, command);
-    keys.append(button("approval-once", words().allowOnce, () => press("1")),
-      button("approval-deny", words().deny, () => press(details.deny)));
+    keys.append(button("approval-once", words().allowOnce, () => press("1", true)),
+      button("approval-deny", words().deny, () => press(details.deny, false)));
     if (details.prefix) keys.append(button("approval-scope", words().reviewScope + " ›", reviewScope));
     // On a small display sticky choices can sit over the tail. Make that overflow explicit.
     requestAnimationFrame(() => {
@@ -2431,7 +2435,7 @@ function approvalPanel(ask) {
       status.textContent = words().offline;
     } finally { busy = refresh.disabled = false; }
   }
-  async function press(key) {
+  async function press(key, allow) {
     if (!usable()) return;
     const {hash, waitSince} = view;
     busy = refresh.disabled = true;
@@ -2441,7 +2445,8 @@ function approvalPanel(ask) {
     try {
       const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince}, crypto.randomUUID());
       if (ok && result.sent) {
-        status.textContent = tr("키 전달됨 · Codex의 처리 결과를 기다립니다.", "Key sent · waiting for Codex.");
+        const sent = allow === undefined ? tr("키 전달됨", "Key sent") : allow ? tr("✓ 허용 전달됨", "✓ Allow sent") : tr("✕ 거부 전달됨", "✕ Deny sent");
+        status.textContent = sent + tr(" · Codex의 처리 결과를 기다립니다.", " · waiting for Codex.");
       } else {
         invalidate();
         status.textContent = (words()[result.error] || result.result || words().saveFailed) + " " +

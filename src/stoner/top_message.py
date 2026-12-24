@@ -1,10 +1,42 @@
 """Top composes local mailbox events, never terminal keystrokes or permission answers."""
 
 import json
+import re
 
 from stoner import assignment, lanes, mailbox, shared, tasks, waittab
 
 DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
+
+
+# Words that only make sense as an answer to a permission prompt. A message cannot give that answer, and an agent that is
+# refused afterwards would still read "allow" from the user.
+_DECISION = re.compile(
+    r"(?:(?:네|넵|예|응|ㅇㅇ|ㅇㅋ|오케이|아니(?:요|오)?|안\s?돼(?:요)?|한\s?번만?|항상"
+    r"|(?:허용|허락|승인|거부|거절|진행|실행|계속)(?:해|함|합니다|할게요?)?(?:\s?(?:줘|줘요|요|주세요))?"
+    r"|ok|okay|yes|yep|y|no|nope|n|please|once|always|allow(?:ed)?|approved?|deny|denied|reject(?:ed)?|proceed|go|ahead|[123])"
+    r"(?:[\s.,!~]+|$))+", re.I)
+
+
+class DecideInPrompt(Exception):
+    """The session waits at a permission prompt and the text is only a yes or a no: it belongs in the prompt."""
+
+
+class PromptClosed(DecideInPrompt):
+    """It was written in front of a prompt that has closed since. Another prompt, or none, is what it would meet now."""
+
+
+def decides(text):
+    return len(text) <= 40 and _DECISION.fullmatch(text.strip()) is not None
+
+
+def check_decision(conn, sid, text, prompted=False):
+    """Refuse a bare yes or no while the session waits for a permission. prompted: the writer had a prompt in view."""
+    if not decides(text):
+        return
+    if conn.execute("SELECT 1 FROM session_wait WHERE session_id=? AND reason='permission' AND cleared_at IS NULL", (sid,)).fetchone():
+        raise DecideInPrompt
+    if prompted:
+        raise PromptClosed
 
 
 class StaleTarget(Exception):
@@ -165,7 +197,7 @@ def check(conn, sid, reply_to=None, bound=None, quote=None):
 
 
 def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None,
-         dispatch=None, wait_since=None):
+         dispatch=None, wait_since=None, prompted=False):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
     assignment.begin(conn)
     agent = check(conn, sid, reply_to, bound, quote)
@@ -173,6 +205,9 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         raise ValueError
     if note and mailbox.is_dispatcher(conn, sid):  # the dispatcher always wakes on events
         raise StaleTarget
+    # The dispatcher asks its own yes/no questions in chat, so what is sent through its panel stays a message.
+    if dispatch is None:
+        check_decision(conn, sid, body, prompted)
     question = (quote or bound.get("question")) if bound else None
     # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
     implied = wait_since is None and not note and (not quote or quote == (bound or {}).get("question"))

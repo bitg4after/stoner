@@ -218,6 +218,14 @@ def task_previews(conn, rows):
         line = " ".join(body.split())
         if line:
             previews[task] = {"id": mid, "time": ts, "mine": bool(mine), "text": line[:120] + ("…" if len(line) > 120 else "")}
+    # What was written in front of a permission prompt is not its answer. Say the answer that followed.
+    owners = {task: sid for task, sid, _ in targets}
+    for task, item in previews.items():
+        decided = item["mine"] and conn.execute(
+            "SELECT answer FROM remote_ask WHERE session_id=? AND kind='permission' AND state='done' AND answer IN ('y','n') "
+            "AND created_at<=? AND answered_at>=? ORDER BY answered_at DESC LIMIT 1", (owners[task], item["time"], item["time"])).fetchone()
+        if decided:
+            item["decision"] = "allow" if decided[0] == "y" else "deny"
     return previews
 
 

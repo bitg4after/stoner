@@ -198,7 +198,8 @@ def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> i
 
 
 def _message(conn, payload: dict, now: float, request_id=None):
-    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince"} != {"to", "subject", "body"}:
+    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "prompted"} != {"to", "subject", "body"} \
+            or payload.get("prompted", True) is not True:
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
     reply_to, bound, quote = payload.get("replyTo"), payload.get("binding"), payload.get("quote")
@@ -218,7 +219,8 @@ def _message(conn, payload: dict, now: float, request_id=None):
         raise ValueError
     return _enqueue(conn, payload, now, request_id, lambda receipt: top_message.send(
         conn, recipient, body, now, subject=subject.strip() or None, reply_to=reply_to, bound=bound,
-        quote=quote, note=payload.get("mode") == "note", receipt=receipt, wait_since=since),
+        quote=quote, note=payload.get("mode") == "note", receipt=receipt, wait_since=since,
+        prompted="prompted" in payload),
         bound is not None or since is not None)
 
 
@@ -236,6 +238,10 @@ def _enqueue(conn, payload, now, request_id, send, pinned):
             return previous["id"], False
     try:
         mid, wake = send((request_id, digest) if request_id else None)
+    except top_message.PromptClosed:
+        raise Rejected(409, "promptClosed") from None
+    except top_message.DecideInPrompt:
+        raise Rejected(409, "decideInPrompt") from None
     except top_message.StaleTarget:
         if pinned:
             raise Rejected(409, "targetChanged") from None

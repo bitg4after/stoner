@@ -91,6 +91,10 @@ _EN = {
     "메모 #{id} 남김": "memo #{id} saved",
     "열린 메모 없음": "no open memos",
     "#{id} → {to}": "#{id} → {to}",
+    "확인창이 닫혀 보내지 않음 — 할 말이 있으면 답장이 아닌 새 글로 보내 주세요":
+        "Not sent: the prompt has closed. To tell the session something, write a new message instead of a reply",
+    "보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
+        "Not sent: a message cannot allow or deny. Use the buttons of the prompt (get them again: /pending)",
     "사용법: /to <session:ID|ticket:KEY|worktree:경로|agent:이름|role:dispatcher> 내용":
         "usage: /to <session:ID|ticket:KEY|worktree:path|agent:name|role:dispatcher> text",
     "빈 메모": "empty memo",
@@ -742,6 +746,21 @@ def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float) 
     return msg_id
 
 
+def _decision_refused(conn, m: Inbound, sid: str, text: str) -> str | None:
+    """권한 확인창 앞에서 쓴 '허용'·'응' 은 그 세션에 메시지로 보내지 않음: 답이 되지 않고, 거부한 뒤에도 허락으로 읽힐 수 있음."""
+    from stoner import remote, top_message
+    if m.forwarded:
+        return None
+    ask = remote.posted_ask(conn, m.thread_ref, m.reply_to_ext)
+    try:
+        top_message.check_decision(conn, sid, text, prompted=bool(ask and ask["kind"] == "permission" and ask["session_id"] == sid))
+    except top_message.PromptClosed:
+        return t("확인창이 닫혀 보내지 않음 — 할 말이 있으면 답장이 아닌 새 글로 보내 주세요")
+    except top_message.DecideInPrompt:
+        return t("보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")
+    return None
+
+
 APPROVAL_COMMANDS = ("revoke", "approval")
 NO_SESSION_COMMANDS = (*APPROVAL_COMMANDS, "run")  # run: 승인 전용 대화에 쓸 말을 잘못 보낸 것이거나 끄기
 
@@ -887,11 +906,15 @@ def _route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
             to_type, _, to_value = addr.partition(":")
             if to_type not in ADDRESS_TYPES or not to_value or not body.strip():
                 return Routed("command", reply=t("사용법: /to <session:ID|ticket:KEY|worktree:경로|agent:이름|role:dispatcher> 내용"))
+            if to_type == "session" and (refused := _decision_refused(conn, m, to_value, body.strip())):
+                return Routed("command", reply=refused)
             msg_id = _send(conn, m, to_type, to_value, body.strip(), now)
             return Routed("routed", message_id=msg_id, reply=t("#{id} → {to}", id=msg_id, to=addr))
     note = None
     if sid := direct.linked(conn, m.channel, m.thread_ref):
         if direct.alive(conn, sid):
+            if refused := _decision_refused(conn, m, sid, text):
+                return Routed("command", reply=refused)
             msg_id = _send(conn, m, "session", sid, text, now)
             return Routed("routed", message_id=msg_id, react=REACTIONS["submitted"],
                           reply=direct.t("→ {name} (직접 연결)", name=remote._name(conn, sid)))

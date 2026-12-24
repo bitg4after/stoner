@@ -145,6 +145,8 @@ const conversation = (() => {
   function change() {
     const {draft} = current;
     draft.body = field.value;
+    // A bare "yes" written in front of a permission prompt must not be sent as a message, even when the prompt closes first.
+    draft.prompted = Boolean(draft.body.trim()) && (draft.prompted || current.row.ask?.kind === "permission");
     draft.mode = mode.value;
     draft.feedback = "";
     if (mode.value && draft.address === identity(current.row)) draft.rejected = false;
@@ -558,7 +560,7 @@ const conversation = (() => {
     const payload = direct ? {token: row.ask.token, answer: field.value.trim()} :
       draft.mode === "answer" ? {token: row.ask.token, text: field.value.trim()} :
       {...row.message, mode: draft.mode, body:field.value.trim()};
-    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""});
+    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""}, draft.prompted && {prompted:true});
     if (!direct && draft.quote) payload.quote = draft.quote.id;
     const signature = JSON.stringify(payload);
     const retry = signature === draft.signature;
@@ -567,6 +569,7 @@ const conversation = (() => {
       draft.signature = signature;
     }
     draft.sending = true;
+    let decide = false;
     update();
     try {
       const path = direct ? row.ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer` :
@@ -589,6 +592,7 @@ const conversation = (() => {
         if (!row.managed) originals.set(result.id, {body:payload.body, key});
         if (originals.size > 100) originals.delete(originals.keys().next().value);
         draft.body = "";
+        draft.prompted = false;
         draft.quote = draft.request = draft.signature = draft.suggestion = null;
         draft.savedId = result.id;
         if (personal && !row.managed && draft.mode !== "note") draft.until = Date.now() + 45000;
@@ -601,6 +605,8 @@ const conversation = (() => {
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {
         draft.rejected = result.error === "targetChanged" || result.error === "missingRow";
+        if (result.error === "decideInPrompt") draft.prompted = decide = true;
+        if (result.error === "promptClosed") draft.prompted = false;  // the same words again are a message
         draft.feedback = words()[result.error] || words().saveFailed;
       }
     } catch {
@@ -613,7 +619,9 @@ const conversation = (() => {
       if (current?.draft === draft) {
         field.value = draft.body;
         update();
-        if (form.contains(document.activeElement)) field.focus({preventScroll:true});
+        const control = decide && requests.querySelector("input:not(:disabled), button:not(:disabled)");
+        if (control) control.focus();
+        else if (form.contains(document.activeElement)) field.focus({preventScroll:true});
         // A lost response may have left a receipt placeholder in the history. A cached retry
         // has no new dashboard revision, so replace it with the original text from this tab.
         if (retry && !draft.error && !row.managed && !direct) {
