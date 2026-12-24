@@ -3758,3 +3758,32 @@ def test_a_session_that_became_the_dispatcher_loses_the_reopened_wait(env):
     ingress.assign(conn, "s1", 143.0)
     remote.flush(conn, ButtonChannel(), 160.0, CHAT)
     assert _waiting(conn) is None
+
+
+def test_a_main_prompt_keeps_its_button_when_a_subagent_asks_behind_it(env):
+    """대기는 세션에 하나라 뒤에 온 요청의 키로 바뀜 → 그 키가 하위 에이전트의 것이어도 앞의 창이 닫힌 것은 아님."""
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = dialog("touch main.txt")
+    main = _request(100.0, "Bash", {"command": "touch main.txt"})
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'sent', sent_at = 101 WHERE token = ?", (main,))
+    _request(105.0, "Bash", ONE, agent="a1")
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Read", "cwd": "/lab/proj", "tool_use_id": "r",
+                           "tool_input": {"file_path": "/lab/proj/b"}, "tool_response": {}, "agent_id": "a2"}, 110.0)
+    remote.flush(conn, ButtonChannel(), 112.0, CHAT)
+    assert _row(conn, main)["state"] == "sent"
+    assert "허용" in _tell(conn, main, "y", 120.0) and len(calls["keys"]) == 1
+
+
+def test_the_wait_stays_while_the_hook_waits_for_a_remote_answer(env):
+    """그동안에는 창이 없는 것이 정상."""
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = "❯ "
+    token = _request(100.0, "Bash", ONE, agent="a1")
+    with conn:
+        conn.execute("UPDATE remote_ask SET mode = 'hook', state = 'sent', sent_at = 101 WHERE token = ?", (token,))
+    for at in (134.0, 160.0):
+        remote.flush(conn, ButtonChannel(), at, CHAT)
+    assert _waiting(conn) and _row(conn, token)["state"] == "sent"

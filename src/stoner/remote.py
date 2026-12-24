@@ -2006,21 +2006,19 @@ def _confirmed(conn, row: dict, term: adapters.Term, deny: bool = False, shared:
 
 
 def _behind_another(conn, row: dict) -> bool:
-    """대기가 아직 열려 있음: 함께 부른 다른 도구가 끝나 활동이 생겼을 뿐, 이 창은 뒤에서 차례를 기다릴 수 있음.
-    하위 에이전트의 창 때문에 열린 대기는 본 대화의 요청이 남아 있다는 근거가 아님."""
+    """대기가 아직 열려 있음: 함께 부른 다른 도구가 끝나 활동이 생겼을 뿐, 이 창은 뒤에서 차례를 기다릴 수 있음."""
     return row["kind"] == "permission" and not row.get("closed_at") and not _asked_again(conn, row) and conn.execute(
         "SELECT 1 FROM session_wait w JOIN agent_session s USING (session_id) WHERE session_id = ? AND w.cleared_at IS NULL "
-        "AND w.reason = 'permission' AND w.since <= ? AND s.ended_at IS NULL AND s.continued_in IS NULL "
-        "AND (? OR NOT EXISTS (SELECT 1 FROM remote_ask a WHERE a.session_id = w.session_id AND a.wait_key = w.tool_use_id "
-        "AND a.agent_id IS NOT NULL))",
-        (row["session_id"], row["created_at"] + STALE_SLACK, bool(row.get("agent_id")))).fetchone() is not None
+        "AND w.reason = 'permission' AND w.since <= ? AND s.ended_at IS NULL AND s.continued_in IS NULL",
+        (row["session_id"], row["created_at"] + STALE_SLACK)).fetchone() is not None
 
 
 def _asked_again(conn, row: dict) -> bool:
-    """하위 에이전트의 같은 요청(도구·입력·폴더)이 다시 왔는지 → 앞의 것은 끝남. 거부·중단에는 끝남 기록이 없고, 대기의 키가 같아
-    대기로는 둘을 못 가름."""
+    """하위 에이전트의 같은 요청(도구·입력·폴더)이 다시 와서 열려 있는지 → 앞의 것은 끝난 것으로 봄. 거부·중단에는 끝남 기록이
+    없고, 대기의 키가 같아 대기로는 둘을 못 가름. 다시 온 것에 답했거나 끝났으면 앞의 것이 아직 떠 있을 수 있음 (두 하위 에이전트)."""
     return bool(row.get("agent_id")) and conn.execute(
-        "SELECT 1 FROM remote_ask WHERE session_id = ? AND wait_key IS ? AND cwd IS ? AND token <> ? AND created_at > ?",
+        "SELECT 1 FROM remote_ask WHERE session_id = ? AND wait_key IS ? AND cwd IS ? AND token <> ? AND created_at > ? "
+        "AND closed_at IS NULL AND NOT (state = 'done' AND answered_at IS NOT NULL)",
         (row["session_id"], row.get("wait_key"), row.get("cwd"), row["token"], row["created_at"] + GUARD_MERGE_SEC)).fetchone() is not None
 
 
@@ -2065,7 +2063,7 @@ def keep_subagent_waits(conn, now: float, screens: dict | None = None) -> None:
     role, screens = ingress.get_role(conn), {} if screens is None else screens
     asked: dict[str, list[dict]] = {}
     for row in _rows(conn, "agent_id IS NOT NULL AND kind = 'permission' AND closed_at IS NULL AND wait_key IS NOT NULL AND created_at > ? "
-                           "AND state <> 'reissued' "
+                           "AND state <> 'reissued' AND (mode IS NULL OR mode = 'away-key') "  # hook 이 답을 기다리는 동안에는 창이 없음
                            "AND session_id IN (SELECT session_id FROM agent_session WHERE ended_at IS NULL AND continued_in IS NULL) "
                            "ORDER BY created_at DESC", (now - PENDING_WINDOW,)):
         asked.setdefault(row["session_id"], []).append(row)
