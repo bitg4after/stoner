@@ -91,7 +91,9 @@ def test_the_warning_is_kept_for_real_doubt(command):
     f'printf %s "{V}" | docker login --password-stdin', f"python up.py --api_key {V}", f"htpasswd -nbB admin {V}", f"openssl passwd -6 {V}",
     f'echo "export password=aa,{V}" >> .env', f'curl -d "user=me&password=aa,{V}" x', f'psql "host=h password=aa,{V} user=u"',
     f"curl -d '{{\"password\":\"aa\\\"{V}\"}}' x",
-    f"gh secret set X <<< {V}", f"KEY={V} ./x", f"mysql -e 'ALTER USER u IDENTIFIED BY \"{V}\"'", f"aws x --secret-string {V}", f"zip -rP {V} a b", f"tool --auth {V}", f"tool -api-key {V}", f"tool --signing-key={V}",
+    f"gh secret set X <<< {V}", f"KEY={V} ./x", f"mysql -e 'ALTER USER u IDENTIFIED BY \"{V}\"'", f"aws x --secret-string {V}", f"zip -rP {V} a b", f"tool --auth {V}",
+    f'bash deploy.sh "DB_PASSWORD=my long {V}"', f'ssh h "DB_PASSWORD=\\"aa {V}\\" ./x"', f"ssh h 'DB_PASSWORD=aa\\ {V} ./x'",
+    f"tmux setenv 'DB_PASSWORD=aa {V}'", f"tmux new -e 'DB_PASSWORD=aa {V}'", f'zsh x "password=aa {V}"', f'tmux set-environment X "password=aa {V}"', f"tool -api-key {V}", f"tool --signing-key={V}",
     f"cat > c.yml <<EOF\npassword: aa {V}\nEOF",
     f"cat > k <<EOF\n-----BEGIN PRIVATE KEY-----\n{V}\n-----END PRIVATE KEY-----\nEOF",
 ])

@@ -19,7 +19,11 @@ _HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([^\s'\"<>|;&()]+)\1")
 _EMPTY = re.compile(r"\w=\s+$|(?<!\\)\n\s*$")
 _VAR = re.compile(r"\$(?:\w+|\{\w+\})(?![^\s\"'|;&<>)`])")
 _MORE = re.compile(r"(?:,(?![\w.-]+=)[^\s\"',;&]+)*")   # password=aa,bb 의 뒷부분. a=1,b=2 는 아님
-_TAKES_COMMAND = re.compile(r"\s*(?:\w+=\S*\s+|sudo\s+)*(?:ssh|mosh|tmux|watch|su|script|flock|trap|parallel|eval|(?:ba|z|da|k)?sh)\s")
+# 이 글 바로 뒤의 따옴표가 셸 명령인 것. bash 파일 "이름=값"·tmux -e "이름=값" 은 인자
+_TAKES_COMMAND = re.compile(
+    r"\s*(?:\w+=\S*\s+|sudo\s+)*(?:(?:ssh|mosh|watch|trap|parallel|eval)\s(?:.*\s)?"
+    r"|tmux\s+(?:send(?:-keys)?|new(?:-session|-window|w)?|split(?:-window|w)|respawn-(?:pane|window)|run(?:-shell)?|if(?:-shell)?)\s(?:.*\s)?"
+    r"|(?:su|script|flock|(?:ba|z|da|k)?sh)\s(?:.*\s)?-\w*c\s+)", re.S)
 _GO = re.compile(r"[^\s\"',;&\\]*\\?")
 _QUOTED_VAR = re.compile(r"\"\$(?:\w+|\{\w+\})\"(?=[\s|;&<>)]|$)")
 _SCHEME = re.compile(r"(?i:bearer|basic|token)\s+\$(?:\w+|\{\w+\})(?=[\"'\s]|$)")   # Authorization: Bearer $TOKEN
@@ -333,7 +337,9 @@ def hide(command: str) -> Masked:
                     end = e
                     if at in "sd" and quote in sh.close and kind != "exact" and re.fullmatch(r"[\w.:/-]*\W{0,3}", command[quote + 1:s]):
                         # "이름=값" 이 인자 하나: 닫는 따옴표까지 값. ssh 호스트 "이름=값 명령" 은 값 뒤가 명령
-                        if not _TAKES_COMMAND.match(command, max(command.rfind(c, 0, quote) for c in "|;&\n(`") + 1):
+                        before = command[max(command.rfind(c, 0, quote) for c in "|;&\n(`") + 1:quote]
+                        if not _TAKES_COMMAND.fullmatch(before) or re.search(r"(?:^|\s)-[eo]\s*$", before) \
+                                or command[s] == "\\" or "\\ " in command[s:sh.close[quote]]:  # 값이 \"aa bb\" 나 aa\ bb
                             end = sh.close[quote]
                             unsure |= re.search(r"\s", command[e:end]) is not None  # 명령일 수도 있음
                     if at in "sd" and end == e and kind != "exact":
