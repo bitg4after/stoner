@@ -79,6 +79,14 @@ def _worst(found: list[dict]) -> dict:
     return {key: first[key] for key in ("danger", "masked", "unknown") if key in first}
 
 
+def asks_permission(conn, sid: str, screen: str) -> bool:
+    """Whether a refusal has something to refuse. Its key would also stop a turn that is at work."""
+    from stoner import promptwatch
+    reason = (conn.execute("SELECT reason FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone() or (None,))[0]
+    state = promptwatch.screen_state(screen)
+    return reason != "question" and (state in ("card", "dialog") or (reason == "permission" and state == "other"))
+
+
 def of_screen(conn, sid: str, screen: str) -> dict:
     """The permission prompt that this screen shows. Empty when it shows none."""
     from stoner import tabscreen, top_web_data

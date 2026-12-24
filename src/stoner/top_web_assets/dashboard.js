@@ -2693,9 +2693,10 @@ function approvalPanel(ask) {
       const controls = node("div");
       controls.className = "task-ask-actions";
       if (view.danger || view.masked) controls.append(typed);
-      for (const k of [...choices, "y","n","up","down","enter"]) {
+      keys.append(button("approval-deny", words().deny, () => press("n", false)));
+      for (const k of [...choices, "y","up","down","enter"]) {
         const key = button("manual-key", ({up:"↑",down:"↓",enter:"Enter"})[k] || k, () => press(k));
-        controls.append(["n", "up", "down", ...view.refuses || []].includes(k) ? key : allowing(key));
+        controls.append(["up", "down"].includes(k) ? key : allowing(key));
       }
       manual.replaceChildren(manual.firstElementChild, controls);
       manual.hidden = false;
@@ -2709,7 +2710,7 @@ function approvalPanel(ask) {
     summary.append(reason, heading, command, ...riskNotes(view));
     if (view.danger || view.masked) keys.append(typed);
     keys.append(allowing(button("approval-once", words().allowOnce, () => press("1", true))),
-      button("approval-deny", words().deny, () => press(details.deny, false)));
+      button("approval-deny", words().deny, () => press("n", false)));
     box.closest(".task-ask")?.screenRead?.();
     if (details.prefix) keys.append(allowing(button("approval-scope", words().reviewScope + " ›", reviewScope)));
     // On a small display sticky choices can sit over the tail. Make that overflow explicit.
@@ -2801,9 +2802,11 @@ function screenPanel(ask, answered) {
   // The same step as the button Allow. The server asks for it too, by what the screen shows (top_risk).
   let risky = false;
   const note = node("div");
+  // The way to say no. It is always one press, and it does not hide with the keys.
+  const refusal = node("div");
+  refusal.className = "task-ask-actions";
   const {typed, clear} = typedConsent(gate);
-  let refuses = [];  // the digits that the server knows to be a No
-  const mayAllow = button => !["up", "down", "n", ...refuses].includes(button.dataset.key);
+  const mayAllow = button => !["up", "down", "n"].includes(button.dataset.key);
   function gate(given) {
     if (risky) for (const button of keys.querySelectorAll("button")) button.disabled = !given && mayAllow(button);
   }
@@ -2825,9 +2828,9 @@ function screenPanel(ask, answered) {
     if (pre.textContent && pre.textContent !== view.screen) quiet = performance.now() + 500;
     pre.textContent = view.screen;
     keys.replaceChildren();
+    refusal.replaceChildren();
     clear();
     risky = Boolean(view.danger || view.masked);
-    refuses = view.refuses || [];
     if (manual) manual.hidden = true;
     note.replaceChildren(...(ask.danger || ask.masked || ask.unknown ? [] : riskNotes(view)));
     if (!ask.keys || !view.screen?.trim() || (ask.note === "codex" && !waitSince)) return;
@@ -2838,10 +2841,11 @@ function screenPanel(ask, answered) {
       if (found) options.set(found[1], found[2]);
     });
     if (manual) manual.hidden = false;
+    if (ask.kind === "permission") refusal.append(keyButton(words().deny, "n"));
     if (risky) keys.append(typed);
     options.forEach((label, digit) => keys.append(keyButton(`${digit}. ${label}`, digit)));
     // 확인창 답에 필요한 키만 (서버도 y·n·숫자·방향키·Enter 만 받음, 자유 글 없음)
-    [["y", "y"], ["n", "n"], ["↑", "up"], ["↓", "down"], ["Enter", "enter"]]
+    [["y", "y"], ...ask.kind === "permission" ? [] : [["n", "n"]], ["↑", "up"], ["↓", "down"], ["Enter", "enter"]]
       .forEach(([label, value]) => keys.append(keyButton(label, value)));
   }
   function keyButton(label, value) {
@@ -2860,6 +2864,7 @@ function screenPanel(ask, answered) {
       if (!response.ok || view.error) {
         pre.textContent = checked.textContent = "";
         keys.replaceChildren();
+        refusal.replaceChildren();
         status.textContent = words()[view.error] || words().saveFailed;
       }
       else {
@@ -2887,6 +2892,7 @@ function screenPanel(ask, answered) {
         if (result.screen !== undefined) show(result);  // 화면이 바뀌었으면 새 화면을 보여 주고 다시 누르게
         else if (result.sent) {
           keys.replaceChildren();
+          refusal.replaceChildren();
           hash = "";
           clear();
           setTimeout(() => { if (box.isConnected) load(); }, 700);
@@ -2899,7 +2905,7 @@ function screenPanel(ask, answered) {
     free();
   }
   open.addEventListener("click", load);
-  box.append(open, checked, pre, note, manual || keys, status);
+  box.append(open, checked, pre, note, refusal, manual || keys, status);
   return box;
 }
 

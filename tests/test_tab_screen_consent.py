@@ -7,6 +7,7 @@ import pytest
 from stoner import adapters, remote, tabscreen, tasks, top_risk, top_web_data, top_web_write, waittab
 from tests.test_claude_dialog import SCREENS
 from tests.test_one_key import asked, env  # noqa: F401  (fixtures)
+from tests.test_promptwatch import REAL_AUTO_CARD
 from tests.test_remote import perm
 from tests.test_top_board_answers import _ask, _close
 from tests.test_top_web import browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
@@ -27,10 +28,8 @@ SCREEN = """
 """
 
 
-@pytest.mark.parametrize("key,allowed", [("1", True), ("2", True), ("3", False), ("9", True), ("y", True), ("n", False), ("enter", True),
-                                         ("up", False), ("down", False)])
-def test_which_keys_may_allow(key, allowed):
-    assert tabscreen.allows(SCREEN, key) is allowed
+def test_only_the_refusal_and_the_arrows_allow_nothing():
+    assert [key for key in ("1", "2", "3", "9", "y", "n", "enter", "up", "down") if not tabscreen.allows(key)] == ["n", "up", "down"]
 
 
 REAL = """
@@ -53,10 +52,13 @@ REAL = """
 
 
 @pytest.mark.parametrize("name", sorted(SCREENS))
-def test_the_options_of_every_real_prompt_are_read(name):
-    found = tabscreen.options(SCREENS[name])
-    refuses = [key for key in found if not tabscreen.allows(SCREENS[name], key)]
-    assert found["1"][1] and refuses == ([] if name == "plan" else [str(len(found))])  # a plan has no No
+def test_a_real_prompt_can_be_refused_and_its_options_are_told_for_the_record(asked, name):
+    conn, calls, _, _ = asked
+    screen = calls["screen"] = SCREENS[name]
+    last = max(key for key in "123456789" if f"\n   {key}. " in screen)
+    assert tabscreen._said(screen, "1") == tabscreen._said(screen, "enter") == "y"
+    assert tabscreen._said(screen, last) == (None if name == "plan" else "n")  # a plan has no No
+    assert _press("n")["decision"] == "n" and _keys(calls) == ["escape"]
 
 
 def _below(line):
@@ -91,21 +93,18 @@ INSIDE = {
 
 @pytest.mark.parametrize("fake", [*FAKES, *INSIDE])
 def test_a_line_that_looks_like_an_option_never_turns_a_yes_into_a_no(asked, fake):
-    """A worker can write to its own terminal, and it writes the command. The server believes a label only in a prompt of a known shape."""
+    """A worker can write to its own terminal, and it writes the command. So no label counts."""
     conn, calls, token, _ = asked
     with conn:
         conn.execute("UPDATE remote_ask SET danger = '삭제', command = 'rm -rf build', summary = 'rm -rf build' WHERE token = ?", (token,))
     calls["screen"] = {**FAKES, **INSIDE}[fake](REAL)
     assert calls["screen"] != REAL
-    for key in ("1", "2", "enter"):
-        assert tabscreen.allows(calls["screen"], key)
+    for key in ("1", "2", "3", "y", "enter"):
         assert _press(key)["error"] == "confirmDanger"
-    if fake in FAKES:  # nothing is certain here, so a No takes the word as well, and no answer goes on record
-        assert tabscreen.options(calls["screen"]) == {} and _press("3")["error"] == "confirmDanger"
     assert calls["keys"] == []
-    result = _press("3", confirm="allow")
-    assert result["sent"] and result.get("decision") in (None, "n")
-    assert conn.execute("SELECT answer FROM remote_ask WHERE token = ? AND state = 'done'", (token,)).fetchone() in (None, ("n",))
+    assert tabscreen._said(calls["screen"], "1") in (None, "y") and tabscreen._said(calls["screen"], "enter") in (None, "y")
+    assert tabscreen._said(calls["screen"], "3") in (None, "n")
+    assert _press("n")["decision"] == "n" and _keys(calls) == ["escape"]  # to refuse is one press, whatever the screen says
 
 
 @pytest.mark.parametrize("fake", FAKES)
@@ -117,13 +116,35 @@ def test_a_fake_prompt_hides_no_risk_without_a_record(asked, fake):
     assert _press("1")["error"] == "confirmDanger" and calls["keys"] == []
 
 
-def test_a_real_no_is_one_press(asked):
+def test_a_refusal_is_one_press_and_goes_on_record(asked):
     conn, calls, token, _ = asked
     with conn:
         conn.execute("UPDATE remote_ask SET danger = '삭제', command = 'rm -rf build', summary = 'rm -rf build' WHERE token = ?", (token,))
     calls["screen"] = REAL
-    assert tabscreen.view(conn, "s1")["refuses"] == ["3"]
-    assert _press("3")["decision"] == "n"
+    assert _press("3")["error"] == "confirmDanger"  # its label could be a forged one
+    assert _press("n")["decision"] == "n" and _keys(calls) == ["escape"]
+    assert conn.execute("SELECT state, answer FROM remote_ask WHERE token = ?", (token,)).fetchone()[:] == ("done", "n")
+
+
+@pytest.mark.parametrize("reason,screen", [("permission", "✻ Working… (3s · esc to interrupt)"), ("question", "Do you want the blue one?\n❯ 1. Yes\n  2. No\n"),
+                                           (None, "❯ ")])
+def test_n_is_only_a_letter_where_nothing_can_be_refused(asked, reason, screen):
+    """Escape would stop the turn that is at work."""
+    conn, calls, _, _ = asked
+    with conn:
+        conn.execute("DELETE FROM remote_ask")
+        conn.execute("DELETE FROM session_wait")
+        if reason:
+            conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('s1',?,?)", (time.time(), reason))
+    calls["screen"] = screen
+    assert "decision" not in _press("n") and _keys(calls) == ["n"]
+
+
+def test_a_card_is_refused_with_its_own_keys(asked):
+    conn, calls, _, _ = asked
+    calls["screen"] = REAL_AUTO_CARD
+    assert _press("1")["error"] == "confirmDanger"
+    assert _press("n")["decision"] == "n" and _keys(calls) == ["ctrl+x", "d"]
 
 
 def test_a_record_that_is_cut_short_does_not_hide_the_risk_on_the_screen(asked):
@@ -154,15 +175,14 @@ def test_a_codex_prompt_is_not_fooled_either(asked, fake):
         conn.execute("DELETE FROM remote_ask")
         conn.execute("UPDATE agent_session SET agent = 'codex'")
     calls["screen"] = fake(codex_prompt("rm -rf build"))
-    for key in ("1", "2", "enter"):
+    for key in ("1", "2", "3", "enter"):
         assert _press(key)["error"] == "confirmDanger"
     assert calls["keys"] == []
+    assert _press("n")["decision"] == "n" and _keys(calls) == ["escape"]
 
 
-def test_enter_on_the_marked_no_allows_nothing():
-    moved = SCREEN.replace("❯ 1.", "  1.").replace("  3. No", "❯ 3. No")
-    assert not tabscreen.allows(moved, "enter") and tabscreen.allows(moved, "1")
-    assert tabscreen.allows(SCREEN.replace("rm -rf build ", "1. No thanks "), "1")  # the command cannot rename an option
+def _keys(calls):
+    return [call[-1] for call in calls["keys"]]
 
 
 def _press(key, **more):
@@ -252,15 +272,32 @@ def test_the_screen_of_a_risky_request_asks_for_the_same_word(phone):
     expect(panel.locator("pre")).to_contain_text("rm -rf build")
     yes = panel.get_by_role("button", name="1. Yes", exact=True)
     expect(yes).to_be_hidden()  # Allow and Deny are above
+    expect(panel.get_by_role("button", name="Deny", exact=True)).to_be_enabled()  # and Deny is here as well, without a fold
     panel.locator("summary").click()
     expect(yes).to_be_disabled()
     expect(panel.get_by_role("button", name="Enter", exact=True)).to_be_disabled()
-    expect(panel.get_by_role("button", name="3. No")).to_be_enabled()
+    expect(panel.get_by_role("button", name="3. No")).to_be_disabled()
     panel.locator("input").fill("allow")
     yes.click()
     expect(page.locator("#response-notice")).to_contain_text("Allowed")
     expect(titles).to_have_count(0)  # it is answered, though the command still runs
     assert keys == ["1"]
+
+
+@phones
+def test_a_risky_request_is_refused_from_its_screen_in_one_press(phone):
+    conn, keys, start = phone
+    _ask(conn, "a", "a-1", 60, summary="rm -rf build", danger="rm -rf")
+    page, expect, titles = start()
+    titles.first.click()
+    panel = page.locator(".task-ask .tab-screen")
+    panel.get_by_role("button", name="tab screen").click()
+    deny = panel.get_by_role("button", name="Deny", exact=True)
+    expect(deny).to_be_in_viewport()  # on a phone, without scrolling
+    deny.click()
+    expect(page.locator("#response-notice")).to_contain_text("Denied")
+    expect(titles).to_have_count(0)
+    assert keys == ["escape"]
 
 
 @phones

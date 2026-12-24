@@ -1,8 +1,8 @@
 """웹(stoner top)에서 세션 탭 화면을 그대로 보고 키를 넣음 — 기록(remote_ask)이 없거나 여러 개인 확인창
 (Codex·MCP·여러 보기 질문 등)도 답할 수 있게.
 
-위험하거나 가린 곳이 있는 요청을 허용할 수 있는 키는 허용 단추와 같이 '허용' 을 입력해야 넣음 (allows): 화면을 더 보려고 연 곳이
-한 번에 허용하는 옆길이 되지 않게. 오입력도 막음 — 보여 준 화면의 해시를 받아 두고, 키를 넣기 직전 화면을 다시 읽어 해시가 정확히 같을 때만 넣음
+위험하거나 가린 곳이 있거나 읽을 수 없는 요청에는 거부(n)와 방향키 말고 모든 키가 '허용' 입력을 요구함 (allows): 화면을 더 보려고 연 곳이
+한 번에 허용하는 옆길이 되지 않게. 보기 글('3. No')은 작업 세션이 흉내 낼 수 있어 믿지 않음. 거부는 늘 한 번에 됨. 오입력도 막음 — 보여 준 화면의 해시를 받아 두고, 키를 넣기 직전 화면을 다시 읽어 해시가 정확히 같을 때만 넣음
 (그 사이 창이 바뀌었으면 넣지 않고 새 화면을 돌려줌). 화면 글자에 섞인 비밀값 모양은 보여 줄 때만 가림 (해시는 원문).
 """
 import hashlib
@@ -16,21 +16,20 @@ _EN = {
     "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요": "The screen changed — check the new screen and press again",
     "키 입력 실패": "Key input failed",
     "보냄: {key}": "Sent: {key}",
+    "거부를 보냄": "Denial sent",
     "'허용' 을 입력해야 함": "Type 'allow' first",
 }
 t = i18n.translator(_EN)
 
 LINES = 40
 # 웹에서 누를 수 있는 키 → (cmux send-key, herdr send-keys, Orca 로 보낼 바이트). 글자 키(숫자·y·n)는 그대로 보냄.
-# 확인창 답에 필요한 키만 (자유 글·Esc·Tab 없음): 쓰기 웹 토큰을 같은 계정 작업 세션이 읽어 키를 넣을 수 있어 범위를 좁힘
+# 확인창 답에 필요한 키만 (자유 글·Tab 없음). n 은 거부: 권한 확인창이 떠 있으면 거부 단추처럼 Esc 를 넣음 (_refuse): 쓰기 웹 토큰을 같은 계정 작업 세션이 읽어 키를 넣을 수 있어 범위를 좁힘
 KEYS = {
     "enter": ("enter", "enter", "\r"),
     "up": ("up", "up", "\x1b[A"),
     "down": ("down", "down", "\x1b[B"),
 }
 CHARS = re.compile(r"[1-9yn]")
-_FRAME = re.compile(r"[╰└][─━]{2,}[╯┘]?$")
-_KEYS_LINE = re.compile(r"(?:(?:tab to amend|enter to confirm|ctrl\+\w(?: \w)? to [^·]+|[~/][^·]*) · )*esc to cancel", re.I)
 _OPTION = re.compile(r"^\s*[│┃|]?\s*([❯›>]\s*)?([1-9])[.)]\s+(.+?)\s*[│┃|]?\s*$")
 
 
@@ -51,7 +50,7 @@ def view(conn, sid: str) -> dict:
     term, screen = _capture(conn, sid)
     if not term:
         return {"error": "noTerminal", "message": t("세션 터미널을 모름")}
-    return {"screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind, **_shown(conn, sid, screen)}
+    return {"screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind, **top_risk.of_screen(conn, sid, screen)}
 
 
 def codex_approval(screen: str) -> dict | None:
@@ -128,63 +127,32 @@ def several(screen: str) -> bool:
     return len(_asks(screen.splitlines())) > 1 or sum(remote.CODEX_RUN_HEAD in line for line in screen.splitlines()) > 1
 
 
-def options(screen: str) -> dict[str, tuple[str, bool]]:
-    """The options of the prompt, {digit: (label, marked)}. Empty unless the screen ends with exactly one prompt of a known shape:
-    a question, options from 1 upwards in one column, then only the frame and the line of its keys. Anything else there, such as
-    a line that looks like an option, can come from the command or be written by the worker, and then no label is believed."""
-    lines = [line.rstrip() for line in screen.splitlines()]
-    if approval := codex_approval(screen):
-        found = [m for m in map(_OPTION.match, lines) if m][-int(approval["deny"]):]
-        labels = ["Yes"] * (len(found) - 1) + ["No"]
-        return {str(n): (label, bool(m[1])) for n, (m, label) in enumerate(zip(found, labels), 1)}
-    asks = _asks(lines)
-    if len(asks) != 1:
-        return {}
-    found, column, ended, framed, rest = [], None, False, False, []
-    for line in lines[asks[0] + 1:]:
-        text, m = line.strip().strip("│┃").strip(), _OPTION.match(line)
-        if m:
-            if ended or m[2] != str(len(found) + 1) or column not in (None, m.start(2)):
-                return {}
-            column = m.start(2)
-            found.append((m[3], bool(m[1])))
-        elif not text or _FRAME.match(text):
-            ended, framed = bool(found), framed or bool(found and text)
-        elif ended:
-            rest.append(text)
-        elif found and line.index(text) <= column:
-            return {}  # not the rest of a long label: that is set further in
-    labels = [label for label, _ in found]
-    refused = [bool(re.match(r"No\b", label)) for label in labels]
-    if len(found) < 2 or not labels[0].startswith("Yes") or refused != sorted(refused) or sum(marked for _, marked in found) != 1:
-        return {}
-    if not (_KEYS_LINE.fullmatch(" ".join(rest)) if rest else framed):
-        return {}
-    return {str(n): option for n, option in enumerate(found, 1)}
+def allows(key: str) -> bool:
+    """Whether the key may allow something. What the options say does not count: a worker can write lines like them to its terminal."""
+    return key not in ("up", "down", "n")
 
 
-def _label(screen: str, key: str) -> str:
-    """The option that the key picks: a digit, or Enter on the marked one. Empty when that is not certain."""
-    found = options(screen)
-    return next((label for label, marked in found.values() if marked), "") if key == "enter" else found.get(key, ("",))[0]
-
-
-def allows(screen: str, key: str) -> bool:
-    """Whether the key may allow what the screen asks. Only what surely does not is no."""
-    return key not in ("up", "down", "n") and not re.match(r"No\b", _label(screen, key))
-
-
-def _shown(conn, sid: str, screen: str) -> dict:
-    """What the page needs to know about this screen: its risk, and the keys that surely refuse."""
-    return {**top_risk.of_screen(conn, sid, screen), "refuses": [key for key in options(screen) if not allows(screen, key)]}
+def _said(screen: str, key: str) -> str | None:
+    """What the key says to the prompt, for the record only: y, n, or None when no single line of the screen tells."""
+    if key == "n":
+        return "n"
+    lines = [m for m in map(_OPTION.match, screen.splitlines()) if m and (m[1] if key == "enter" else m[2] == key)]
+    said = re.match(r"(Yes|No)\b", lines[0][3]) if len(lines) == 1 else None
+    return {"Yes": "y", "No": "n"}[said[1]] if said else None
 
 
 def _answers(conn, held: list[dict], screen: str, key: str) -> tuple[dict | None, str | None]:
     """The recorded request that this screen shows, and what the key says to it. Nothing unless both are certain."""
     from stoner import remote
-    said = re.match(r"(Yes|No)\b", _label(screen, key))
+    said = _said(screen, key)
     rows = [row for row in held if row.get("mode") not in (remote.HOOK, "away") and remote._is_open(conn, row, screen)] if said else []
-    return (rows[0], "y" if said[1] == "Yes" else "n") if len(rows) == 1 else (None, None)
+    return (rows[0], said) if len(rows) == 1 else (None, None)
+
+
+def _refuse(term: adapters.Term, screen: str) -> bool:
+    """The same keys as the button Deny."""
+    from stoner import remote
+    return remote.deny_card(term) if remote.card_shown(screen) else remote.escape(term)
 
 
 def _deliver(term: adapters.Term, key: str) -> bool:
@@ -227,16 +195,19 @@ def _press(conn, sid: str, expected: str, key: str, held: list[dict], confirmed:
     if fingerprint(screen) != expected:
         return {"sent": False, "error": "screenChanged", "result": t("화면이 바뀜 — 새 화면을 확인하고 다시 누르세요"),
                 "screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind,
-                **_shown(conn, sid, screen)}
-    if not confirmed and allows(screen, key) and top_risk.needs_word(top_risk.of_screen(conn, sid, screen)):
+                **top_risk.of_screen(conn, sid, screen)}
+    if not confirmed and allows(key) and top_risk.needs_word(top_risk.of_screen(conn, sid, screen)):
         return {"sent": False, "error": "confirmDanger", "result": t("'허용' 을 입력해야 함")}
     approval = codex_approval(screen)
+    refusing = key == "n" and top_risk.asks_permission(conn, sid, screen)
     row, decision = _answers(conn, held, screen, key)
-    if not all(remote._still_mine(conn, r) for r in held) or not _deliver(term, key):
+    if not all(remote._still_mine(conn, r) for r in held) or not (_refuse(term, screen) if refusing else _deliver(term, key)):
         return {"sent": False, "error": "keyFailed", "result": t("키 입력 실패")}
     # 이어지는 진행 표시용. 뜻이 분명한 키만 (enter 는 고른 줄에 따라 다름)
-    if approval:
+    if refusing:
+        decision = "n"
+    elif approval:
         decision = {"y": "y", "1": "y", "2": "y", approval["deny"]: "n"}.get(key)
     if row and remote.keyed(conn, row, decision):
         return {"sent": True, "result": remote.t("✅ 허용함") if decision == "y" else remote.t("🚫 거부함"), "decision": decision, "row": row}
-    return {"sent": True, "result": t("보냄: {key}", key=key), **({"decision": decision} if approval and decision else {})}
+    return {"sent": True, "result": t("거부를 보냄") if refusing else t("보냄: {key}", key=key), **({"decision": decision} if (approval or refusing) and decision else {})}
