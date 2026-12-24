@@ -145,9 +145,10 @@ def answer_button(conn, channel: str, data: str, now: float, dispatcher: str
         conn.execute("UPDATE outbound SET status = ?, updated_at = ? WHERE message_id = ?", (state, now, ref))
         # 버튼 글을 이 문구로 바꾸므로 누른 사람에게만 보이는 같은 글은 따로 보내지 않음 (#258: 같은 글이 두 번 보였음)
         return None, text, None
-    # relay: 에이전트 선로로 받아 주 채널에 버튼을 올린 것 (relay_trust._notify)
-    row = conn.execute("SELECT author_id, author_name, channel FROM inbound WHERE channel IN (?, 'relay') "
-                       "AND external_id = ? AND status = ?", (channel, ref, HELD)).fetchone()
+    # relay 로 받아 주 채널에 버튼을 올린 것 (relay_trust._notify)도. 공유 앱만 쓰던 때 받았으면 채널이 slack 으로 적혀 있음
+    row = conn.execute("SELECT author_id, author_name, channel FROM inbound WHERE external_id = ? AND status = ? AND (channel IN (?, 'relay') "
+                       "OR EXISTS (SELECT 1 FROM relay_message WHERE direction = 'in' AND ref = external_id AND route = 'local'))",
+                       (ref, HELD, channel)).fetchone()
     if not row:
         return t("이미 처리됨"), None, None
     from stoner import ingress, relay_trust

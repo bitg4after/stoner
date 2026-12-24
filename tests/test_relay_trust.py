@@ -604,8 +604,8 @@ def test_request_that_comes_back_to_a_pc_gets_a_new_card(net, pcs, b2, monkeypat
 
 
 @pytest.mark.parametrize("answer", [peer.APPROVE, peer.DECLINE])
-def test_answered_request_is_not_shown_again_by_a_new_delivery(net, pcs, answer):  # noqa: F811
-    """relay 가 이미 답한 글을 '다시 배달' 이라며 다른 번호로 또 줌."""
+def test_answered_request_is_not_shown_again_by_a_new_delivery(net, pcs, monkeypatch, answer):  # noqa: F811
+    """relay 가 이미 답한 글을 '다시 배달' 이라며 다른 번호로 또 줌. 받지 않되 그 회차를 거절했다고 알리지도 않음."""
     a, b = pcs
     seen = []
     b.relay.tamper = lambda items: seen.extend(items) or items
@@ -616,9 +616,86 @@ def test_answered_request_is_not_shown_again_by_a_new_delivery(net, pcs, answer)
     before = len(b.dispatched())
     again = Inbound(**{**seen[0].__dict__, "external_id": seen[0].external_id + ":9", "relay": {**seen[0].relay, "round": 9}})
     b.relay.tamper = lambda items: [again]
-    cards = [p for p in b.main.posts if p[1]]
+    cards, told = [p for p in b.main.posts if p[1]], []
+    monkeypatch.setattr(b.relay, "set_message_state", lambda *args: told.append(args))
     b.turn(), b.turn()
-    assert len(b.dispatched()) == before and [p for p in b.main.posts if p[1]] == cards and b.inbound()[-1][0] == "rejected"
+    assert told == [] and len(b.dispatched()) == before and [p for p in b.main.posts if p[1]] == cards and b.inbound()[-1][0] == "rejected"
+
+
+def test_decline_that_did_not_reach_the_relay_does_not_close_a_later_delivery(net, pcs, b2, monkeypatch):  # noqa: F811
+    """A 에서 거절을 눌렀지만 알리지 못한 채 B 에 다녀옴 → 그 거절은 앞 회차의 것. 새 카드로 다시 물음."""
+    a, b = pcs
+    mid = a.say(UB, "다시 물어야 함")
+    b.turn()
+    with monkeypatch.context() as mp:
+        mp.setattr(b.relay, "set_message_state", lambda *_: (_ for _ in ()).throw(ChannelError("down")))
+        b.press(peer.DECLINE)
+        b.turn()
+        b2.local(), b.local()
+    cards = len(b.main.posts)
+    b.turn(), b.turn()
+    assert server_state(net, a, mid) == "held" and len(b.main.posts) == cards + 1 and refusals(b) == []
+    b.approve()
+    b.turn()
+    assert server_state(net, a, mid) == "accepted" and len(b.dispatched()) == 1 and b2.dispatched() == []
+
+
+def telegram(pc):
+    """대화 창구를 Telegram 으로 바꿈 → 그쪽에서 버튼을 누르는 함수."""
+    with pc.conn:
+        for k, v in {"slack_mode": "app", "relay_link": "on", "telegram_chat": "7", "telegram_allowed_users": "7"}.items():
+            store.set_setting(pc.conn, k, v)
+    pc.main = Main()
+    pc.main.name = "telegram"
+
+    def press(kind):
+        data = next(v for _, values in reversed(pc.main.posts) for v in values if v.startswith(kind + ":"))
+        m = Inbound(channel="telegram", external_id=f"cb-{uuid.uuid4()}", thread_ref="7", author_id="7", author_name="", text=data,
+                    reply_to_ext="7:1", forwarded=False, private=True, callback_id="7:x")
+        return ingress.ingest(pc.conn, [m], None, "telegram", time.time())[0][1]
+    return press
+
+
+def test_request_received_over_the_shared_app_only_is_approved_in_telegram(net, pcs):  # noqa: F811
+    a, b = pcs
+    mid = a.say(UB, "나중에 승인")
+    relay_only(b)()
+    assert b.conn.execute("SELECT channel, status FROM inbound WHERE peer = 1").fetchall() == [("slack", "held")]
+    # 공유 앱으로 온 버튼은 여전히 안 통함
+    ref, = b.conn.execute("SELECT external_id FROM inbound WHERE peer = 1").fetchone()
+    assert peer.answer_button(b.conn, "slack", f"{peer.APPROVE}:{ref}", time.time(), ingress.ROLE)[1] is None
+    press = telegram(b)
+    b.turn()
+    assert "나중에 승인" in b.main.posts[-1][0]
+    press(peer.APPROVE)
+    b.turn(), b.turn()
+    assert server_state(net, a, mid) == "accepted" and len(b.dispatched()) == 1
+
+
+def test_waiting_card_is_posted_again_in_the_new_window(net, pcs):  # noqa: F811
+    a, b = pcs
+    mid = a.say(UB, "창구를 바꿈")
+    b.turn()
+    press = telegram(b)
+    b.turn(), b.turn()
+    assert len([p for p in b.main.posts if "창구를 바꿈" in p[0]]) == 1
+    press(peer.APPROVE)
+    b.turn(), b.turn()
+    assert server_state(net, a, mid) == "accepted" and len(b.dispatched()) == 1
+
+
+def test_window_changed_while_posting_keeps_the_card_off_the_shared_app(net, pcs):  # noqa: F811
+    """공유 relay 로 도는 회차 중간에 설정이 app 으로 바뀜 → 설정이 아니라 지금 쥔 창구로 판단."""
+    a, b = pcs
+    a.say(UB, "공유 앱에 보이면 안 됨")
+    relay_only(b)
+    ch = slack_relay.SlackRelay(net.url, b.token)
+    b.here()
+    ingress.step(b.conn, ch, 0, log=QUIET)
+    with b.conn:
+        store.set_setting(b.conn, "slack_mode", "app")
+    ingress.flush_relay(b.conn, ch, time.time(), log=QUIET)
+    assert not [p for p in net.slack.posts if "공유 앱에 보이면 안 됨" in p[1]]
 
 
 def test_deadline_that_passes_while_asking_the_relay(pcs, monkeypatch):
