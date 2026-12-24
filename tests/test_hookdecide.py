@@ -394,7 +394,8 @@ def test_long_hook_command_posts_full_text_then_buttons(worker, tmp_path):
     ch = Buttons()
     ingress.remote_flush(worker, ch, 1001.0, log=lambda *_: None)
     *full, (text, buttons) = ch.posts
-    assert "evil.py" in "".join(t for t, _ in full) and "evil.py" not in text
+    assert "evil.py" in "".join(t for t, _ in full) and "xxx" not in text
+    assert "작업 폴더 밖 스크립트 실행: " in text and "/tmp/evil.py" in text
     assert buttons == [[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")]]
 
 

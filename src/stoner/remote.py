@@ -14,12 +14,16 @@ import re
 import secrets
 import sys
 import time
+from pathlib import Path
 
-from stoner import adapters, dangerbrief, i18n, runask, store
+from stoner import actkind, adapters, dangerbrief, i18n, runask, store
 from stoner.channels import split_text
 from stoner.proc import run
 
 _EN = {
+    **actkind.EN,
+    "⚠️ 종류: {kinds}": "⚠️ Kind: {kinds}",
+    "❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요": "❔ Kind not recognized: read the command before you press",
     "listen 에 답을 넘기지 못함 — 탭 확인 창에서 답해 주세요": "Could not hand the answer to listen — answer in the tab's prompt",
     "⌛ 만료 — 작업 세션이 더 기다리지 않음. 탭 확인 창에서 답해 주세요":
         "⌛ Expired — the working session stopped waiting. Answer in the tab's prompt",
@@ -1085,6 +1089,8 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         return "\n".join(lines), []
     if row.get("waived"):
         lines.append(t("⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)", kind=t(row["waived"])))
+    if line := _act_line(row):
+        lines.append(line)
     if row["kind"] == "permission" and (parts := hidden(row)).hidden:
         lines.append(t("🙈 비밀값 {n}군데를 가림. [허용]을 누르면 한 번 더 확인함", n=parts.hidden))
         if parts.unsure:
@@ -1543,6 +1549,8 @@ def forward_text(conn, row: dict, channel: str, sent: bool | None = None) -> str
         lines.append(dangerbrief.warning())
     if row["kind"] == "permission" and row["tool_name"]:
         lines.append(t("도구: {tool}", tool=_one_line(row["tool_name"])))
+    if line := _act_line(row):
+        lines.append(line)
     if row["danger"]:
         if runask.offered(row["token"]):  # 코드는 넣지 않음 (승인 전용 대화에만)
             lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 내용과 승인 코드는 사용자 승인 전용 대화로 보냄 "
@@ -1585,9 +1593,42 @@ def forward_text(conn, row: dict, channel: str, sent: bool | None = None) -> str
     return "\n".join(lines)
 
 
+def act(row: dict) -> actkind.Verdict | None:
+    """권한 확인이 무슨 종류의 일인지 (actkind). 판정하다 오류가 나면 None → 바로 보내지 않고 dispatcher 를 거침."""
+    try:
+        from stoner import confine
+        cwd = row.get("cwd")
+        root = confine.git_root(Path(cwd)) if cwd else None  # 하위 폴더에서 일해도 저장소 전체가 작업 폴더
+        return actkind.judge(row["tool_name"] or "", _asked(row), cwd, [root or cwd] if cwd else None)
+    except Exception:  # 판정은 글자를 읽는 것뿐이라 어떤 명령이 와도 확인 창을 보내는 일이 멈추면 안 됨
+        return None
+
+
+ACT_NAMES, ACT_NAME_MAX = 3, 80  # 글에 적는 스크립트 수 · 이름 길이
+
+
+def _act_line(row: dict) -> str | None:
+    """글에 붙이는 종류. 표에서 다 찾은 보통 일이면 없음 (안전하다고 적지 않음). 스크립트·코드는 무엇을 실행하는지 말함."""
+    if row["kind"] != "permission" or row["danger"] or row.get("waived"):  # 위험 분류 줄이 따로 있음
+        return None
+    found = act(row)
+    lines = [t("⚠️ 종류: {kinds}", kinds=" · ".join(t(k) for k in found.kinds))] if found and found.kinds else []
+    for where in dict.fromkeys(w for w, _ in found.runs) if found else ():
+        names = [_one_line(name)[-ACT_NAME_MAX:] for w, name in found.runs if w == where]
+        more = f" +{len(names) - ACT_NAMES}" if len(names) > ACT_NAMES else ""
+        lines.append(t(where, names=dangerbrief.scrub(", ".join(names[:ACT_NAMES])) + more))
+    if not found or not found.known and not found.kinds:
+        lines.append(t("❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요"))
+    return "\n".join(lines) or None
+
+
 def _buttoned(ch, row: dict) -> bool:
-    """설명 없이도 기록만으로 버튼 글을 만들 수 있는 권한 확인. 위험 작업·버튼 없는 것·질문은 dispatcher 의 설명이 필요함."""
-    return (row["kind"] == "permission" and not row["danger"] and not row.get("mode") and bool(row["tool_name"])
+    """설명 없이도 기록만으로 버튼 글을 만들 수 있는 권한 확인. 위험 작업(원격 승인 세션으로 푼 것·actkind 가 위험으로 본 것도)·
+    버튼 없는 것·질문은 dispatcher 를 거침."""
+    if row["kind"] != "permission" or row["danger"] or row.get("waived") or _oversize(row):
+        return False
+    found = act(row)
+    return (found is not None and not found.kinds and not row.get("mode") and bool(row["tool_name"])
             and bool(getattr(ch, "send_buttons", None)) and bool(row.get("full_summary") or not too_long(row) or not row.get("truncated")))
 
 
@@ -2969,7 +3010,8 @@ def attach_asks(conn, message_id: str, tokens, to_type: str, now: float | None =
         rows = [_newest(conn, rows[0])]
         token = rows[0]["token"]
         late = time.time() if now is None else now
-        if rows[0]["state"] == "queued" or rows[0]["state"] == "sent" and rows[0]["forward_msg"] and not rows[0]["ask_msg"] \
+        soon = rows[0]["state"] == "queued" and rows[0]["kind"] == "permission" and not rows[0]["danger"]
+        if soon or rows[0]["state"] == "sent" and rows[0]["forward_msg"] and not rows[0]["ask_msg"] \
                 and late - rows[0]["sent_at"] < LATE_ASK:  # 한 창에 버튼 글은 하나: 글만 보냄
             conn.execute("UPDATE remote_ask SET ask_msg = ? WHERE token = ? AND state = 'sent'", (message_id, token))
             attached.append(asked)

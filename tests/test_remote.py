@@ -1291,7 +1291,8 @@ def test_long_command_sends_full_text_before_buttons(env):
     head, *parts, button_text = ch.sent
     assert head.startswith("📄 Airflow PR (s1) 요청 전체") and ch.reply_to == [None] + ["DSLACK:901"] * len(parts)
     assert "evil.py" in "".join(parts) and all(p.startswith("```") for p in parts)  # 버튼 글보다 먼저 전체
-    assert ch.buttons == [[[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")]]] and "evil.py" not in button_text
+    assert ch.buttons == [[[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")]]] and "xxx" not in button_text
+    assert "작업 폴더 밖 스크립트 실행: " in button_text and "/tmp/evil.py" in button_text
     assert "전체 내용은 바로 위 글" in button_text and state(conn, token) == "sent"
 
 

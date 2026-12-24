@@ -166,7 +166,7 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 
 | 어디서 | 명령 | 하는 일 |
 |---|---|---|
-| 세션·터미널 | `stoner run request <경로> --summary "<한 줄>" [--ttl 30m] [--no-output]` | 등록 (실행하지 않음). `--no-output`: 등록한 세션에는 결과만 알리고 출력은 보내지 않음 |
+| 세션·터미널 | `stoner run request <경로> --summary "<한 줄>" [--ttl 30m] [--no-output]` | 등록 (실행하지 않음). 실제 만료 시각을 찍고, `--ttl` 이 `run_ttl_sec` 로 줄었으면 그렇게 말함. `--no-output`: 등록한 세션에는 결과만 알리고 출력은 보내지 않음 |
 | | `stoner run list [--all]` · `stoner run show <ID>` | 상태·기록 보기 (코드는 안 보임) |
 | | `stoner run cancel <ID>` | 열린 요청 취소 |
 | 승인 전용 대화 | `/run <코드>` 또는 코드만 | 실행 |

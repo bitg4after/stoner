@@ -202,7 +202,11 @@ _EN = {
         "#{id} after checking the content, copy the command below and send it here to run it:",
     "만료 {at}": "expires {at}",
     "취소: `/run cancel {id}`": "cancel: `/run cancel {id}`",
-    "{n}분": "{n} min", "{n}초": "{n}s",
+    "{n}분": "{n} min", "{n}초": "{n}s", "{n}시간": "{n} h",
+    "만료: {when} ({left} 뒤)": "Expires: {when} (in {left})",
+    "⚠️ --ttl {asked} 대신 {left} 뒤인 {when} 에 만료됨 (설정 run_ttl_sec {limit} 보다 길게는 안 됨. 같은 내용의 열린 요청이면 그 만료 그대로)":
+        "⚠️ Expires at {when}, in {left}, not after --ttl {asked} (never longer than run_ttl_sec, {limit}; an open request with the same content "
+        "keeps its expiry)",
     "#{id} 코드 무효: {why}": "#{id} code void: {why}",
     "만료": "expired", "취소됨": "cancelled",
     "원격 실행이 꺼짐 ({why})": "remote runs are off ({why})",
@@ -866,6 +870,15 @@ def cancel(conn: sqlite3.Connection, run_id: str, now: float, why: str | None = 
 
 def _dur(sec: float) -> str:
     return t("{n}분", n=int(sec // 60)) if sec >= 120 else t("{n}초", n=int(sec))
+
+
+def _span(sec: float) -> str:
+    """2시간 · 1시간 30분 · 45분 · 50초"""
+    minutes = int(sec // 60 + (sec % 60 > 59))
+    if minutes < 60:
+        return _dur(sec if minutes < 2 else minutes * 60)
+    hours = t("{n}시간", n=minutes // 60)
+    return f"{hours} {t('{n}분', n=minutes % 60)}" if minutes % 60 else hours
 
 
 def _size(n: int) -> str:
@@ -2478,6 +2491,13 @@ def main(args) -> None:
         except ValueError as e:
             raise SystemExit(str(e))
         print("\n".join(notes), end="\n" if notes else "")
+        expires = conn.execute("SELECT expires_at FROM user_run WHERE id = ?", (run_id,)).fetchone()[0]
+        when = time.strftime("%m-%d %H:%M", time.localtime(expires))
+        if args.ttl and expires < now + args.ttl - 1:  # 설정보다 길게 부탁함 (또는 이미 열린 같은 요청)
+            print(t("⚠️ --ttl {asked} 대신 {left} 뒤인 {when} 에 만료됨 (설정 run_ttl_sec {limit} 보다 길게는 안 됨. 같은 내용의 열린 요청이면 그 만료 그대로)",
+                    asked=_span(args.ttl), left=_span(expires - now), when=when, limit=_span(_num(conn, TTL_KEY, TTL, TTL_MIN, TTL_MAX))))
+        else:
+            print(t("만료: {when} ({left} 뒤)", when=when, left=_span(expires - now)))
         print(t("#{id} 등록함. stoner listen 이 승인 전용 대화에 내용과 코드를 올림 — 실행은 사용자가 그 대화에 코드를 입력해야만 됨 "
                 "(에이전트는 코드를 볼 수 없고 실행을 시작할 수 없음). 결과는 이 세션으로 알려 줌", id=run_id))
     elif args.run_cmd == "profile":
