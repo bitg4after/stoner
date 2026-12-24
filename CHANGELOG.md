@@ -8,10 +8,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
-- **Tasks**, **Messages** and **Memos** open what you select in a pane at the right, as the board does. The list stays where it is, the request and the message box are at the end of the pane, and its head shows the state, the number and how long it has waited. A narrow window shows the pane over the list, a phone on the whole screen.
 - **Needs you** follows a permission you allowed or denied, also in a Codex prompt, the way it follows an answer: delivered, command running, working again. A request shows what the worker said just before it asked and the folder where the command runs.
 - **Needs you** shows what you answered next to how far the work got, in a connected browser.
 - **Messages** shows the message you open, and a line of each reply in the list. It used to open the chat of the recipient, where the reply could not be read. Only a connected browser gets the text, and only of verified assignments and their replies. Values that look like secrets stay hidden.
+- **Tasks**, **Messages** and **Memos** open what you select in a pane at the right, as the board does. The list stays where it is, the request and the message box are at the end of the pane, and its head shows the state, the number and how long it has waited. A narrow window shows the pane over the list, a phone on the whole screen.
 
 ### Changed
 
@@ -23,7 +23,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- A permission or a question that appears by itself in an open task takes no press for 0.8 seconds. A click that was meant for the last request could allow the one that took its place.
 - A web answer to a permission that did not go in says so: "Not delivered. The worker is still waiting." It was a small grey line that looked the same for allow and deny, and the event list said that it was allowed. The typed `allow` is cleared after each press and after a minute.
 - The worker no longer gets a message that says "allowed" when that answer never reached its prompt. The dispatcher is told that nothing was allowed or denied.
 - "Last reply" of a task is the newest one, also when it answers what you wrote back. After your answer it still showed the old question. In `stoner top`, the reason a direct input was refused is no longer cut off at the edge of the screen.
@@ -32,6 +31,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - `stoner top` ends when its terminal is gone. Under a parent that ignores hangups (such as `nohup`), it used to keep running and take a whole CPU core.
 - Opening a choice in the web puts the cursor on the question. It used to go to the reply box, where a typed answer left as a message and the question stayed open. After an answer from the keyboard, the focus no longer drops to the top of the page.
 - The web keeps Allow, Deny and the choices for as long as the prompt is open. They used to go away without a word ten minutes after the request, and the open page went back to the list. The page also stays on the same request when the hook of a worker stops waiting and the normal prompt opens. Channel buttons still expire.
+- A permission or a question that appears by itself in an open task takes no press for 0.8 seconds. A click that was meant for the last request could allow the one that took its place.
 
 ## [0.2.25] - 2026-12-24
 
