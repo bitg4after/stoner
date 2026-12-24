@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.26] - 2026-12-24
+
+Permission buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones with `/pending`. Run requests that still have 10 minutes are posted again on their own; for the others use `/run again` in the approval chat.
+
 ### Added
 
 - **Needs you** follows a permission you allowed or denied, also in a Codex prompt, the way it follows an answer: delivered, command running, working again. A request shows what the worker said just before it asked and the folder where the command runs.
