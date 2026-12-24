@@ -2388,16 +2388,15 @@ LINGER_SEC = 2.0  # 결과를 따로 적지 않는 키를 넣은 뒤 차례를 �
 _FREE = "(answer IS NULL OR answer NOT LIKE 'claim:%' OR CAST(substr(answer, 7) AS REAL) < ?)"
 
 
-def _claim(conn, row: dict, tag: str = "") -> str | None:
+def _claim(conn, row: dict) -> str | None:
     """이 권한 요청에 키를 넣을 차례를 잡고 row['claim'] 에 남김. 다른 프로세스(웹·listen)가 이미 답했거나 답하는 중이면 None.
     state 는 그대로 둠: 답하는 동안에도 창은 열려 있어 목록·대기·다른 요청 찾기(_rivals)에서 빠지면 안 됨.
-    화면은 잡은 뒤에 읽을 것: 앞에서 잡았던 쪽이 키를 넣었는지 모르고 놓았어도(시간 초과 등) 창이 아직 떠 있을 때만 누르게.
-    tag: 같은 tag 로 키를 넣고 놓은 것(_release 의 linger)은 바로 이어서 잡음 (웹 화면 키를 연달아 누를 때)."""
+    화면은 잡은 뒤에 읽을 것: 앞에서 잡았던 쪽이 키를 넣었는지 모르고 놓았어도(시간 초과 등) 창이 아직 떠 있을 때만 누르게."""
     import uuid
     now = time.time()
-    mine = f"claim:{now:.3f}:{uuid.uuid4().hex}:"
-    got = conn.execute(f"UPDATE remote_ask SET answer = ? WHERE token = ? AND state = ? AND answered_at IS NULL AND ({_FREE} OR ? <> '' "
-                       "AND answer LIKE 'claim:%:' || ?)", (mine, row["token"], row["state"], now - CLAIM_SEC, tag, tag)).rowcount
+    mine = f"claim:{now:.3f}:{uuid.uuid4().hex}"
+    got = conn.execute(f"UPDATE remote_ask SET answer = ? WHERE token = ? AND state = ? AND answered_at IS NULL AND {_FREE}",
+                       (mine, row["token"], row["state"], now - CLAIM_SEC)).rowcount
     _commit(conn)
     if not got:
         return None
@@ -2420,15 +2419,15 @@ def _still_mine(conn, row: dict) -> bool:
         "SELECT 1 FROM remote_ask WHERE token = ? AND answer = ?", (row["token"], claim)).fetchone() is not None
 
 
-def _release(conn, row: dict, claim: str, linger: bool = False, tag: str = "") -> None:
+def _release(conn, row: dict, claim: str, linger: bool = False) -> None:
     """차례를 돌려줌 → 버튼을 다시 누를 수 있음. 답을 적은 행은 answer 가 이미 바뀌어 그대로."""
-    after = f"claim:{time.time() - CLAIM_SEC + LINGER_SEC:.3f}:{claim.split(':', 2)[2]}{tag}" if linger else None
+    after = f"claim:{time.time() - CLAIM_SEC + LINGER_SEC:.3f}:{claim.split(':', 2)[2]}" if linger else None
     conn.execute("UPDATE remote_ask SET answer = ? WHERE token = ? AND answer = ?", (after, row["token"], claim))
     _commit(conn)
     row.pop("claim", None)
 
 
-def claim_screen(conn, sid: str, tag: str) -> list[dict] | None:
+def claim_screen(conn, sid: str) -> list[dict] | None:
     """화면 키를 넣기 전에 그 세션의 열린 권한 요청을 모두 잡음 (없으면 빈 목록 — Codex 창은 기록이 없음).
     다른 곳에서 답하는 중이거나 방금 답해 화면이 아직 안 바뀌었을 수 있으면 None."""
     recent = time.time() - 3600
@@ -2438,17 +2437,17 @@ def claim_screen(conn, sid: str, tag: str) -> list[dict] | None:
     held = []
     for row in _rows(conn, "session_id = ? AND kind = 'permission' AND closed_at IS NULL AND state <> 'reissued' AND answered_at IS NULL "
                      "AND created_at > ?", (sid, recent)):
-        if not _claim(conn, row, tag):
+        if not _claim(conn, row):
             release_screen(conn, held)
             return None
         held.append(row)
     return held
 
 
-def release_screen(conn, held: list[dict], tag: str = "") -> None:
-    """tag: 키가 들어갔으면 잠시 더 쥠. 같은 tag 의 다음 키만 바로 들어감."""
+def release_screen(conn, held: list[dict], linger: bool = False) -> None:
+    """linger: 창을 닫는 키가 들어갔으면 잠시 더 쥠. 화면이 다시 그려지기 전에 한 번 더 누른 키가 다음 창에 들어가지 않게."""
     for row in held:
-        _release(conn, row, row["claim"], bool(tag), tag)
+        _release(conn, row, row["claim"], linger)
 
 
 def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -> tuple[str, str | None]:
