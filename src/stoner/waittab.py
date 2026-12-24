@@ -227,7 +227,7 @@ def reopen(conn, session_id: str, since: float, key: str, instead: str | None = 
         return conn.execute(
             "UPDATE session_wait SET since = ?, reason = 'permission', tool_use_id = ?, reply_id = NULL, cleared_at = NULL, "
             "dispatcher_wait_key = NULL, dispatcher_wait_since = NULL, mode = NULL, target = NULL, origin = NULL, "
-            "origin_index = NULL, old_title = NULL WHERE session_id = ? AND cleared_at IS NOT NULL AND restore_failures = 0",
+            "origin_index = NULL, old_title = NULL, restore_failures = 0 WHERE session_id = ? AND cleared_at IS NOT NULL AND restore_failures NOT BETWEEN 1 AND 2",
             (since, key, session_id)).rowcount > 0
 
 

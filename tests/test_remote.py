@@ -3702,3 +3702,59 @@ def test_the_answer_notice_hides_a_secret_in_the_session_title(env):
         answered.announce(conn, "s1", "channel", "허용", "✅ 허용함", 100.0, what="Bash ls")
     body, = conn.execute("SELECT body FROM message ORDER BY rowid DESC LIMIT 1").fetchone()
     assert "배포" in body and SECRET_VALUE not in body
+
+
+@pytest.mark.parametrize("how", ["prompt", "stop"])
+def test_a_denial_from_the_channel_ends_the_reopened_wait(env, how):
+    """거부에는 PostToolUse 가 없음 → 답한 요청의 대기도 화면을 보고 풂. 안 풀면 '확인 창 대기' 가 계속 남음."""
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    token = _request(100.0, "Bash", ONE, agent="a1")
+    _main_goes_on(conn, how)
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    assert _waiting(conn)
+    _tell(conn, token, "n", 144.0)
+    calls["screen"] = "❯ "
+    remote.flush(conn, ButtonChannel(), 160.0, CHAT)
+    assert _waiting(conn) is None
+
+
+@pytest.mark.parametrize("answer", ["y", "n"])
+@pytest.mark.parametrize("how", ["prompt", "stop"])
+def test_an_old_button_does_not_answer_the_same_request_while_the_wait_is_open(env, how, answer):
+    """대기의 키가 같아 대기로는 앞의 요청이 끝난 것을 모름."""
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    old = _request(100.0, "Bash", ONE, agent="a1")
+    _main_goes_on(conn, how)
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    _request(147.0, "Bash", ONE, agent="a1")
+    _tell(conn, old, answer, 221.0)
+    assert calls["keys"] == []
+
+
+def test_a_wait_opened_after_the_main_conversation_stopped_ends_with_its_prompt(env):
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    _main_goes_on(conn, "stop")
+    _request(150.0, "Bash", ONE, agent="a1")
+    calls["screen"] = "❯ "
+    remote.flush(conn, ButtonChannel(), 155.0, CHAT)
+    assert _waiting(conn)  # 창이 아직 안 떴을 수 있음
+    remote.flush(conn, ButtonChannel(), 190.0, CHAT)
+    assert _waiting(conn) is None
+
+
+def test_a_session_that_became_the_dispatcher_loses_the_reopened_wait(env):
+    from stoner import ingress
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    _request(100.0, "Bash", ONE, agent="a1")
+    _main_goes_on(conn, "stop")
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    ingress.assign(conn, "s1", 143.0)
+    remote.flush(conn, ButtonChannel(), 160.0, CHAT)
+    assert _waiting(conn) is None
