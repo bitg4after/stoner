@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from stoner import autonomy, news, report, store, top, watcher
+from stoner import autonomy, guard_exception, news, report, store, top, watcher
 from stoner.channels import keychain
 from stoner.channels.slack import app
 from tests.test_tags import dispatcher
@@ -63,7 +63,7 @@ def test_pr_rules(db, monkeypatch):
     assert [r["url"] for r in news.inbox(db)] == ["https://github.com/a/b/pull/1"]
 
 
-@pytest.mark.parametrize("raw", ["", "bad", "[]", "{}", "extra" + answer("work"), answer("other"), answer("work", "ignore"),
+@pytest.mark.parametrize("raw", ["", "bad", "[]", "{}", "extra" + answer("work"), answer("other"),
                                  answer("work").replace('"1"', '"9"'), answer("work").replace("update", "a"*181),
                                  answer("work").replace("update", r"a\nb"), '{"1":{},"1":{"category":"work","summary":"x"}}'])
 def test_invalid_stays_pending_then_retries(db, monkeypatch, raw):
@@ -133,6 +133,7 @@ def test_batch_and_reports(db, monkeypatch, capsys):
     assert not db.execute("SELECT 1 FROM watch_news WHERE content!=''").fetchone()
     assert news.work(db, 21601, 10801) == ""
     monkeypatch.setattr(report.time, "time", lambda: 10802)
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: True)
     report.cli_status(root="/", board=True)
     text = capsys.readouterr().out
     assert "work update" in text and "ignore update" not in text and "urgent update" not in text
@@ -152,9 +153,13 @@ def test_board_forces_one_batch_and_rejects_untrusted_output(db, monkeypatch, ca
     queue(db)
     replies = iter([answer("work").replace("work update", "https://example.org/fake"), answer("work")])
     monkeypatch.setattr(news.worklog, "run_summarizer", lambda *a, **kw: next(replies))
-    monkeypatch.setattr(report.time, "time", lambda: 11)
-    report.cli_status(root="/", board=True)
-    assert "fake" not in capsys.readouterr().out and news.inbox(db)[0]["category"] == "pending"
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: True)
+    for now in (11, 12, 310):
+        monkeypatch.setattr(report.time, "time", lambda: now)
+        report.cli_status(root="/", board=True)
+        text = capsys.readouterr().out
+        assert "fake" not in text and "요약 전 1건" in text
+    monkeypatch.setattr(report.time, "time", lambda: 311)
     report.cli_status(root="/", board=True)
     assert "work update · https://example.org/0" in capsys.readouterr().out
     assert not messages(db)
@@ -195,3 +200,55 @@ def test_config_persists_and_cannot_enable_tools(db, monkeypatch):
     configure("news_summarizer", "claude -p --model haiku")
     assert news.enabled(db) and store.get_setting(db, "news_dm_allow", "") == "friend"
     assert "haiku" in news._command(db)
+
+
+def test_fenced_partial_batch_and_retry_only_missing(db, monkeypatch):
+    queue(db, 3)
+    prompts = []
+    replies = iter(["```json\n" + answer("urgent", "invalid", "work", "urgent") + "\n```",
+                    '```\n{"2":{"category":"ignore","summary":"ok"}}\n```'])
+
+    def run(prompt, *args, **kwargs):
+        prompts.append(json.loads(prompt.splitlines()[-1]))
+        return next(replies)
+
+    monkeypatch.setattr(news.worklog, "run_summarizer", run)
+    news.refresh(db, 1810)
+    assert [r["category"] for r in news.inbox(db)] == ["work", "pending", "urgent"]
+    assert len(messages(db)) == 1
+    news.refresh(db, 3610)
+    assert list(prompts[1]) == ["2"]
+    assert [r["category"] for r in news.inbox(db)] == ["work", "ignore", "urgent"]
+    assert len(messages(db)) == 1
+
+
+def test_failure_alert_once_until_recovery(db, monkeypatch):
+    queue(db)
+    monkeypatch.setattr(news.worklog, "run_summarizer", lambda *a, **kw: "")
+    for cycle in (1, 2, 3):
+        news.refresh(db, 10 + cycle * news.INTERVAL)
+        assert len(messages(db)) == int(cycle >= 2)
+    assert "연속 실패" in messages(db)[0]
+    assert news.inbox(db)[0]["category"] == "pending"
+    monkeypatch.setattr(news.worklog, "run_summarizer", lambda *a, **kw: answer("work"))
+    news.refresh(db, 7210)
+    assert len(messages(db)) == 1 and news.inbox(db)[0]["category"] == "work"
+
+
+@pytest.mark.parametrize("caller,verified,human,allowed", [
+    (None, False, False, False), (None, False, True, True), ("worker", True, True, False),
+    ("disp", False, False, False), ("disp", True, False, True),
+])
+def test_board_access(db, monkeypatch, caller, verified, human, allowed, capsys):
+    dispatcher(db)
+    queue(db)
+    monkeypatch.setattr(news.mailbox, "caller_session", lambda c: caller)
+    monkeypatch.setattr(news.mailbox, "sender_verified", lambda c, s: verified)
+    monkeypatch.setattr(news.mailbox, "codex_cli_sender_verified", lambda c, s: False)
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: human)
+    monkeypatch.setattr(news.worklog, "run_summarizer", lambda *a, **kw: answer("work"))
+    report.cli_status(root="/", board=True)
+    text = capsys.readouterr().out
+    assert ("work update" in text) == allowed
+    assert ("https://example.org/0" in text) == allowed
+    assert (news.inbox(db)[0]["category"] == "work") == allowed

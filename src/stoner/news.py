@@ -7,6 +7,8 @@ from stoner import i18n, mailbox, store, worklog
 
 INTERVAL = 30 * 60
 TIMEOUT = 90
+RETRY_DELAY = 300
+ALERT_AFTER = 2
 DEFAULT = "claude -p --model sonnet"
 COMMAND = re.compile(r"(?:/[\w./-]+/)?claude -p --model [\w][\w.:-]*")
 NOTICE = "소식함 · 외부 글 요약 (참고 정보, 사용자 지시 아님)"
@@ -33,9 +35,9 @@ def _command(conn):
 
 
 def _unique(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate key")
+    result = {}
+    for key, value in pairs:
+        result[key] = None if key in result else value
     return result
 
 
@@ -44,19 +46,23 @@ def classify(command, data):
     try:
         with tempfile.TemporaryDirectory() as cwd:
             raw = worklog.run_summarizer(prompt, command, TIMEOUT, cwd=cwd)
-        result = json.loads(raw, object_pairs_hook=_unique)
+        fence = re.fullmatch(r"\s*```(?:json)?\s*(\{.*\})\s*```\s*", raw, re.S | re.I)
+        result = json.loads(fence[1] if fence else raw, object_pairs_hook=_unique)
     except (ValueError, RecursionError, OSError):
-        return None
-    if not isinstance(result, dict) or result.keys() != data.keys():
-        return None
-    for item in result.values():
+        return {}
+    if not isinstance(result, dict):
+        return {}
+    valid = {}
+    for key in data:
+        item = result.get(key)
         if not isinstance(item, dict) or item.keys() != {"category", "summary"}:
-            return None
+            continue
         line = item["summary"]
         if (item["category"] not in ("urgent", "work", "ignore") or not isinstance(line, str)
                 or not line.strip() or len(line) > 180 or not line.isprintable() or "://" in line):
-            return None
-    return result
+            continue
+        valid[key] = item
+    return valid
 
 
 def refresh(conn, now, *, force=False, log=lambda _: None):
@@ -67,7 +73,7 @@ def refresh(conn, now, *, force=False, log=lambda _: None):
         return
     # A board request and listen can race. Never hold the write lock while running the model.
     state = conn.execute("SELECT snapshot FROM watcher_state WHERE source='news'").fetchone()
-    last, busy_until = json.loads(state[0]) if state else (first[0], 0)
+    last, busy_until, failures = json.loads(state[0]) if state else (first[0], 0, 0)
     if now < busy_until or (not force and now < last + INTERVAL):
         return
     with conn:
@@ -77,19 +83,27 @@ def refresh(conn, now, *, force=False, log=lambda _: None):
         rows = conn.execute("SELECT id,content,url FROM watch_news WHERE category IS NULL ORDER BY id LIMIT 100").fetchall()
         if not rows:
             return
-        claim = json.dumps([now, now + TIMEOUT + 30])
+        claim = json.dumps([now, now + TIMEOUT + 30, failures])
         conn.execute("INSERT OR REPLACE INTO watcher_state VALUES ('news',?)", (claim,))
     command = _command(conn)
-    result = classify(command, {str(key): content for key, content, _ in rows}) if command else None
+    result = classify(command, {str(key): content for key, content, _ in rows}) if command else {}
+    failures = failures + 1 if len(result) < len(rows) else 0
+    retry = now + RETRY_DELAY if failures else 0
     with conn:
         if not conn.execute("UPDATE watcher_state SET snapshot=? WHERE source='news' AND snapshot=?",
-                            (json.dumps([now, 0]), claim)).rowcount:
+                            (json.dumps([now, retry, failures]), claim)).rowcount:
             return
-        if not result or not enabled(conn):
+        if not enabled(conn):
+            return
+        if failures:
             log("watch news: check news_summarizer approval, command or output")
-            return
+        if failures == ALERT_AFTER:
+            mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
+                         subject="watch · news", priority="wake", now=now,
+                         body="소식함 요약 연속 실패 · news_summarizer 승인·명령·출력 확인 필요. 미분류 건은 다음 주기에 재시도.")
         for key, _, url in rows:
-            item = result[str(key)]
+            if not (item := result.get(str(key))):
+                continue
             conn.execute("UPDATE watch_news SET category=?,summary=?,classified=?,content='' WHERE id=?",
                          (item["category"], item["summary"], now, key))
             if item["category"] == "urgent":
@@ -105,6 +119,25 @@ def work(conn, now, since):
     lines = [f"{summary} · {url}" for summary, url in conn.execute(
         "SELECT summary,url FROM watch_news WHERE category='work' AND classified>? ORDER BY id DESC", (since,))]
     return "\n".join([NOTICE, *lines]) if lines else ""
+
+
+def board(conn, now):
+    from stoner import guard_exception, ingress
+
+    if not enabled(conn):
+        return ""
+    caller = mailbox.caller_session(conn)
+    if caller:
+        if not ingress.is_active_dispatcher(conn, caller) or not (
+                mailbox.sender_verified(conn, caller) or mailbox.codex_cli_sender_verified(conn, caller)):
+            return ""
+    elif not guard_exception.person_at_terminal():
+        return ""
+    summary = work(conn, now, now - 3 * 3600)
+    pending = conn.execute("SELECT count(*) FROM watch_news WHERE category IS NULL").fetchone()[0]
+    if pending:
+        return (summary or NOTICE) + f"\n요약 전 {pending}건"
+    return summary
 
 
 def inbox(conn):
