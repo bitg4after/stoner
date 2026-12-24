@@ -3046,3 +3046,172 @@ def test_run_again_turned_off_posts_nothing(env):
     sent = len(env.ch.sent)
     rerun_round(env, LATE + 3)
     assert len(env.ch.sent) == sent
+
+
+# ---------- 오래된 요청은 한 번 더 확인, 필요 없으면 거두기 (2026-12-24: 이미 대체된 배포 스크립트를 다시 받아 승인함) ----------
+
+HOUR = 3600.0
+OLD = T0 + rerun.OLD_SEC + 60
+
+
+def item_button(env, ext, name):
+    (data,) = [d for line in env.ch.markups[ext] for label, d in line if name in label]
+    return data
+
+
+def old_and_new(env):
+    """만든 지 6시간 넘은 old.sh 와 방금 만료된 new.sh."""
+    (old,) = let_expire(env, script(env, "old.sh"))
+    new = register(env, script(env, "new.sh"), now=OLD - userrun.TTL - 5)
+    rerun_round(env, OLD - userrun.TTL - 5)
+    rerun_round(env, OLD)
+    rerun_round(env, OLD + 3)
+    return old, new
+
+
+def test_old_request_is_asked_once_more_and_the_new_post_says_when_it_was_made(benv, env, monkeypatch):
+    from stoner import remote
+    with env.conn:
+        store.insert_session(env.conn, "disp", "claude", None, "cmux", "/tmp", 1, T0)
+    monkeypatch.setattr(remote, "live_dispatcher", lambda conn, live=None: "disp")
+    old, new = old_and_new(env)
+    ext, (yes, _) = again_card(env)
+    assert "6시간이 넘음" in env.ch.sent[-1][1] or "6시간이 넘음" in env.ch.edits[-1][2]
+    press(env, yes, ext, now=OLD + 5)                             # 한꺼번에 받기는 오래되지 않은 것만
+    end = post_all(env, OLD + 6)
+    assert [r["path"].rsplit("/")[-1] for r in opened_runs(env)] == ["new.sh"]
+    assert not any("처음 만든 때" in t and "⚠️ 그 뒤에" in t for _, t, _ in env.ch.sent)
+
+    ext, _ = again_card(env)
+    _, r = press(env, item_button(env, ext, "old.sh"), ext, n=80, now=end + 1)
+    assert "시간 전) 에 만든 요청" in r.edit and "상황이 바뀌었을 수 있음" in r.edit and not rerun._wanted
+    rerun_round(env, end + 2)
+    assert len(opened_runs(env)) == 1                             # 한 번 누른 것으로는 코드가 나오지 않음
+    for sid in ("agent-1", "disp"):
+        assert sum(f"stoner run cancel {old}" in x and "다시 받으려 함" in x for x in told(env, sid)) == 1
+    sent = len(env.ch.sent)
+    press(env, item_button(env, ext, "그래도"), ext, n=81, now=end + 3)
+    post_all(env, end + 4)
+    assert "old.sh" in opened_runs(env)[-1]["path"]
+    head = next(t for _, t, _ in env.ch.sent[sent:] if "🔐" in t)
+    assert "처음 만든 때" in head.splitlines()[1] and "상황이 바뀌었을 수 있음" in head.splitlines()[2]
+
+
+@pytest.mark.parametrize("how", ["same button", "late", "back", "withdrawn", "forged"])
+def test_old_request_confirmation_cannot_be_skipped(benv, env, how):
+    (old,) = let_expire(env, script(env, "old.sh"))
+    rerun_round(env, OLD)
+    ext, _ = again_card(env)
+    pick = item_button(env, ext, "old.sh")
+    if how == "forged":                                           # 확인 단계 없이 두 번째 버튼의 데이터를 보냄
+        env.ch.markups[ext] = [[("x", pick[:-2] + "Y")]]
+        press(env, pick[:-2] + "Y", ext, now=OLD + 1)
+        assert not rerun._wanted
+        return
+    press(env, pick, ext, now=OLD + 1)
+    sure, back = (d for _, d in env.ch.markups[ext][0])
+    if how == "same button":
+        press(env, pick, ext, n=71, now=OLD + 2)
+    elif how == "late":
+        press(env, sure, ext, n=71, now=OLD + 2 + rerun.CONFIRM_SEC)
+    elif how == "back":
+        press(env, back, ext, n=71, now=OLD + 2)
+    else:
+        with env.conn:
+            assert rerun.drop(env.conn, old, OLD + 2, "agent-1") == [old]
+        press(env, sure, ext, n=71, now=OLD + 3)
+    assert not rerun._wanted
+    rerun_round(env, OLD + 5 + rerun.CONFIRM_SEC)
+    assert opened_runs(env) == [] and bool(rerun.expired(env.conn, OLD + 5)) == (how != "withdrawn")
+    if how == "back":
+        assert item_button(env, again_card(env)[0], "old.sh")     # 목록이 다시 보임
+
+
+def test_old_request_typed_without_buttons_needs_the_id_twice(env):
+    old, new = old_and_new(env)
+    notice = env.ch.edits[-1][2]
+    assert f"/run again {old}" in notice and f"/run again {new}" not in notice
+    ingest(env, group(1, "/run again"), now=OLD + 5)
+    assert "1건은 안내 글에서 하나씩" in env.ch.sent[-1][1] and rerun._wanted == [new]
+    end = post_all(env, OLD + 6)
+    ingest(env, group(2, f"/run again {old}"), now=end + 1)
+    assert "한 번 더 입력" in env.ch.sent[-1][1] and not rerun._wanted
+    ingest(env, group(3, f"/run again #{old}"), now=end + 2 + rerun.CONFIRM_SEC)
+    assert not rerun._wanted                                      # 늦으면 처음부터
+    ingest(env, group(4, f"/run again {old}"), now=end + 5 + rerun.CONFIRM_SEC)
+    assert rerun._wanted == [old]
+    ingest(env, group(5, "/run again abcdef"), now=end + 6 + rerun.CONFIRM_SEC)
+    assert "다시 받을 수 있는 요청이 아님" in env.ch.sent[-1][1]
+
+
+def test_age_is_counted_from_the_first_request_and_cannot_be_made_younger(benv, env):
+    let_expire(env, script(env))
+    ingest(env, group(1, "/run again"), now=LATE + 5)
+    post_all(env, LATE + 6)
+    rerun_round(env, LATE + 20 + userrun.TTL)
+    (r,) = rerun.expired(env.conn, OLD)
+    assert r["created_at"] > T0 + userrun.TTL and rerun.made(env.conn, r) == T0 and rerun._old(env.conn, r, OLD)
+    for forged in (f"{OLD:.3f}:abcdef", "x", "", None):
+        with env.conn:
+            env.conn.execute("UPDATE watchdog SET tried = ? WHERE kind = ?", (forged, rerun.ORIGIN_KIND))
+        assert rerun.made(env.conn, r) == r["created_at"]
+
+
+def test_notice_age_is_updated_in_place_without_ringing(benv, env):
+    let_expire(env, script(env, "a.sh"))
+    ext, _ = again_card(env)
+    sent, edits = len(env.ch.sent), len(env.ch.edits)
+    rerun_round(env, T0 + HOUR - 10)
+    assert len(env.ch.edits) == edits
+    rerun_round(env, T0 + 2 * HOUR + 1)
+    assert len(env.ch.sent) == sent and "(2시간 전)" in env.ch.edits[-1][2] and env.ch.edits[-1][1] == ext
+
+
+def test_withdrawn_after_the_press_is_not_posted_and_the_user_is_told(benv, env):
+    (old,) = let_expire(env, script(env, "a.sh"))
+    ext, (yes, _) = again_card(env)
+    press(env, yes, ext, now=LATE + 5)
+    with env.conn:
+        assert rerun.drop(env.conn, f"#{old}", LATE + 6, "agent-1", "새 버전이 나감") == [old]
+    post_all(env, LATE + 7)
+    assert opened_runs(env) == [] and any("a.sh — 등록한 쪽이 더는 필요 없다고 거둠" in t for _, t, _ in env.ch.sent)
+    (payload,), = env.conn.execute("SELECT payload FROM event_log WHERE summary = ?", (f"run #{old} withdrawn",)).fetchall()
+    assert "새 버전이 나감" in payload and "agent-1" in payload
+
+
+def run_cli(env, monkeypatch, *argv, now):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "agent-1")
+    monkeypatch.setattr(userrun.time, "time", lambda: now)
+    monkeypatch.setattr(sys, "argv", ["stoner", "run", *map(str, argv)])
+    cli.main()
+
+
+def test_cli_cancel_withdraws_an_expired_request(env, monkeypatch, capsys):
+    (old,) = let_expire(env, script(env))
+    run_cli(env, monkeypatch, "cancel", old, "--why", "끝난 일", now=LATE + 5)
+    assert f"#{old} 취소함" in capsys.readouterr().out and rerun.expired(env.conn, LATE + 6, hidden=True) == []
+    with pytest.raises(SystemExit, match="거둘 것이 없음"):
+        run_cli(env, monkeypatch, "cancel", old, now=LATE + 7)
+    rerun_round(env, LATE + 8)
+    assert not any("거둠" in t for _, t, _ in env.ch.sent)         # 조용히 안내만 고침
+    assert "만료된 요청 없음" in env.ch.edits[-1][2]
+
+
+def test_replaces_withdraws_the_old_request_even_after_the_user_got_it_again(env, monkeypatch, capsys):
+    (old,) = let_expire(env, script(env, "v1.sh"))
+    ingest(env, group(1, "/run again"), now=LATE + 5)
+    post_all(env, LATE + 6)
+    (again,) = opened_runs(env)
+    run_cli(env, monkeypatch, "request", script(env, "v2.sh"), "--summary", "새 배포", "--replaces", old, now=LATE + 30)
+    assert f"#{again['id']} 거둠" in capsys.readouterr().out
+    assert [r["path"].rsplit("/")[-1] for r in opened_runs(env)] == ["v2.sh"] and rerun.expired(env.conn, LATE + 31, hidden=True) == []
+
+
+@pytest.mark.parametrize("bad", ["unknown id", "bad script"])
+def test_replaces_changes_nothing_when_registering_fails(env, monkeypatch, bad):
+    old = register(env, script(env, "v1.sh"))
+    path = script(env, "v2.sh", mode=0o722 if bad == "bad script" else 0o700)
+    ids = ["--replaces", old, *(["--replaces", "abcdef"] if bad == "unknown id" else [])]
+    with pytest.raises(SystemExit):
+        run_cli(env, monkeypatch, "request", path, "--summary", "새 배포", *ids, now=T0 + 5)
+    assert row(env, old)["state"] == "requested" and len(opened_runs(env)) == 1

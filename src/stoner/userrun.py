@@ -281,7 +281,15 @@ _EN = {
     "실행 요청 목록 (열린 것, --all 은 끝난 것까지)": "list run requests (open ones; --all includes finished)",
     "끝난 요청까지": "include finished requests",
     "요청 한 건 상세 (상태·승인·결과·출력 끝부분)": "one request in detail (state, approval, result, end of output)",
-    "열린 요청 취소": "cancel an open request",
+    "더는 필요 없어지면 거두기: `stoner run cancel {id}`": "If it is no longer needed, withdraw it: `stoner run cancel {id}`",
+    "이 요청으로 바뀌는 앞 요청을 거둠 (여러 번). 만료된 것도 사용자가 다시 받을 수 없게 됨":
+        "withdraw the earlier request this one replaces (repeatable). The user can no longer get it again, even if it had expired",
+    "더는 필요 없는 요청 거두기: 열린 것은 취소, 만료된 것은 사용자가 다시 받을 수 없게 함":
+        "withdraw a request that is no longer needed: an open one is cancelled, an expired one can no longer be got again",
+    "거두는 이유 한 줄 (기록에 남음)": "why it is withdrawn, one line (kept in the log)",
+    "#{id} 거둘 것이 없음 (이미 실행 중이거나 끝났거나, 다시 받을 수 있는 시간이 지남)":
+        "#{id} nothing to withdraw (it is running or done, or can no longer be got again)",
+    "새 요청으로 바뀜": "replaced by a new request", "#{id} 거둠 (새 요청으로 바뀜)": "#{id} withdrawn (replaced by a new request)",
     "세션·CLI 에서 취소": "cancelled from a session or the CLI",
     "#{id} 취소함": "#{id} cancelled",
     # M7 실행 프로필
@@ -952,14 +960,14 @@ def armed_text(post: str) -> str:
 
 
 def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool = False,
-            buttons: bool = False) -> tuple[list[str], str]:
+            buttons: bool = False, origin: "list[str] | tuple" = ()) -> tuple[list[str], str]:
     """(내용 글들, 코드 글). 코드는 마지막 글 하나에만 둠 (닫힐 때 그 글을 고침).
     show_settings: 지금 허용 폴더·승인 사용자도 보여 줌 (설정이 바뀌었거나 listen 이 다시 뜬 뒤 첫 요청 — 몰래 넓힌 것을 알게)."""
     from stoner import ingress
     text = pin.content.decode("utf-8", "replace")
     lines = text.splitlines()
     exe, loose = runner(interpreter(pin.content))
-    head = [t("🔐 실행 승인 요청 #{id}", id=pin.id),
+    head = [t("🔐 실행 승인 요청 #{id}", id=pin.id), *origin,
             t("파일: `{path}`", path=_plain(pin.path)),
             t("크기 {size} · {n}줄 · sha256 `{sha}`", size=_size(len(pin.content)), n=len(lines), sha=pin.sha256[:16]),
             t("등록한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=_clean(ingress._sender_label(conn, pin.requester), 60)),
@@ -1183,7 +1191,9 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
               summary=_clean(row["summary"]), tell_output=bool(row["tell_output"]), env=env)
     shown = _settings_shown(cfg)
     use_buttons = buttons_on(conn) and bool(getattr(ch, "send_buttons", None))
-    posts, code = compose(conn, pin, cfg, show_settings=shown != _shown, buttons=use_buttons)
+    from stoner import rerun
+    posts, code = compose(conn, pin, cfg, show_settings=shown != _shown, buttons=use_buttons,
+                          origin=rerun.origin_lines(conn, row, now))
     summary = summarize(data)
     pin.level, pin.post = summary.level, code
     if use_buttons:
@@ -1363,7 +1373,7 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
             _close(conn, ch, row, "expired", t("승인했지만 앞 실행이 길어 차례 전에 만료") if queued else t("만료"),
                    t("실행 안 됨 — 사용자가 승인했지만 앞 실행이 길어 차례 전에 만료됨. 사용자가 `/run again` 으로 다시 받을 수 있음 → 다시 등록하지 말 것") if queued
                    else t("실행 안 됨 — 답 없이 만료됨. 사용자가 `/run again` 으로 다시 받을 수 있고, 그러면 새 ID 로 알려 줌 → 다시 등록하지 말고 "
-                          "기다리거나 다른 일을 할 것"), now, log)
+                          "기다리거나 다른 일을 할 것") + " " + t("더는 필요 없어지면 거두기: `stoner run cancel {id}`", id=row["id"]), now, log)
         elif pin is None and row["state"] == "announced":
             gone_why = t(GONE)
             _close(conn, ch, row, "canceled", gone_why, t("실행 안 됨 — listen 이 다시 시작돼 코드가 사라짐 → 다시 등록 "
@@ -1616,12 +1626,14 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
         return Hit("\n".join(filter(None, (pending_text(conn), *recent_lines(conn, now), rerun.line(conn, now)))))
     if word == "again":  # 만료된 요청 다시 받기: 승인이 아니라 새 요청으로 다시 올림 (rerun.py)
         from stoner import rerun
-        return Hit(_usage()) if len(arg.split()) > 1 else rerun.again(conn, now)
+        rest = arg.split()[1:]
+        return Hit(_usage()) if len(rest) > 1 else rerun.again(conn, now, rest[0] if rest else None)
     if word == "cancel":
         ids = arg.split()[1:]
         if len(ids) != 1:
             return Hit(t("사용법: /run cancel <ID>"))
-        done = cancel(conn, ids[0], now, t("사용자가 채널에서 취소"), tell=True, refused=True)
+        from stoner import rerun
+        done = rerun.drop(conn, ids[0], now, f"{m.channel}:{m.author_id}", t("사용자가 채널에서 취소"), source="listen", refused=True)
         return Hit(t("🚫 #{id} 취소함", id=ids[0].lstrip("#")) if done else t("#{id} 열린 요청 아님", id=ids[0].lstrip("#")))
     if word == "stop":
         return Hit(stop())
@@ -1664,11 +1676,12 @@ def _tap(why: str, m: Inbound) -> Hit:
 def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | None, in_chat: bool, data: str,
            now: float) -> Hit:
     """승인 대화 버튼 ([✅ 실행]·[⚠️ 정말 실행]·[❌ 거부]). 코드 입력과 같은 검증 + 버튼 글·1회용 nonce·최근 인원 확인.
-    데이터: rb:<r|a|b|g|e>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인,
+    데이터: rb:<r|a|b|g|e>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (b 는 n<순서>, e 는 y<순서> 도. r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인,
     g = M4 일회 예외 카드, e = 만료된 요청 다시 받기)."""
     parts = data.split(":")
     if len(parts) != 5 or parts[1] not in ("r", "a", "b", "g", "e") or (
-            parts[4] not in ("y", "Y", "n") and not (parts[1] == "b" and re.fullmatch(r"n[0-9]{1,3}", parts[4]))):
+            parts[4] not in ("y", "Y", "n") and not (parts[1] == "b" and re.fullmatch(r"n[0-9]{1,3}", parts[4]))
+            and not (parts[1] == "e" and re.fullmatch(r"y[0-9]", parts[4]))):
         return _tap(t("stoner 가 올린 버튼이 아님"), m)
     if cfg is None:
         return _tap(t("원격 실행이 꺼짐 ({why})", why=off), m)
@@ -2338,6 +2351,8 @@ def add_parser(sub, duration) -> None:
     rq.add_argument("--no-output", action="store_true",
                     help=t("결과(종료 코드)만 이 세션에 알리고 출력은 보내지 않음 (출력에 비밀값이 나올 수 있을 때)"))
     rq.add_argument("--from", dest="sender", help=t("등록하는 세션 ID (기본: 현재 세션)"))
+    rq.add_argument("--replaces", action="append", default=[], metavar="ID",
+                    help=t("이 요청으로 바뀌는 앞 요청을 거둠 (여러 번). 만료된 것도 사용자가 다시 받을 수 없게 됨"))
     rq.add_argument("--profile", metavar="NAME", help=t("실행 프로필로 실행기·도우미·표준 라이브러리를 고정해 등록 (stoner run profile)"))
     pf = rs.add_parser("profile", help=t("실행 프로필: 로그인 환경 미리 보기·저장(터미널에서만)·되돌리기 전 정리"))
     ps = pf.add_subparsers(dest="profile_cmd", required=True)
@@ -2355,8 +2370,21 @@ def add_parser(sub, duration) -> None:
     ls.add_argument("--all", action="store_true", help=t("끝난 요청까지"))
     sh = rs.add_parser("show", help=t("요청 한 건 상세 (상태·승인·결과·출력 끝부분)"))
     sh.add_argument("id")
-    cn = rs.add_parser("cancel", help=t("열린 요청 취소"))
+    cn = rs.add_parser("cancel", help=t("더는 필요 없는 요청 거두기: 열린 것은 취소, 만료된 것은 사용자가 다시 받을 수 없게 함"))
     cn.add_argument("id")
+    cn.add_argument("--why", help=t("거두는 이유 한 줄 (기록에 남음)"))
+
+
+def replace(conn: sqlite3.Connection, ids: list[str], now: float, by: str) -> list[str]:
+    """새 요청이 대신하는 앞 요청들을 거둠 (등록과 같은 트랜잭션). 화면에 보일 줄들. 모르는 ID 면 ValueError."""
+    from stoner import rerun
+    out = []
+    for run_id in (i.lstrip("#") for i in ids):
+        if not _rows(conn, "id = ?", (run_id,)):
+            raise ValueError(t("실행 요청 #{id} 없음", id=run_id))
+        done = rerun.drop(conn, run_id, now, by, t("새 요청으로 바뀜"))
+        out += [t("#{id} 거둠 (새 요청으로 바뀜)", id=i) for i in done] or [t("#{id} 거둘 것이 없음 (이미 실행 중이거나 끝났거나, 다시 받을 수 있는 시간이 지남)", id=run_id)]
+    return out
 
 
 def drain(conn: sqlite3.Connection, now: float) -> list[str]:
@@ -2422,11 +2450,13 @@ def main(args) -> None:
     if args.run_cmd == "request":
         sender = args.sender or os.environ.get("CLAUDE_CODE_SESSION_ID") or "user"
         try:
-            with conn:
+            with conn:  # 등록이 안 되면 앞 요청도 거두지 않음
+                notes = replace(conn, args.replaces, now, sender)
                 run_id = request(conn, args.path, args.summary, sender, now, args.ttl, tell_output=not args.no_output,
                                  profile=args.profile)
         except ValueError as e:
             raise SystemExit(str(e))
+        print("\n".join(notes), end="\n" if notes else "")
         print(t("#{id} 등록함. stoner listen 이 승인 전용 대화에 내용과 코드를 올림 — 실행은 사용자가 그 대화에 코드를 입력해야만 됨 "
                 "(에이전트는 코드를 볼 수 없고 실행을 시작할 수 없음). 결과는 이 세션으로 알려 줌", id=run_id))
     elif args.run_cmd == "profile":
@@ -2453,8 +2483,9 @@ def main(args) -> None:
         if r["output_path"] and (shown := tail(Path(r["output_path"]))):
             print(shown)
     elif args.run_cmd == "cancel":
+        from stoner import rerun
         with conn:
-            done = cancel(conn, args.id, now, source="cli")
+            done = rerun.drop(conn, args.id, now, os.environ.get("CLAUDE_CODE_SESSION_ID") or "user", _clean(args.why or "") or None)
         if not done:
-            raise SystemExit(t("#{id} 열린 요청 아님", id=args.id.lstrip("#")))
-        print(t("#{id} 취소함", id=args.id.lstrip("#")))
+            raise SystemExit(t("#{id} 거둘 것이 없음 (이미 실행 중이거나 끝났거나, 다시 받을 수 있는 시간이 지남)", id=args.id.lstrip("#")))
+        print("\n".join(t("#{id} 취소함", id=i) for i in done))
