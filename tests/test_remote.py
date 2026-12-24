@@ -2594,7 +2594,7 @@ def test_choice_keeps_the_request_that_started_the_turn(disp, monkeypatch, origi
 
 
 def test_remote_approval_session_gives_risky_prompts_plain_buttons(env):
-    """사용자가 1:1 대화로 말을 보내면 원격 승인 세션(기본 8시간): 그동안 위험 작업도 내용·[허용][거부] 버튼.
+    """사용자가 1:1 대화로 말을 보내면 원격 승인 세션(기본 8시간): 그동안 위험 작업도 내용(비밀값 가림)·[허용][거부] 버튼.
     /approval 로 남은 시간, /revoke 로 끝내면 다시 가림. 근거는 listen 메모리라 DB 로는 못 만듦."""
     from stoner import approval_session
 
@@ -2612,12 +2612,12 @@ def test_remote_approval_session_gives_risky_prompts_plain_buttons(env):
     assert ingress.ingest(conn, [m2], "2", "telegram", 70.0)[0][1].notice is None
 
     ch = ButtonChannel()
-    calls["screen"] = dialog("git push origin feat --force")
-    token = perm(conn, 100.0, data={"command": "git push origin feat --force"})
+    calls["screen"] = dialog("git push origin feat --force token=abc_credential_that_must_be_masked")
+    token = perm(conn, 100.0, data={"command": "git push origin feat --force token=abc_credential_that_must_be_masked"})
     notify(106.0)
     remote.flush(conn, ch, 107.0, CHAT)
     assert ch.buttons and ch.buttons[0][0][0][1] == f"ra:{token}:y"
-    assert "origin feat" in ch.sent[0]
+    assert "origin feat" in ch.sent[0] and "abc_credential_that_must_be_masked" not in ch.sent[0]
     assert "위험 패턴" in ch.sent[0] and state(conn, token) == "sent"
     assert conn.execute("SELECT danger FROM remote_ask WHERE token = ?", (token,)).fetchone()[0]  # DB 는 그대로
     ext = conn.execute("SELECT external_id FROM remote_ask WHERE token = ?", (token,)).fetchone()[0]
@@ -2640,10 +2640,10 @@ def test_remote_approval_session_gives_risky_prompts_plain_buttons(env):
     assert ch.buttons == [] and "origin main" not in ch.sent[0] and state(conn, token2) != "sent"
 
 
-@pytest.mark.parametrize("command", ["git push -f token=abc|./deploy.sh|cat", "API_KEY=abc ./run.sh", "token=$(rm -rf build)",
-                                     "git push -f auth=x|./deploy.sh " + "x" * 6000])
-def test_a_command_with_hidden_parts_gets_no_button_even_in_an_approval_session(env, command):
-    """가린 자리에서 다른 명령이 돌 수 있음 (token=[가림]): 다 보지 못한 것을 한 번 눌러 허용하지 않게."""
+@pytest.mark.parametrize("command", ["git push -f token=hunter2SECRET", "rm -rf build && token=hunter2SECRET ./deploy.sh " + "--flag value " * 200,
+                                     "git push -f " + "x " * 1500 + "token=hunter2SECRET " + "y " * 3000])
+def test_approval_session_masks_secrets_in_every_post_and_keeps_buttons(env, command):
+    """원격 승인 세션 중 위험 명령: 버튼은 붙고, 길어서 전문을 따로 올릴 때도 비밀값 글자는 어느 글에도 없음."""
     from stoner import approval_session
     conn, calls = env
     with conn:
@@ -2653,8 +2653,10 @@ def test_a_command_with_hidden_parts_gets_no_button_even_in_an_approval_session(
     token = perm(conn, 100.0, data={"command": command})
     notify(106.0)
     remote.flush(conn, ch, 107.0, CHAT)
-    assert ch.buttons == [] and "컴퓨터에서" in ch.sent[0] and "abc" not in "".join(ch.sent) and "deploy" not in "".join(ch.sent)
-    assert state(conn, token) == "done" and calls["keys"] == []
+    assert ch.buttons and ch.buttons[0][0][0][1] == f"ra:{token}:y" and state(conn, token) == "sent"
+    posts = "".join(ch.sent)
+    assert "hunter2SECRET" not in posts and "token=" in posts
+    assert (len(ch.sent) > 1) == (len(command) > 1000)
 
 
 def test_remote_approval_session_expires_and_is_off_at_zero(env):

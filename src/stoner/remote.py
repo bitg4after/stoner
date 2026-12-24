@@ -1224,20 +1224,12 @@ def _choice_owner(row: dict, thread_ref: str, author: str | None) -> bool:
     return bool(owner and owner == author and row["thread_ref"] == thread_ref)
 
 
-def masks(text: str | None) -> bool:
-    """채널에 보낼 때 비밀값 모양을 가리면 달라지는 글인지: 가린 자리에 무엇이 실행되는지 사용자가 못 봄 (auth=x|./deploy.sh)."""
-    from stoner import incident
-    return incident.scrub_credentials(text or "") != (text or "")
-
-
 def _waived(row: dict, channel: str | None, now: float) -> dict:
     """원격 승인 세션(approval_session.py) 중인 채널이면 위험 권한 확인도 일반 버튼으로: danger 를 비우고 무슨 위험인지는
-    waived 에 남김 (화면 표시용, DB 는 그대로). 자리 비움(hook 결정)·Codex 알림 행은 그대로.
-    가려야 하는 글이 있으면 풀지 않음: 다 보지 못한 명령을 한 번 눌러 허용하지 않게, 답은 컴퓨터에서."""
+    waived 에 남김 (화면 표시용, DB 는 그대로). 자리 비움(hook 결정)·Codex 알림 행은 그대로."""
     from stoner import approval_session
     if row.get("danger") and row["kind"] == "permission" and row.get("mode") in (None, HOOK) \
-            and approval_session.active(channel, now) is not None \
-            and not masks(row.get("command") or row.get("full_summary") or row["summary"]):
+            and approval_session.active(channel, now) is not None:
         return {**row, "danger": None, "waived": row["danger"]}
     return row
 
@@ -1374,7 +1366,8 @@ def _post_worker_notice(conn, ch, row: dict, now: float, thread_ref: str | None,
 def _post_full(conn, ch, row: dict, thread_ref: str, log) -> bool:
     """잘린 요청의 전체 내용을 버튼 글보다 먼저 보냄: 머리 글 + 그 답글(Slack 스레드)로 나눠서. 다 보냈으면 True.
     하나라도 실패하면 False → 버튼 없이 보냄 (안 보이는 내용을 승인하지 않게)."""
-    full = row["full_summary"]
+    from stoner import incident
+    full = incident.scrub_credentials(row["full_summary"])  # 버튼 글(detail)과 같이 비밀값 모양은 가림
     try:
         head = ch.reply(thread_ref, t("📄 {name} 요청 전체 ({n}자) — 아래 답글에 이어짐",
                                       name=_name(conn, row["session_id"]), n=len(full)), None)

@@ -462,9 +462,7 @@ def handle(agent: str, payload: dict, now: float, sleep=time.sleep, clock=time.t
             return None
         if guard.check(payload) is not None:  # guard 가 판정하는 호출(ask·deny·allow)은 guard hook 에 맡김
             return None
-        # 비밀값 모양을 가려야 하는 명령에는 세션 중에도 버튼이 없음 (remote._waived) → 기다리지 않음
-        if _danger(conn, sid, payload) and (remote.masks(remote.summarize(str(payload.get("tool_name") or ""), payload.get("tool_input") or {}))
-                                            or not waivable()):
+        if _danger(conn, sid, payload) and not waivable():
             return None  # 위험 작업은 원격 승인 세션 중에만 버튼이 붙음. 아니면 평소 확인 창 → /run 코드 길 (runask)
         with conn:
             token = remote.record_permission(conn, sid, payload, now, mode=MODE)
