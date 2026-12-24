@@ -1662,7 +1662,7 @@ def test_closed_prompt_is_gone_once_the_session_moved_on(closed_prompt):
 
 
 @pytest.mark.parametrize("browser_api", [True, False], indirect=True)
-@pytest.mark.parametrize("command", ["mysql -u root --password hunter2", "rm -rf dist && mysql -u root --password hunter2 shop"])
+@pytest.mark.parametrize("command", ["./db-shell password hunter2", "rm -rf dist && ./db-shell password hunter2 shop"])
 def test_commands_with_secrets_reach_only_the_prompt_that_can_answer_them(browser_api, closed_prompt, command):
     """가림 규칙이 못 잡는 비밀값: 답할 수 있는 창에는 보이고, 목록·읽기 전용·만료된 창에는 안 보임."""
     from stoner import remote
@@ -2192,10 +2192,10 @@ def test_the_shared_token_alone_cannot_act_as_the_user(browser_api, closed_promp
     conn, now, _ = closed_prompt
     keys = []
     monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
-    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "│ Bash command │\n│   mysql --password hunter2 shop │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │")
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "│ Bash command │\n│   ./db-shell password hunter2 shop │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │")
     monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a) or True)
     with conn:
-        _closed_prompt(conn, now, created_at=now - 5, summary="mysql --password hunter2 shop", command="mysql --password hunter2 shop",
+        _closed_prompt(conn, now, created_at=now - 5, summary="./db-shell password hunter2 shop", command="./db-shell password hunter2 shop",
                        danger=remote.SECRET)
     ours, = [row["ask"] for row in _rows(browser_api, "responses") if row.get("ask", {}).get("token")]
     assert "hunter2" in ours["summary"] and ours["keys"]

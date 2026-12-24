@@ -1248,8 +1248,13 @@ fn too_large(command: &str) -> bool {
     text.len() > MAX_COMMAND_BYTES || text.split_whitespace().nth(MAX_COMMAND_WORDS).is_some()
 }
 
-/// hook 전체 감시 시계: Claude Code hook timeout(5초) 전에 무응답으로 끝냄 (도구 호출이 hook 을 기다리며 늦어지지 않게)
+/// hook 전체 감시 시계: Claude Code hook timeout(5초) 전에 끝냄. 보통 세션은 무응답(평소 권한 판정이 이어받음), 권한 생략 세션은
+/// 이어받을 판정이 없으므로 거부 (refusal)
 const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(4300);
+/// 마감 거부를 쓰는 데 기다리는 시간: 호출자가 출력을 안 읽어 막혀도 HOOK_DEADLINE + LANG_WAIT + 이만큼에 끝남 (5초 안)
+const ANSWER_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+/// 마감 거부 문구의 언어 설정을 DB 에서 읽는 데 기다리는 시간 (넘으면 한국어)
+const LANG_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 /// Rust 가 경로를 직접 푸는 데 쓰는 상한: 넘으면 Python 에 넘겨 남은 시간 안에 판정
 const OWN_WORK_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
 static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
@@ -2424,7 +2429,7 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
             "Python 을 못 찾음 (stoner setup 다시 실행, 또는 STONER_PYTHON 지정) → 기록 못 함",
         );
         if agent != "codex" && payload.is_some_and(is_pre_tool_use) {
-            answer(None); // 판정을 못 받으면 무응답 (= Claude Code 평소 권한 판정)
+            answer_unjudged(NO_PYTHON);
         }
         return;
     };
@@ -2456,29 +2461,59 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
         Ok(child) => child,
         Err(e) => {
             log_error(agent, &format!("Python 실행 실패: {e}"));
-            answer(None);
+            use std::io::ErrorKind::{NotFound, PermissionDenied};
+            // 파일이 없거나 실행 권한이 없는 것은 설치 문제, 나머지는 프로세스·메모리 부족
+            let install = matches!(e.kind(), NotFound | PermissionDenied);
+            answer_unjudged(if install { NO_PYTHON } else { BUSY });
             return;
         }
     };
     CHILD_GROUP.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
     if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
         let data = data.to_vec(); // 자식이 안 읽어 파이프가 차도 막히지 않게 따로 씀
-        std::thread::spawn(move || {
+        let writer = std::thread::Builder::new().spawn(move || {
             let _ = stdin.write_all(&data);
         });
+        if let Err(e) = writer {
+            // 입력을 못 넘겼으므로 자식은 빈 입력으로 끝남 → 그 답을 쓰지 않음
+            log_error(agent, &format!("스레드를 띄우지 못함: {e}"));
+            let _ = child.kill();
+            let _ = child.wait();
+            answer_unjudged(BUSY);
+            return;
+        }
     }
     let mut out = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
         let _ = stdout.read_to_end(&mut out);
     }
-    let ok = child.wait().is_ok_and(|status| status.success());
+    let status = child.wait();
+    let ok = status.as_ref().is_ok_and(|status| status.success());
     match delegated_decision(&out, ok) {
         Ok(relay) => answer(relay),
         Err(why) => {
             log_error(agent, why);
-            answer(None);
+            use std::os::unix::process::ExitStatusExt;
+            let killed = status.is_ok_and(|status| status.signal().is_some()); // 메모리 부족 등으로 강제 종료됨
+            // 출력 없이 스스로 비정상 종료: hook 코드는 오류에도 0 으로 끝나므로 그 전에(모듈 불러오기) 실패한 것
+            let silent = !ok && out.iter().all(u8::is_ascii_whitespace);
+            answer_unjudged(if killed {
+                BUSY
+            } else if silent {
+                NO_PYTHON
+            } else {
+                FAILED
+            });
         }
     }
+}
+
+/// 판정을 받지 못했을 때의 답: 권한 생략 세션이면 거부, 아니면 무응답 (= Claude Code 평소 권한 판정).
+/// why 는 안내 문구 (BUSY·FAILED·NO_PYTHON)
+fn answer_unjudged(why: &'static str) {
+    let bypass = WATCH.load(std::sync::atomic::Ordering::SeqCst) == WATCHED_BYPASS;
+    let deny = bypass.then(|| refusal(why));
+    answer(deny.as_deref().map(str::as_bytes));
 }
 
 /// 위임한 Python 판정 출력을 검증 (#157 재리뷰): 정상 종료의 무응답은 그대로 무응답(허용), 정상 종료의 출력은 JSON
@@ -2508,8 +2543,15 @@ fn delegated_decision(out: &[u8], ok: bool) -> Result<Option<&[u8]>, &'static st
 static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 위임한 Python 자식의 프로세스 그룹 (0 = 없음)
 static CHILD_GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-/// 감시할 호출인지: 0 = 아직 모름(입력을 다 못 읽음), 1 = PreToolUse(codex 제외), 2 = 감시 안 함
+/// 감시할 호출인지: 0 = 아직 모름(입력을 다 못 읽음), WATCHED = PreToolUse(codex 제외), UNWATCHED = 감시 안 함,
+/// WATCHED_BYPASS = 권한 생략(bypassPermissions) 세션의 PreToolUse
+const WATCHED: u8 = 1;
+const UNWATCHED: u8 = 2;
+const WATCHED_BYPASS: u8 = 3;
 static WATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// answer 가 답을 다 씀 (감시 시계가 쓰는 도중에 끝내지 않게)
+static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn claim_answer() -> bool {
     use std::sync::atomic::Ordering::SeqCst;
@@ -2543,25 +2585,27 @@ fn answer(out: Option<&[u8]>) {
         }
         let _ = stdout.flush();
     }
+    WRITTEN.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// hook 전체 감시 시계: 마감 기점은 hook 프로세스 시작(main 첫 줄)이고, 입력 읽기부터 판정·위임·출력까지 덮음.
 /// HOOK_DEADLINE 에 감시 안 할 호출(PreToolUse 아님)로 밝혀졌으면 그냥 끝나고, 아니면(입력을 아직 다 못 읽은 경우 포함)
-/// ① 응답권을 잡고 ② 위임한 자식 그룹을 끝내고 ③ 아무것도 쓰지 않고 바로 끝냄 (무응답 = Claude Code 평소 권한 판정).
-/// stoner 가드 확인창(마감 확인)은 0.2.9 에서 뺌
+/// ① 응답권을 잡고 ② 위임한 자식 그룹을 끝내고 ③ 바로 끝냄 (무응답 = Claude Code 평소 권한 판정). 권한 생략 세션은 무응답이 곧
+/// 실행이라 끝내기 전에 거부를 씀. stoner 가드 확인창(마감 확인)은 0.2.9 에서 뺌
 fn start_watchdog() {
-    std::thread::spawn(|| {
+    // 스레드를 못 띄우면 감시 없이 판정함 (여기서 panic 하면 답 없이 끝남)
+    let _ = std::thread::Builder::new().spawn(|| {
         use std::sync::atomic::Ordering::SeqCst;
         if let Some(left) = HOOK_DEADLINE.checked_sub(elapsed()) {
             std::thread::sleep(left);
         }
-        if WATCH.load(SeqCst) == 2 {
+        if WATCH.load(SeqCst) == UNWATCHED {
             return;
         }
         // 응답권을 먼저 잡고 나서 그룹을 끝냄: 그룹 종료로 풀려난 위임 경로가 다른 답(무응답·위임 실패)을 먼저 내지 못하게
         // (#157 3차 리뷰). 이미 다른 경로가 답했으면 그 답을 둠
         DEADLINE_FIRED.store(true, SeqCst);
-        let _ = claim_answer(); // 마감에는 아무것도 쓰지 않음 (무응답 = Claude Code 평소 권한 판정)
+        let mine = claim_answer();
         let group = CHILD_GROUP.load(SeqCst);
         if group > 0 {
             // SAFETY: 음수 pid 는 그 프로세스 그룹 전체에 신호 — 위임할 때 만든 자식 전용 그룹
@@ -2569,16 +2613,92 @@ fn start_watchdog() {
                 libc::kill(-group, libc::SIGKILL);
             }
         }
+        if mine && WATCH.load(SeqCst) == WATCHED_BYPASS {
+            let out = format!("{}\n", refusal(BUSY));
+            // 출력이 처음부터 막혀 있을 수도 있으니 쓰기는 따로 하고 잠깐만 기다림 (끝나든 말든 그다음 종료)
+            let (done, wait) = std::sync::mpsc::channel();
+            // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
+            let write = |out: &str| unsafe {
+                libc::write(1, out.as_ptr().cast(), out.len());
+            };
+            let copy = out.clone();
+            let writer = std::thread::Builder::new().spawn(move || {
+                write(&copy);
+                log_error("claude", UNJUDGED);
+                let _ = done.send(());
+            });
+            match writer {
+                Ok(_) => {
+                    let _ = wait.recv_timeout(ANSWER_WRITE_WAIT);
+                }
+                Err(_) => write(&out), // 스레드를 못 띄움: 막힐 수 있어도 직접 씀
+            }
+        } else if !mine {
+            // 마감 직전에 답한 경로가 아직 쓰는 중일 수 있음: 판정이 잘리지 않게 잠깐 기다림
+            let end = elapsed() + ANSWER_WRITE_WAIT;
+            while !WRITTEN.load(SeqCst) && elapsed() < end {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         // SAFETY: 종료 처리(stdout flush 등)를 건너뛰고 바로 끝냄 — 막힌 쓰기를 기다리지 않게
         unsafe { libc::_exit(0) }
     });
 }
 
+/// 거부 이유 (shared/strings.json): 시간·자원 부족이라 다시 하면 될 일 / 판정 중 오류 / Python 이 실행되지 않음(설치·업그레이드 중)
+const BUSY: &str = "guard.unchecked";
+const FAILED: &str = "guard.failed";
+const NO_PYTHON: &str = "guard.no_python";
+
+/// 사건 기록용 (stoner doctor 에서 횟수를 봄)
+const UNJUDGED: &str = "제한 시간 안에 판정하지 못해 거부함 (권한 확인 생략 세션)";
+
+/// 권한 생략 세션의 호출을 판정하지 못했을 때의 거부 (guard.refusal 과 같은 문구).
+/// 언어 설정은 다른 스레드에서 잠깐만 기다려 읽음: DB 가 막혀서 여기 왔을 수 있음
+fn refusal(why: &str) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(db::db_path(), flags).ok();
+        if let Some(conn) = &conn {
+            let _ = conn.busy_timeout(LANG_WAIT / 2);
+        }
+        let _ = tx.send(text::is_en(conn.as_ref()));
+    });
+    let en = rx.recv_timeout(LANG_WAIT).unwrap_or(false);
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": text::text(why, en, &[]),
+    }})
+    .to_string()
+}
+
 fn is_pre_tool_use(payload: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(payload)
-        .ok()
-        .and_then(|v| v.get("hook_event_name").and_then(Value::as_str).map(|e| e == "PreToolUse"))
-        .unwrap_or(false)
+    watch_kind(payload) != UNWATCHED
+}
+
+/// serde 가 못 읽는 입력(깊은 중첩·짝 없는 surrogate — Python 은 읽음)에서 권한 생략 세션의 PreToolUse 인지만 글자로 봄
+/// (hook.py _skimmed 와 같음)
+fn skim_bypass(payload: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(payload);
+    [r#""hook_event_name"\s*:\s*"PreToolUse""#, r#""permission_mode"\s*:\s*"bypassPermissions""#]
+        .iter()
+        .all(|p| Regex::new(p).is_ok_and(|re| re.is_match(&text)))
+}
+
+fn watch_kind(payload: &[u8]) -> u8 {
+    let Ok(v) = serde_json::from_slice::<Value>(payload) else {
+        return if skim_bypass(payload) { WATCHED_BYPASS } else { UNWATCHED };
+    };
+    if v.get("hook_event_name").and_then(Value::as_str) != Some("PreToolUse") {
+        return UNWATCHED;
+    }
+    if v.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions") {
+        WATCHED_BYPASS
+    } else {
+        WATCHED
+    }
 }
 
 fn main() {
@@ -2601,8 +2721,8 @@ fn main() {
     }
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
-    let watched = agent != "codex" && is_pre_tool_use(&raw);
-    WATCH.store(if watched { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+    let watch = if agent == "codex" { UNWATCHED } else { watch_kind(&raw) };
+    WATCH.store(watch, std::sync::atomic::Ordering::SeqCst);
     let started = std::time::Instant::now();
     let result = std::panic::catch_unwind(|| run(agent, &raw));
     let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -2612,8 +2732,8 @@ fn main() {
         Ok(Err(Fail::Delegate)) | Err(_) => to_python(&["hook", agent], Some(&raw)),
         Ok(Err(Fail::Log(msg))) => {
             log_error(agent, &msg);
-            // PreToolUse 판정 실패(DB 잠금 등)도 무응답 (stoner 가드 확인창은 0.2.9 에서 뺌)
-            answer(None);
+            // DB 잠금을 끝까지 기다리다 판정하지 못함: 무응답 (stoner 가드 확인창은 0.2.9 에서 뺌), 권한 생략 세션은 거부
+            answer_unjudged(BUSY);
         }
     }
     if own {
@@ -2825,7 +2945,8 @@ mod tests {
         assert!(!too_large(&format!("cat > o <<'EOF'\n{}\nEOF", "w x/y ".repeat(MAX_COMMAND_WORDS))));
         assert!(!too_large("cat a b c"));
         // 판정 하나의 hook 전체 마감 (넘긴 Python 을 기다리는 한도 포함): hook timeout 5초 안
-        assert!(HOOK_DEADLINE < std::time::Duration::from_secs(5) && OWN_WORK_LIMIT < HOOK_DEADLINE);
+        assert!(HOOK_DEADLINE + LANG_WAIT + ANSWER_WRITE_WAIT < std::time::Duration::from_secs(5));
+        assert!(OWN_WORK_LIMIT < HOOK_DEADLINE);
     }
 
     #[test]

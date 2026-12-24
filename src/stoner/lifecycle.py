@@ -395,6 +395,8 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, r
             env["PATH"] = os.pathsep.join(dict.fromkeys([str(exe.parent), *dirs]))
         for key, value in paths.items():
             env.setdefault(key, value)
+        if label == install.LISTEN_LABEL:
+            data.setdefault("ProcessType", install.LISTEN_PROCESS_TYPE)  # 예전 등록에는 없음. 직접 고른 값은 둠
         loaded = subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0
         if data == plistlib.loads(before):
             # 다시 쓰고 bootstrap 하면 macOS 가 항목마다 '백그라운드 항목이 추가됨' 알림을 띄움.

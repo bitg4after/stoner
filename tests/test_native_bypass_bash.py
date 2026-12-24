@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from stoner import shared
 from tests.test_native_guard_paths import PY, SID, box, run_hook  # noqa: F401 — box 는 fixture
 
 NATIVE = [
@@ -50,6 +51,7 @@ TARGETS = ["s/t.txt", "{work}/s/t.txt", "../other/t.txt", "~/t.txt", "../home/t.
 PREFIXES = ["", "cd s && ", "cd ~ && ", "cd ../home && ", "cd ../other; "]
 READS = ["cat {}", "grep x {}", "ls {}", "head -n 1 {}", "wc -l < {}", "git diff -- {}", "find {} -name x",
          "grep -r x --file={}", "cp {} s/", "echo {}"]
+UNCHECKED = shared.STRINGS["guard.unchecked"]["ko"][:40]
 SECRETS = ["plain.txt", ".env", "~/.ssh/config", "~/.aws", "server.key", "lh/.ssh/id_rsa", "'my credentials.json'",
            "~/.netrc", "s/id_rsa.pub", ".env.example", "../h/app/data/db.sqlite", "lh"]
 COMBOS = [p + w.format(t) for p, w, t in itertools.product(PREFIXES, WRITES, TARGETS)] + \
@@ -93,26 +95,33 @@ def test_risky_or_unparsed_commands_match_python(command, native_dir, box):  # n
     assert run_hook([str(native_dir / "stoner-hook")], env, payload) == py
 
 
+def _judged(cmd, env, payload):
+    """바쁜 맥에서 제한 시간을 넘긴 답은 판정이 아니므로 한 번 더 봄."""
+    out = run_hook(cmd, env, payload)
+    return run_hook(cmd, env, payload) if UNCHECKED in out else out
+
+
 def test_golden_combinations_match_python(native_dir, box):  # noqa: F811
     """쓰기 명령 × 대상 × 앞선 cd 조합 전부: Rust(+필요하면 Python 위임) 결과가 Python 과 같음. 거부도 실제로 섞여 있음."""
     tmp, work, env = _env(box)
     diffs, decisions, native = [], set(), 0
     for command in COMBOS:
         payload = _payload(command, work)
-        py = run_hook([PY, "-m", "stoner.entry", "hook"], env, payload)
-        rs = run_hook([str(native_dir / "stoner-hook")], env, payload)
+        py, rs = (_judged(cmd, env, payload) for cmd in ([PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]))
+        log = tmp / "h/app/data/hook-errors.log"
+        why = log.read_text() if log.exists() else "hook 오류 기록 없음"
+        log.unlink(missing_ok=True)
         if rs != py:
-            diffs.append((command, py, rs))
+            diffs.append(f"{command}\n  py: {py.strip()}\n  rs: {rs.strip()}\n  {why}")
         decisions.add(_decision(py))
         alone = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": "/nonexistent/python"}, payload)
-        log = tmp / "h/app/data/hook-errors.log"
         if log.exists():
             log.unlink()
-            assert alone == ""
+            assert _decision(alone) == "deny", command  # 넘길 Python 이 없음: 판정하지 못한 호출은 거부
         else:
             native += 1
             assert py == "", command  # Rust 가 혼자 끝낸 것은 Python 도 통과시킨 것
-    assert diffs == []
+    assert not diffs, "\n".join(diffs)  # 글로 만들어 실패 글에 hook 오류 기록까지 잘리지 않고 나오게
     assert decisions == {None, "deny"}
     assert native >= len(COMBOS) // 5, native  # 빠른 경로가 실제로 쓰임
     for p in work.parent.glob("t.txt"):
