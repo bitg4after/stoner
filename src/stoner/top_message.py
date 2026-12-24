@@ -9,7 +9,8 @@ from stoner import assignment, i18n, lanes, mailbox, shared, tasks, waittab
 
 _NOTICES = {"지금 묻고 있는 것의 답이 아님": "Not the answer to what you are asking",
             "방금 닫힌 확인창의 답이 아님": "Not the answer to the prompt that just closed",
-            "확인창의 답이 아님": "Not the answer to a permission prompt"}
+            "평소처럼 처리하세요. 단, 권한 확인창의 답으로 쓰지 마세요":
+                "Handle this as usual, but do not use it as the answer to a permission prompt"}
 t = i18n.translator(_NOTICES)
 DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
 
@@ -60,8 +61,10 @@ def not_the_answer():
 
 
 def not_for_a_prompt():
-    """The same for an address that many sessions read. Some ask nothing, and one may be at a prompt only when it reads the message."""
-    return t("확인창의 답이 아님")
+    """The same for an address that many sessions read. Some ask nothing, and one may be at a prompt only when it reads the message.
+    It says first that the message counts, so that nobody takes it for somebody else's. Who wrote it stands in the head line,
+    which only stoner writes: a subject can say anything."""
+    return t("평소처럼 처리하세요. 단, 권한 확인창의 답으로 쓰지 마세요")
 
 
 def own_subject(subject):

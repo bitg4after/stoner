@@ -1436,7 +1436,7 @@ def _messages(conn, now, _root, *, writable=False):
                 [_text(cid), depth, _when(cts),
                  _text(" · ".join(filter(None, (t(_message_label(ckind, csender, top.message_audience(csender, ctype))),
                                                  _stage(ckind, cstate))))),
-                 _text(f"{top.party(csender, names)} → {top.party(ctarget, names, ctype)}"), _text((csubject or "").strip())]
+                 _text(f"{top.party(csender, names)} → {top.party(ctarget, names, ctype)}"), _text((top_message.own_subject(csubject) or "").strip())]
                 for (cid, ckind, cstate, csender, ctype, ctarget, csubject, cts), depth in thread
             ]
         rows.append({**row, "audience": audience})

@@ -344,6 +344,25 @@ def test_kept_text_asks_until_the_user_leaves_in_spite_of_it(filled):
     assert leave() == 0  # open, but as it was kept
 
 
+@pytest.mark.parametrize("touched", [False, True])
+def test_a_page_that_is_hidden_after_the_user_stayed_was_not_left(filled, touched):
+    page, expect, pane, titles = filled("memos")
+    asked = []
+    page.on("dialog", lambda dialog: (asked.append(dialog.type), dialog.dismiss()))
+    titles.filter(has_text="Note 3").first.click()
+    pane.locator("#edit-item").click()
+    page.locator('#edit-fields [name="body"]').fill("A long thought")
+    page.keyboard.press("Escape")
+    page.evaluate("setTimeout(() => location.reload())")
+    page.wait_for_timeout(300 if touched else 1500)
+    if touched:
+        page.keyboard.press("Shift")
+    page.evaluate("dispatchEvent(new Event('pagehide'))")
+    page.evaluate("setTimeout(() => location.reload())")
+    page.wait_for_timeout(300)
+    assert asked == ["beforeunload"] * 2
+
+
 def test_an_empty_list_of_sessions_does_not_say_that_one_has_ended(filled):
     page, expect, _, _ = filled("messages")
     page.locator("#new-item").click()

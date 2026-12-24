@@ -301,7 +301,7 @@ function takeDrafts() {  // the page has them now: a copy of this tab must not s
   }
 }
 document.addEventListener("visibilitychange", () => { if (document.hidden) keepDrafts(); else takeDrafts(); });
-let agreed = [];  // the texts that the last question before leaving was about
+let agreed = [];  // the texts that the question before leaving is about, until its answer is known
 addEventListener("pagehide", () => {
   agreed.forEach(text => { text.agreed = true; });
   keepDrafts();
@@ -322,7 +322,10 @@ addEventListener("beforeunload", event => {
   // Text that waits in a closed editor asks until the user leaves in spite of it (pagehide), and then no more. To stay is no such answer.
   // A page that nobody touched yet shows no question.
   if (navigator.userActivation?.hasBeenActive !== false) agreed = texts;
+  // Nothing tells that the user stays, but then the page lives on. A page that goes is gone before this. When it is slow, it asks once more.
+  setTimeout(() => { agreed = []; }, 1000);
 });
+for (const kind of ["pointerdown", "keydown"]) addEventListener(kind, () => { agreed = []; }, true);
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".
 addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });
 addEventListener("pageshow", () => { leaving = false; });

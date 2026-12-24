@@ -109,7 +109,7 @@ _EN = {
     "맡은 세션 없음": "no owner session", "f 거르기": "f filter", "t 태그": "t tag",
     "태그        {tags}": "tags        {tags}",
     "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
-    "목표 {n}": "Goals {n}", "목표 담당": "Goal lead", "워커": "Worker",
+    "목표 {n}": "Goals {n}", "목표 담당": "Goal lead", "작업자": "Worker",
     "목표 #{name}": "Goal #{name}", "미배정": "Unassigned", "담당 미접속": "Lead offline",
     "핵심 결과 {done}/{total} · 기한 {due}": "Key results {done}/{total} · Due {due}",
     "완료": "done", "승인": "Approval", "완료 기록": "Record", "기록": "Note", "대기 작업": "Pending",
@@ -973,7 +973,7 @@ def session_work_sections(conn, now: float, root: str, session_limit: int | None
         mine = tags.label(sorted({n for p in s["paths"] for n in unit_tags.get(path_unit.get(p), [])}))
         prefix = f"[{roles[sid]}] " if sid in roles else ""
         if s.get("goals"):
-            label = ("◆ " + t("목표 담당")) if sid in leads else ("↳ " + t("워커"))
+            label = ("◆ " + t("목표 담당")) if sid in leads else ("↳ " + t("작업자"))
             prefix = label + " " + tags.label(s["goals"]) + " · "
         name = (names.get(sid) or "-") + (f" {mine}" if mine else "")
         s["display_title"] = prefix + name

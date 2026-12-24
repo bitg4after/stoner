@@ -871,7 +871,7 @@ def test_open_goals_group_live_sessions_without_guessing_from_titles(db):
     assert "#closed" not in rendered and "gone" not in rendered
     rows = [item for item in section.items if item.kind == "session"]
     assert [i.ref for i in rows] == ["lead", "child", "sess-1", "other"]
-    assert rows[0].bold and "워커" in rows[1].text and "워커" in rows[2].text and "워커" not in rows[3].text
+    assert rows[0].bold and "작업자" in rows[1].text and "작업자" in rows[2].text and "작업자" not in rows[3].text
     assert [i.ref for i in sessions(1).items if i.kind == "session"] == ["lead"]
     with conn:
         lead_task = tasks.add(conn, "Plan release", now, owner="lead")
@@ -882,12 +882,12 @@ def test_open_goals_group_live_sessions_without_guessing_from_titles(db):
         tags.rename_tag(conn, "launch", "renamed", now + 1)
         tags.remove_task(conn, tid, ["waiting"], now + 1)
     rows = [i for i in sessions().items if i.kind == "session"]
-    assert "담당 #renamed" in rows[0].text and "워커" in rows[1].text and "#waiting" not in rows[2].text
+    assert "담당 #renamed" in rows[0].text and "작업자" in rows[1].text and "#waiting" not in rows[2].text
     with conn:
         mailbox.ack(conn, mid, "child", now + 2, "completed")
         goals.close(conn, "renamed", "done", now + 3)
     assert "목표 담당" not in top.render_text([sessions()])
-    assert all("워커" not in i.text for i in sessions().items)
+    assert all("작업자" not in i.text for i in sessions().items)
 
 
 def _board_app(conn, now):
@@ -949,7 +949,7 @@ def test_session_list_shows_what_each_session_waits_for(db, cols):
     assert worker > lead and "↳" in lines[worker] and "권한 확인 대기 47분" in lines[worker + 1]
     if cols >= 80:
         assert "Bash · git push" in lines[worker + 1] and "claude" in lines[worker]
-        assert ("↳ 워커 #launch #later · Release worker" if cols == 132 else "↳ #later · Release worker") in lines[worker]
+        assert ("↳ 작업자 #launch #later · Release worker" if cols == 132 else "↳ #later · Release worker") in lines[worker]
         assert ("sess-1" in lines[worker]) == (cols == 132)  # 넓은 본문에서는 ID 까지
     assert any("plain" in line for line in lines)  # 제목 없는 세션은 ID 로
     text = top.once("/r", 200)
