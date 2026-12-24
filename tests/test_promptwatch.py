@@ -370,54 +370,62 @@ class _Deny:
         monkeypatch.setattr(remote.time, "sleep", lambda s: None)
 
 
-ROW = {"session_id": "w1", "tool_name": "Bash", "summary": "git push --force origin main"}
+def _deny(conn, token="t1") -> bool:
+    """기록된 요청 하나를 거부. 키를 넣을 차례를 DB 에서 잡으므로(_claim) 실제 행이 있어야 함."""
+    with conn:
+        conn.execute("INSERT OR IGNORE INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                     "VALUES (?, 'w1', 'permission', 'Bash', 'git push --force origin main', 'sent', ?)", (token, T0))
+    denied = remote._deny_on_screen(conn, remote._rows(conn, "token = ?", (token,))[0])
+    if not denied:  # 못 했으면 다음에 다시 답할 수 있게 차례를 놓음
+        assert not (remote._rows(conn, "token = ?", (token,))[0]["answer"] or "").startswith("claim:")
+    return denied
 
 
-def test_card_denied_with_ctrl_x_d_and_verified(monkeypatch):
+def test_card_denied_with_ctrl_x_d_and_verified(conn, monkeypatch):
     d = _Deny(monkeypatch, [REAL_AUTO_CARD, REAL_AUTO_CARD, "⏺ 거부됨\n" + INPUT_BOX])
-    assert remote._deny_on_screen(None, ROW)
+    assert _deny(conn)
     assert d.calls == [("send-key", "--force", "--surface", "S1", "ctrl+x"), ("send-key", "--force", "--surface", "S1", "d")]
 
 
-def test_card_still_shown_after_deny_is_not_reported_denied(monkeypatch):
+def test_card_still_shown_after_deny_is_not_reported_denied(conn, monkeypatch):
     d = _Deny(monkeypatch, [REAL_AUTO_CARD])
-    assert not remote._deny_on_screen(None, ROW)
+    assert not _deny(conn)
     assert len(d.calls) == 2
 
 
-def test_card_on_herdr_is_not_pressed(monkeypatch):
+def test_card_on_herdr_is_not_pressed(conn, monkeypatch):
     d = _Deny(monkeypatch, [REAL_AUTO_CARD], kind="herdr")
-    assert not remote._deny_on_screen(None, ROW) and d.calls == []
+    assert not _deny(conn) and d.calls == []
 
 
-def test_old_prompt_still_denied_with_escape(monkeypatch):
+def test_old_prompt_still_denied_with_escape(conn, monkeypatch):
     d = _Deny(monkeypatch, ["╭────╮\n│ Bash command │\n│ git push --force origin main │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯"])
-    assert remote._deny_on_screen(None, ROW)
+    assert _deny(conn)
     assert d.calls == [("send-key", "--force", "--surface", "S1", "escape")]
 
 
-def test_card_deny_unreadable_screen_after_is_not_denied(monkeypatch):
+def test_card_deny_unreadable_screen_after_is_not_denied(conn, monkeypatch):
     """다시 읽은 화면이 빈 문자열(읽기 실패)이면 닫혔는지 모름 → 거부함으로 알리지 않음."""
     d = _Deny(monkeypatch, [REAL_AUTO_CARD, REAL_AUTO_CARD, ""])
-    assert not remote._deny_on_screen(None, ROW)
+    assert not _deny(conn)
     assert len(d.calls) == 2
 
 
-def test_card_deny_removes_stray_d_when_ctrl_x_missed(monkeypatch):
+def test_card_deny_removes_stray_d_when_ctrl_x_missed(conn, monkeypatch):
     d = _Deny(monkeypatch, [REAL_AUTO_CARD, REAL_AUTO_CARD, REAL_AUTO_CARD.replace("❯ \n", "❯ d\n")])
-    assert not remote._deny_on_screen(None, ROW)
+    assert not _deny(conn)
     assert d.calls[-1] == ("send-key", "--force", "--surface", "S1", "backspace")
     d = _Deny(monkeypatch, [REAL_AUTO_CARD])  # 입력창이 그대로면 지우지 않음
-    assert not remote._deny_on_screen(None, ROW)
+    assert not _deny(conn)
     assert len(d.calls) == 2
 
 
 @pytest.mark.parametrize("second", ["git push origin main", None])
-def test_deny_does_not_close_another_dialog(monkeypatch, second):
+def test_deny_does_not_close_another_dialog(conn, monkeypatch, second):
     """다른 명령의 창이거나, 확인하는 사이 창이 바뀌면 거부 키도 넣지 않음."""
     other = REAL_AUTO_CARD.replace("git push --force origin main", second or "rm -rf dist")
     d = _Deny(monkeypatch, [other] if second else [REAL_AUTO_CARD, other])
-    assert not remote._deny_on_screen(None, ROW) and d.calls == []
+    assert not _deny(conn) and d.calls == []
 
 
 class Cmux:
