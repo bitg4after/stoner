@@ -349,7 +349,9 @@ let quickTaskDone, focusConversation;
 const compact = matchMedia("(max-width: 1000px)");
 const touchPointer = matchMedia("(pointer: coarse)");
 const taskList = () => personal && active === "tasks";
-const inlineDetail = () => taskList() || (compact.matches && !document.body.classList.contains("worker-open"));
+// These lists stay whole. What is picked opens in the pane at the right (side-pane.js).
+const paneList = () => personal && ["tasks", "messages", "memos"].includes(active);
+const inlineDetail = () => !paneList() && compact.matches && !document.body.classList.contains("worker-open");
 
 // Hidden table columns no longer take up space. A wider colspan would create
 // empty columns and squeeze the title when a session is opened or resized.
@@ -379,7 +381,7 @@ function placeDetail() {
     // Measure after insertion. An undocked detail temporarily hides columns.
     const spans = ui.rows.querySelectorAll(".inline-detail > td, .task-section > td");
     if (!spans.length) return;
-    const columns = taskList() || !selected ? ui.headers.querySelectorAll("th") : selected.cells;
+    const columns = !selected ? ui.headers.querySelectorAll("th") : selected.cells;
     const span = [...columns].filter(cell => getComputedStyle(cell).display !== "none").length;
     for (const cell of spans) if (cell.colSpan !== span) cell.colSpan = span;
   };
@@ -470,11 +472,6 @@ function refreshTaskSummaries() {
     const row = rows.get(tr.dataset.id);
     const line = tr.querySelector(".task-summary");
     if (!row || !line) continue;
-    if (state.selected === row.id) {
-      line.replaceChildren();
-      delete line.dataset.key;
-      continue;
-    }
     const desk = dispatcher.taskActivity(row.id);
     const worker = state.data?.previews?.[row.id];
     const latest = !worker || desk.last?.time > worker.time ? desk.last : worker;
@@ -856,7 +853,8 @@ function renderRows(state, preserveSelect = true) {
           chooseRow(row.id);
           ui.detail.scrollTop = 0;
           // A tap opens the transcript without raising the on-screen keyboard.
-          if (touchPointer.matches || !conversation.focus()) ui.close.focus({preventScroll:taskList()});
+          if (!touchPointer.matches && conversation.focus()) return;
+          if (!paneList() || listPane.covers()) ui.close.focus({preventScroll:paneList()});  // beside the list, the keys go on in the list
         });
         td.append(button);
         if (taskList()) {
@@ -1166,18 +1164,11 @@ function focusRow(id, previous) {
   (action || row?.querySelector("button, select") || ui.search).focus({preventScroll: true});
 }
 
-// Scroll only as far as needed to reveal the expansion, keeping its title in view.
+// The pane has its own place, so only the row has to be in view.
 function revealTask(id) {
   requestAnimationFrame(() => {
     if (!taskList()) return;
-    const row = [...ui.rows.children].find(el => el.dataset.id === id);
-    if (!row) return;
-    const top = row.getBoundingClientRect().top - 8;
-    const end = states.tasks.selected === id ? ui.detail : row;
-    const bar = element("desk");
-    const bottom = end.getBoundingClientRect().bottom + (ui.detail.contains(bar) ? 0 : bar.offsetHeight) + 8;
-    if (top < 0) window.scrollBy(0, top);
-    else if (bottom > innerHeight) window.scrollBy(0, Math.min(top, bottom - innerHeight));
+    [...ui.rows.children].find(el => el.dataset.id === id)?.scrollIntoView({block: "nearest"});
   });
 }
 
@@ -1366,6 +1357,7 @@ function renderDetail() {
     dispatcher.resume(true);
   }
   ui.detail.hidden = !row;
+  placePane(row);
   const worker = Boolean(personal && row && (active === "sessions" ||
     (["tasks","responses"].includes(active) && (row.ask || row.message?.to))));
   document.body.classList.toggle("worker-open", worker && !taskList());
@@ -1459,7 +1451,7 @@ function renderDetail() {
   if (message && !moreFacts.contains(ui.facts)) moreFacts.append(ui.facts);
   if (!message && moreFacts.contains(ui.facts)) moreFacts.before(ui.facts);
   if (!task) ui.facts.before(editItem);
-  if (message) element("conversation").before(ui.thread);
+  if (message) element("message-text").after(ui.thread);
   else moreFacts.after(ui.thread);
   if (task) fields.splice(1, 0, [tagLabel, row.facts.find(([label]) => label === tagLabel)?.[1] || words().noTags]);
   ui.facts.replaceChildren(...[...fields, ...facts].filter(([, value]) => value)
@@ -1488,6 +1480,46 @@ function renderDetail() {
   }
   ui.links.replaceChildren(...[...(relatedView ? [] : internalLinks), doc].filter(Boolean));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
+  if (paneList()) openPane(row);
+}
+
+/* The detail is a pane in three of the lists, and part of the page in the others. */
+let paneRow = null;  // the row in the open pane
+function placePane(row) {
+  const on = paneList(), body = element("detail-body"), talk = element("conversation"), requests = element("reply-requests");
+  ui.detail.classList.toggle("side-pane", on);
+  ui.detail.classList.toggle("sticks", on);
+  // In the pane the keyboard goes from the text to the question and the message box, in the order that they are seen.
+  requests.classList.toggle("requests", on);
+  if (on !== (body.nextElementSibling === talk)) {
+    if (on) talk.before(body);
+    else talk.after(body);
+    if (on) element("reply-latest").after(requests);
+    else talk.prepend(requests);
+  }
+  const open = on && Boolean(row);
+  document.body.classList.toggle("pane-open", open);
+  if (!open && paneRow != null) {
+    paneRow = null;
+    listPane.closed();
+    ui.detail.hidden = !row;
+  }
+  const line = element("detail-line"), owner = element("detail-owner");
+  line.hidden = owner.hidden = !(open && active === "tasks");
+  if (line.hidden) return;
+  const state = taskState(row), what = node("span", (words().stateLabels[state] || row.cells[0]) + " " + row.cells[1]);
+  what.className = state === "working" ? "live" : state === "idle" ? "halt" : "";
+  // The first part of the reason says how long it has waited: "Reply question waiting 38m · …"
+  line.replaceChildren(what, node("time", row.reason?.split(" · ")[0].replace(/^⚠ /, "") || row.cells[4]));
+  owner.textContent = row.cells[3];
+  owner.hidden = !row.cells[3] || row.cells[3] === rowTitle(row);
+}
+function openPane(row) {
+  const fresh = paneRow !== active + ":" + row.id;
+  paneRow = active + ":" + row.id;
+  ui.detail.style.setProperty("--pane-top", document.querySelector("main").offsetTop + 8 + "px");
+  if (fresh) listPane.open(true);
+  else listPane.fit();
 }
 
 function renderTaskStates(state) {
@@ -1607,6 +1639,7 @@ function render() {
   ui.report.hidden = !isReport;
   document.body.dataset.page = active;
   dispatcher.render();
+  if (!paneList()) placePane(null);
   board.render(isBoard ? state.data : null);
   ui.search.hidden = isBoard;
   if (isReport || isBoard) {
@@ -2251,7 +2284,22 @@ function askPanel(row) {
     return panel;
   }
   const box = node("section");
-  box.className = "task-ask";
+  const paned = paneList();
+  // A refresh can put a request under a finger that is already on its way down. It takes no press until it was seen.
+  let settled, unread = false;
+  const hold = () => {
+    clearTimeout(settled);
+    box.classList.add("settling");
+    settled = setTimeout(() => box.classList.remove("settling"), 800);
+  };
+  box.settle = () => { unread = true; hold(); };
+  box.screenRead = () => { if (unread) hold(); unread = false; };  // its command and its buttons are only here now
+  box.addEventListener("click", event => {
+    if (!box.classList.contains("settling") || !event.target.closest("button") || event.target.closest(".screen-refresh")) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
+  box.className = paned ? "task-ask request" : "task-ask";
   box.tabIndex = -1;
   box.setAttribute("aria-label", words().askKinds[ask.kind] || ask.kind);
   if (writable && ask.kind === "permission" && ask.note === "codex" && ask.screen) {
@@ -2283,7 +2331,7 @@ function askPanel(row) {
     for (const question of row.decisions) list.append(node("li", question));
     box.append(list, background());
   } else if (said) {
-    const summary = node(row.managed && ask.kind === "permission" ? "code" : "p", said);
+    const summary = node((row.managed || paned) && ask.kind === "permission" ? "code" : "p", said);
     box.append(summary);
     if (question && ask.summary) box.append(background());
   }
@@ -2552,6 +2600,7 @@ function approvalPanel(ask) {
     summary.append(reason, heading, command);
     keys.append(button("approval-once", words().allowOnce, () => press("1", true)),
       button("approval-deny", words().deny, () => press(details.deny, false)));
+    box.closest(".task-ask")?.screenRead?.();
     if (details.prefix) keys.append(button("approval-scope", words().reviewScope + " ›", reviewScope));
     // On a small display sticky choices can sit over the tail. Make that overflow explicit.
     requestAnimationFrame(() => {
@@ -3252,7 +3301,7 @@ function closeDetail() {
   if (board.backFrom(active, id)) return;
   chooseRow(null);
   focusRow(id);
-  if (compact.matches) document.activeElement.scrollIntoView({block:"nearest"});
+  if (compact.matches || paneList()) document.activeElement.scrollIntoView({block:"nearest"});
 }
 function taskInfoLabel() {
   if (states.tasks.info) return language === "ko" ? "대화로 돌아가기" : "Back to chat";
@@ -3316,6 +3365,18 @@ document.addEventListener("keydown", event => {
   }
   if (event.key === "Escape" && !ui.editor.open
       && !ui.detail.hidden && event.target !== ui.search) closeDetail();
+});
+// After the keys above: Escape first closes a menu of the pane. The address already names the row, so Back closes the pane by itself.
+const listPane = sidePane(ui.detail, {shown: () => paneList() && !ui.detail.hidden ? states[active].selected : null,
+  behind: () => [element("list"), element("task-states")], home: () => null, close: closeDetail});
+// The head stays while the pane scrolls (dispatcher.css). Its height depends on the title, and what is scrolled to must end up below it.
+const measureHead = () => ui.detail.style.setProperty("--head", ui.detail.querySelector("header").offsetHeight + "px");
+new ResizeObserver(measureHead).observe(ui.detail.querySelector("header"));
+matchMedia("(max-width: 1199px), (max-height: 600px)").addEventListener("change", () => {
+  if (!paneList()) return;
+  const held = element("list").contains(document.activeElement);  // the pane now covers the row that had the focus
+  listPane.fit();
+  if (held && listPane.covers()) ui.close.focus();
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
@@ -3451,9 +3512,12 @@ const topNav = (() => {
     ready();
   }
   window.addEventListener("popstate", () => {
+    const view = active, was = states[active].selected;
     stopPolling();
     restore();
     render();
+    if (paneList() && active === view && was && !states[active].selected &&
+        (document.activeElement === document.body || ui.detail.contains(document.activeElement))) focusRow(was);
     if (active === "report") {
       refreshWeekly();
       refreshReceipt();
