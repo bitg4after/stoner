@@ -208,7 +208,10 @@ def _assets(interval: int, lang: str, writable: bool):
         "/side-pane.css": ("text/css; charset=utf-8", (ASSETS / "side-pane.css").read_bytes()),
         "/board-answer.js": ("application/javascript; charset=utf-8", (ASSETS / "board-answer.js").read_bytes()),
         "/board-move.js": ("application/javascript; charset=utf-8", (ASSETS / "board-move.js").read_bytes()),
+        "/board-words.js": ("application/javascript; charset=utf-8", (ASSETS / "board-words.js").read_bytes()),
         "/board-find.js": ("application/javascript; charset=utf-8", (ASSETS / "board-find.js").read_bytes()),
+        "/board-glide.js": ("application/javascript; charset=utf-8", (ASSETS / "board-glide.js").read_bytes()),
+        "/board-log.js": ("application/javascript; charset=utf-8", (ASSETS / "board-log.js").read_bytes()),
         "/board.js": ("application/javascript; charset=utf-8", (ASSETS / "board.js").read_bytes()),
         "/board.css": ("text/css; charset=utf-8", (ASSETS / "board.css").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
@@ -663,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(HTTPServer):
     # A browser requests several assets at once. Keep DB writes serialized while multiple tabs load.
-    request_queue_size = 32
+    request_queue_size = 64
 
     def load_prs(self, repos):
         from stoner import pr_digest
