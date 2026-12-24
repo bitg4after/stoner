@@ -13,7 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- One permission request takes one key. When the web answered at the same moment as the code or button of a risky command, or as the automatic denial while away, two keys went into the terminal, and the second could have answered the next prompt. The second answer now says "Already answered elsewhere". A key that did not go in can be sent again.
+- One permission request takes one key. When the web answered at the same moment as the code or button of a risky command, as the automatic denial while away, or as a key of the screen view, two keys went into the terminal, and the second could have answered the next prompt. The second answer now says "Already answered elsewhere". A key that did not go in can be sent again.
 - Denying a request of a subagent no longer sends Escape into a prompt whose head is not visible. It could have been a prompt of the main conversation, which Escape stops.
 - Passwords given as command arguments are hidden in channels, the web and reports, and such commands count as risky: `--password …`, `--token …`, `mysql -p…`, `curl -u name:…`, `docker login -p …`, `PGPASSWORD=…`, `scheme://name:…@host` and others. They went to the channel as they were. Also when only the password is quoted, or when a long command is cut in the middle of it.
 - A request that no longer matches the message its buttons came with is not allowed, and the option buttons of a question can never allow a permission prompt. After listen restarts, permission prompts need new buttons from `/pending`. After `/revoke`, the buttons already sent for risky actions no longer allow them (they can still deny).

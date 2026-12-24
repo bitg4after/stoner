@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from stoner import ingress, remote, runask, store, top_web_write
+from stoner import hook, ingress, remote, runask, store, tabscreen, top_web_write
 from stoner.channels import Inbound
 from tests.test_remote import (  # noqa: F401  (fixture)
     CHAT, ONE, OWNER, SUBAGENT_BASH, ButtonChannel, _request, ch_ext, env, notify, perm, state)
@@ -70,6 +70,10 @@ def auto_deny(token, ext):
 @pytest.mark.parametrize("pair", [(web, telegram), (telegram, web), (web, code), (code, web), (web, auto_deny), (auto_deny, web)],
                          ids=lambda pair: "+".join(f.__name__ for f in pair))
 def test_two_answers_send_one_key(asked, pair, gap):
+    answer_together(asked, pair, gap)
+
+
+def answer_together(asked, pair, gap):
     conn, calls, token, ext = asked
     if code in pair:
         with conn:
@@ -90,7 +94,7 @@ def test_two_answers_send_one_key(asked, pair, gap):
         thread.join()
     print("SAID", len(calls["keys"]), said)
     assert len(calls["keys"]) == 1, said
-    if auto_deny not in pair:
+    if auto_deny not in pair and screen_key not in pair:
         assert conn.execute("SELECT state, answer FROM remote_ask WHERE token = ?", (token,)).fetchone() == ("done", "y")
     assert sum("✅" in text or "🚫" in text for text in said.values()) == 1, said
 
@@ -174,3 +178,110 @@ def test_no_escape_into_a_cut_prompt_that_may_be_of_the_main_conversation(env):
     calls["screen"] = SUBAGENT_BASH
     assert "거부함" in remote._answer(conn, remote._rows(conn, "token = ?", (token,))[0], "n", time.time())[0]
     assert len(calls["keys"]) == 1
+
+
+FINISHED = {"session_id": "s1", "cwd": "/tmp", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "t",
+            "tool_input": {"command": "uv run pytest -q", "description": "테스트"}, "tool_response": {}}
+
+
+@pytest.mark.parametrize("meanwhile", ["finished", "notified"])
+def test_the_answer_is_kept_when_the_state_changes_while_the_key_is_sent(asked, monkeypatch, meanwhile):
+    """A hook or the listener may write the row between the key and its record."""
+    conn, calls, token, ext = asked
+    pressed = remote.press
+    if meanwhile == "notified":
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = 'recorded', external_id = NULL, sent_at = NULL WHERE token = ?", (token,))
+
+    def press(*a):
+        sent = pressed(*a)
+        if meanwhile == "finished":
+            hook.handle("claude", FINISHED, time.time())
+            remote.flush(store.connect(), ButtonChannel(), time.time(), CHAT)
+        else:
+            with conn:
+                conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (token,))
+        return sent
+    monkeypatch.setattr(remote, "press", press)
+    assert "✅" in web(token, ext)
+    assert claimed(conn, token) == ("done", "y")
+    ch = ButtonChannel()
+    remote.flush(conn, ch, time.time(), CHAT)
+    assert not ch.buttons  # no buttons for what was allowed
+
+
+def screen_key(token, ext, key="1"):
+    shown = tabscreen.fingerprint(remote._screen(None))
+    result = top_web_write.save("/api/sessions/s1/keys", {"hash": shown, "key": key})
+    return "✅" if result["sent"] else result["result"]
+
+
+@pytest.mark.parametrize("gap", [0, .05, .15])
+@pytest.mark.parametrize("pair", [(screen_key, telegram), (telegram, screen_key), (screen_key, auto_deny), (auto_deny, screen_key)],
+                         ids=lambda pair: "+".join(f.__name__ for f in pair))
+def test_a_key_of_the_screen_view_takes_its_turn_too(asked, pair, gap):
+    answer_together(asked, pair, gap)
+
+
+def test_keys_of_the_screen_view_follow_each_other(asked):
+    conn, calls, token, ext = asked
+    for key in ("down", "up", "2"):
+        assert screen_key(token, ext, key) == "✅"
+    assert len(calls["keys"]) == 3
+    assert "이미 답함" in telegram(token, ext)  # the screen may not have changed yet
+    time.sleep(remote.LINGER_SEC + .1)
+    assert "✅" in telegram(token, ext)
+
+
+def test_a_turn_that_ran_out_does_not_press(asked, monkeypatch):
+    """The Mac slept, or reading the screen took a minute: somebody else may have taken the turn."""
+    conn, calls, token, ext = asked
+    confirmed = remote._confirmed
+
+    def slow(*a, **kw):
+        with conn:
+            conn.execute("UPDATE remote_ask SET answer = 'claim:9999999999:other:' WHERE token = ?", (token,))
+        return confirmed(*a, **kw)
+    monkeypatch.setattr(remote, "_confirmed", slow)
+    assert "이미 답함" in web(token, ext) and not calls["keys"]
+
+
+def test_other_processes_can_write_while_the_key_is_sent(asked, monkeypatch):
+    conn, calls, token, ext = asked
+    pressed, free = remote.press, []
+
+    def press(*a):
+        other = store.connect(timeout=.1)
+        other.execute("BEGIN IMMEDIATE")
+        other.rollback()
+        other.close()
+        free.append(1)
+        return pressed(*a)
+    monkeypatch.setattr(remote, "press", press)
+    assert "✅" in telegram(token, ext) and free
+
+
+def test_a_long_wait_for_the_database_stays_long(asked):
+    conn, calls, token, ext = asked
+    waiting = store.connect(timeout=15)
+    remote._deny_on_screen(waiting, remote._rows(waiting, "token = ?", (token,))[0])
+    assert waiting.execute("PRAGMA busy_timeout").fetchone()[0] == 15000
+
+
+def test_the_automatic_denial_keeps_its_turn_until_it_is_recorded(asked):
+    conn, calls, token, ext = asked
+    assert auto_deny(token, ext) == "🚫"
+    assert "이미 답함" in web(token, ext) and len(calls["keys"]) == 1
+
+
+def test_a_kind_is_not_allowed_after_the_web_denied(asked, monkeypatch):
+    conn, calls, token, ext = asked
+    with conn:
+        conn.execute("UPDATE remote_ask SET grant_kind = 'Bash: uv run', grant_root = '/tmp' WHERE token = ?", (token,))
+
+    def deny_first(*a):
+        assert "거부" in web(token, ext, "n")
+        return True
+    monkeypatch.setattr(remote, "_grantable", deny_first)
+    remote.answer_button(conn, CHAT, ext, f"ra:{token}:g", time.time(), author=f"telegram:{OWNER}")
+    assert conn.execute("SELECT COUNT(*) FROM remote_grant").fetchone()[0] == 0 and len(calls["keys"]) == 1

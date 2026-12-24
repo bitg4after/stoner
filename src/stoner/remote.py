@@ -1703,8 +1703,8 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         if row.get("mode") == "away-key" and now - row["created_at"] > life and not _passed(conn, row, screens):
             denied = _deny_on_screen(conn, row)  # 자리 비움 중 답이 없음 → 기본 거부
             with conn:
-                if not conn.execute("UPDATE remote_ask SET state = 'expired' WHERE token = ? AND state = ? "
-                                    "AND (answer IS NULL OR answer NOT LIKE 'claim:%')", (row["token"], row["state"])).rowcount:
+                if not conn.execute(f"UPDATE remote_ask SET state = 'expired' WHERE token = ? AND state = ? AND (? OR {_FREE})",
+                                    (row["token"], row["state"], denied, time.time() - CLAIM_SEC)).rowcount:
                     continue  # 그 사이 사용자가 답했거나 답하는 중
                 _ledger(conn, now, row["token"])
             _edit(ch, row, t("⌛ 답이 없어 거부함") if denied else t("⌛ 만료"), log)
@@ -1919,10 +1919,12 @@ def _deny_on_screen(conn, row: dict, shared: bool = False) -> bool:
     claim = _claim(conn, row)  # 사용자가 지금 답하는 중이면 거부하지 않음
     if not claim:
         return False
+    denied = False
     try:
-        return _deny_claimed(conn, row, shared)
+        denied = _deny_claimed(conn, row, shared)
+        return denied
     finally:
-        _release(conn, row, claim)
+        _release(conn, row, claim, linger=denied)  # 부른 쪽이 결과를 적기 전에 웹에서 답하지 않게
 
 
 def _deny_claimed(conn, row: dict, shared: bool) -> bool:
@@ -1930,7 +1932,7 @@ def _deny_claimed(conn, row: dict, shared: bool) -> bool:
     if not surface or _passed(conn, row):
         return False
     open_now, screen = _confirmed(conn, row, surface, deny=True, shared=shared)
-    if not open_now:
+    if not open_now or not _still_mine(conn, row):
         return False
     if not card_shown(screen):
         return press(surface, "permission", "n")
@@ -2109,13 +2111,6 @@ def keep_subagent_waits(conn, now: float, screens: dict | None = None) -> None:
             waittab.reopen(conn, sid, shown_row.get("origin_at") or shown_row["created_at"], shown_row["wait_key"], key if mine else None)
         elif mine and not dialog_shown(screen):
             waittab.clear(conn, sid, now)
-
-
-def _main_went_on(conn, row: dict) -> bool:
-    """이 요청 뒤 본 대화가 새 프롬프트를 받았거나 턴을 끝냈는지. 대기를 다시 열어 _moved_on 이 아니라고 해도 앎."""
-    return _moved_on(conn, row) or conn.execute(
-        "SELECT 1 FROM agent_session WHERE session_id = ? AND MAX(COALESCE(last_prompt_at, 0), COALESCE(turn_ended_at, 0)) > ?",
-        (row["session_id"], row.get("origin_at") or row["created_at"])).fetchone() is not None
 
 
 def _from_subagent(screen: str) -> bool:
@@ -2371,7 +2366,7 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     if not _grantable(conn, row) or not author:
         return t("이미 처리됐거나 만료됨"), None
     toast, edit = _answer(conn, row, "y", now)  # away: 답만 남기고 hook 이 그 요청에 allow 를 돌려줌 (키 입력 없음)
-    if conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone()[0] != "done":
+    if conn.execute("SELECT state, answer FROM remote_ask WHERE token = ?", (token,)).fetchone() != ("done", "y"):  # 웹에서 거부했을 수도
         return toast, edit
     from stoner import grant
     until = grant.create(conn, row["session_id"], row["grant_kind"], author or "?", token, now, row["grant_root"])
@@ -2380,28 +2375,71 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
 
-CLAIM_SEC = 60.0  # 키를 넣다 죽은 프로세스의 선점은 이만큼 지나면 풀린 것으로 봄 (키 입력·화면 읽기 시간 제한보다 김)
+CLAIM_SEC = 60.0  # 키를 넣다 죽은 프로세스의 차례는 이만큼 지나면 풀림. 더 걸린 쪽은 누르기 직전에 멈춤 (_still_mine)
+LINGER_SEC = 2.0  # 결과를 따로 적지 않는 키를 넣은 뒤 차례를 더 쥐는 시간 (화면이 바뀌기 전에 다른 곳에서 또 누르지 않게)
+_FREE = "(answer IS NULL OR answer NOT LIKE 'claim:%' OR CAST(substr(answer, 7) AS REAL) < ?)"
 
 
-def _claim(conn, row: dict) -> str | None:
-    """이 권한 요청에 키를 넣을 차례를 잡음. 다른 프로세스(웹·listen)가 이미 답했거나 답하는 중이면 None.
-    state 는 그대로 둠: 답하는 동안에도 창은 열려 있어 목록·대기·다른 요청 찾기(_rivals)에서 빠지면 안 됨. 키를 넣기 전에 커밋.
-    화면은 잡은 뒤에 읽을 것: 앞에서 잡았던 쪽이 키를 넣었는지 모르고 놓았어도(시간 초과 등) 창이 아직 떠 있을 때만 누르게."""
+def _claim(conn, row: dict, tag: str = "") -> str | None:
+    """이 권한 요청에 키를 넣을 차례를 잡고 row['claim'] 에 남김. 다른 프로세스(웹·listen)가 이미 답했거나 답하는 중이면 None.
+    state 는 그대로 둠: 답하는 동안에도 창은 열려 있어 목록·대기·다른 요청 찾기(_rivals)에서 빠지면 안 됨.
+    화면은 잡은 뒤에 읽을 것: 앞에서 잡았던 쪽이 키를 넣었는지 모르고 놓았어도(시간 초과 등) 창이 아직 떠 있을 때만 누르게.
+    tag: 같은 tag 로 잡은 것은 이어서 잡음 (웹 화면 키를 연달아 누를 때)."""
     import uuid
-    mine, now = f"claim:{time.time():.3f}:{uuid.uuid4().hex}", time.time()
-    got = conn.execute("UPDATE remote_ask SET answer = ? WHERE token = ? AND state = ? AND answered_at IS NULL "
-                       "AND (answer IS NULL OR answer NOT LIKE 'claim:%' OR CAST(substr(answer, 7) AS REAL) < ?)",
-                       (mine, row["token"], row["state"], now - CLAIM_SEC)).rowcount
-    conn.commit()
-    if got:
-        conn.execute("PRAGMA busy_timeout = 10000")  # 키를 넣은 뒤 결과를 못 적으면 안 됨 (웹은 0.4초만 기다림)
-    return mine if got else None
+    now = time.time()
+    mine = f"claim:{now:.3f}:{uuid.uuid4().hex}:{tag}"
+    got = conn.execute(f"UPDATE remote_ask SET answer = ? WHERE token = ? AND state = ? AND answered_at IS NULL AND ({_FREE} OR ? <> '' "
+                       "AND answer LIKE 'claim:%:' || ?)", (mine, row["token"], row["state"], now - CLAIM_SEC, tag, tag)).rowcount
+    _commit(conn)
+    if not got:
+        return None
+    if conn.execute("PRAGMA busy_timeout").fetchone()[0] < 10000:  # 키를 넣은 뒤 결과를 못 적으면 안 됨 (웹은 0.4초만 기다림)
+        conn.execute("PRAGMA busy_timeout = 10000")
+    row["claim"] = mine
+    return mine
 
 
-def _release(conn, row: dict, claim: str) -> None:
-    """답이 들어가지 않았으면 차례를 돌려줌 → 버튼을 다시 누를 수 있음. 답이 들어간 행은 answer 가 이미 바뀌어 그대로."""
-    conn.execute("UPDATE remote_ask SET answer = NULL WHERE token = ? AND answer = ?", (row["token"], claim))
-    conn.commit()
+def _commit(conn) -> None:
+    """차례는 바로 커밋: 다른 프로세스에 보이고, 화면을 읽고 키를 넣는 동안 DB 를 잠그지 않음. listen 이 받은 말 하나를 한
+    트랜잭션으로 묶는 감싸개(ingress._OneTx) 안에서도 — 뒤가 되돌려져도 차례가 남아 다시 받은 같은 답이 키를 또 넣지 않음."""
+    getattr(conn, "_conn", conn).commit()
+
+
+def _still_mine(conn, row: dict) -> bool:
+    """누르기 직전: 화면을 읽는 데 오래 걸렸거나 맥이 잠들었다 깨서 차례가 풀렸으면 누르지 않음."""
+    claim = row.get("claim")
+    return not claim or time.time() - float(claim.split(":")[1]) < CLAIM_SEC and conn.execute(
+        "SELECT 1 FROM remote_ask WHERE token = ? AND answer = ?", (row["token"], claim)).fetchone() is not None
+
+
+def _release(conn, row: dict, claim: str, linger: bool = False) -> None:
+    """차례를 돌려줌 → 버튼을 다시 누를 수 있음. 답을 적은 행은 answer 가 이미 바뀌어 그대로."""
+    after = f"claim:{time.time() - CLAIM_SEC + LINGER_SEC:.3f}:{claim.split(':', 2)[2]}" if linger else None
+    conn.execute("UPDATE remote_ask SET answer = ? WHERE token = ? AND answer = ?", (after, row["token"], claim))
+    _commit(conn)
+    row.pop("claim", None)
+
+
+def claim_screen(conn, sid: str, tag: str) -> list[dict] | None:
+    """화면 키를 넣기 전에 그 세션의 열린 권한 요청을 모두 잡음 (없으면 빈 목록 — Codex 창은 기록이 없음).
+    다른 곳에서 답하는 중이거나 방금 답해 화면이 아직 안 바뀌었을 수 있으면 None."""
+    recent = time.time() - 3600
+    if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND kind = 'permission' AND state = 'done' AND answered_at > ?",
+                    (sid, time.time() - LINGER_SEC)).fetchone():
+        return None
+    held = []
+    for row in _rows(conn, "session_id = ? AND kind = 'permission' AND closed_at IS NULL AND state <> 'reissued' AND answered_at IS NULL "
+                     "AND created_at > ?", (sid, recent)):
+        if not _claim(conn, row, tag):
+            release_screen(conn, held)
+            return None
+        held.append(row)
+    return held
+
+
+def release_screen(conn, held: list[dict], linger: bool = False) -> None:
+    for row in held:
+        _release(conn, row, row["claim"], linger)
 
 
 def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -> tuple[str, str | None]:
@@ -2425,8 +2463,9 @@ def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tupl
 
     def close(state: str, text: str) -> tuple[str, str]:
         expected = "sending" if durable_choice and state == "done" else row["state"]
-        if not conn.execute("UPDATE remote_ask SET state = ?, answered_at = ?, answer = ? WHERE token = ? AND state = ?",
-                            (state, now, choice, token, expected)).rowcount:
+        # 차례를 잡은 답은 그동안 hook·flush 가 state 를 바꿨어도 적음 (키는 이미 들어감)
+        if not conn.execute("UPDATE remote_ask SET state = ?, answered_at = ?, answer = ? WHERE token = ? AND (state = ? OR answer = ?)",
+                            (state, now, choice, token, expected, row.get("claim"))).rowcount:
             return t("이미 처리됐거나 만료됨"), None
         _ledger(conn, now, token)
         from stoner import answered
@@ -2508,6 +2547,8 @@ def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tupl
                             (token,)).rowcount:
             return t("이미 처리됐거나 만료됨"), None
         conn.commit()
+    if not _still_mine(conn, row):
+        return t("다른 곳에서 이미 답함"), None
     delivered = press(surface, row["kind"], choice)
     if not delivered:
         if durable_choice and delivered is False:
@@ -2720,6 +2761,8 @@ def _answer_escalated(conn, row: dict, choice: str, surface: adapters.Term, clos
         return close("stale", t("화면에 확인 창이 없음"))
     if d["hash"] != row["screen_hash"] or not _matches_record(conn, row, d):
         return close("stale", t("화면의 확인창이 올린 때와 다름"))
+    if not _still_mine(conn, row):
+        return t("다른 곳에서 이미 답함"), None
     if choice == "y":
         if not d["selected"].startswith(CODEX_ONCE):
             return close("stale", t("확인창 선택이 '한 번 허용' 에 있지 않음 — 컴퓨터에서 확인"))
