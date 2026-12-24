@@ -1,5 +1,8 @@
 """Why an agent stands still, and its last words (top_board, top_history._why_stopped)."""
+import json
+import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -70,6 +73,25 @@ def test_the_ledger_knows_of_a_limit_and_admits_what_it_does_not_know(browser_ap
         conn.execute("UPDATE agent_session SET turn_ended_at=NULL WHERE session_id='a'")
     _transcript("a", [("user", "Go on."), ("assistant", "First I read the code.")])
     assert _seen(browser_api) == ("unknown", "First I read the code.")
+
+
+@pytest.mark.parametrize("rows,why,says", [
+    ([("message", "Both pages work now.")], "said", "Both pages work now."),
+    ([("message", "Now the tests."), ("function_call", "shell")], "unknown", "Now the tests."),  # it ended without a word
+    ([("function_call", "shell")], "unknown", None),
+])
+def test_codex_finished_talking_only_when_its_record_ends_with_words(browser_api, halted, rows, why, says):  # noqa: F811
+    with halted:
+        halted.execute("UPDATE agent_session SET agent='codex' WHERE session_id='a'")
+    top_history._paths.clear()
+    folder = Path(os.environ["HOME"]) / ".codex/sessions/2026/12/10"
+    folder.mkdir(parents=True, exist_ok=True)
+    items = [{"type": kind, "name": text} if kind == "function_call" else
+             {"type": kind, "role": "assistant", "content": [{"type": "output_text", "text": text}]} for kind, text in rows]
+    (folder / "rollout-1-a.jsonl").write_text("".join(json.dumps({"timestamp": "2026-12-10T05:03:00Z", **line}) + "\n" for line in (
+        {"type": "session_meta", "payload": {"id": "a"}}, *({"type": "response_item", "payload": item} for item in items))))
+    assert _seen(browser_api) == (why, says)
+    assert _seen(browser_api, operator=False) == ("unknown", None)
 
 
 def test_a_guarded_agent_says_nothing(browser_api, halted, monkeypatch):  # noqa: F811

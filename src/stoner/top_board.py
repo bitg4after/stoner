@@ -218,7 +218,8 @@ def snapshot(conn, now, responses) -> dict:
             made["answered"] = "refused" if refused else "silent" if silent else "given"
         if made["status"] == "stopped" and not refused:
             # Why it stands still, as far as the ledger knows. The end of its record may say more (top_history._why_stopped).
-            made["why"] = failing.get(sid) or ("said" if (info.get("turn_ended") or 0) >= (info.get("prompt") or 0) and info.get("turn_ended") else "unknown")
+            # Most turns of Codex end without a word, so their end alone does not tell that it finished talking.
+            made["why"] = failing.get(sid) or ("said" if info.get("agent") != "codex" and (info.get("turn_ended") or 0) >= (info.get("prompt") or 0) and info.get("turn_ended") else "unknown")
         if status == "waiting":
             made["note"] = next((web._text(row.task.next_step) for row in rows if row.task.state == "waiting-session"), "")
         return made

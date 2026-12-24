@@ -202,13 +202,15 @@ CUT = "[Request interrupted by user"  # what Claude Code writes when the user st
 @lru_cache(maxsize=128)
 def _end(path, agent, sid, inode, length, modified, ended):
     """How the record of an agent that stands still ends: (why, its last words of that turn). why: a kind of account.KINDS or "error"
-    for a failed request, "cut" when the user stopped it, else None. ended: its turn is over, so what follows is no new turn but a
+    for a failed request, "cut" when the user stopped it, "said" when a turn that is over ends with its words, else None. ended: its turn is over, so what follows is no new turn but a
     command that was typed in the terminal."""
     from stoner import account
     why, last = None, True
     for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES, turn=True)):
         if row["kind"] == "assistant":
-            return account.KINDS.get(row["error"], "error") if last and "error" in row else why, row["text"]
+            if last:
+                why = account.KINDS.get(row["error"], "error") if "error" in row else "said" if ended else None
+            return why, row["text"]
         if row["mine"] and row["text"].startswith(CUT):
             why = "cut"
         elif row["kind"] == "user" or row["kind"] == "hidden" and not (ended and last):
@@ -264,7 +266,11 @@ def _of_record(conn, card, read, *more):
 
 def _why_stopped(conn, card):
     """Its last words, and the reason when its record knows more than the ledger. For the operator's browser only, too."""
-    why, text = _of_record(conn, card, _end, card.get("why") == "said") or (None, "")
+    ended = card.get("why") == "said" or card["agent"] == "codex" and bool(conn.execute(
+        "SELECT 1 FROM agent_session WHERE session_id=? AND turn_ended_at>=COALESCE(last_prompt_at,0)", (card.get("session"),)).fetchone())
+    why, text = _of_record(conn, card, _end, ended) or (None, "")
+    if why == "said" and card.get("why") != "unknown":
+        why = None  # the ledger may know of a limit
     says = _shorten(text) if text else ""
     return {**card, **({"why": why} if why and card.get("why") else {}), **({"says": says} if says else {})}
 
