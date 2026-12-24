@@ -642,12 +642,12 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                 owner = f"{channel}:{user}"
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
                  "created_at, mode, truncated, full_summary, command, grant_kind, grant_root, wait_key, "
-                 "choice_request, choice_author, thread_ref, cwd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "choice_request, choice_author, thread_ref, cwd, agent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
                   command if command is not None and len(command) <= FULL_MAX else None,
                   None if kind_danger else grant_kind, None if kind_danger else grant_root, waittab.tool_key(payload),
-                  request, owner, chat, cwd))
+                  request, owner, chat, cwd, agent[:200] if isinstance(agent := payload.get("agent_id"), str) and agent else None))
     _ledger(conn, now, token)
     return token
 
@@ -1638,6 +1638,9 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         for row in _rows(conn, "token = ?", (token,)):
             _edit(ch, row, text, log)
     limit = ttl(conn)
+    screens: dict = {}
+    for token in [k for k, at in _LOOKED.items() if now - at > PENDING_WINDOW]:
+        del _LOOKED[token]
     try:
         remind = float(store.get_setting(conn, "remote_remind_sec", "600"))
     except ValueError:
@@ -1648,7 +1651,11 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                          "AND sent_channel = ? AND thread_ref = ? AND origin_at IS NULL AND sent_at <= ? "
                          "AND created_at > ? AND danger IS NULL AND truncated = 0",
                          (ch.name, thread_ref, now - remind, now - PENDING_WINDOW)):
-            if not _renotify(conn, row):
+            if row.get("agent_id") and _moved_on(conn, row):  # 만료된 행은 하루 동안 남음 → 화면은 드문드문
+                if now - _LOOKED.get(row["token"], 0) < LOOK_SEC:
+                    continue
+                _LOOKED[row["token"]] = now
+            if not _renotify(conn, row, screens):
                 continue
             try:
                 with conn:
@@ -1688,7 +1695,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             continue  # old button rows are inert and cleaned up on listener startup
         is_away = row.get("mode") == "away"
         life = QUESTION_TTL if row["kind"] == "question" else limit + (AWAY_MARGIN * 2 if is_away else 0)
-        if row.get("mode") == "away-key" and now - row["created_at"] > life and not _moved_on(conn, row):
+        if row.get("mode") == "away-key" and now - row["created_at"] > life and not _passed(conn, row, screens):
             denied = _deny_on_screen(conn, row)  # 자리 비움 중 답이 없음 → 기본 거부
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'expired' WHERE token = ?", (row["token"],))
@@ -1698,13 +1705,15 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         renotify = False
         if now - row["created_at"] >= life:
             new, suffix = "expired", t("⌛ 만료")
-            renotify = bool(row.get("sent_at")) and _renotify(conn, row)  # 사용자가 버튼을 본 것만
+            renotify = bool(row.get("sent_at")) and _renotify(conn, row, screens)  # 사용자가 버튼을 본 것만
             if renotify:
                 suffix = t("⌛ 만료 — 창은 아직 열려 있음. /pending 으로 새 버튼")
         elif row["kind"] != "question" and not is_away and _moved_on(conn, row):
             if _behind_another(conn, row) and (term := _surface(conn, row["session_id"])) and (
                     not (screen := _screen(term)).strip() or dialog_shown(screen)):
                 continue  # 아직 창이 떠 있거나 화면을 못 읽음 → 다음 회차에 다시 봄
+            if _subagent_open(conn, row, screens):
+                continue
             new, suffix = "stale", t("✅ 컴퓨터에서 처리됨")
         else:
             continue
@@ -1742,7 +1751,11 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             approval.catch_up(conn, approval.REMOTE, tokens[i:i + 5000], now)
 
 
-def _renotify(conn, row: dict) -> bool:
+LOOK_SEC = 60.0
+_LOOKED: dict[str, float] = {}  # 토큰 → 본 대화가 넘어간 하위 에이전트 요청의 화면을 마지막으로 본 때
+
+
+def _renotify(conn, row: dict, screens: dict | None = None) -> bool:
     """만료된 버튼의 창이 아직 열려 있어 '/pending 으로 새 버튼' 을 알릴지. 다시 줄 수 없는 것(위험·긴 명령·자리 비움)과
     stoner watchdog 이 곧 자동 거부할 dispatcher 자신의 창(failover_deny_sec)은 알리지 않음."""
     if row["kind"] == "question" or row.get("mode") or row["danger"] or row.get("truncated"):
@@ -1751,7 +1764,7 @@ def _renotify(conn, row: dict) -> bool:
     role = ingress.get_role(conn)
     if role and role.session_id == row["session_id"] and failover.setting(conn, "failover_deny_sec") > 0:
         return False
-    return _open_on_screen(conn, row)
+    return _open_on_screen(conn, row, screens)
 
 
 def _screen(term: adapters.Term, lines: int = 40) -> str:
@@ -1949,6 +1962,8 @@ def _is_open(conn, row: dict, screen: str, deny: bool = False, shared: bool = Fa
         same = claude_dialog.matches(row, dialog) if deny or not dialog.card else False
     if same is False or same is None and not deny:
         return False
+    if same is None and row.get("agent_id") and not _from_subagent(screen) and _moved_on(conn, row):
+        return False  # 본 대화가 넘어간 뒤 떠 있는 모르는 창은 본 대화의 질문일 수 있음
     return shared and same is True or not _rivals(conn, row, screen)
 
 
@@ -1994,9 +2009,50 @@ def _behind_another(conn, row: dict) -> bool:
         (row["session_id"], row["created_at"] + STALE_SLACK)).fetchone() is not None
 
 
-def _passed(conn, row: dict) -> bool:
+def _subagent_screen(conn, row: dict, screens: dict | None = None) -> str | None:
+    """하위 에이전트가 띄운 요청이면 지금 화면, 아니면(본 대화의 요청·끝난 요청) None. 본 대화는 그 창과 관계없이 다음으로 넘어가고,
+    대기 기록은 세션에 하나라 그때 풀리거나 다른 창의 것이 됨 → 이 요청은 활동이 아니라 화면으로 판단.
+    screens: 한 번에 여러 요청을 볼 때 세션마다 한 번만 읽음."""
+    if not row.get("agent_id") or row["kind"] != "permission" or row.get("mode") not in (None, "away-key") or row.get("closed_at"):
+        return None
+    sid = row["session_id"]
+    if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL AND continued_in IS NULL", (sid,)).fetchone() is None \
+            or conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND wait_key IS ? AND cwd IS ? AND token <> ? AND created_at > ?",
+                            (sid, row.get("wait_key"), row.get("cwd"), row["token"], row["created_at"] + GUARD_MERGE_SEC)).fetchone():
+        return None  # 같은 요청이 다시 왔으면 앞의 것은 끝남 (거부·중단에는 끝남 기록이 없음)
+    screens = {} if screens is None else screens
+    if sid not in screens:
+        surface = _surface(conn, sid)
+        screens[sid] = _dialog_screen(surface) if surface else None
+    return screens[sid]
+
+
+def _subagent_open(conn, row: dict, screens: dict | None = None) -> bool:
+    """그 창이 아직 떠 있거나 다른 창 뒤에서 차례를 기다릴 수 있는지 (버튼을 닫지 않을 근거일 뿐, 키를 넣을 근거는 아님).
+    화면을 못 읽으면 모르는 것이라 열린 것으로 봄."""
+    screen = _subagent_screen(conn, row, screens)
+    return screen is not None and (not screen.strip() or dialog_shown(screen))
+
+
+def _from_subagent(screen: str) -> bool:
+    """떠 있는 창이 하위 에이전트의 것인지 (머리글 ' · from the … agent')."""
+    from stoner import claude_dialog
+    dialog = claude_dialog.read(screen)
+    return dialog is not None and " · from the " in dialog.title
+
+
+def _passed(conn, row: dict, screens: dict | None = None) -> bool:
     """이 요청의 창이 지나갔는지. 뒤에서 차례를 기다릴 수 있으면 아님 → 화면을 보고 판단할 것."""
-    return _moved_on(conn, row) and not _behind_another(conn, row)
+    return _moved_on(conn, row) and not _behind_another(conn, row) and not _from_subagent(_subagent_screen(conn, row, screens) or "")
+
+
+def _other_dialog(conn, row: dict, screens: dict) -> bool:
+    """본 대화가 넘어간 하위 에이전트 요청인데 떠 있는 창은 다른 요청의 것임 (화면을 다시 읽지 않고 거름)."""
+    from stoner import claude_dialog
+    if not row.get("agent_id") or not _moved_on(conn, row) or not (screen := _subagent_screen(conn, row, screens)):
+        return False
+    dialog = claude_dialog.read(screen)
+    return dialog is None or claude_dialog.matches(row, dialog) is False
 
 
 def _deny_first(conn, row: dict, now: float) -> bool:
@@ -2015,9 +2071,10 @@ def _deny_first(conn, row: dict, now: float) -> bool:
     return True
 
 
-def _open_on_screen(conn, row: dict) -> bool:
+def _open_on_screen(conn, row: dict, screens: dict | None = None) -> bool:
     """기록한 그 창이 아직 그 세션 화면에 떠 있고 그 뒤 활동이 없음. 터미널을 모르면 False."""
-    surface = None if _passed(conn, row) else _surface(conn, row["session_id"], row)
+    screens = {} if screens is None else screens
+    surface = None if _passed(conn, row, screens) or _other_dialog(conn, row, screens) else _surface(conn, row["session_id"], row)
     if not surface:
         return False
     screen = _dialog_screen(surface)
@@ -2055,13 +2112,14 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
     new = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at, origin_at, "
                  "forwarded_at, ask_msg, grant_kind, wait_key, choice_author, thread_ref, choice_request, command, cwd, "
-                 "danger, truncated, full_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "danger, truncated, full_summary, agent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (new, row["session_id"], row["kind"], row["tool_name"], row["summary"], row["options"], state, now,
                   row.get("origin_at") or row["created_at"], now, ask_msg,
                   None,  # grant_kind: 다시 발급하는 것은 터미널 모드뿐이라 '같은 종류 허용' 버튼 없음 (_grantable)
                   row.get("wait_key"),
                   row["choice_author"], row["thread_ref"] if row["choice_author"] else None, row["choice_request"],
-                  row.get("command"), row.get("cwd"), row.get("waived"), row.get("truncated") or 0, row.get("full_summary")))
+                  row.get("command"), row.get("cwd"), row.get("waived"), row.get("truncated") or 0, row.get("full_summary"),
+                  row.get("agent_id")))
     _ledger(conn, now, token, new)
     return new
 
@@ -2075,7 +2133,7 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
                        "OR (state = 'done' AND danger IS NOT NULL AND answered_at IS NULL) "
                        "OR (choice_author IS NOT NULL AND (state = 'failed' OR (state = 'posting' AND sent_at < ?)))) "
                        "AND created_at > ? ORDER BY created_at DESC", (*states, now - ttl(conn), now - PENDING_WINDOW))
-    lines, seen = [], set()
+    lines, seen, screens = [], set(), {}
     from stoner import approval
     # M2c: with the remote source shown from the ledger, the open asks are listed from its rows in inbox order (the
     # same as the task board). Buttons are still checked against remote_ask (answer_button) and the reissue below
@@ -2118,10 +2176,10 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
             continue
         if row["choice_author"] and row["state"] == "sent" and now - row["created_at"] < ttl(conn):
             continue
-        if row.get("mode") or _passed(conn, row):
+        if row.get("mode") or _passed(conn, row, screens) or _other_dialog(conn, row, screens):
             continue
         name = _name(conn, row["session_id"])
-        if not _behind_another(conn, row):  # 함께 부른 도구가 있으면 앞 창이 따로 떠 있을 수 있음 → 다음 행도 봄
+        if not _behind_another(conn, row) and not row.get("agent_id"):  # 함께 부른 도구가 있으면 앞 창이 따로 떠 있을 수 있음 → 다음 행도 봄
             seen.add(row["session_id"])
         row = _waived(row, (author or "").partition(":")[0], now)  # 원격 승인 세션 중이면 위험 작업도 새 버튼을 받음
         if row["danger"]:
@@ -2289,6 +2347,8 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
             return t("이미 처리됐거나 만료됨"), None
         return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
     if _passed(conn, row):
+        if _subagent_open(conn, row):  # 본 대화의 창이 앞에 떠 있거나 화면을 못 읽음: 뒤에 이 창이 있을 수 있어 닫지 않음
+            return _unanswered(conn, row, choice, source, t("화면의 확인 창이 이 요청인지 확인하지 못해 보내지 않음 — 탭에서 확인하세요"), now), None
         return close("stale", t("그 세션이 이미 다음으로 넘어감"))
     # 화면으로 못 고르면 첫 후보로 아래 화면 확인을 거쳐 이유(창 없음·명령 다름)를 알림
     surface = _surface(conn, row["session_id"], row) or _surface(conn, row["session_id"])
