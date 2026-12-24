@@ -64,7 +64,7 @@ flowchart LR
 | search.db | file | `stoner search` | Conversation search index next to stoner.db; a cache, rebuilt if deleted (`search_index.py`) |
 | Periodic sync | every 600 s | launchd (macOS) | Also writes the "update available" result that hooks read |
 | Scanner | per sync/status/top | Python `git_scan` | Skipped when missing or stale (source fingerprint) |
-| Listener | always on, restarted by launchd | `stoner install-listen`, `channel link` | 3-second management loop |
+| Listener | always on, restarted by launchd | `stoner install-listen`, `channel link` | 3-second management loop; new channel messages and run requests go out between rounds |
 | Failover watchdog | every 60 s | launchd | Holds a DB lease so only one instance decides |
 | stoner.db | file | — | `~/.stoner/data/stoner.db` (`STONER_DB` overrides). Schema version is a CRC of the schema; Rust delegates on mismatch |
 | Slack relay | server | an admin | Must be run at the same trust level as the PCs that link to it ([relay v1](spec/relay-v1.md)) |

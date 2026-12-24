@@ -15,6 +15,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Changed
 
 - When an agent has several questions, its **Board** card says so right below the buttons: `Question 1 of 2`. It was small and at the end of the card, easy to miss before the first answer.
+- Replies to your channel and new run requests go out as soon as they are stored. They used to wait up to 3 seconds for the next round of `stoner listen`. When the channel is down or limits the rate, they are tried again as seldom as before.
 
 ### Fixed
 

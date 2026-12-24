@@ -1129,11 +1129,18 @@ PEER_EXPIRED_SQL = (
     "AND m.expires_at IS NOT NULL AND m.expires_at <= ? ORDER BY o.rowid")
 
 
-def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> int:
-    """channel:<채널> 주소 메시지를 채널로 보냄. 실패는 OUTBOUND_MAX_ATTEMPTS 번까지 다음 회차에 다시."""
-    rows = conn.execute(OUTBOUND_DUE_SQL, (f"channel:{ch.name}", ch.name, now, OUTBOUND_MAX_ATTEMPTS)).fetchall()
-    sent = 0
-    for msg_id, sender, body, reply_to, attempts in rows:
+def outbound_due(conn: sqlite3.Connection, channel: str, now: float) -> list[tuple]:
+    """보낼 메시지 (id, 발신자, 본문, 답장 대상, 지금까지 시도한 횟수). 오래된 것부터."""
+    return conn.execute(OUTBOUND_DUE_SQL, (f"channel:{channel}", channel, now, OUTBOUND_MAX_ATTEMPTS)).fetchall()
+
+
+def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, until: float | None = None) -> int:
+    """channel:<채널> 주소 메시지를 채널로 보냄. 실패는 OUTBOUND_MAX_ATTEMPTS 번까지 다음 회차에 다시.
+    until: 회차 사이에 부를 때 (quicksend.py). 하나라도 못 보내거나 이 시각(time.monotonic)이 지나면 나머지는 회차에 남김."""
+    sent, failed = 0, False
+    for msg_id, sender, body, reply_to, attempts in outbound_due(conn, ch.name, now):
+        if until is not None and (failed or time.monotonic() >= until):
+            break
         thread = thread_for(conn, ch.name, reply_to)
         thread_ref = thread[0] if thread else default_thread(conn, ch.name)
         status, ext, err = "failed", None, None
@@ -1177,6 +1184,7 @@ def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) 
             sent += 1
             log(t("보냄: #{id} → {channel}", id=msg_id, channel=ch.name))
         else:
+            failed = True
             log(t("보내기 실패: #{id} {err}", id=msg_id, err=err))
     return sent
 
@@ -2628,10 +2636,11 @@ def _listen_connect() -> sqlite3.Connection:
 
 
 def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> None:
-    from stoner import agents, channels, incident
+    from stoner import agents, channels, incident, quicksend
     conn = _listen_connect()
     ch = channels.get(channel, conn)
     state = ManageState()
+    quick = quicksend.QuickSend(conn, ch)
     while not stop.is_set():
         try:
             now = time.time()
@@ -2659,7 +2668,7 @@ def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> 
         except Exception as e:  # 관리 흐름이 죽으면 회신이 멈추므로 기록만 하고 계속
             incident.record_exc("listen-manage")
             _log(f"manage error: {type(e).__name__}: {e}")
-        wake.wait(MANAGE_INTERVAL)
+        quick.rest(wake, MANAGE_INTERVAL)
         wake.clear()
 
 
