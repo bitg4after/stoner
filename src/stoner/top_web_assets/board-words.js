@@ -34,7 +34,7 @@ const boardWords = {
     did: "했다고 쓰기", didText: title => `"${title}" 일은 제가 했습니다. 이어서 해 주세요.`, task: n => `할 일 #${n} 보기`,
     veiled: (asks, chores) => asks || chores ? `찾기에 가려진 ${[asks && `질문 ${asks}개`, chores && `직접 할 일 ${chores}개`].filter(Boolean).join(", ")}` : "찾기에 가려진 질문이 없습니다.", unveil: "찾기 지우고 모두 보기", nothing: "맞는 카드가 없습니다.",
     there: (column, n) => `${column}에 ${n}장`, part: (n, all) => `${all}건 중 ${n}`, by: {task: "할 일", more: "다른 일", next: "다음 질문", repo: "저장소"},
-    keys: move => `↑↓←→ 카드 사이 · Enter 열기${move ? " · M 옮기기" : ""} · / 찾기 · ? 이 안내`,
+    keys: {arrows: "화살표로 이동", help: "도움말", list: [["↑↓", "같은 칸의 카드"], ["←→", "옆 칸의 카드"], ["Enter", "열기"], ["M", "옮기기"], ["Alt+↑↓", "백로그 순서 바꾸기"], ["/", "찾기"], ["Esc", "닫기, 찾기 지우기"], ["?", "이 도움말"]]},
     moved: (title, column) => `${title}: ${column} 칸으로 옮겨짐`, lost: (title, body) => `${title}: 질문이 닫혀 쓰던 답을 보내지 않음. "${body}"`,
   },
   en: {
@@ -74,7 +74,7 @@ const boardWords = {
     did: "Write that you did this", didText: title => `I have done "${title}". Please continue.`,
     veiled: (asks, chores) => asks || chores ? `Hidden by your search: ${[asks && `${asks} question${asks > 1 ? "s" : ""}`, chores && `${chores} to do`].filter(Boolean).join(", ")}` : "Your search hides no question.", unveil: "Clear and show all", nothing: "No card matches.",
     there: (column, n) => `${n} in ${column}`, part: (n, all) => `${n} of ${all}`, by: {task: "Task", more: "Other task", next: "Next question", repo: "Repository"},
-    keys: move => `↑↓←→ between cards · Enter opens${move ? " · M moves" : ""} · / finds · ? shows this`,
+    keys: {arrows: "Arrows move", help: "help", list: [["↑↓", "Cards in this column"], ["←→", "Cards in the next column"], ["Enter", "Open"], ["M", "Move"], ["Alt+↑↓", "Change the order of the backlog"], ["/", "Find"], ["Esc", "Close, or clear the search"], ["?", "This help"]]},
     task: n => `Show task #${n}`, moved: (title, column) => `${title}: moved to ${column}`,
     lost: (title, body) => `${title}: the question closed, so your answer was not sent. "${body}"`,
   },

@@ -1,12 +1,12 @@
 /* The agent board (board.js). Orange marks only what the user has to do, and only as an area, a dot or a line:
    --wait is too weak for small text in most light palettes, so text uses mixes with --fg. */
-#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find, #board-keys {
+#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find, #board-keys, #board-help {
   --ink: var(--fg); --strong: color-mix(in srgb, var(--accent) var(--lean, 65%), var(--ink)); --soft: color-mix(in srgb, var(--muted) 60%, var(--ink));
   --tray: color-mix(in srgb, var(--wait) 9%, var(--bg)); --rim: color-mix(in srgb, var(--muted) 75%, var(--line));
   --small: .88rem;
 }
 /* The text of these two is close to their background. */
-html:is([data-palette="rosédawn"], [data-palette="solarized"]) :is(#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find, #board-keys) { --lean: 40%; --ink: color-mix(in srgb, var(--fg) 72%, #000); }
+html:is([data-palette="rosédawn"], [data-palette="solarized"]) :is(#board-stage, .side-pane, #task-layout, #board-new, #board-log, #board-skip, #board-find, #board-keys, #board-help) { --lean: 40%; --ink: color-mix(in srgb, var(--fg) 72%, #000); }
 #task-layout { display: inline-flex; border: 1px solid var(--rim); border-radius: .45rem; overflow: hidden; margin-inline-end: auto; }
 #task-layout button { border: 0; background: none; white-space: nowrap; padding: .3rem .85rem; min-height: 2.15rem; color: var(--soft); outline-offset: -3px; }
 #task-layout [aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); color: var(--ink); font-weight: 650; }
@@ -189,10 +189,18 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board-log li button { border: 0; padding: 0; background: none; color: inherit; font: inherit; text-align: start; overflow-wrap: anywhere; }
 #board-log li button:hover { color: var(--strong); text-decoration: underline; text-underline-offset: .2em; }
 #board-log time { flex: none; color: var(--soft); }
-/* The keys (board-keys.js), for whoever comes to the cards with a keyboard. It takes only room that is free: nothing in the line moves for it. */
-#board-keys { flex: 0 1 0; min-width: 0; margin-inline-start: -.7rem; padding: .4rem 0; text-indent: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--soft); font-size: var(--small); }
+/* The keys (board-keys.js), for whoever comes to the cards with a keyboard. It takes only room that is free: nothing in the line moves for it.
+   Where that is short, "?" is what stays. */
+#board-keys { display: flex; flex: 0 1 0; min-width: 0; margin-inline-start: -.7rem; padding: .4rem 0; overflow: hidden; white-space: pre; color: var(--soft); font-size: var(--small); font-weight: 400; }
 #board-keys:not(:empty) { flex-grow: 1; }
-body:not([data-page="board"]) #board-keys { display: none; }
+#board-keys span { min-width: 0; margin-inline-start: .8rem; overflow: hidden; text-overflow: ellipsis; }
+#board-keys b { flex: none; font-weight: inherit; }
+body[data-page="board"] main > header { position: relative; }
+#board-help { font-weight: 400; position: absolute; z-index: 5; inset: calc(100% + .3rem) auto auto 0; }
+#board-help dl { display: grid; grid-template-columns: auto auto; gap: .35rem 1.1rem; margin: 0; padding: .8rem 1rem; border: 1px solid var(--rim); border-radius: .5rem; background: var(--surface); box-shadow: 0 8px 24px rgb(0 0 0 / .25); color: var(--ink); font-size: var(--small); }
+#board-help dt { color: var(--strong); font-weight: 650; white-space: nowrap; }
+#board-help dd { margin: 0; }
+body:not([data-page="board"]) :is(#board-keys, #board-help) { display: none; }
 header:has(> #board-keys:not(:empty)) #board-log { flex: none; }
 header:has(> #board-keys:not(:empty)) #board-log summary span { display: none; }
 body[data-page="board"] main > header { flex-wrap: wrap; }

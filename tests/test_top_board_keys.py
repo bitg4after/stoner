@@ -4,7 +4,7 @@ import time
 import pytest
 
 from stoner import tasks
-from tests.test_top_board_answers import _ask, _button, delivered  # noqa: F401  (fixture)
+from tests.test_top_board_answers import TOUCH, _ask, _button, delivered  # noqa: F401  (fixture)
 from tests.test_top_board_move import _state, board  # noqa: F401  (fixture)
 from tests.test_top_board_order import _until, backlog  # noqa: F401  (fixture)
 from tests.test_top_board_page import _agents, _card, _open, _refresh
@@ -218,8 +218,8 @@ def test_only_what_was_found_is_a_stop(backlog):  # noqa: F811
     assert (_press(page, "ArrowDown"), _press(page, "ArrowUp")) == (b, b)  # C and A are hidden
 
 
-HINT = "↑↓←→ between cards · Enter opens · M moves · / finds · ? shows this"
-PLACES = """() => [...document.querySelectorAll('#board [data-card], main > header > *:not(#board-keys, #board-log)')].map(el => {
+HINT = "Arrows move · ? help"
+PLACES = """() => [...document.querySelectorAll('#board [data-card], main > header > *:not(#board-keys, #board-log, #board-help)')].map(el => {
     const {x, y, width, height} = el.getBoundingClientRect();
     return [el.dataset.card || el.id, ...[x, y, width, height].map(Math.round)].join();
 })"""
@@ -260,37 +260,82 @@ def test_the_keys_are_named_until_one_was_used(board):  # noqa: F811
     expect(hint).to_have_text("")  # known by now
 
 
-def test_a_question_mark_names_the_keys_again(board):  # noqa: F811
+def test_the_line_about_the_keys_fits_or_keeps_its_question_mark(board):  # noqa: F811
     page, expect, conn, ids = board
-    page.evaluate("localStorage.setItem('stoner-top-board-keys', '1')")
-    page.reload()
-    _open(page)
-    expect(_card(page, "session:a")).to_be_visible()
     hint = page.locator("#board-keys")
-    for text in (HINT, "", HINT):
-        page.keyboard.press("?")
-        expect(hint).to_have_text(text)
-    page.keyboard.press("?")
-    for width, rails in ((1440, 0), (900, 2), (760, 2)):  # it takes only the room that is free
+    with conn:  # with the history, the line has the least room
+        conn.execute("UPDATE task SET title='A name that is long enough to fill the line of the history'")
+        tasks.update(conn, ids["a"], time.time(), state="review")
+    _refresh(page)
+    for width, rails in ((1440, 0), (1100, 2), (900, 2), (760, 2)):  # it takes only the room that is free
         page.set_viewport_size({"width": width, "height": 800})
         expect(page.locator("#board .rail")).to_have_count(rails)
+        page.locator("#find-words").focus()
         was = page.evaluate(PLACES)
-        page.keyboard.press("?")
+        page.keyboard.press("ArrowDown")
         expect(hint).to_have_text(HINT)
         assert page.evaluate(PLACES) == was, width
+        assert hint.locator("span").evaluate("el => el.scrollWidth <= el.clientWidth"), width
+    page.add_style_tag(content="#board-keys { max-width: 6rem }")
+    line, mark = hint.bounding_box(), hint.locator("b").bounding_box()
+    assert mark["x"] >= line["x"] and mark["x"] + mark["width"] <= line["x"] + line["width"] + .5
+
+
+def test_a_question_mark_lists_the_keys_until_the_next_one(board):  # noqa: F811
+    page, expect, conn, ids = board
+    rows, was = page.locator("#board-help dt"), page.evaluate(PLACES)
+    for count in (8, 0, 8):
         page.keyboard.press("?")
-    page.locator("#find-words").focus()
-    page.keyboard.press("?")
-    expect(hint).to_have_text("")
-    assert page.locator("#find-words").input_value() == "?"
-    page.locator("#find-words").fill("")
+        expect(rows).to_have_count(count)
+        assert page.evaluate(PLACES) == was
+    page.mouse.click(5, 300)
+    expect(rows).to_have_count(0)
+    page.locator("#find-words").fill("work")
+    page.locator("#find-words").press("?")
+    expect(rows).to_have_count(0)
+    assert page.locator("#find-words").input_value() == "work?"
+    page.locator("#find-words").fill("work")
     _title(page, "session:a")
     page.keyboard.press("?")
-    expect(hint).to_have_text(HINT)
-    page.locator('#task-layout [data-layout="tasks"]').click()
-    expect(hint).to_be_hidden()
+    expect(rows).to_have_count(8)
+    page.keyboard.press("Escape")  # closes the list and nothing else
+    expect(rows).to_have_count(0)
+    assert page.locator("#find-words").input_value() == "work"
     page.keyboard.press("?")
-    expect(hint).to_have_text("")
+    assert _press(page, "ArrowRight") == "session:b"  # does what it does, and closes the list
+    expect(rows).to_have_count(0)
+    page.locator('#task-layout [data-layout="tasks"]').click()
+    page.keyboard.press("?")
+    expect(rows).to_have_count(0)
+
+
+@TOUCH  # a mouse press ends where it began, but a finger presses what is there when it lifts
+def test_a_press_on_the_list_of_keys_does_not_reach_what_is_below(board, delivered):  # noqa: F811
+    page, expect, conn, ids = board
+    page.add_style_tag(content="#board-help:not(:empty) { position: fixed; inset: 0; background: gray }")
+    allow = _button(_card(page, "session:b"), "Allow").bounding_box()
+    page.wait_for_timeout(800)  # the button could be pressed by now
+    page.keyboard.press("?")
+    expect(page.locator("#board-help dt")).to_have_count(8)
+    at = allow["x"] + allow["width"] / 2, allow["y"] + allow["height"] / 2
+    page.touchscreen.tap(*at)
+    expect(page.locator("#board-help dt")).to_have_count(0)
+    page.wait_for_timeout(700)
+    assert not delivered
+    page.touchscreen.tap(*at)  # the button is there, and takes the next press
+    expect(_card(page, "session:b")).to_contain_text("You answered: Allow")
+    assert [answer for _, answer in delivered] == ["y"]
+
+
+def test_a_key_that_moves_nothing_is_left_to_the_page(board):  # noqa: F811
+    page, expect, conn, ids = board
+    _title(page, "session:b")
+    page.evaluate("""() => {
+        document.querySelector('#board [data-card="session:c"] .open').focus = () => {};  // as if it could not take the focus
+        addEventListener('keydown', event => { window.taken = event.defaultPrevented; });
+    }""")
+    assert _press(page, "ArrowRight") == "session:b"
+    assert page.evaluate("taken") is False
 
 
 @pytest.mark.parametrize("width,rails", [(1440, 0), (1080, 2), (900, 2), (600, 0)])

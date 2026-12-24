@@ -3,10 +3,11 @@
 // Arrow keys go from card to card: up and down in a column, left and right to the one beside it. They only move the focus, to the title of
 // a card or to a button that shows more, never to a button that answers. With Alt they move the card itself (board-move.js).
 (() => {
-  const root = document.getElementById("board");
+  const {make} = boardParts, root = document.getElementById("board");
   const stops = column => [...column.querySelectorAll(".card .open, .body > .link")];
   function go(el) {
     el.focus({preventScroll: true, focusVisible: true});  // Safari shows no focus by itself once the mouse was used
+    if (document.activeElement !== el) return false;
     el.closest(".card")?.scrollIntoView({block: "nearest"});
     el.scrollIntoView({block: "nearest"});  // of a card that is taller than its column
     return true;
@@ -49,13 +50,14 @@
     learn();
   });
 
-  // The keys are named when the keyboard first comes to a card, until an arrow was used once, and for "?". Nothing in the board moves for it.
-  const hint = document.getElementById("board-keys"), KNOWN = "stoner-top-board-keys";
+  // One line says so when the keyboard first comes to a card, until an arrow was used once. "?" lists all keys, until the next key or press.
+  // Nothing in the board moves for either.
+  const hint = document.getElementById("board-keys"), help = document.getElementById("board-help"), KNOWN = "stoner-top-board-keys";
   let known = false;
   try {
     known = localStorage.getItem(KNOWN) === "1";
   } catch {
-    // Then it is named again after a reload.
+    // Then it says so again after a reload.
   }
   function learn() {
     if (known) return;
@@ -64,15 +66,29 @@
       localStorage.setItem(KNOWN, "1");
     } catch { /* as above */ }
   }
-  const tell = () => { hint.textContent = boardWords[language].keys(writable); }, hush = () => { hint.textContent = ""; };
-  root.addEventListener("focusin", event => { if (!known && event.target.matches(":is(.open, .ask):focus-visible")) tell(); });
+  const words = () => boardWords[language].keys, hush = () => hint.replaceChildren();
+  root.addEventListener("focusin", event => {
+    if (!known && event.target.matches(":is(.open, .ask):focus-visible")) hint.replaceChildren(make("span", {}, words().arrows + " · "), make("b", {}, "? " + words().help));
+  });
   document.addEventListener("focusin", event => { if (!event.target.closest?.("#board .card")) hush(); });
-  document.addEventListener("pointerdown", hush, true);
+  document.addEventListener("pointerdown", event => {
+    hush();
+    if (!help.contains(event.target)) help.replaceChildren();
+  }, true);
+  help.addEventListener("click", () => help.replaceChildren());  // not sooner: the rest of the press would reach the button below
+  document.addEventListener("keydown", event => {
+    if (!help.firstChild || ["Shift", "Alt", "Control", "Meta", "?"].includes(event.key)) return;
+    help.replaceChildren();
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();  // it closes nothing else
+  }, true);
   document.addEventListener("keydown", event => {
     if (event.key !== "?" || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.defaultPrevented || root.hidden || root.closest("[inert]") || root.inert ||
       event.target.closest?.("input, textarea, select, [contenteditable]") || document.querySelector("dialog[open]")) return;
     event.preventDefault();
-    if (hint.textContent) hush();
-    else tell();
+    if (help.firstChild) return help.replaceChildren();
+    const list = words().list.filter(([key]) => writable || !["M", "Alt+↑↓"].includes(key));
+    help.append(make("dl", {}, list.map(([key, does]) => [make("dt", {}, key), make("dd", {}, does)])));
   });
 })();
