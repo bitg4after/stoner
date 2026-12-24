@@ -3265,17 +3265,14 @@ def test_withdrawn_while_the_user_is_confirming_says_why(benv, env, press_first)
 @pytest.mark.parametrize("who", ["dispatcher", "user", "itself"])
 def test_the_registering_session_stops_waiting_for_a_withdrawn_request(benv, env, who):
     (old,) = let_expire(env, script(env))
-    n = len(told(env))
     if who == "user":
         ingest(env, group(1, f"/run cancel {old}"), now=LATE + 5)
         assert "취소함" in env.ch.sent[-1][1] and "같은 스크립트를 다시 등록하지 말고" in told(env)[-1]
         return
     with env.conn:
         rerun.drop(env.conn, old, LATE + 5, "disp" if who == "dispatcher" else "agent-1", "끝난 일")
-    if who == "itself":
-        assert len(told(env)) == n
-    else:
-        assert "기다리지 말 것" in told(env)[-1] and "거둔 쪽이 적은 이유: 끝난 일" in told(env)[-1]
+    # 'itself' 도: 거둔 쪽 이름은 스스로 적은 값이라, 다른 세션이 등록한 세션의 이름으로 거뒀을 수 있음
+    assert "기다리지 말 것" in told(env)[-1] and "거둔 쪽이 적은 이유: 끝난 일" in told(env)[-1]
 
 
 def test_withdrawn_while_the_file_is_being_read_is_not_posted(benv, env, monkeypatch):
@@ -3406,7 +3403,7 @@ def test_age_update_that_reached_the_screen_but_was_reported_as_failed_is_repair
 
 
 @pytest.mark.parametrize("who", ["continued", "--from"])
-def test_a_session_is_not_told_about_its_own_withdrawal(env, monkeypatch, who):
+def test_the_session_is_told_even_if_the_withdrawal_names_it(env, monkeypatch, who):
     (old,) = let_expire(env, script(env))
     n = len(told(env))
     if who == "continued":
@@ -3419,7 +3416,8 @@ def test_a_session_is_not_told_about_its_own_withdrawal(env, monkeypatch, who):
         monkeypatch.setattr(userrun.time, "time", lambda: LATE + 5)
         monkeypatch.setattr(sys, "argv", ["stoner", "run", "cancel", old, "--from", "agent-1"])
         cli.main()
-    assert len(told(env)) == n and told(env, "next-1") == [] and rerun.expired(env.conn, LATE + 6, hidden=True) == []
+    new = [*told(env)[n:], *told(env, "next-1")]
+    assert len(new) == 1 and "기다리지 말 것" in new[0] and rerun.expired(env.conn, LATE + 6, hidden=True) == []
 
 
 def test_file_changed_between_the_check_and_the_new_request_is_not_posted(benv, env, monkeypatch):
@@ -3442,7 +3440,8 @@ def test_file_changed_between_the_check_and_the_new_request_is_not_posted(benv, 
     assert any("a.sh — 파일이 바뀌거나 없어져 안 올림" in t for _, t, _ in env.ch.sent) and "필요하면 다시 등록" in told(env)[-1]
 
 
-@pytest.mark.parametrize("by, shown", [("disp-1234", "다른 세션 배포 담당 · disp-123"), ("agent-1", "등록한 세션"), ("user", "터미널")])
+@pytest.mark.parametrize("by, shown", [("disp-1234", "알 수 없음 (스스로 적은 값: 배포 담당 · disp-123)"), ("agent-1", "알 수 없음 (스스로 적은 값: agent-1)"),
+                                       ("user", "알 수 없음 (이름을 적지 않음)")])
 def test_notice_says_who_withdrew_a_request(benv, env, by, shown):
     a, b = let_expire(env, script(env, "a.sh"), script(env, "b.sh"))
     ext, _ = again_card(env)
