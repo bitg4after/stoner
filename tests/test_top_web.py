@@ -939,6 +939,35 @@ def test_weekly_report_summary_uses_an_approved_command(seeded, monkeypatch):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_finished_work_goes_back_without_an_owner_or_a_lease(browser_api, seeded):
+    """Reopened with its old owner, the work would get a new assignment that runs out and may be started again by itself."""
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id, agent, started_at, last_seen_at, ended_at) VALUES ('gone', 'claude', ?, ?, ?)",
+                     (now - 90, now - 60, now - 50))
+        conn.execute("INSERT INTO message(id, kind, sender, to_type, to_value, body, state, created_at) "
+                     "VALUES ('h-gone', 'handoff', 'disp', 'session', 'gone', 'work', 'accepted', ?)", (now - 80,))
+        task = tasks.add(conn, "Handed out before", now - 90, owner="gone")
+        task_id = getattr(task, "id", task)
+        tasks.update(conn, task_id, now - 80, handoff="h-gone")
+    path = f"/api/tasks/{task_id}/state"
+    version = lambda: tasks.get(conn, task_id).updated_at
+    rows = lambda: conn.execute("SELECT epoch, ended_at IS NULL FROM assignment WHERE task_id = ?", (task_id,)).fetchall()
+    release = {"state": "working", "release": True}
+    write = lambda payload: browser_api(path, method="POST", payload={"version": version(), **payload}, same_origin=True)[0]
+    assert write(release) == 409  # still open: an agent has it
+    assert write({"state": "done"}) == 200
+    for wrong in ({"state": "done", "release": True}, {"state": "working", "release": False}, {"state": "working", "release": "yes"}):
+        assert write(wrong) == 400
+    assert write({**release, "version": version() - 1}) == 409
+    assert write(release) == 200
+    task = tasks.get(conn, task_id)
+    assert (task.state, task.owner) == ("working", None)
+    assert [tuple(row) for row in rows()] == [(1, 0)]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_state_edit_records_waiting_details_and_completion(browser_api, seeded):
     conn, task_id = seeded
     path = f"/api/tasks/{task_id}/state"
@@ -3597,6 +3626,7 @@ def test_a_workers_reply_can_be_read_where_it_is_listed(browser_api, seeded, dis
     assert browser_api(f"/api/messages/{reply}", operator=False)[0] == 403
 
     page, expect = dispatcher_page
+    page.set_viewport_size({"width": 1440, "height": 800})  # the pane is beside the list
     page.goto(page.url.split("#")[0] + "?view=messages")
     row = page.locator(f'#rows tr[data-id="{reply}"]')
     expect(row.locator(".message-preview")).to_have_text("Should it be 5?")
@@ -4467,7 +4497,7 @@ def test_task_dispatcher_snippet_opens_its_own_thread(browser_api, seeded, dispa
     expect(task.locator(".task-snippet")).to_contain_text("Task answer")
     expect(task.locator(".task-unread")).to_be_visible()
     task.locator(".task-unread").click()
-    expect(find(".inline-detail #desk-input")).to_be_visible(timeout=1200)
+    expect(find("#detail.side-pane #desk-input")).to_be_visible(timeout=1200)
     expect(find("#desk-feed")).to_contain_text("Task answer")
     expect(find("#desk-feed")).not_to_contain_text("Other answer")
     expect(find("#desk-quote")).to_contain_text(f"#{tid}")
@@ -4483,14 +4513,14 @@ def test_task_dispatcher_snippet_opens_its_own_thread(browser_api, seeded, dispa
     expect(find("#rows .row-title")).to_have_count(2)
     expect(task.locator(".task-snippet")).to_be_focused(timeout=1000)
     page.keyboard.press("Enter")
-    expect(find(".inline-detail #desk-input")).to_be_focused()
+    expect(find("#detail.side-pane #desk-input")).to_be_focused()
     find("#desk-input").fill("Current task draft")
     find("#desk-first").click()
     expect(find("#desk-archive")).to_contain_text("Other answer")
     find("#desk-archive .qa-follow").first.click()
     expect(find("#desk-quote")).to_contain_text("Unrelated")
     expect(find("#desk-input")).to_have_value("")
-    expect(find("#rows .inline-detail")).to_have_count(0)
+    expect(find("#detail")).to_be_hidden()
     task.locator(".task-snippet").click()
     expect(find("#desk-input")).to_have_value("Current task draft")
     find("#desk-feed button").last.click()
@@ -4503,14 +4533,14 @@ def test_task_dispatcher_snippet_opens_its_own_thread(browser_api, seeded, dispa
     find("#close").click()
     expect(task.locator(".task-draft")).to_be_visible()
     task.locator(".task-draft").click()
-    expect(find(".inline-detail #desk-input")).to_have_value("Quoted draft", timeout=1200)
+    expect(find("#detail.side-pane #desk-input")).to_have_value("Quoted draft", timeout=1200)
     expect(find("#desk-quote")).to_contain_text("What changed?")
     find("#desk-quote button").last.click()
     expect(find("#desk-quote")).to_contain_text(f"#{tid}")
     expect(find("#desk-input")).to_have_value("Current task draft")
     find("#desk-quote button").last.click()
     expect(find("#desk-quote")).to_be_hidden()
-    expect(find("#rows .inline-detail")).to_have_count(0)
+    expect(find("#detail")).to_be_hidden()
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -4575,7 +4605,7 @@ def test_task_table_uses_the_full_width_with_a_completed_group(browser_api, seed
         page.set_viewport_size({"width": width, "height": 680})
         page.wait_for_function("""() => {
             const rows = document.querySelector('#rows').offsetWidth;
-            return ['.task-section td', '.inline-detail td'].every(s => document.querySelector(s).offsetWidth >= rows - 2);
+            return document.querySelector('.task-section td').offsetWidth >= rows - 2;
         }""")
         expect(find("#reply-send")).to_be_in_viewport(ratio=1)
     hits = []
@@ -4595,6 +4625,7 @@ def test_task_table_uses_the_full_width_with_a_completed_group(browser_api, seed
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_recipient_switch_keeps_one_editor_and_drafts(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
+    page.set_viewport_size({"width": 1440, "height": 800})  # the pane is beside the list
     find = page.locator
     conn, tid = seeded
     task = find(f'#rows [data-id="{tid}"]')
@@ -4607,7 +4638,7 @@ def test_task_recipient_switch_keeps_one_editor_and_drafts(browser_api, seeded, 
     find("#reply-body").fill("워커 쪽 초안")
     find("#desk-quick").click()
     expect(find("#conversation")).to_be_hidden()
-    expect(find(".inline-detail #desk-input")).to_be_focused()
+    expect(find("#detail.side-pane #desk-input")).to_be_focused()
     expect(find("#desk-quick")).to_have_attribute("aria-pressed", "true")
     expect(find("#desk-quote")).to_contain_text(f"#{tid}")
     find("#desk-input").fill("디스패처 쪽 초안")
@@ -4656,11 +4687,11 @@ def test_task_home_worker_chat_and_browser_history(browser_api, seeded, dispatch
     columns = find("#headers th").evaluate_all("cells => cells.map(c => c.offsetWidth)")
     task.click()
     expect(find("#reply-history")).to_contain_text("진행 중 web-sid")
-    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #conversation')).to_be_visible()
+    expect(find(f'#detail[data-worker-task="{tid}"] #conversation')).to_be_visible()
     expect(task).to_have_attribute("aria-expanded", "true")
     assert find("#headers th").evaluate_all("cells => cells.map(c => c.offsetWidth)") == columns
     assert find("#reply-status").inner_text() == ""
-    assert find("#reply-history").bounding_box()["height"] < 150
+    assert find("#reply-history").bounding_box()["height"] > 200  # the room of the pane, however short the conversation
     expect(find("#reply-send")).to_be_in_viewport(ratio=1)
     expect(find("#reply-body")).to_be_focused()
     assert f"id={tid}" in page.url and "view=tasks" in page.url
@@ -4671,7 +4702,7 @@ def test_task_home_worker_chat_and_browser_history(browser_api, seeded, dispatch
     find("#task-more summary").click()
     find("#session-info").click()
     expect(find("#conversation")).to_be_hidden()
-    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #facts')).to_be_visible()
+    expect(find(f'#detail[data-worker-task="{tid}"] #facts')).to_be_visible()
     page.go_back()
     expect(find("#conversation")).to_be_visible()
     expect(find("#task-source")).to_have_value("terminal")
@@ -4698,6 +4729,7 @@ def test_task_home_worker_chat_and_browser_history(browser_api, seeded, dispatch
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_expands_one_row_and_keeps_the_editor_during_refresh(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
+    page.set_viewport_size({"width": 1440, "height": 800})  # the pane is beside the list
     find = page.locator
     conn, tid = seeded
     with conn:
@@ -4706,7 +4738,7 @@ def test_task_expands_one_row_and_keeps_the_editor_during_refresh(browser_api, s
     first = find(f'#rows [data-id="{tid}"] .row-title')
     second = find(f'#rows [data-id="{other}"] .row-title')
     second.click()
-    expect(find(f'#rows [data-id="{other}"] + .inline-detail #reply-compose')).to_be_visible()
+    expect(find(f'#detail[data-worker-task="{other}"] #reply-compose')).to_be_visible()
     expect(first).to_be_visible()
     editor = find("#reply-body")
     editor.fill("입력 중")
@@ -4718,20 +4750,20 @@ def test_task_expands_one_row_and_keeps_the_editor_during_refresh(browser_api, s
     expect(editor).to_be_focused()
     assert not editor.get_attribute("data-blurred")
     first.click()
-    expect(find("#rows .inline-detail")).to_have_count(1)
-    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #reply-compose')).to_be_visible()
+    expect(find("#detail.side-pane")).to_have_count(1)
+    expect(find(f'#detail[data-worker-task="{tid}"] #reply-compose')).to_be_visible()
     expect(editor).to_have_value("")
     second.click()
     expect(editor).to_have_value("입력 중")
     second.click()
-    expect(find("#rows .inline-detail")).to_have_count(0)
+    expect(find("#detail")).to_be_hidden()
     expect(second).to_be_focused()
     first.click()
     find("#search").fill("Second")
     expect(find("#detail")).to_be_hidden()
     expect(second).to_be_visible()
     page.go_back()
-    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #reply-compose')).to_be_visible()
+    expect(find(f'#detail[data-worker-task="{tid}"] #reply-compose')).to_be_visible()
     editor.press("Escape")
     expect(find("#detail")).to_be_hidden()
 
@@ -4852,7 +4884,7 @@ def test_empty_lists_say_what_belongs_there_or_clear_the_filter(browser_api, see
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_message_titles_keep_their_width_next_to_details(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
-    page.set_viewport_size({"width": 1001, "height": 800})
+    page.set_viewport_size({"width": 1200, "height": 800})
     page.locator('#views [data-view="messages"]').click()
     title = page.locator("#rows tr[data-id] .row-title").first
     route = page.locator("#rows tr[data-id] > td:nth-child(3)").first
@@ -4918,37 +4950,40 @@ def test_task_reading_position_survives_updates_and_viewport_changes(browser_api
     expect(find("#reply-body")).to_be_focused()
     page.set_viewport_size({"width": 1120, "height": 800})
     expect(find("#reply-body")).to_have_value("워커 초안")
-    assert find(".inline-detail > td").evaluate("cell => cell.colSpan") == find("#headers th").count()
-    # Scrolling down the list leaves keyboard focus in the open editor.
+    # The list scrolls beside the pane. The message box and the keyboard focus stay.
+    page.set_viewport_size({"width": 1440, "height": 800})
     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-    expect(find("#reply-compose")).not_to_be_in_viewport()
+    expect(find("#reply-send")).to_be_in_viewport(ratio=1)
     expect(find("#reply-body")).to_be_focused()
     turns.append({**turns[-1], "time": now + 1, "text": "Background update"})
     page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
     expect(history).to_contain_text("Background update")
-    expect(find("#reply-compose")).not_to_be_in_viewport()
+    expect(find("#reply-send")).to_be_in_viewport(ratio=1)
+    assert page.evaluate("scrollY") > 0
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_historical_link_also_opens_in_the_list(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
+    page.set_viewport_size({"width": 1440, "height": 800})  # the pane is beside the list
     conn, tid = seeded
     with conn:
         old = tasks.add(conn, "History only", time.time() - 3 * 86400, state="done")
     page.goto(f"{browser_api.server.origin}/?view=tasks&id={old}")
-    expect(page.locator(f'#rows [data-id="{old}"] + .inline-detail #facts')).to_be_visible()
+    expect(page.locator(f'#detail[data-worker-task="{old}"] #facts')).to_be_visible()
     expect(page.locator('[data-task-state="done"]')).to_be_visible()
     expect(page.locator('[data-task-state="done"] span')).to_have_text("1")
     expect(page.locator("#reply-compose")).to_be_hidden()
     expect(page.locator(f'#rows [data-id="{tid}"] .row-title')).to_be_visible()
     page.locator('#rows [data-section="done"]').click()
     expect(page.locator("#detail")).to_be_hidden()
-    expect(page.locator("#rows .inline-detail")).to_have_count(0)
+    expect(page.locator("#detail")).to_be_hidden()
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_history_scopes_mail_to_the_assignment_and_pin_survives_reload(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
+    page.set_viewport_size({"width": 1440, "height": 800})  # the pane is beside the list
     find = page.locator
     conn, _ = seeded
     now = time.time() - 90
@@ -5034,9 +5069,8 @@ def test_task_mobile_keeps_one_recipient_and_restores_the_list(browser_api, seed
     expect(find('#rows [data-id="desk"]')).to_have_count(0)
     page.go_back()
     task.tap()
-    expect(find("#list")).to_be_visible()
-    expect(find(f'#rows [data-id="{tid}"] + .inline-detail #reply-compose')).to_be_visible()
-    expect(task).to_be_in_viewport()
+    expect(find(f'#detail[data-worker-task="{tid}"] #reply-compose')).to_be_visible()
+    assert find("#detail").bounding_box() == {"x": 0, "y": 0, "width": 360, "height": 700}
     assert find("#list").evaluate("el => el.scrollWidth <= el.clientWidth")
     expect(find("#desk-input")).to_be_hidden()
     expect(find("#reply-body")).not_to_be_focused()
@@ -5393,7 +5427,7 @@ def test_browser_can_queue_dashboard_assets_for_two_tabs():
     from contextlib import ExitStack
 
     paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-inbox.js",
-             "/dispatch-history.js", "/conversation.js", "/clean.js", "/side-pane.js", "/side-pane.css", "/board-answer.js", "/board.js", "/board.css"]
+             "/dispatch-history.js", "/conversation.js", "/clean.js", "/side-pane.js", "/side-pane.css", "/board-answer.js", "/board-move.js", "/board.js", "/board.css"]
     with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
         clients = []
         for path in paths * 2:

@@ -6,11 +6,22 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- A short text that you send while a permission prompt waits, such as "sounds good", is asked about once: answer in the prompt, or send it again as a message. This applies to the web and `stoner top`. In a channel it is sent, and the reply says that nothing was allowed.
+- A message that arrives while the worker waits at a permission prompt is titled "Not the answer to what you are asking", so that it does not pass for a permission after you deny.
+
+## [0.2.26] - 2026-12-24
+
+Permission buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones with `/pending`. Run requests that still have 10 minutes are posted again on their own; for the others use `/run again` in the approval chat.
+
 ### Added
 
 - **Needs you** follows a permission you allowed or denied, also in a Codex prompt, the way it follows an answer: delivered, command running, working again. A request shows what the worker said just before it asked and the folder where the command runs.
 - **Needs you** shows what you answered next to how far the work got, in a connected browser.
 - **Messages** shows the message you open, and a line of each reply in the list. It used to open the chat of the recipient, where the reply could not be read. Only a connected browser gets the text, and only of verified assignments and their replies. Values that look like secrets stay hidden.
+- **Tasks**, **Messages** and **Memos** open what you select in a pane at the right, as the board does. The list stays where it is, the request and the message box are at the end of the pane, and its head shows the state, the number and how long it has waited. A narrow window shows the pane over the list, a phone on the whole screen.
+- Drag a card on the **Board** to finish a task, to put finished work back into the backlog, or to ask the dispatcher for an agent or a merge. Columns light up where the card can go and say why not elsewhere. Nothing is sent for 8 seconds, so **Undo** leaves no trace; reloading or closing the page, or a computer that goes to sleep, sends nothing either. An agent without work stays on the board, under **Finished**. The **⋯** menu and `M` do the same without a mouse. A drag never allows a command and never merges.
 
 ### Changed
 
@@ -19,11 +30,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A stopped task says why: its session finished its turn, you denied it, or its turn is still open with no news. For delegated work it also says whether a reply came and only the done mark is missing. The list, `stoner task` and `stoner top` now use the word of the board, "Stopped", for what they called "Idle".
 - A finished task whose pull request is still open says so in the list ("PR #18 in review"). The board already showed that work under review, so the two seemed to disagree.
 - **Cleanup (AI)** in the web opens with what it does and starts only when you press **Start looking**. The button used to start the AI at once.
+- Run requests that were waiting for approval are posted again on their own when `stoner listen` restarts, for example after an update. They come with a new ID, a new code and the full content, and still expire at the same time. A request is not posted again if its file changed, if it expires within 10 minutes or if it was made more than 6 hours ago. Before, you had to type `/run again`.
 
 ### Fixed
 
-- A short text that you send while a permission prompt waits, such as "sounds good", is asked about once: answer in the prompt, or send it again as a message. This applies to the web and `stoner top`. In a channel it is sent, and the reply says that nothing was allowed.
-- A message that arrives while the worker waits at a permission prompt is titled "Not the answer to what you are asking", so that it does not pass for a permission after you deny.
 - A web answer to a permission that did not go in says so: "Not delivered. The worker is still waiting." It was a small grey line that looked the same for allow and deny, and the event list said that it was allowed. The typed `allow` is cleared after each press and after a minute.
 - The worker no longer gets a message that says "allowed" when that answer never reached its prompt. The dispatcher is told that nothing was allowed or denied.
 - "Last reply" of a task is the newest one, also when it answers what you wrote back. After your answer it still showed the old question. In `stoner top`, the reason a direct input was refused is no longer cut off at the edge of the screen.
@@ -33,6 +43,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Opening a choice in the web puts the cursor on the question. It used to go to the reply box, where a typed answer left as a message and the question stayed open. After an answer from the keyboard, the focus no longer drops to the top of the page.
 - The web keeps Allow, Deny and the choices for as long as the prompt is open. They used to go away without a word ten minutes after the request, and the open page went back to the list. The page also stays on the same request when the hook of a worker stops waiting and the normal prompt opens. Channel buttons still expire.
 - The channels say that nothing was allowed when you reply "allow" or "ok" to a permission message that still waits, or to what the dispatcher wrote about it, and ask for the buttons. They said "received → dispatcher", as if the reply had worked. A longer reply still goes to the dispatcher, with the same note. A prompt that you answered with a button says whether it was allowed or denied. A bare "yes" to the dispatcher says how many prompts still wait.
+- An answer key that you press twice in the terminal view of the web goes in once for a recorded permission request. The second press could allow the prompt that comes next. The arrow keys still repeat.
+- A permission or a question that appears by itself in an open task takes no press for 0.8 seconds. A click that was meant for the last request could allow the one that took its place.
 
 ## [0.2.25] - 2026-12-24
 

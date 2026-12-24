@@ -77,10 +77,15 @@ def _task(conn, ref: int, payload: dict, now: float) -> int:
 
 
 def _task_state(conn, ref: int, payload: dict, now: float) -> int:
-    if payload.keys() - {"version", "state", "waitingNote"} or not {"version", "state"} <= payload.keys():
+    if payload.keys() - {"version", "state", "waitingNote", "release"} or not {"version", "state"} <= payload.keys():
         raise ValueError
     state = payload["state"]
     if state not in tasks.STATES:
+        raise ValueError
+    # Back to the work that nobody has. With its old owner it would get a new assignment and a lease, and lease failover
+    # could start a session for it by itself (assignment.sync).
+    release = "release" in payload
+    if release and (payload["release"] is not True or state != "working"):
         raise ValueError
     note = payload.get("waitingNote")
     if "waitingNote" in payload and (
@@ -91,9 +96,9 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
     current = tasks.detail(conn, ref, now, include_reply=False)
     if current is None:
         raise Rejected(404, "missingRow")
-    if current.task.updated_at != payload["version"]:
+    if current.task.updated_at != payload["version"] or (release and current.task.state not in tasks.DONE_STATES):
         raise Rejected(409, "conflict")
-    tasks.update(conn, ref, now, state=state, next_step=note)
+    tasks.update(conn, ref, now, state=state, next_step=note, owner="" if release else None)
     return ref
 
 

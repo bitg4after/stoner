@@ -701,7 +701,7 @@ def test_the_chat_of_a_card_that_left_offers_no_second_answer(dispatcher_page, s
     conn, _ = seeded
     now = time.time()
     with conn:
-        _claude_session(conn, "loose", now, "Loose")  # no task: its card leaves the board with the question
+        _claude_session(conn, "loose", now, "Loose")  # no task
         conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
                      "VALUES('l-1','loose','permission','Bash','ls','sent',?)", (now - 60,))
     _open(page)
@@ -709,6 +709,12 @@ def test_the_chat_of_a_card_that_left_offers_no_second_answer(dispatcher_page, s
     pane = page.locator("#board-pane")
     page.wait_for_timeout(QUIET)
     _button(pane, "Allow").click()
+    expect(pane.locator(".line").first).to_contain_text("Resting")  # the agent is still open, and so is its chat
+    expect(pane.locator(".said")).to_contain_text("You answered: Allow")
+    expect(pane.locator(".answer")).to_have_count(0)
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='loose'", (time.time(),))
+    _refresh(page)
     expect(pane).to_contain_text("This card has left the board.")
     expect(pane.locator(".said")).to_contain_text("You answered: Allow")
     expect(pane.locator(".answer")).to_have_count(0)
@@ -2930,6 +2936,9 @@ def test_words_for_one_agent_never_show_in_the_chat_of_another(dispatcher_page, 
     page.locator('#board [data-card="session:web-sid"] .open').click()
     field.fill("Wait.")
     _reassign(conn, job, "b")
+    if not stays:
+        with conn:
+            conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (time.time(),))
     _refresh(page)
     page.wait_for_timeout(QUIET)
     _card(page, "session:b").locator(".open").click()
