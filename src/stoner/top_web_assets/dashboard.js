@@ -1435,16 +1435,19 @@ function renderReport(periods) {
   }));
 }
 
-function renderNews(rows) {
+function renderNews(rows, counts) {
   const box = element("watch-news");
   box.hidden = !rows;
   if (!rows) return box.replaceChildren();
   const labels = language === "ko" ? ["소식함", "긴급", "업무", "요약 전", "무시", "요약 못 함"] :
     ["News", "Urgent", "Work", "Pending", "Ignored", "Could not summarize"];
-  const groups = ["urgent", "work", "pending", "ignore", "failed"].map(category => rows.filter(r => r.category === category));
-  box.replaceChildren(node("summary", labels[0] + " · " + groups.map((g, i) => labels[i + 1] + " " + g.length).join(" · ")));
-  groups.forEach((group, i) => {
-    for (const row of group) {
+  const categories = ["urgent", "work", "pending", "ignore", "failed"];
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const title = [labels[0] + " " + total, ...categories.map((c, i) => labels[i + 1] + " " + (counts[c] || 0))];
+  if (total > rows.length) title.push(language === "ko" ? "최근 " + rows.length + "건" : "Latest " + rows.length);
+  box.replaceChildren(node("summary", title.join(" · ")));
+  categories.forEach((category, i) => {
+    for (const row of rows.filter(r => r.category === category)) {
       if (!row.url.startsWith("https://")) continue;
       const link = node("a", labels[i + 1] + " · " + (row.summary || row.url) + " ↗");
       link.href = row.url;
@@ -1478,7 +1481,7 @@ function render() {
   ui.views.setAttribute("aria-label", words().navigation);
   ui.search.placeholder = personal && active === "sessions" ? (language === "ko" ? "세션 검색" : "Find a session") : words().search;
   ui.search.setAttribute("aria-label", words().search);
-  renderNews(active === "tasks" && state.data?.news);
+  renderNews(active === "tasks" && state.data?.news, state.data?.newsCounts);
   const isMessageView = active === "messages";
   const isTaskView = active === "tasks";
   ui.filter.setAttribute("aria-label", isMessageView ? words().delivery : isTaskView ? words().taskTag : words().filter);

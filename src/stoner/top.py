@@ -907,8 +907,12 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
         rows = news.inbox(conn)
         ko = i18n.lang() == "ko"
         labels = {"urgent": "긴급", "work": "업무", "ignore": "무시", "pending": "요약 전", "failed": "요약 못 함"}
-        ignored = sum(row["category"] == "ignore" for row in rows)
-        items.append(Item(f"소식함 {len(rows)} · 무시 {ignored}" if ko else f"News {len(rows)} · Ignored {ignored}", bold=True))
+        counts = news.counts(conn)
+        total, ignored = sum(counts.values()), counts.get("ignore", 0)
+        title = f"소식함 전체 {total} · 무시 {ignored}" if ko else f"News · Total {total} · Ignored {ignored}"
+        if total > len(rows):
+            title += f" · 최근 {len(rows)}건" if ko else f" · Latest {len(rows)}"
+        items.append(Item(title, bold=True))
         for row in rows:
             label = labels[row["category"]] if ko else row["category"]
             items.append(Item(f"{label} · {row['url']}", sub=row["summary"]))

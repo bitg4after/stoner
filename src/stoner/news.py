@@ -9,6 +9,8 @@ INTERVAL = 30 * 60
 TIMEOUT = 90
 RETRY_DELAY = 300
 DM_TTL = 24 * 3600
+RETENTION = 14 * 24 * 3600
+INBOX_LIMIT = 100
 ALERT_AFTER = 2
 DEFAULT = "claude -p --model sonnet"
 COMMAND = re.compile(r"(?:/[\w./-]+/)?claude -p --model [\w][\w.:-]*")
@@ -66,9 +68,17 @@ def classify(command, data):
     return valid
 
 
+def prune(conn, now):
+    cutoff = now - RETENTION
+    if conn.execute("SELECT 1 FROM watch_news WHERE received<=? LIMIT 1", (cutoff,)).fetchone():
+        with conn:
+            conn.execute("DELETE FROM watch_news WHERE received<=?", (cutoff,))
+
+
 def refresh(conn, now, *, force=False, log=lambda _: None):
     if conn.in_transaction:
         return
+    prune(conn, now)
     # Expire even if the operator switched the digest off while messages were pending.
     expired = "category IS NULL AND is_dm=1 AND received<=?"
     if conn.execute(f"SELECT 1 FROM watch_news WHERE {expired} LIMIT 1", (now - DM_TTL,)).fetchone():
@@ -153,8 +163,13 @@ def board(conn, now):
     return summary
 
 
+def counts(conn):
+    return dict(conn.execute("SELECT coalesce(category,'pending'),count(*) FROM watch_news GROUP BY category"))
+
+
 def inbox(conn):
     if not enabled(conn):
         return []
     return [dict(category=category or "pending", summary=summary or "", url=url)
-            for category, summary, url in conn.execute("SELECT category,summary,url FROM watch_news ORDER BY id DESC")]
+            for category, summary, url in conn.execute(
+                "SELECT category,summary,url FROM watch_news ORDER BY received DESC,id DESC LIMIT ?", (INBOX_LIMIT,))]

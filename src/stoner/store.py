@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS watch_news (
     summary TEXT,
     classified REAL
 );
+CREATE INDEX IF NOT EXISTS watch_news_received ON watch_news(received, id);
 CREATE INDEX IF NOT EXISTS watch_news_category ON watch_news(category, id);
 CREATE TABLE IF NOT EXISTS watcher_state (
     source TEXT PRIMARY KEY,

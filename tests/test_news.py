@@ -246,6 +246,7 @@ def test_failure_alert_once_until_recovery(db, monkeypatch):
 def test_board_access(db, monkeypatch, caller, verified, human, allowed, capsys):
     dispatcher(db)
     queue(db)
+    monkeypatch.setattr(report.time, "time", lambda: 11)
     monkeypatch.setattr(news.mailbox, "caller_session", lambda c: caller)
     monkeypatch.setattr(news.mailbox, "sender_verified", lambda c, s: verified)
     monkeypatch.setattr(news.mailbox, "codex_cli_sender_verified", lambda c, s: False)
@@ -275,3 +276,43 @@ def test_dm_expiry_during_failed_summary_preserves_only_link(db, monkeypatch, en
     assert db.execute("SELECT content FROM watch_news WHERE id=2").fetchone()[0]
     if enabled == "on":
         assert news.inbox(db)[-1]["category"] == "failed"
+
+
+@pytest.mark.parametrize("enabled", ["on", "off"])
+def test_retention_uses_received_for_every_state(db, monkeypatch, enabled):
+    queue(db, 7)
+    with db:
+        store.set_setting(db, "news_digest", enabled)
+        db.executemany("UPDATE watch_news SET category=?,classified=999 WHERE id=?",
+                       [(category, i) for i, category in enumerate(["urgent", "work", "ignore", "failed"], 1)])
+        db.execute("UPDATE watch_news SET is_dm=1 WHERE id=5")
+        db.execute("UPDATE watch_news SET received=11, category='work' WHERE id=7")
+    monkeypatch.setattr(news, "classify", lambda *a: pytest.fail("expired messages sent to model"))
+    news.refresh(db, 10 + 14 * 86400)
+    assert db.execute("SELECT id FROM watch_news").fetchall() == [(7,)]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_recent_rows_and_full_counts(db, browser_api, monkeypatch):  # noqa: F811
+    queue(db, news.INBOX_LIMIT + 2)
+    with db:
+        db.execute("UPDATE watch_news SET category='ignore' WHERE id=2")
+        db.execute("UPDATE watch_news SET received=20 WHERE id=1")
+    data = json.loads(browser_api("/api/tasks")[2])
+    assert len(data["news"]) == news.INBOX_LIMIT
+    assert data["news"][0]["url"].endswith("/0")
+    assert data["newsCounts"] == {"ignore": 1, "pending": news.INBOX_LIMIT + 1}
+    monkeypatch.setenv("STONER_LANG", "ko")
+    lines = [item.text for item in top.task_section(db, 30).items]
+    assert f"소식함 전체 {news.INBOX_LIMIT + 2} · 무시 1 · 최근 {news.INBOX_LIMIT}건" in lines
+    assert sum("https://example.org/" in line for line in lines) == news.INBOX_LIMIT
+
+
+def test_listener_prunes_even_without_source_polling(db):
+    from stoner import watchdog
+
+    queue(db)
+    with db:
+        store.set_setting(db, "news_digest", "off")
+    watchdog.prune(db, news.RETENTION + 10)
+    assert not news.counts(db)

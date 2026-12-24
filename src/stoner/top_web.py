@@ -627,6 +627,7 @@ class Handler(BaseHTTPRequestHandler):
                     from stoner import news
                     if news.enabled(conn):
                         snapshot["news"] = news.inbox(conn)
+                        snapshot["newsCounts"] = news.counts(conn)
                     snapshot["previews"] = top_history.task_previews(conn, rows)
         except Unavailable as e:
             self._json(503, {"error": str(e)})
