@@ -33,9 +33,9 @@ const dispatcher = (() => {
     }
     return byTask;
   }
-  // The tasks that were handed out for a question, as the handoff recorded it. Several questions may share a topic.
+  // The tasks that were handed out for a question, as the handoff recorded it. Another question of the same topic has its own.
   function followed(q) {
-    const found = q.focus ? [] : (topicBy(q.topic)?.workers || []).map(w => "#" + w.task);
+    const found = q.focus ? [] : (topicBy(q.topic)?.workers || []).filter(w => w.question === q.id).map(w => "#" + w.task);
     return found.length ? tr("이어진 할 일 ", "Task ") + found.slice(0, 3).join(", ") + (found.length > 3 ? " +" + (found.length - 3) : "") : "";
   }
   function worker(focus) {

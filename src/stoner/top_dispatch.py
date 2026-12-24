@@ -25,28 +25,32 @@ def _focus(conn, task):
 
 
 def _thread(conn, task):
-    """Group only on a recorded request, never on similar words, timestamps or a shared worker."""
+    return _origin(conn, task)[0]
+
+
+def _origin(conn, task):
+    """(topic, the question in it that the handoff named, or None). Group only on a recorded request, never on similar words, timestamps or a shared worker."""
     fallback = "t:" + str(task.id)
     if task.source_id:
-        return "r:" + task.source_id
+        return "r:" + task.source_id, None
     if not task.handoff_id:
-        return fallback
+        return fallback, None
     row = conn.execute(
         "SELECT sender,refs FROM message m WHERE id=? AND kind='handoff' AND to_type='session' "
         "AND NOT EXISTS (SELECT 1 FROM message_unverified_sender u WHERE u.message_id=m.id)",
         (task.handoff_id,),
     ).fetchone()
     if not row or not row[1] or row[1] == "[]":
-        return fallback
+        return fallback, None
     sender, raw = row
     try:
         refs = json.loads(raw)
     except (ValueError, TypeError, RecursionError):
-        return fallback
+        return fallback, None
     if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
-        return fallback
-    if topic := top_message.referenced_dispatch(conn, sender, refs):
-        return topic
+        return fallback, None
+    if found := top_message.referenced_dispatch(conn, sender, refs):
+        return found[1], found[0]
     # Parallel handoffs for a channel / terminal request may have no task.source_id.
     # Only query source IDs (the web DB explicitly denies the prompt and inbound text).
     if mailbox.is_dispatcher(conn, sender):
@@ -60,8 +64,8 @@ def _thread(conn, task):
                 (mid, mid),
             ).fetchone()
             if record and store.resolve_session(conn, record[0]) == store.resolve_session(conn, sender):
-                return "r:" + mid
-    return fallback
+                return "r:" + mid, None
+    return fallback, None
 
 
 def _context(conn, topic, focus, now):
@@ -388,11 +392,11 @@ def snapshot(conn, now):
     opened, recent = tasks.board(conn, now, include_reply=False)
     for row in (opened + recent)[:100]:
         task = row.task
-        topic = _thread(conn, task)
+        topic, question = _origin(conn, task)
         thread = group(topic, task.updated_at, incident.scrub_credentials(task.title))
         if not thread["workers"] and topic.startswith(("t:", "r:")):
             thread["title"] = incident.scrub_credentials(task.title)
-        thread["workers"].append(_worker(conn, row))
+        thread["workers"].append({**_worker(conn, row), "question": question})
     # Questions outside the live window still need an answer.
     replies = f"SELECT 1 FROM temp.{web.TOP_REPLIES_VIEW} r WHERE r.reply_to=q.id"
     awaiting = conn.execute(

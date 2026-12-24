@@ -53,14 +53,27 @@ _ABOUT = {
     remote.DANGER_UNSAFE: ("미리 허용해 둔 명령이 아닙니다. 되돌리지 못할 수 있습니다.",
                            "It is not a command that was allowed in advance. This may be impossible to undo."),
 }
+# Everyday commands that belong to a kind above and are less than its words say. Who is warned of everything reads no warning.
+# Only a whole command of this very form, in the same case (git branch -d is not -D): with anything beside it, the words of its kind stay.
+_EVERYDAY = [(re.compile(form), *says) for form, *says in (
+    (r"git config (?:--(?:global|local) )?(?i:user\.(?:name|email)|color\.ui|pull\.(?:rebase|ff)|push\.(?:default|autosetupremote)|init\.defaultbranch|fetch\.prune) .+",
+     "git 설정 하나를 바꿉니다. 전에 적혀 있던 값은 남지 않습니다.", "It changes one git setting. The value it had before is not kept."),
+    (r"chmod [ugoa]*\+x(?: [^ -][^ ]*)+", "파일을 프로그램으로 실행할 수 있게 합니다. 실행하지는 않습니다.", "It makes files executable. It does not run them."),
+    (r"kill (?:-\w+ )?\d+(?: \d+)*", "돌고 있는 프로그램을 끕니다. 그 안에서 저장하지 않은 것은 되돌릴 수 없습니다.",
+     "It stops a running program. What was not saved in it cannot be brought back."),
+    (r"git merge (?:--(?:no-ff|ff-only|no-edit) )*[^ -][^ ]*", "이 컴퓨터의 지금 브랜치에 다른 브랜치를 합칩니다. 밖으로 올리지는 않습니다.",
+     "It merges another branch into the current one on this computer. It does not publish it."),
+    (r"git branch -d(?: [^ -][^ ]*)+", "브랜치의 이름을 지웁니다. 아직 합치지 않은 브랜치는 git이 지우지 않습니다.",
+     "It deletes the name of a branch. Git keeps a branch that is not merged yet."))]
+_PLAIN = re.compile(r"[\w./:@=+,%~ '\"-]+")
 _RANK = {kind: at for at, kind in enumerate(_ABOUT)}
 # The kinds as a hook records them. Its words are wider than those of actkind, so they count only when that found nothing.
 _ABOUT.update({"삭제": _ABOUT[actkind.DELETE], "권한·시스템": _ABOUT[actkind.SYSTEM], "종료": _ABOUT[actkind.SYSTEM],
                remote.SECRET: _ABOUT[actkind.SECRET], "원격 실행": _ABOUT[actkind.FETCHED]})
 _NOT_KNOWN = ("무엇을 하는지 알 수 없습니다. 되돌리지 못할 수 있습니다.", "What it does is unknown. It may be impossible to undo.")
 _MORE = ("알아보지 못한 부분도 있어 다른 일을 할 수 있습니다.", "Part of it was not recognized, so it may do other things as well.")
-_ORDER = [_NOT_KNOWN[0], *dict.fromkeys(ko for ko, _ in _ABOUT.values()), _MORE[0]]
-t = i18n.translator(dict([*_ABOUT.values(), _NOT_KNOWN, _MORE]))
+_ORDER = [_NOT_KNOWN[0], *dict.fromkeys(ko for ko, _ in _ABOUT.values()), *(ko for _, ko, _ in _EVERYDAY), _MORE[0]]
+t = i18n.translator(dict([*_ABOUT.values(), _NOT_KNOWN, _MORE, *(says for _, *says in _EVERYDAY)]))
 _ONTO = re.compile(r"\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*\s['\"]?\+\S")  # git push origin +main
 
 
@@ -96,6 +109,8 @@ def _judged(tool: str, text: str, cwd: str | None, recorded: bool, _minute: int)
         every = sorted({*kinds, *(_also(tool, text, kinds) if kinds else [])}, key=lambda kind: _RANK.get(kind, len(_RANK)))
         more = found.kinds and (not found.known or any(where in (actkind.INSIDE, actkind.OUTSIDE) for where, _ in found.runs))
         said = [_ABOUT.get(kind, _NOT_KNOWN)[0] for kind in every]
+        if tool == "Bash" and len(every) == 1 and _PLAIN.fullmatch(text.strip()):
+            said = next(([ko] for form, ko, _ in _EVERYDAY if form.fullmatch(text.strip())), said)
         return tuple(kinds), found.known, tuple(dict.fromkeys([*said, *([_MORE[0]] if more else [])]))
     except Exception:  # it only reads text, and no text may keep a prompt from the page
         return (UNREAD,), False, (_NOT_KNOWN[0],)
