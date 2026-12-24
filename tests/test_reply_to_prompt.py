@@ -136,3 +136,15 @@ def test_the_prompt_of_a_session_that_ended_is_not_counted(chat):
     with conn:
         conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = 's1'", (t0 + 30,))
     assert "확인창" not in say(conn, "네", t0 + 40).reply
+
+
+def test_a_reply_to_an_answered_prompt_names_the_one_that_waits_now(chat):
+    conn, _, ch, t0 = chat
+    token, card = posted(chat)
+    press(conn, ch, f"ra:{token}:y", ch_ext(ch), t0 + 10)
+    assert "열려 있는" not in say(conn, "응", t0 + 12, card).reply
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id, agent, started_at, last_seen_at) VALUES('s2', 'claude', 1, ?)", (t0 + 20,))
+        conn.execute("INSERT INTO session_wait(session_id, reason, since) VALUES('s2', 'permission', ?)", (t0 + 20,))
+    said = say(conn, "허용", t0 + 30, card).reply
+    assert "이미 허용한 확인임" in said and "확인창 1개는 그대로임" in said
