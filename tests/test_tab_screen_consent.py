@@ -222,8 +222,16 @@ def test_the_risky_one_of_several_prompts_is_found_on_the_screen(asked, shown, s
 
 
 @pytest.mark.parametrize("key,answer", [("1", "y"), ("2", "n")])
-def test_a_clear_key_is_recorded_as_the_answer(asked, key, answer):
+def test_a_clear_key_is_recorded_as_the_answer(asked, monkeypatch, key, answer):
     conn, calls, token, _ = asked
+    send = remote._cmux
+
+    def closes(*a):
+        sent = send(*a)
+        if a[-1] == key:
+            calls["screen"] = "❯ "
+        return sent
+    monkeypatch.setattr(remote, "_cmux", closes)
     result = _press(key)
     assert result["sent"] and result["decision"] == answer and "row" not in result
     assert conn.execute("SELECT state, answer FROM remote_ask WHERE token = ?", (token,)).fetchone()[:] == ("done", answer)

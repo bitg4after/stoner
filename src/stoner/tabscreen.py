@@ -268,7 +268,8 @@ def _press(conn, sid: str, expected: str, key: str, held: list[dict], confirmed:
         decision = "n"
     elif approval:
         decision = {"y": "y", "1": "y", "2": "y", approval["deny"]: "n"}.get(key)
-    if approval and decision and not refusing and remote.after_key(term, screen, LINES)[0] != "closed":  # it would leave "Needs you" while it waits
+    # The number of a No says as much as Deny, and what the user writes with it goes out only after the prompt has closed.
+    if (approval and decision or row and decision == "n") and not refusing and remote.after_key(term, screen, LINES)[0] != "closed":  # it would leave "Needs you" while it waits
         return {"sent": False, "error": "stillOpen", "result": t("답을 보냈지만 확인창이 아직 열려 있거나 화면을 읽지 못함 — 탭에서 확인하세요"), "tried": decision, **told, **view(conn, sid)}
     if row and remote.keyed(conn, row, decision):
         return {"sent": True, "result": remote.t("✅ 허용함") if decision == "y" else remote.t("🚫 거부함"), "decision": decision, "row": row}

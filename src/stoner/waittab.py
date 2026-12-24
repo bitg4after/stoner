@@ -110,7 +110,7 @@ def answered(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
         return _answered_by_key(conn, session_id)
     at, answer, mode, kind, reason = row
     # Esc ends the turn. A hook hands the decision to the agent, which goes on.
-    return {"at": at, "reason": reason, "refused": kind == "permission" and answer == "n" and mode not in (remote.HOOK, "away")}
+    return {"at": at, "reason": reason, "refused": kind == "permission" and answer == "n" and mode not in (remote.HOOK, "away") and not _went_on(conn, session_id, at)}
 
 
 def _answered_by_key(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
@@ -126,10 +126,20 @@ def _answered_by_key(conn: sqlite3.Connection, session_id: str | None) -> dict |
         "AND (SELECT COUNT(*) FROM codex_pending_command c WHERE c.session_id = w.session_id AND c.created_at >= w.since) <= 1 "
         "AND NOT EXISTS (SELECT 1 FROM codex_pending_command c WHERE c.session_id = w.session_id AND c.created_at > e.ts) "
         "ORDER BY e.ts DESC LIMIT 1", (time.time(), session_id)).fetchone()
-    return row and {"at": row[0], "reason": "permission", "refused": row[1] == "n"}
+    return row and {"at": row[0], "reason": "permission", "refused": row[1] == "n" and not _went_on(conn, session_id, row[0])}
 
 
-REFUSED_END = 30  # seconds in which a turn that a denial cancelled ends, or falls silent
+REFUSED_END = 30  # seconds in which a turn that a denial cancelled ends
+REFUSED_HOOK = 2  # and in which the denied tool itself may still report
+
+
+def _went_on(conn: sqlite3.Connection, session_id: str, at: float) -> bool:
+    """Whether a hook came after the denial, other than the end of the turn: the agent does something else now. Its first command may take long,
+    and no other hook comes until it ends. A notification is no such hook (hook-notify leaves last_seen_at alone)."""
+    return conn.execute(
+        "SELECT 1 FROM agent_session WHERE session_id = ?1 AND COALESCE(last_seen_at, 0) > ?2 + ?3 "
+        "AND NOT (COALESCE(turn_ended_at, 0) BETWEEN ?2 - 1 AND ?2 + ?4 AND last_seen_at <= turn_ended_at)",
+        (session_id, at, REFUSED_HOOK, REFUSED_END)).fetchone() is not None
 
 
 def refused(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
@@ -145,10 +155,9 @@ def refused(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
         "AND json_extract(e.payload, '$.decision') = 'n'), 0)) AS at "
         "FROM session_wait w WHERE w.session_id = ? AND w.cleared_at IS NOT NULL AND w.reason = 'permission') s "
         "JOIN agent_session a USING (session_id) WHERE s.at > 0 AND a.ended_at IS NULL AND COALESCE(a.last_prompt_at, 0) <= s.at "
-        "AND (a.turn_ended_at BETWEEN s.at - 1 AND s.at + ? OR COALESCE(a.last_seen_at, 0) <= s.at + ?) "
         "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.session_id = a.session_id AND d.adapter = 'claude-rewake' AND d.status = 'delivered' "
-        "AND d.delivered_at > s.at)", (remote.HOOK, LATE_SEC, session_id, REFUSED_END, REFUSED_END)).fetchone()
-    return row and {"at": row[0], "reason": "permission", "refused": True}
+        "AND d.delivered_at > s.at)", (remote.HOOK, LATE_SEC, session_id)).fetchone()
+    return None if not row or _went_on(conn, session_id, row[0]) else {"at": row[0], "reason": "permission", "refused": True}
 
 
 # ---------- 기록·풂 ----------
