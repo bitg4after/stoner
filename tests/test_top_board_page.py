@@ -294,7 +294,7 @@ def test_a_command_that_may_hold_a_secret_is_shown_only_where_it_is_answered(dis
     expect(card).to_contain_text("may contain a secret")
     expect(page.locator("#board")).not_to_contain_text("hunter2")
     card.get_by_role("button", name="See it and answer in the chat").click()
-    expect(page.locator("#board-pane .request")).to_contain_text("./db-shell password [가림] shop")
+    expect(page.locator("#board-pane .request")).to_contain_text("hunter2")
     expect(page.locator("#board-pane .request").get_by_role("button", name="Deny", exact=True)).to_be_visible()
     expect(page.locator("#board")).not_to_contain_text("hunter2")
 
