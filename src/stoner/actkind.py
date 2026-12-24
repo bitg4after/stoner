@@ -862,10 +862,13 @@ class _Scan:
         if path is None:
             return [UNKNOWN]
         inside = lambda folders: any(path == d or path.startswith(d.rstrip("/") + "/") for d in folders)  # noqa: E731
-        self.verdict.spend(10)
+        self.verdict.spend(20)
         if inside(self.got):
             return [FETCHED]
         home = os.path.realpath(os.path.expanduser("~"))
+        if not inside(self.roots) and (tree := sibling(path, self.roots)):
+            self.verdict.ran(INSIDE, os.path.basename(tree) + path[len(tree):])  # 같은 저장소의 다른 worktree: 어느 것인지도 말함
+            return [OK]
         self.verdict.ran(*((INSIDE, os.path.basename(path)) if inside(self.roots) else (OUTSIDE, "~" + path[len(home):] if inside([home]) else path)))
         return [OK]
 
@@ -1052,6 +1055,45 @@ def command(text: str, cwd: str | None = None, roots=None) -> Verdict:
     except (_TooMuch, RecursionError):  # 그때까지 찾은 종류는 남김
         scan.verdict.over, scan.verdict.known = True, False
     return scan.verdict
+
+
+def _repository(folder: str) -> str | None:
+    """folder 가 worktree(또는 본래 폴더)의 맨 위면 그 저장소의 .git 폴더. git 을 부르지 않고 .git 파일로 앎.
+    worktree 는 저장소도 그 폴더를 가리켜야 함 (.git 파일만 써 넣은 폴더는 아님)."""
+    dot = os.path.join(folder, ".git")
+    try:
+        if os.path.isdir(dot):
+            return os.path.realpath(dot)
+        git = os.path.realpath(_gitdir(dot))
+        common = os.path.realpath(os.path.join(git, _small(os.path.join(git, "commondir"))))
+        back = _small(os.path.join(git, "gitdir"))
+        return common if os.path.dirname(git) == os.path.join(common, "worktrees") and os.path.realpath(back) == os.path.realpath(dot) else None
+    except (OSError, ValueError):
+        return None
+
+
+def sibling(path: str, roots: list[str]) -> str | None:
+    """path 를 품은, 작업 폴더와 같은 저장소의 다른 worktree. 홈을 품는 폴더는 뺌."""
+    home, folder = os.path.realpath(os.path.expanduser("~")), os.path.dirname(path)
+    while folder not in ("/", "", home) and not home.startswith(folder + "/"):
+        if os.path.lexists(os.path.join(folder, ".git")):
+            here = _repository(folder)
+            return folder if here and any(_repository(root) == here for root in roots) else None
+        folder = os.path.dirname(folder)
+    return None
+
+
+def _small(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read(4096).strip()
+
+
+def _gitdir(dot: str) -> str:
+    """'gitdir: …' 파일이 가리키는 폴더."""
+    head, _, where = _small(dot).partition("gitdir:")
+    if head or not where.strip():
+        raise ValueError(dot)
+    return os.path.join(os.path.dirname(dot), where.strip())
 
 
 def _folders(cwd: str | None, roots) -> list[str]:
