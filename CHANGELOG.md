@@ -6,6 +6,16 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Risky commands with a secret in them can be allowed from the phone with a clear view of what runs. During a remote approval session only the characters of the secret are hidden, so `auth=x|./deploy.sh` is shown as `auth=[가림]|./deploy.sh`. When it is not certain that nothing runs inside a hidden part (quotes, a here-document), a line says so. **Allow** asks once more, and the second button works only for that request, for the person who pressed, once, within 60 seconds.
+- A risky prompt that was announced without buttons, because no approval session was open yet, can be answered from outside: send the bot any message in the 1:1 chat, then `/pending`. The notice now says so.
+
+### Fixed
+
+- Passwords given as command arguments are hidden in channels, the web and reports, and such commands count as risky: `--password …`, `--token …`, `mysql -p…`, `curl -u name:…`, `docker login -p …`, `PGPASSWORD=…`, `scheme://name:…@host` and others. They went to the channel as they were. Also when only the password is quoted, or when a long command is cut in the middle of it.
+- Characters that nobody can see, or that turn the text around, are spelled out (`\u{202e}`) in the commands sent to a channel.
+
 ## [0.2.23] - 2026-12-24
 
 ### Added

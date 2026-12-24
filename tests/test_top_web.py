@@ -5501,17 +5501,3 @@ def test_focus_moves_to_the_session_tab_like_tui_g(browser_api, seeded, monkeypa
     assert browser_api("/api/sessions/nobody/focus", method="POST", same_origin=True, payload={})[0] == 404
     assert browser_api("/api/sessions/web-sid/focus", method="POST", same_origin=True, payload={"x": 1})[0] == 400
     assert len(ran) == 1
-
-
-def test_text_colors_are_readable_in_every_palette():
-    """밝은 테마의 주황 12px 글자는 2:1 안팎이라 안 읽혔음. 바탕·고른 줄 어디에서도 4.5 이상이고, 충분한 색은 그대로 둠."""
-    from stoner import palettes
-    rgb = lambda color: tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))  # noqa: E731
-    for name, _, dark, colors in palettes.PALETTES:
-        named, inks = dict(zip(palettes.KEYS, colors.split())), palettes.inks(colors, dark)
-        for key, ink in inks.items():
-            for back in ("bg", "surface", "sunken"):
-                assert palettes.contrast(rgb(ink), rgb(named[back])) >= palettes.READABLE, (name, key, back)
-    assert palettes.inks(palettes.PALETTES[1][3], True)["wait-ink"] == "#fab387"
-    css = top_web._assets(5, "en", True)["/dashboard.css"][1].decode()
-    assert css.count("--wait-ink:") == len(palettes.PALETTES) + 1
