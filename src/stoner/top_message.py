@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 import unicodedata
 
 from stoner import assignment, lanes, mailbox, shared, tasks, waittab
@@ -28,27 +29,30 @@ class PromptClosed(DecideInPrompt):
 
 
 def decides(text):
-    if len(text) > 40:
+    if len(text) > 40 or "?" in text or "\uff1f" in text or len(re.findall(r"\d", text)) > 1:  # "네?", "1, 2"
         return False
     words = re.sub(r"[^\w\s👍👌✅❌]", " ", unicodedata.normalize("NFC", text)).strip()  # "네!", "허용。", "「ok」"
     return _DECISION.fullmatch(_REPEATED.sub(r"\1", words)) is not None
 
 
 def at_prompt(conn, sid):
-    """Whether the session waits at a permission prompt. The wait of a prompt that was answered stays open until its command ends."""
-    wait = conn.execute("SELECT since FROM session_wait WHERE session_id=? AND reason='permission' AND cleared_at IS NULL", (sid,)).fetchone()
+    """Whether the session waits at a permission prompt. The wait of a prompt that was answered stays open until its command ends:
+    only when its own request was answered and no other is open there is no prompt."""
+    wait = conn.execute("SELECT since, tool_use_id FROM session_wait WHERE session_id=? AND reason='permission' AND cleared_at IS NULL",
+                        (sid,)).fetchone()
     if not wait:
         return False
-    asked = [done for done, in conn.execute(
-        "SELECT state='done' AND answered_at IS NOT NULL FROM remote_ask WHERE session_id=? AND kind='permission' AND closed_at IS NULL "
-        "AND state<>'reissued' AND COALESCE(origin_at, created_at)>=?", (sid, wait[0] - 5))]
-    return not asked or not all(asked)
+    asked = conn.execute(
+        "SELECT wait_key, state='done' AND answered_at IS NOT NULL FROM remote_ask WHERE session_id=? AND kind='permission' "
+        "AND closed_at IS NULL AND state<>'reissued' AND COALESCE(origin_at, created_at)>=?", (sid, wait[0] - 5)).fetchall()
+    return not wait[1] or (wait[1], 1) not in asked or not all(done for _, done in asked)
 
 
 def prompted_since(conn, sid, since):
-    """Whether a permission prompt was open at any time since then."""
-    return conn.execute("SELECT 1 FROM session_wait WHERE session_id=? AND reason='permission' AND (cleared_at IS NULL OR cleared_at>=?)",
-                        (sid, since)).fetchone() is not None
+    """Whether a permission prompt was open at any time since then. A later question takes the place of its wait, so look at the requests too."""
+    return conn.execute("SELECT 1 FROM session_wait WHERE session_id=?1 AND reason='permission' AND (cleared_at IS NULL OR cleared_at>=?2) "
+                        "UNION ALL SELECT 1 FROM remote_ask WHERE session_id=?1 AND kind='permission' "
+                        "AND MAX(created_at, COALESCE(answered_at, 0), COALESCE(closed_at, 0))>=?2", (sid, since)).fetchone() is not None
 
 
 def check_decision(conn, sid, text, prompted=False):
@@ -57,7 +61,7 @@ def check_decision(conn, sid, text, prompted=False):
         return
     if at_prompt(conn, sid):
         raise DecideInPrompt
-    if prompted:
+    if prompted and prompted_since(conn, sid, time.time() - 6 * 3600):  # the board says it of every question
         raise PromptClosed
 
 

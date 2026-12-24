@@ -16,10 +16,10 @@ from tests.test_top_web import browser_api, dispatcher_page, seeded  # noqa: F40
 def prompt(conn, sid="web-sid", token="p1", now=None, danger="rm -rf"):
     now = now or time.time() - 5
     with conn:
-        conn.execute("INSERT INTO session_wait(session_id, reason, since) VALUES(?, 'permission', ?) ON CONFLICT(session_id) DO UPDATE "
-                     "SET reason='permission', since=excluded.since, cleared_at=NULL", (sid, now))
-        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,danger,state,created_at,thread_ref,external_id) "
-                     "VALUES (?, ?, 'permission', 'Bash', 'rm -rf build', ?, 'sent', ?, '55', ?)", (token, sid, danger, now, "ask-" + token))
+        conn.execute("INSERT INTO session_wait(session_id, reason, since, tool_use_id) VALUES(?, 'permission', ?, ?) ON CONFLICT(session_id) "
+                     "DO UPDATE SET reason='permission', since=excluded.since, tool_use_id=excluded.tool_use_id, cleared_at=NULL", (sid, now, token))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,danger,state,created_at,thread_ref,external_id,wait_key) "
+                     "VALUES (?, ?, 'permission', 'Bash', 'rm -rf build', ?, 'sent', ?, '55', ?, ?)", (token, sid, danger, now, "ask-" + token, token))
 
 
 def close(conn, sid="web-sid", token="p1", answer="n"):
@@ -42,7 +42,7 @@ def test_words_that_read_as_a_decision(text):
 
 
 @pytest.mark.parametrize("text", ["지우지 말고 build 폴더만 옮겨 줘", "네 그런데 dist 는 왜 지우나요?", "ok 다음은 문서도 고쳐줘", "1번 파일만", "왜?", "잠깐",
-                                  "yes, but keep the dist folder", "no idea what this does", "허용 목록에 pytest 를 넣어 줘", "12", "do it tomorrow", "좋아요 그런데 하나만 더", "그래도 되나요?", "", "y" * 4000, "네 " * 2000])
+                                  "yes, but keep the dist folder", "no idea what this does", "허용 목록에 pytest 를 넣어 줘", "12", "do it tomorrow", "좋아요 그런데 하나만 더", "그래도 되나요?", "", "y" * 4000, "네 " * 2000, "네?", "응?", "1, 2, 3", "1.2", "취소?"])
 def test_ordinary_text_is_not_a_decision(text):
     started = time.perf_counter()
     assert not top_message.decides(text)
@@ -65,6 +65,12 @@ def test_the_server_keeps_a_decision_out_of_the_mail(browser_api, seeded):
     close(conn)
     status, said = post(browser_api, "web-sid", "네", prompted=True)
     assert (status, said["error"]) == (409, "promptClosed")
+    with conn:  # the board marks what is written beside any question
+        conn.execute("UPDATE remote_ask SET created_at=1, answered_at=1")
+        conn.execute("UPDATE session_wait SET cleared_at=1")
+    assert post(browser_api, "web-sid", "네", prompted=True)[0] == 200
+    with conn:
+        conn.execute("DELETE FROM message WHERE body='네'")
     assert mail(conn) == ["dist 는 남겨 줘"]
     assert post(browser_api, "web-sid", "네")[0] == 200  # with no prompt in view it is an ordinary message
     assert post(browser_api, "web-sid", "네", prompted="yes")[0] == 400
@@ -207,6 +213,21 @@ def test_telegram_checks_every_address_that_reaches_the_session(telegram):
     assert conn.execute("SELECT to_type FROM message WHERE sender LIKE 'external:%' AND id != 'msg'").fetchall() == [("role",)]
 
 
+def test_telegram_resolves_short_and_continued_sessions_and_roles(telegram):
+    conn, channel = telegram
+    full, old = "0a1b2c3d-1111-4000-8000-000000000001", "0a1b2c3d-2222-4000-8000-000000000002"
+    old = old.replace("0a1b2c3d", "9f8e7d6c")
+    with conn:
+        for sid, continued in ((full, None), (old, full)):
+            conn.execute("INSERT INTO agent_session(session_id,agent,started_at,last_seen_at,continued_in) VALUES(?,'claude',1,1,?)", (sid, continued))
+        conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES('reviewer', ?, 1)", (full,))
+    prompt(conn, sid=full)
+    for n, to in enumerate((f"session:{full}", "session:0a1b2c3d", f"session:{old}", "role:reviewer")):
+        ingest(conn, channel, msg(n, f"/to {to} 허용", author="42"), now=time.time())
+        assert "/pending" in channel.sent[-1][1], to
+    assert mail(conn, full) == mail(conn, "0a1b2c3d") == []
+
+
 def test_a_reply_to_the_prompt_of_another_session_goes_nowhere(telegram):
     from stoner import direct
     conn, channel = telegram
@@ -261,11 +282,28 @@ def test_the_terminal_dashboard_keeps_the_draft(terminal):
     close(conn)
     app.compose_key("\n")
     assert app.compose["text"] == "y" and "closed" in app.message and not mail(conn)
+    app.compose_key("\n")  # a double press is not a second thought
+    assert not mail(conn)
+    app.told_closed = (app.told_closed[0], time.time() - 2)
     app.compose_key("\n")
     assert mail(conn) == ["y"]
 
 
-@pytest.mark.parametrize("how", ["opened later", "kept draft", "direct input"])
+def test_the_terminal_dashboard_sends_ok_while_the_allowed_command_runs(terminal):
+    conn, app, _ = terminal
+    prompt(conn)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=?", (time.time() - 1,))
+    app.message_session("web-sid")
+    for key in "ok":
+        app.compose_key(key)
+    app.compose_key("\n")
+    app.told_closed = (app.told_closed[0], time.time() - 2)
+    app.compose_key("\n")
+    assert mail(conn) == ["ok"]
+
+
+@pytest.mark.parametrize("how", ["opened later", "kept draft", "direct input", "asks something else"])
 def test_the_terminal_dashboard_remembers_the_prompt(terminal, how):
     conn, app, typed = terminal
     if how == "opened later":
@@ -278,6 +316,9 @@ def test_the_terminal_dashboard_remembers_the_prompt(terminal, how):
     if how == "kept draft":
         app.compose_key("\x1b")
     close(conn)
+    if how == "asks something else":  # there is one wait per session, and the question takes its place
+        with conn:
+            conn.execute("UPDATE session_wait SET reason='ask-text', since=?, cleared_at=NULL", (time.time(),))
     if how == "kept draft":
         app.message_session("web-sid")
         assert app.compose["text"] == "y"

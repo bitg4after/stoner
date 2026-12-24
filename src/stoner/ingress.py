@@ -751,7 +751,7 @@ def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) 
     """권한 확인창 앞에서 쓴 '허용'·'응' 은 작업 세션에 메시지로 보내지 않음: 답이 되지 않고, 거부한 뒤에도 허락으로 읽힐 수 있음.
     role:dispatcher 로 가는 글은 그대로 (디스패처가 묻는 것에 하는 답)."""
     from stoner import top_message
-    if m.forwarded or to_type == "role" or not top_message.decides(text):
+    if m.forwarded or (to_type, to_value) == ("role", ROLE) or not top_message.decides(text):
         return None
     if m.reply_to_ext and conn.execute(
             "SELECT 1 FROM remote_ask WHERE kind = 'permission' AND external_id = ? AND thread_ref IN (?, ?)",
@@ -759,8 +759,8 @@ def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) 
         return t("보내지 않음 — 확인 글에는 답장이 아니라 버튼으로 답해 주세요 (버튼 다시 받기: /pending). 다른 할 말이면 새 글로 보내 주세요")
     waiting = [sid for sid, in conn.execute("SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL")
                if top_message.at_prompt(conn, sid)]
-    if any(sid == to_value if to_type == "session" else
-           mailbox.addressed_to(conn, sid, mailbox.EXTERNAL_PREFIX + m.channel, to_type, to_value) for sid in waiting):
+    if any(mailbox.addressed_to_self(conn, sid, to_type, to_value)  # 앞 8자·이어진 세션·역할도 풀어서
+           or mailbox.addressed_to(conn, sid, mailbox.EXTERNAL_PREFIX + m.channel, to_type, to_value) for sid in waiting):
         return t("보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")
     return None
 

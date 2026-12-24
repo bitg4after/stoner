@@ -408,7 +408,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == TABS_CLOSE:  # 끝난 탭 닫기 (운영자만): 닫기 직전에 기준을 다시 확인, saved_writes 에 안 남김
                 self._json(200, finished_tabs_close(json.loads(body)))
                 return
-            fingerprint = (self.path, hashlib.sha256(body).digest()) if request_id else None
+            # Whether a prompt was in view is not part of the message (top_message.check_decision): a retry may differ in it.
+            fingerprint = (self.path, hashlib.sha256(body.replace(b',"prompted":true', b"")).digest()) if request_id else None
             previous = server.saved_writes.get(request_id)
             if previous is not None:
                 saved_fingerprint, result = previous
