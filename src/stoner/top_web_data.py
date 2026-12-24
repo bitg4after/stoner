@@ -16,7 +16,7 @@ t = i18n.translator({
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
     "대기 설명": "Waiting details", "마지막 활동": "Last activity", "대기 대상 미기록": "Waiting session not recorded",
     "출처": "Source", "상태": "Status", "작업": "Work", "전달 상태": "Delivery status",
-    "무작위": "Random", "오늘": "Today", "이번 주": "This week", "활동 세션": "Active sessions", "메시지": "Messages",
+    "무작위": "Random", "오늘": "Today", "이번 주": "This week", "메시지": "Messages",
     "제목": "Title", "채널 메모": "Channel memo", "작업 배정": "Assignment", "회신": "Reply",
     "시스템 알림": "System notification", "사용자 메시지": "User message", "세션 메시지": "Session message",
     "Slack 메시지": "Slack message", "Google 문서": "Google document",
@@ -28,7 +28,7 @@ t = i18n.translator({
     "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
     "작업 경로": "Worktrees", "티켓": "Ticket",
     "여기서 답할 수 있음": "You can answer here", "맡긴 일 {n}개의 결과를 기다리는 중": "Waiting for the results of {n} agents",
-    "보낸 말을 읽기 전": "Has not read your message yet", "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
+    "보낸 말을 읽기 전": "Has not read your message yet", "백로그": "backlog", "검토·머지 대기": "Review or merge", "움직인 세션": "Sessions seen", "worktree에서 일한 세션": "Sessions that worked in a worktree", "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
     "탭에 확인창이 더 있을 수 있음": "the tab may have another prompt",
     "비밀값이 있을 수 있어 명령을 가림": "Command hidden: it may contain a secret",
     "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
@@ -1556,8 +1556,9 @@ def _report(conn, now):
         messages = conn.execute(
             "SELECT COUNT(*) FROM message WHERE created_at >= ? AND created_at < ?", (start, end)
         ).fetchone()[0]
+        seen = conn.execute("SELECT COUNT(*) FROM agent_session WHERE last_seen_at >= ? AND started_at < ?", (start, end)).fetchone()[0]
         periods.append({"title": t(title), "dates": dates, "metrics": [
-            [t("활동 세션"), sessions], [t("메시지"), messages],
+            [t("움직인 세션"), seen], [t("worktree에서 일한 세션"), sessions], [t("메시지"), messages],
             [t("PR 열림"), events.get("pr_opened", 0)], [t("PR 머지"), events.get("pr_merged", 0)],
             [t("Jira 상태 변경"), events.get("jira_status_changed", 0)],
         ]})
@@ -1666,9 +1667,12 @@ def views(conn, view, now, root, processes, *, writable=False):
             results[view] = LISTS[view](conn, now, root)
         if view in ("tasks", "sessions", "work"):
             results["responses"] = _responses(conn, now, root, writable=writable)
-        if view == "tasks":
+        if view in ("tasks", "sessions", "work"):
             from stoner import top_board
-            top_board.agree(conn, now, results["tasks"][1], results["responses"][1])
+            if view == "tasks":
+                top_board.agree(conn, now, results["tasks"][1], results["responses"][1])
+            else:
+                top_board.agree_sessions(conn, now, results["sessions"][1], results["responses"][1])
         answered = _just_answered(conn, now) if "responses" in results else []  # 걸린 시간의 말도 이 언어로
     badges = {"responseCount": len(results["responses"][1]), "ownActions": len(own_actions(conn, now))} if "responses" in results else {}
     extras = {}

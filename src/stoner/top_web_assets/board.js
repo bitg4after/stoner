@@ -20,7 +20,7 @@ const board = (() => {
       empty: {backlog: "맡길 일이 없습니다.", work: "맡은 일을 하는 에이전트가 없습니다.", mine: "나를 기다리는 에이전트가 없습니다.",
         review: "열린 PR이 없습니다.", done: "하루 안에 끝난 일이 없습니다."},
       now: "방금", unit: ["일", "시간", "분"], during: span => span + "째", ago: span => span + " 전",
-      status: {running: "일하는 중", starting: "시작하는 중", stopped: "멈춤", unread: "보낸 말을 읽기 전", waiting: "기다리는 중", crew: "기다리는 중",
+      status: {running: "일하는 중", starting: "시작하는 중", stopped: "멈춤", unread: "멈춤: 보낸 말을 읽기 전", waiting: "기다리는 중", crew: "기다리는 중",
         review: "검토 기다리는 중", ended: "맡았던 에이전트가 끝남", dispatcher: "디스패처가 맡고 있음", unassigned: "맡은 에이전트 없음",
         goal: "담당 없음", done: "끝냄", failed: "실패", declined: "하지 않음", free: "쉬는 중", busy: "할 일 없이 일하는 중"},
       back: "다시 일하는 중", clear: "다 답했습니다.", busy: n => `에이전트 ${n}명이 일하고 있습니다.`, skip: n => `내 답 필요 ${n}건으로 가기`,
@@ -54,7 +54,7 @@ const board = (() => {
       empty: {backlog: "Nothing to hand out.", work: "No agent is working on a task.", mine: "No agent is waiting for you.",
         review: "No open pull requests.", done: "Nothing finished in the last day."},
       now: "just now", unit: ["d", "h", "m"], during: span => "for " + span, ago: span => span + " ago",
-      status: {running: "Working", starting: "Starting", stopped: "Stopped", unread: "Has not read your message", waiting: "Waiting", crew: "Waiting",
+      status: {running: "Working", starting: "Starting", stopped: "Stopped", unread: "Stopped: has not read your message", waiting: "Waiting", crew: "Waiting",
         review: "Waiting for review", ended: "Its agent ended", dispatcher: "With the dispatcher", unassigned: "No agent",
         goal: "No lead", done: "Done", failed: "Failed", declined: "Not done", free: "Resting", busy: "Working without a task"},
       back: "Working again", clear: "All answered.", busy: n => `${n} agent${n > 1 ? "s are" : " is"} working.`, skip: n => `Go to the ${n} that need${n > 1 ? "" : "s"} you`,
@@ -202,11 +202,12 @@ const board = (() => {
     if (!holds(card)) return card.busy ? ["live", names.busy] : ["", names.free, clock(during, card.since)];
     if (card.column === "backlog") return ["", names[card.status], clock(ago, card.since)];
     // Why it stands still is the first thing one wants to know of it. Its last words follow on the card.
-    return [{running: "live", stopped: "halt"}[card.status] || "", names[card.status] + (card.why ? ": " + text().why[card.why] : ""), clock(during, card.since)];
+    return [{running: "live", stopped: "halt", unread: "halt"}[card.status] || "", names[card.status] + (card.why ? ": " + text().why[card.why] : ""), clock(during, card.since)];
   }
 
   const rested = card => Boolean(said.get(card.id)?.sent) && !(isNow(card) && waiting(card).length);
-  const haltedIn = (column, cards) => column === "work" ? cards.filter(card => card.status === "stopped").length : 0;
+  const still = card => card.status === "stopped" || card.status === "unread";  // a message starts nothing until it is read
+  const haltedIn = (column, cards) => column === "work" ? cards.filter(still).length : 0;
   // What a card can be found by: the words on it, and by name what is only behind it. A command that may hold a secret counts as the card shows it.
   function saysOf(card) {
     const words = text(), rows = waiting(card).map(row => [...question(row, card.via), ...(row.decisions || [])].filter(Boolean));
@@ -298,7 +299,7 @@ const board = (() => {
     if (column === "review") return [["", [...cards].reverse(), LIMIT]];
     if (column === "work") {
       const old = card => card.status === "stopped" && card.since != null && Date.now() / 1000 - card.since > STALE;
-      const stopped = is("stopped").filter(card => !old(card)).sort((a, b) => (a.since ?? 0) - (b.since ?? 0)), waits = is("unread", "waiting", "crew");
+      const stopped = cards.filter(card => still(card) && !old(card)).sort((a, b) => (a.since ?? 0) - (b.since ?? 0)), waits = is("waiting", "crew");
       return [[words.stopped, stopped, 6], [stopped.length || waits.length ? words.going : "", is("running", "starting"), LIMIT],
         [words.waits, waits, 5], [words.stale, cards.filter(old), 0]];
     }

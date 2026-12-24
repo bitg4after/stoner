@@ -8,10 +8,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 
-- **Web**: a risky command says in one line what it does and whether that can be undone. When this is unknown, it says so.
+- **Web**: a risky command says what will happen and what cannot be undone, the most dangerous part first. Where this is not certain, it says that it may be impossible to undo.
 - **Web**: the permission requests of Claude and Codex look the same: heading, reason, command, risk, **Allow** and **Deny** have the same names and order, and **Show tab screen** is in the same place.
 - **Web**: a request of Codex shows its command in the list and on its card. Before, it only said "Review the Codex screen", as if it had to be answered somewhere else. When the command is not known, it says **You can answer here**.
-- **Web**: the **Tasks** list and the board count by one rule. **Working** on the board leaves out agents that have stopped and shows them beside it. The list has **Review or merge** and **Backlog**, and a goal lead that waits for its agents is in progress, not stopped.
+- **Web**: the **Tasks** list and the board count by one rule. **Working** on the board leaves out agents that have stopped and shows them beside it. The list has **Review or merge** and **Backlog**, and a goal lead that waits for its agents is in progress, not stopped. **Sessions** uses the same rule. Before, it called a session that had stopped in the middle of its work **Idle**, like one that has no work.
+- **Web**: an agent that has stopped counts as stopped until it has read your message. Before, it counted as working as soon as you sent one.
+- **Web**: when the dispatcher has answered, the page names the tasks that came of your message, or says that there are none.
+- **Web**: the **Report** counts the sessions that were seen and those that worked in a worktree. Before, it called the second number **Active sessions**.
+- **Web**: when the tab of a worker is not found, the page says that you can still send it a message. Before, it only said that you cannot answer.
 
 ### Fixed
 

@@ -151,7 +151,7 @@ td button:hover { text-decoration-color: var(--accent); }
 td[data-tone="ok"] {
   border-inline-start: 3px solid var(--done);
 }
-td[data-tone="warn"] { border-inline-start: 3px solid var(--wait); }
+td:is([data-tone="warn"], [data-tone="halt"]) { border-inline-start: 3px solid var(--wait); }
 td[data-tone="accent"] { border-inline-start: 3px solid var(--accent); }
 #count { margin: 0; padding: .5rem .75rem; color: var(--muted); font-size: .82rem; }
 #report { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr)); gap: .8rem; }

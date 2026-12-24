@@ -109,7 +109,7 @@ const dispatchHistory = (() => {
     const w = dispatcher.worker(q.focus);
     const who = q.workerName || w?.name || shortSessionId(q.focus?.owner);
     const name = q.focus?.task ? ["#" + q.focus.task, who, q.taskTitle].filter(Boolean).join(" · ") :
-      who || tr("요청 전체", "Whole request");
+      [who || tr("요청 전체", "Whole request"), dispatcher.followed(q)].filter(Boolean).join(" · ");
     const status = node("small", dispatcher.statusText(q.stage));
     status.dataset.wait = String(q.stage !== "answered" && q.stage !== "expired");
     head.append(node("strong", name), node("time", date(q.time)), status);

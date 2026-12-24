@@ -33,6 +33,11 @@ const dispatcher = (() => {
     }
     return byTask;
   }
+  // The tasks that were handed out for a question, as the handoff recorded it. Several questions may share a topic.
+  function followed(q) {
+    const found = q.focus ? [] : (topicBy(q.topic)?.workers || []).map(w => "#" + w.task);
+    return found.length ? tr("이어진 할 일 ", "Task ") + found.slice(0, 3).join(", ") + (found.length > 3 ? " +" + (found.length - 3) : "") : "";
+  }
   function worker(focus) {
     const w = focus?.task && assignments().get(focus.task);
     if (w && w.owner === focus.owner) return w;
@@ -306,7 +311,8 @@ const dispatcher = (() => {
       tr("작업 연결을 풀고 새 요청에 옮기기", "Move to a new request");
     const sent = current.sent && data()?.messages.find(m => m.id === current.sent);
     if (sent && !current.body && !current.error) {
-      current.feedback = statusText(sent.stage);
+      current.feedback = [statusText(sent.stage), sent.stage === "answered" && (followed(sent) || (sent.focus || workers().length >= 100 ? "" :  // the server names 100 tasks
+        tr("이어진 할 일은 없음", "no task came of it")))].filter(Boolean).join(" · ");
       if (["answered","expired"].includes(sent.stage)) current.until = 0;
     }
     const notice = get("notice");
@@ -582,6 +588,6 @@ const dispatcher = (() => {
   get("history").onclick = () => dispatchHistory.open({context:selection.focus || undefined});
   const catchingUp = () => current?.until > Date.now();
   const unsent = () => [...drafts.values()].some(draft => draft.sending || draft.body.trim());
-  return {bind, render, key, pull, catchingUp, follow, worker, statusText, refreshMarks, expanded, contextKey, leave, resume, show,
+  return {bind, render, key, pull, catchingUp, follow, worker, followed, statusText, refreshMarks, expanded, contextKey, leave, resume, show,
     focus, taskActivity, ask, unsent};
 })();

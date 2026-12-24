@@ -218,6 +218,35 @@ def test_the_list_counts_by_the_rule_of_the_board(browser_api, seeded):
     lead = rows[str(ids["lead"])]
     assert "stopped" not in lead["reason"].lower() and "Waiting for the results of 1" in lead["reason"] and lead["cells"][0] == rows[str(ids["runs"])]["cells"][0]
     assert not any("halted" in row for row in rows.values())
+    # and the page of sessions
+    def label_of(row):
+        return row["filters"][-1]
+    said = {row["id"]: (row["cells"][4], row["tone"], label_of(row)) for row in json.loads(browser_api("/api/sessions")[2])["rows"]}
+    word = top_board.web._text(top_board.tasks.t("멈춤"))
+    assert said["stands"] == (word, "halt", word)
+    assert said["lead"] == said["runs"] and said["runs"][1] == "ok" and said["reviews"][0] == top_board.web.t("검토·머지 대기")
+    assert said["asks"][1] == "warn"
+
+
+def test_a_message_that_nobody_has_read_starts_no_work(browser_api, seeded):
+    """A word to one that stood still for six hours turned it green at once, and the numbers of all pages with it."""
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "stands", now, "stands")
+        _turn(conn, "stands", now - 900, now - 800)
+        task = tasks.add(conn, "Work", now, owner="stands")
+        mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value="stands", body="Go on", now=now - 5)
+
+    def seen():
+        row = next(row for row in json.loads(browser_api("/api/tasks")[2])["rows"] if row["id"] == str(task))
+        session = next(row for row in json.loads(browser_api("/api/sessions")[2])["rows"] if row["id"] == "stands")
+        return row["place"], session["tone"]
+    assert seen() == ("idle", "halt")
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "stands", "hook-inject", time.time())
+        _turn(conn, "stands", time.time(), None)
+    assert seen() == ("working", "ok")
 
 
 def test_a_goal_lead_sums_up_its_agents(browser_api, seeded):

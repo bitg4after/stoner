@@ -278,6 +278,8 @@ def test_report_counts_day_and_week_on_readonly_db(monkeypatch):
                 "INSERT INTO event_log(ts,kind,summary,source) VALUES(?,'pr_merged','Preview',?)",
                 [(now - 3600, "sync"), (now - 86400, "sync"), (now - 3600, "backfill"), (now - 7 * 86400, "sync")],
             )
+            conn.executemany("INSERT INTO agent_session(session_id,agent,started_at,last_seen_at) VALUES(?,'claude',?,?)",
+                             [("today", now - 9 * 86400, now - 60), ("monday", now - 2 * 86400, now - 2 * 86400), ("before", now - 9 * 86400, now - 8 * 86400)])
     finally:
         conn.close()
     dashboard = top_web.Dashboard("/r", 5)
@@ -288,6 +290,8 @@ def test_report_counts_day_and_week_on_readonly_db(monkeypatch):
         label = top_web_data.t("PR 머지")
         assert (dict(daily["metrics"])[label], dict(weekly["metrics"])[label]) == (1, 2)
         assert dashboard.conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        seen = top_web_data.t("움직인 세션")
+        assert (dict(daily["metrics"])[seen], dict(weekly["metrics"])[seen]) == (1, 2)
     finally:
         dashboard.close()
 
@@ -5507,6 +5511,27 @@ def test_dispatcher_searches_unread_replies_beyond_first_page(browser_api, seede
     page.go_back()
     expect(find("#qa-search")).to_have_value("회신 0-00")
     expect(rows).to_have_count(1)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("handed", [True, False])
+def test_what_came_of_a_word_to_the_dispatcher_is_named(browser_api, seeded, dispatcher_page, _no_detached_deliver, handed):
+    """The dispatcher said that it had passed the work on, and nothing told which task that was, or that there was none."""
+    conn, _ = seeded
+    page, expect = dispatcher_page
+    page.locator("#desk-input").fill("Lock the login after five failures")
+    with page.expect_response("**/api/dispatcher") as sent:
+        page.locator("#desk-send").click()
+    question, now = sent.value.json()["id"], time.time()
+    with conn:
+        mailbox.mark_delivered(conn, [question], "desk", "hook-inject", now)
+        if handed:
+            mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid", subject="Lock", body="Do it",
+                         refs=["#" + question], sender_verified=True, now=now)
+        _desk_answer(conn, question, "Passed on", now + 1)
+    if handed:
+        task = next(t for t in _personal(browser_api)[1]["topics"] if t["id"] == "d:" + question)["workers"][0]["task"]
+    expect(page.locator("#desk-notice")).to_have_text(f"Answered · Task #{task}" if handed else "Answered · no task came of it", timeout=15000)
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

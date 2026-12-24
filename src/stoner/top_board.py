@@ -295,6 +295,23 @@ def snapshot(conn, now, responses) -> dict:
     }
 
 
+HALTED = ("stopped", "unread")  # a message starts nothing until it is read
+
+
+def agree_sessions(conn, now, rows, responses) -> None:
+    """The same for the page of sessions. It called one that stands still in the middle of its work "Idle", like one that has no work."""
+    found = {card["session"]: card for card in snapshot(conn, now, responses)["cards"] if card.get("session") and card["column"] != DONE}
+    stopped, working = web._text(tasks.t(tasks.LABELS[tasks.IDLE])), web.t("진행 중")
+    for row in rows:
+        card = found.get(row["id"])
+        if not card or row["tone"] == "warn":  # it waits for the user, and the row says for what
+            continue
+        label, tone = {MINE: (web.t("내 답 필요"), "warn"), REVIEW: (web.t("검토·머지 대기"), "")}.get(
+            card["column"], (stopped, "halt") if card["status"] in HALTED else (working, "ok"))
+        others = [name for name in row["filters"] if name != row["cells"][4]]  # its agent, and its part in a goal
+        row["cells"][4], row["tone"], row["filters"] = label, tone, [*others, label]
+
+
 def agree(conn, now, rows, responses) -> None:
     """Give the rows of the task list the state that their card has here, so that both pages count by one rule (place()).
     What only the user can do for one task says nothing about another task of the same agent, so that one keeps its own state."""
@@ -309,9 +326,11 @@ def agree(conn, now, rows, responses) -> None:
         if not card or row["state"] in tasks.DONE_STATES or (card["column"] == MINE and not row.get("ask")):
             continue
         status = card["status"]
-        row["place"] = {MINE: "waiting-user", REVIEW: "to-review", BACKLOG: "backlog"}.get(card["column"], "idle" if status == "stopped" else "working")
+        row["place"] = {MINE: "waiting-user", REVIEW: "to-review", BACKLOG: "backlog"}.get(card["column"], "idle" if status in HALTED else "working")
         if row["state"] == tasks.IDLE and row["place"] == "working":
             row["cells"][0], row["tone"] = web._text(tasks.t(tasks.LABELS["working"])), "ok"
+        if row["place"] == "backlog" and row["state"] == "working":  # nobody has it, so nobody works on it
+            row["cells"][0], row["tone"] = web.t("백로그"), "muted"
         if halted and status in ("crew", "unread"):  # its own turn is over, and that is no reason to call it stopped
             says = web.t("맡긴 일 {n}개의 결과를 기다리는 중", n=card["crew"]["total"]) if status == "crew" else web.t("보낸 말을 읽기 전")
             row["reason"] = row["reason"].replace(halted, says, 1)
