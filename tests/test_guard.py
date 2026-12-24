@@ -564,9 +564,12 @@ def test_self_protect_shell_strings_share_one_budget_and_deadline(monkeypatch, t
             (work / f"t/d{i}/e{j}").mkdir(parents=True)
     db = "../h/app/data/db.sqlite"
     many = "; ".join(f"bash -c 'cat **/z{i}'" for i in range(63)) + f"; bash -c 'cat {db}'"
-    started = time.monotonic()
+    reads, scandir = [], os.scandir
+    monkeypatch.setattr(guard.os, "scandir", lambda d: reads.append(d) or scandir(d))
     assert guard.self_protect("Bash", {"command": many}, str(work))
-    assert time.monotonic() - started < 1.5, "셸 문자열마다 트리를 다시 훑음"
+    # 시간이 아니라 읽은 폴더를 셈: 바쁜 맥에서는 한 번만 훑어도 1.5초를 넘음
+    assert len(reads) > 3_000 and len(reads) == len(set(reads)), "셸 문자열마다 트리를 다시 훑음"
+    monkeypatch.setattr(guard.os, "scandir", scandir)
     # 셸 문자열 수 상한은 단계별이 아니라 전체로: 8개 × 안쪽 9개 = 80 > 64
     def outer(n: int) -> str:
         return "; ".join("bash -c " + shlex.quote("; ".join(f"bash -c 'ls {k}{j}'" for j in range(9))) for k in range(n))

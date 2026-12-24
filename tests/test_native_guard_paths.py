@@ -192,7 +192,8 @@ def test_plain_calls_stay_in_rust(command, native_dir, box):
     rs = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": "/nonexistent/python"}, payload)
     assert rs == ""
     incidents = tmp / "h/app/data/incidents.jsonl"
-    assert not incidents.exists(), incidents.read_text()
+    lines = incidents.read_text().splitlines() if incidents.exists() else []
+    assert [x for x in lines if json.loads(x)["kind"] != "slow"] == []  # 바쁜 맥의 '느림' 은 넘긴 것이 아님
     assert not (tmp / "h/app/data/hook-errors.log").exists()
 
 
