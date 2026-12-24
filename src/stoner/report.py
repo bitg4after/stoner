@@ -284,7 +284,7 @@ def cli_status(*, root: str | None = None, ticket: str | None = None, untracked:
                 print("\n" + waits)
             if board:
                 from stoner import news
-                if summary := news.work(conn, now, now - 3 * 3600):
+                if summary := news.board(conn, now):
                     print("\n" + summary)
                 return
             print()
