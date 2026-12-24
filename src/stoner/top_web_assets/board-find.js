@@ -127,7 +127,7 @@ const boardFind = (() => {
     field.addEventListener("keydown", event => {
       if (event.isComposing || event.keyCode === 229 || !["Enter", "ArrowDown"].includes(event.key)) return;
       event.preventDefault();
-      if (!event.repeat) hooks.first()?.focus();  // the title of a card, never a button that answers
+      if (!event.repeat) hooks.first()?.focus({focusVisible: true});  // the title of a card, never a button that answers
     });
     document.addEventListener("keydown", event => {
       if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.defaultPrevented || !hooks.here() || box.closest("[inert]") ||

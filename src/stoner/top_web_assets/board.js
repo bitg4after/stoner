@@ -402,6 +402,7 @@ const board = (() => {
       return [...seen, ...behind.map(([, says]) => says)];
     });
     const at = document.activeElement, inside = root.contains(at) && at !== root, key = wanted || at?.dataset?.key;
+    const ring = inside && at.matches(":focus-visible");  // Safari forgets that a key brought it there
     const caret = inside && at.matches("textarea, input") && [at.selectionStart, at.selectionEnd, at.scrollTop];
     const column = inside && at.closest("[data-column]")?.dataset.column;
     const typing = inside && at.closest(".answer") && at.closest("[data-card]")?.dataset.card;
@@ -429,7 +430,7 @@ const board = (() => {
     // Someone who was answering must not type into the next card.
     const next = same && (!column || home?.contains(same)) ? same : typing ? root.querySelector(`[data-key="${CSS.escape("ask:" + typing)}"]`) || home?.querySelector("h2") : others[Math.min(Math.max(index, 0), others.length - 1)] || home?.querySelector("h2") ||
       root.querySelector("h2, .tabs button");
-    next?.focus({preventScroll: true});
+    next?.focus({preventScroll: true, ...(ring && {focusVisible: true})});
     if (caret && next === same) {
       same.setSelectionRange?.(caret[0], caret[1]);
       same.scrollTop = caret[2];
@@ -478,7 +479,7 @@ const board = (() => {
     find.clear();  // it names the number of all questions
     if (limit === 1) tab = "mine";
     paint(true);
-    root.querySelector(".column.mine .answer:not(.left)")?.closest(".card").querySelector(".ask")?.focus();
+    root.querySelector(".column.mine .answer:not(.left)")?.closest(".card").querySelector(".ask")?.focus({focusVisible: true});
   });
   answers.protect(root);
   answers.protect(pane);

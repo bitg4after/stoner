@@ -13,6 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - The **⋯** button of a **Board** card no longer covers the time.
+- In Safari, a **Board** card that a key leads to shows that it has the focus, also after the mouse was used.
 
 ## [0.2.28] - 2026-12-25
 

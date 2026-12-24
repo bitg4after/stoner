@@ -221,7 +221,7 @@ def test_only_what_was_found_is_a_stop(backlog):  # noqa: F811
 HINT = "↑↓←→ between cards · Enter opens · M moves · / finds · ? shows this"
 PLACES = """() => [...document.querySelectorAll('#board [data-card], main > header > *:not(#board-keys, #board-log)')].map(el => {
     const {x, y, width, height} = el.getBoundingClientRect();
-    return [el.dataset.card || el.id, x, y, width, height].join();
+    return [el.dataset.card || el.id, ...[x, y, width, height].map(Math.round)].join();
 })"""
 
 
@@ -240,8 +240,15 @@ def test_the_keys_are_named_until_one_was_used(board):  # noqa: F811
     expect(hint).to_have_text("")
     page.keyboard.press("ArrowDown")
     expect(hint).to_have_text(HINT)
-    page.keyboard.press("ArrowRight")
+    was = _at(page)
+    assert _press(page, "ArrowRight") != was
+    ring = "document.activeElement.matches('.open:focus-visible')"  # also in Safari, where the mouse was used before
+    assert page.evaluate(ring)
+    with conn:
+        conn.execute("UPDATE task SET title='Another name'")
     _refresh(page)
+    expect(page.locator("#board .open").first).to_have_text("Another name")
+    assert page.evaluate(ring)
     expect(hint).to_have_text(HINT)  # it can be read to the end
     page.mouse.click(5, 300)
     expect(hint).to_have_text("")

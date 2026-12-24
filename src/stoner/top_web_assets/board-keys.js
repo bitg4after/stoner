@@ -6,7 +6,7 @@
   const root = document.getElementById("board");
   const stops = column => [...column.querySelectorAll(".card .open, .body > .link")];
   function go(el) {
-    el.focus({preventScroll: true});
+    el.focus({preventScroll: true, focusVisible: true});  // Safari shows no focus by itself once the mouse was used
     el.closest(".card")?.scrollIntoView({block: "nearest"});
     el.scrollIntoView({block: "nearest"});  // of a card that is taller than its column
     return true;
