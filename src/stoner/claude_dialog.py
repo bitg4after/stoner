@@ -95,7 +95,7 @@ def read(screen: str) -> Dialog | None:
     return Dialog(title, head, body, question, True, _width(block[marks[0]]))
 
 
-_PERMISSION = re.compile(r"(?:^|\s)(?:Do you want to (?:proceed|(?:make this edit|create|overwrite|allow|insert|delete|replace)\b[^?]*)|Would you like to proceed)\?$")
+_PERMISSION = re.compile(r"(?:^|\s)(?:Do you want to (?:proceed|(?:make this edit|create|overwrite|allow|insert|delete|replace)\b.*)|Would you like to proceed)\?$")
 
 
 def asks_permission(screen: str) -> bool:
@@ -106,8 +106,8 @@ def asks_permission(screen: str) -> bool:
 
 
 def asks_like_permission(prompt: str, options: list) -> bool:
-    """물음과 첫 보기가 권한 확인 창과 똑같은 질문. 창 위쪽이 잘려 무슨 창인지 모를 때도 가를 수 없어, 채널에서 답하지 않음."""
-    return bool(_PERMISSION.search(prompt)) and bool(options) and str(options[0]).strip() == "Yes"
+    """물음과 첫 보기가 권한 확인 창과 같은 질문 (계획 승인은 'Yes, and use auto mode'). 창 위쪽이 잘려 무슨 창인지 모를 때도 가를 수 없어, 채널에서 답하지 않음."""
+    return bool(_PERMISSION.search(prompt)) and bool(options) and str(options[0]).strip().lower().startswith("yes")
 
 
 def _width(text: str) -> int:

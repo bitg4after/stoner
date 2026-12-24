@@ -89,6 +89,8 @@ def test_the_warning_is_kept_for_real_doubt(command):
     f'docker run -d -e "DB_PASSWORD=aaQ1,{V}" pg', f'docker run -d -e "DB_PASSWORD=my long {V}" pg', f'echo "DB_PASSWORD=aaQ1&{V}" >> .env',
     f'psql "postgres://u:aaQ1@{V}@h/db"', f"mysql -uroot -p{V} x && ./seed.sh root {V}", f"terraform apply -var 'db_password=a,{V}'",
     f'printf %s "{V}" | docker login --password-stdin', f"python up.py --api_key {V}", f"htpasswd -nbB admin {V}", f"openssl passwd -6 {V}",
+    f'echo "export password=aa,{V}" >> .env', f'curl -d "user=me&password=aa,{V}" x', f'psql "host=h password=aa,{V} user=u"',
+    f"curl -d '{{\"password\":\"aa\\\"{V}\"}}' x",
     f"gh secret set X <<< {V}", f"KEY={V} ./x", f"mysql -e 'ALTER USER u IDENTIFIED BY \"{V}\"'", f"aws x --secret-string {V}", f"zip -rP {V} a b", f"tool --auth {V}", f"tool -api-key {V}", f"tool --signing-key={V}",
     f"cat > c.yml <<EOF\npassword: aa {V}\nEOF",
     f"cat > k <<EOF\n-----BEGIN PRIVATE KEY-----\n{V}\n-----END PRIVATE KEY-----\nEOF",
@@ -107,6 +109,24 @@ def test_the_result_does_not_depend_on_the_hash_seed():
     seen = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": str(seed)}).stdout
             for seed in range(6)}
     assert len(seen) == 1 and "가림" in seen.pop()
+
+
+@pytest.mark.parametrize("command,seen", [
+    (f'ssh prod "DB_PASSWORD={V} ./evil.sh --all"', "./evil.sh --all"), (f'ssh prod "DB_PASSWORD={V} rm -rf /srv/data"', "rm -rf /srv/data"),
+    (f'trap "TOKEN={V} ./evil.sh" EXIT', "./evil.sh"), (f"tmux send-keys 'TOKEN={V} ./evil.sh' Enter", "./evil.sh"), (f'sudo su -c "TOKEN={V} ./evil.sh" me', "./evil.sh"),
+])
+def test_a_command_given_to_another_program_stays_visible(command, seen):
+    got = shellmask.hide(command)
+    assert V not in got.text and seen in got.text
+
+
+@pytest.mark.parametrize("command", [
+    f'npm exec -c "TOKEN={V} ./evil.sh"', f'gcloud compute ssh h --command="TOKEN={V} ./evil.sh"', f"echo 'TOKEN={V} ./evil' | crontab -",
+    f'git rebase -x "TOKEN={V} ./evil.sh" main', f'GIT_SSH_COMMAND="TOKEN={V} ./evil.sh" git fetch',
+])
+def test_a_command_hidden_with_the_secret_is_pointed_out(command):
+    got = shellmask.hide(command)
+    assert V not in got.text and ("./evil" in got.text or got.unsure)
 
 
 @pytest.mark.parametrize("command", [

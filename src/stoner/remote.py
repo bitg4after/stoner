@@ -2298,7 +2298,7 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
         return _answer_escalated(conn, row, choice, surface, close)
     if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
         return t("이미 처리됐거나 만료됨"), None
-    screen = _screen(surface)
+    screen = _dialog_screen(surface)
     visible = _on_screen(row, screen) if row["kind"] == "choice" else dialog_shown(screen)
     if not visible:
         text = "화면에서 같은 질문과 보기를 확인할 수 없음 — 컴퓨터에서 답해 주세요" if row["kind"] == "choice" else "화면에 확인 창이 없음"

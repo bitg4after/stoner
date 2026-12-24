@@ -18,6 +18,8 @@ _RUNS = re.compile(r"[|;&<>`(\r\n]")
 _HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([^\s'\"<>|;&()]+)\1")
 _EMPTY = re.compile(r"\w=\s+$|(?<!\\)\n\s*$")
 _VAR = re.compile(r"\$(?:\w+|\{\w+\})(?![^\s\"'|;&<>)`])")
+_MORE = re.compile(r"(?:,(?![\w.-]+=)[^\s\"',;&]+)*")   # password=aa,bb 의 뒷부분. a=1,b=2 는 아님
+_TAKES_COMMAND = re.compile(r"\s*(?:\w+=\S*\s+|sudo\s+)*(?:ssh|mosh|tmux|watch|su|script|flock|trap|parallel|eval|(?:ba|z|da|k)?sh)\s")
 _GO = re.compile(r"[^\s\"',;&\\]*\\?")
 _QUOTED_VAR = re.compile(r"\"\$(?:\w+|\{\w+\})\"(?=[\s|;&<>)]|$)")
 _SCHEME = re.compile(r"(?i:bearer|basic|token)\s+\$(?:\w+|\{\w+\})(?=[\"'\s]|$)")   # Authorization: Bearer $TOKEN
@@ -330,11 +332,18 @@ def hide(command: str) -> Masked:
                 else:  # 더 큰 따옴표 안의 값
                     end = e
                     if at in "sd" and quote in sh.close and kind != "exact" and re.fullmatch(r"[\w.:/-]*\W{0,3}", command[quote + 1:s]):
-                        end = sh.close[quote]  # "이름=값" 이 인자 하나: 닫는 따옴표까지 값
+                        # "이름=값" 이 인자 하나: 닫는 따옴표까지 값. ssh 호스트 "이름=값 명령" 은 값 뒤가 명령
+                        if not _TAKES_COMMAND.match(command, max(command.rfind(c, 0, quote) for c in "|;&\n(`") + 1):
+                            end = sh.close[quote]
+                            unsure |= re.search(r"\s", command[e:end]) is not None  # 명령일 수도 있음
+                    if at in "sd" and end == e and kind != "exact":
+                        end = _MORE.match(command, e).end()
+                    while end < n and command[end] in "\"'" and command[end - 1] == "\\" and end not in sh.escaped:  # 작은따옴표 속 JSON 의 \"
+                        end = _GO.match(command, end + 1).end()
                     while end < n and end in sh.escaped and end - 1 in sh.escaped and command[end - 1] == "\\":  # 값 속의 \"
                         end = _GO.match(command, end + 1).end()
                     if command[s - 1] in "\"'" and (near := command.find(command[s - 1], s, max(sh.close.get(quote, e), e))) >= 0:
-                        end = max(e, near)
+                        end = max(end, near)
                     sh.quoted(s, end, show)
                 cover(s, max(end, s), show)
     for m in _KEY_BLOCK.finditer(command):
