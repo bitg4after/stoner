@@ -1473,10 +1473,16 @@ def test_a_refusal_does_not_deny_an_earlier_answer(browser_api, dispatcher_page,
 def _real_terminal(monkeypatch, command, pressed):
     from stoner import adapters
     from tests.test_remote import dialog
-    screen = dialog(command)
+    screen = [dialog(command)]
+
+    def press(term, kind, choice):
+        took = pressed(term, kind, choice)
+        if took and choice == "n":
+            screen[0] = "❯ "  # a denial closes the prompt
+        return took
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "surface:9"))
-    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen)
-    monkeypatch.setattr(remote, "press", pressed)
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen[0])
+    monkeypatch.setattr(remote, "press", press)
 
 
 def test_a_key_that_may_have_arrived_is_not_called_undelivered(dispatcher_page, seeded, monkeypatch):

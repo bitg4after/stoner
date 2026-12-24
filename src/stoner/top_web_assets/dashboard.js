@@ -2842,10 +2842,12 @@ function screenPanel(ask, answered) {
     });
     if (manual) manual.hidden = false;
     if (ask.kind === "permission") refusal.append(keyButton("✕ " + words().deny, "n"));
-    if (risky) keys.append(typed);
+    if (risky) keys.append(node("p", language === "ko" ? "번호와 Enter는 '허용'을 입력해야 눌립니다. 거부는 거부 단추로 합니다." :
+      "The numbers and Enter need the word 'allow'. To refuse, press Deny."), typed);
     options.forEach((label, digit) => keys.append(keyButton(`${digit}. ${label}`, digit)));
     // 확인창 답에 필요한 키만 (서버도 y·n·숫자·방향키·Enter 만 받음, 자유 글 없음)
-    [["y", "y"], ...ask.kind === "permission" ? [] : [["n", "n"]], ["↑", "up"], ["↓", "down"], ["Enter", "enter"]]
+    // The letter y does nothing in a prompt of Claude. Codex has a panel of its own.
+    [...ask.kind === "permission" ? [] : [["y", "y"], ["n", "n"]], ["↑", "up"], ["↓", "down"], ["Enter", "enter"]]
       .forEach(([label, value]) => keys.append(keyButton(label, value)));
   }
   function keyButton(label, value) {

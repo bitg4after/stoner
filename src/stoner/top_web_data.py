@@ -37,7 +37,7 @@ t = i18n.translator({
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
     "분류": "Class", "무엇이 바뀌었나": "What changed", "관련": "Related", "원래 종류": "Raw kind", "정확한 시각": "Exact time",
     "작업 요청": "Operation request", "실행 요청": "Run request", "묶음 승인": "Batch approval",
-    "가드 예외 사용": "Guard exception used", "웹 권한 답": "Web permission answer", "웹 질문 답": "Web answer", "메모 완료": "Memo done",
+    "가드 예외 사용": "Guard exception used", "웹 탭 화면에서 키": "Key from the web tab screen", "웹에서 확인창을 읽음": "Prompt read on the web", "웹 권한 답": "Web permission answer", "웹 질문 답": "Web answer", "메모 완료": "Memo done",
     "메모 완료 해제": "Memo reopened", "Jira 상태 바뀜": "Jira status changed", "PR 새로 열림": "PR opened", "PR 머지됨": "PR merged", "PR 닫힘": "PR closed",
     "PR 상태 바뀜": "PR state changed", "worktree 정리": "Worktree cleaned",
     "웹에서 권한 허용": "Permission allowed on the web", "웹에서 권한 거부": "Permission denied on the web", "전하지 못함": "not delivered", "디스패처 문답 · #{n}": "Dispatcher Q&A · #{n}",
@@ -346,6 +346,11 @@ def _hide(kind, tool, summary, full, command, truncated):
     parts = remote.hidden(row)
     core, rest = remote._shown_parts(row)
     return _seen(core), _seen(rest), parts.hidden > 0, parts.unsure
+
+
+def command_text(text: str) -> str:
+    """A command that is on no record (a prompt of Codex), as _shown writes one."""
+    return _hide("permission", "Bash", text, text, text, 0)[0] if text else ""
 
 
 def unread(row) -> bool:
@@ -863,6 +868,10 @@ _DECISION_HEADING = re.compile(
 )
 
 
+def decision_heading(line: str) -> bool:
+    return bool(_DECISION_HEADING.fullmatch(" ".join(line.strip("#* _:：").casefold().split())))
+
+
 def _decisions(summary: str) -> list[str]:
     """Lift only an explicit, complete numbered section at the end of already screened text."""
     if len(summary) >= 4000 or summary.rstrip().endswith("…"):
@@ -874,13 +883,28 @@ def _decisions(summary: str) -> list[str]:
         if item:
             items.append((int(item[1]), item[2]))
             continue
-        heading = " ".join(line.strip("#* _:：").casefold().split())
-        if _DECISION_HEADING.fullmatch(heading):
+        if decision_heading(line):
             items.reverse()
             if all(number == i for i, (number, _) in enumerate(items, 1)):
                 return [text for _, text in items]
         break
     return []
+
+
+def questions(text: str) -> list[str]:
+    """The questions that stand line by line at the end of a text, when there are several. One answer goes to all of them, so a place that
+    shows only the first would leave the others unanswered."""
+    if len(text) >= 4000 or text.rstrip().endswith("…"):
+        return []
+    lines = [" ".join(line.strip("#*_ ").split()) for line in text.splitlines()]
+    end = max((i for i, line in enumerate(lines) if lanes.QUESTION_END.search(line)), default=-1)
+    found = []
+    for line in reversed(lines[:end + 1]):
+        if line and not lanes.QUESTION_END.search(line):
+            break
+        if line:
+            found.insert(0, re.sub(r"^(?:[-•]|[1-9][0-9]?[.)])\s+", "", line))
+    return found if len(found) > 1 else []
 
 
 def asked_line(text, items=()):
@@ -1177,7 +1201,7 @@ _REQUEST_STATES = {
 }
 _EVENT_KINDS = {
     "operation_request": "작업 요청", "user_run": "실행 요청", "approval_batch": "묶음 승인", "guard_exception": "가드 예외 사용",
-    "web_approval": "웹 권한 답", "web_answer": "웹 질문 답", "memo_done": "메모 완료", "memo_reopen": "메모 완료 해제",
+    "web_screen_key": "웹 탭 화면에서 키", "top_review": "웹에서 확인창을 읽음", "web_approval": "웹 권한 답", "web_answer": "웹 질문 답", "memo_done": "메모 완료", "memo_reopen": "메모 완료 해제",
     "jira_status_changed": "Jira 상태 바뀜", "pr_opened": "PR 새로 열림", "pr_merged": "PR 머지됨", "pr_closed": "PR 닫힘",
     "pr_state_changed": "PR 상태 바뀜", "worktree_removed": "worktree 정리", "worktree_gc": "worktree 정리",
 }
@@ -1192,7 +1216,7 @@ def _event_text(kind, summary, request, ref, answer, memo_id, entered=None):
     if found:
         state = found[2]
         return f"{label} #{found[1]} · {t(_REQUEST_STATES[state]) if state in _REQUEST_STATES else state}"
-    if kind == "web_approval" and answer in ("y", "n"):
+    if kind in ("web_approval", "web_screen_key") and answer in ("y", "n"):
         said = t("웹에서 권한 허용") if answer == "y" else t("웹에서 권한 거부")
         return said if entered in (1, None) else f"⚠ {said} · {t('전하지 못함')}"  # 옛 기록에는 결과가 없음
     ref = memo_id if kind in ("memo_done", "memo_reopen") else ref

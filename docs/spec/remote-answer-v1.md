@@ -265,10 +265,12 @@ Claude 대화형은 PermissionRequest 결정을 따르지 않지만 PreToolUse �
 
 웹 '내 답 필요' 의 각 확인에 **탭 화면 보기**: `GET /api/sessions/<id>/screen` 이 그 세션 터미널(cmux·herdr·Orca) 화면 40줄을 그대로(비밀값 모양만 가림) 돌려주고, `POST /api/sessions/<id>/keys` `{hash, key}` 로 키를 넣는다. 키: `1`–`9`·`y`·`n`·`enter`·`up`·`down` 만 (자유 글·Tab 없음 — 쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있어 확인창 답 범위로 좁힘). dispatcher·보호 중인 세션 탭은 403 `protectedSession`.
 
-- `n` 은 **거부**: 권한 확인창이 떠 있으면(`top_risk.asks_permission`) 거부 단추와 같은 키(Esc, 새 단축키 줄 창은 `ctrl+x d`)를 넣고 `decision: n` 을 남김. 늘 한 번에 됨. 작업 중인 화면이나 질문 창에서는 글자 `n` 그대로 (Esc 는 도는 턴을 멈추므로)
+- `n` 은 **거부**: 권한 확인창이 떠 있으면(`top_risk.asks_permission`) 거부 단추와 같은 키(Esc, 새 단축키 줄 창은 `ctrl+x d`)를 넣고 `decision: n` 을 남김. 늘 한 번에 됨. 보낸 뒤 화면을 다시 읽어(`remote.refuse`, 최대 1.5초) 창이 닫혔을 때만 거부로 적음. 그대로면 `sent: false`, `error: stillOpen` 이고 `web_screen_key` 에 `answered: false`. 웹의 거부 단추(`/answer`)도 같음. 12-25 실측: Claude 2.1.358 창은 Esc 에 닫히고 글자 `n`·`y` 에는 반응 없음, Codex 0.179.0 은 Esc·`n` 둘 다 닫힘. 작업 중인 화면이나 질문 창에서는 글자 `n` 그대로 (Esc 는 도는 턴을 멈추므로)
 - 넣기 직전 화면을 다시 읽어 **보여 준 화면과 해시가 정확히 같을 때만** 넣음 (sha256, 줄 끝 공백·끝 빈 줄만 무시). 다르면 넣지 않고 새 화면·해시를 돌려줌 → 비슷한 창 오입력·'창 없음' 거짓 실패 대신 사용자가 지금 화면을 보고 다시 누름
 - 화면의 창이 위험하거나 가린 곳이 있거나 읽을 수 없으면(`top_risk.of_screen`: 기록과 같은 창이면 그 기록, Codex 는 hook 이 남긴 원문, 없으면 화면의 명령을 `actkind`·`DANGER` 로), `n`·위·아래를 뺀 모든 키(`tabscreen.allows`. 보기 글이 'No' 여도 같음: 작업 세션이 자기 터미널에 가짜 보기나 가짜 창을 쓸 수 있어 글을 믿지 않음)는 `confirm`('허용'·`allow`)이 있어야 넣음. 없으면 `sent: false`, `error: confirmDanger`
 - 화면의 창이 기록한 요청 하나와 확실히 같고(`remote._is_open`) 고른 번호의 보기 줄이 화면에 하나뿐이며 Yes·No 로 시작하면 `remote.keyed` 가 `_answer` 와 같게 `done`·`answer` 를 적고 `web_approval` 도 남김. `y` 처럼 뜻이 확실하지 않은 키나 다른 창이면 키만 넣고 답으로 적지 않음
+- Codex 창의 허용도 닫힌 것을 확인한 뒤에만 답으로 적음. 그 대기에 다른 명령이 없으면 명령이 도는 동안 '내 답 필요'에서 빠짐(`waittab._answered_by_key`)
+- 기록이 없는 창(Codex)에 한 답은 `web_screen_key` 에 `decision` 과 `asked`(비밀값을 가린 명령)로 남고, 연결된 브라우저의 기록·대화·내 응답에 나옴
 - remote_ask 기록이 없거나 여러 개인 창(Codex·MCP·여러 보기 질문 등)도 답할 수 있음
 - 쓰기 모드에서만 (보기 전용 모드는 405). 화면 읽기·키 입력은 DB 쓰기 잠금 밖에서, 기록(`event_log` `web_screen_key`)·알림만 짧은 트랜잭션
 - 웹 권한 답(`/answer`)과 웹이 띄운 Codex 대화(`/api/codex`)도 같은 `top_risk` 로 위험 작업 허용에 `confirm`('허용'·`allow`) 재입력이 필요하고, 위험 작업의 보기·글 답은 403 `permissionAtTerminal` (main 과 같음)

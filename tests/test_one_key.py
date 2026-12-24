@@ -28,7 +28,14 @@ def asked(env, monkeypatch):
     assert state(conn, token) == "sent"
     screen, cmux = remote._screen, remote._cmux
     monkeypatch.setattr(remote, "_screen", lambda *a, **kw: (time.sleep(.02), screen(*a, **kw))[1])
-    monkeypatch.setattr(remote, "_cmux", lambda *a: (time.sleep(.08), cmux(*a))[1])
+
+
+    def key(*a):
+        time.sleep(.08)
+        if a[-1] == "escape" or a[-1] == "d" and calls["keys"] and calls["keys"][-1][-1] == "ctrl+x":  # a denial closes the prompt
+            calls["screen"] = calls.get("after", "⎿  Interrupted\n❯ ")
+        return cmux(*a)
+    monkeypatch.setattr(remote, "_cmux", key)
     return conn, calls, token, ch_ext(ch)
 
 

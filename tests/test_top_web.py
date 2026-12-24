@@ -1984,7 +1984,7 @@ def test_an_answer_that_did_not_arrive_says_so(browser_api, closed_prompt, dispa
 
     keys = []
     monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("cmux", "SURF"))
-    monkeypatch.setattr(remote, "_screen", lambda *a, **k: (
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "❯ " if keys else (
         "╭────╮\n│ Bash command │\n│   rm -rf build/ && make │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯"))
     monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
     ask.get_by_role("button", name="Deny").click()
@@ -5780,9 +5780,10 @@ def test_a_codex_answer_is_followed_like_any_other(browser_api, seeded, monkeypa
         assert followed() == [] and conn.execute("SELECT 1 FROM message WHERE sender='stoner'").fetchone() is None
         return
     item, = followed()
-    assert (item["stage"], item["decision"], item["session"]) == ("sent", decision, "web-sid") and "said" not in item
+    assert (item["stage"], item["decision"], item["session"]) == ("sent", decision, "web-sid") and "STONER_HOME=/tmp/isolated" in item["said"]
     assert conn.execute("SELECT body FROM message WHERE sender='stoner'").fetchone()[0].startswith(label + " → ")
-    assert "STONER_HOME" not in "".join(p for p, in conn.execute("SELECT payload FROM event_log WHERE kind='web_screen_key'"))
+    for path in ("/api/responses", "/api/events", "/api/board"):  # what it ran is on record, for the paired browser only
+        assert b"STONER_HOME" not in browser_api(path, operator=False)[2], path
     with conn:
         conn.execute("UPDATE session_wait SET cleared_at=?", (time.time(),))
     assert followed()[0]["stage"] in ("working", "done")

@@ -10,7 +10,8 @@ from tests.test_one_key import asked, env  # noqa: F401  (fixtures)
 from tests.test_promptwatch import REAL_AUTO_CARD
 from tests.test_remote import perm
 from tests.test_top_board_answers import _ask, _close
-from tests.test_top_web import browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
+from tests.test_top_board_page import _open
+from tests.test_top_web import _ask_reply, _personal, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
 
 # ruff: noqa: F811  (fixtures)
 
@@ -248,7 +249,7 @@ def phone(dispatcher_page, seeded, monkeypatch):
     conn, _ = seeded
     keys = []
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", sid))
-    monkeypatch.setattr(remote, "_screen", lambda *a, **k: SCREEN)
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "❯ " if "escape" in keys else SCREEN)
     monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
     page.set_viewport_size({"width": 390, "height": 844})
 
@@ -364,7 +365,7 @@ def way(browser_api, seeded, monkeypatch):
     conn, tid = seeded
     pressed, screen = [], [""]
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", sid))
-    monkeypatch.setattr(remote, "_screen", lambda *a, **k: screen[0])
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "❯ " if pressed else screen[0])
     monkeypatch.setattr(remote, "_cmux", lambda *a: pressed.append(a[-1]) or True)
     monkeypatch.setattr(remote, "press", lambda *a: pressed.append(a[-1]) or True)
     now = time.time() - 30
@@ -446,7 +447,7 @@ def test_a_question_on_the_screen_is_no_permission(browser_api, seeded, monkeypa
 @pytest.mark.parametrize("command,note", [("git push origin fix/one", "Risky action (deploy or publish)"), ("frobnicate --all", "Kind not recognized")])
 def test_a_codex_prompt_says_its_risk(phone, monkeypatch, command, note):
     conn, keys, start = phone
-    monkeypatch.setattr(remote, "_screen", lambda *a, **k: codex_prompt(command))
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "› " if keys else codex_prompt(command))
     with conn:
         conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
         conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (time.time() - 60,))
@@ -480,3 +481,142 @@ def test_the_number_on_the_page_is_the_one_of_the_tasks(phone, seeded):
     page.evaluate("openView('tasks')")
     expect(page.locator("#task-states button", has_text="Needs you")).to_contain_text("2")
     expect(badge).to_have_text("2")
+
+
+# ---------- what was allowed can be looked up later, and no question hides behind another ----------
+
+@phones
+@pytest.mark.parametrize("key,said,line", [("1", "y", "Permission allowed on the web"), ("n", "n", "Permission denied on the web")])
+def test_what_was_allowed_can_be_looked_up_later(browser_api, seeded, monkeypatch, key, said, line):
+    """A prompt of Codex has no request on record. Its answer was in no list, and nothing told which command it was."""
+    conn, tid = seeded
+    command = "git push https://bot:hunter2secret@git.example/a.git fix/one"
+    since = time.time() - 60
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", sid))
+    keys = []
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: "› " if keys else codex_prompt(command))
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (since,))
+        conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','k',?,?)", (command, since + 1))
+    assert _press_on("web-sid", key, confirm="allow")["sent"]
+    item, = json.loads(browser_api("/api/board")[2])["given"]
+    assert (item["kind"], item["said"], item["card"], item["task"]) == ("permission", said, "session:web-sid", tid)
+    assert item["asked"].startswith("git push https://") and "fix/one" in item["asked"] and "hunter2secret" not in item["asked"]
+    answered, = json.loads(browser_api("/api/responses")[2])["answered"]
+    assert answered["decision"] == said and "fix/one" in answered["said"]
+    assert any(line in json.dumps(row) for row in json.loads(browser_api("/api/events")[2])["rows"])
+    assert "hunter2secret" not in "".join(p for p, in conn.execute("SELECT payload FROM event_log")) + "".join(b for b, in conn.execute("SELECT body FROM message"))
+
+
+def _press_on(sid, key, **more):
+    return top_web_write.save(f"/api/sessions/{sid}/keys", {"hash": tabscreen.fingerprint(remote._screen(None)), "key": key, **more})
+
+
+@pytest.mark.parametrize("text,found", [
+    ("We must choose.\n\n1. Start with 24?\n2. Keep 7 days?", ["Start with 24?", "Keep 7 days?"]),
+    ("파티션 수를 정해야 합니다.\n24개로 할까요?\n\n보관은 7일로 둘까요?", ["24개로 할까요?", "보관은 7일로 둘까요?"]),
+    ("Why so slow?\nIt reads all of it.\n\nShall I fix it?", []),  # the first one answers itself
+    ("Which one?\n1. Red\n2. Blue", []),
+    ("One?\nTwo?…", []),
+])
+def test_every_closing_question_is_told(text, found):
+    assert top_web_data.questions(text) == found
+
+
+@phones
+def test_a_card_shows_every_question_that_its_answer_goes_to(browser_api, seeded, dispatcher_page):
+    conn, _ = seeded
+    _ask_reply(conn, "The number of partitions has to be set.\n\n1. Start with 24?\n2. Keep 7 days?")
+    row, = _personal(browser_api, "/api/responses")[1]["rows"]
+    assert row["decisions"] == ["Start with 24?", "Keep 7 days?"]
+    page, expect = dispatcher_page
+    _open(page, 390, 844)
+    card = page.locator("#board .card.mine").first
+    expect(card).to_contain_text("Start with 24?")
+    expect(card).to_contain_text("Keep 7 days?")
+    expect(card).to_contain_text("The number of partitions has to be set.")
+
+
+# ---------- a refusal is told only when the prompt has closed ----------
+
+OPEN = {
+    "it stays": lambda before: before,
+    "it stays and something else moves": lambda before: "✻ Waiting… 3s\n" + before,
+    "nothing can be read": lambda before: "",
+}
+
+
+@pytest.mark.parametrize("how", OPEN)
+@pytest.mark.parametrize("button", [False, True])
+def test_a_prompt_that_stays_open_was_not_denied(asked, monkeypatch, how, button):
+    """The letter n did nothing in a prompt of Claude 2.1.358, and the page said that it was sent."""
+    conn, calls, token, _ = asked
+    monkeypatch.setattr(remote, "REFUSE_WAITS", (0, .01))
+    shown = calls["screen"]
+    calls["after"] = OPEN[how](shown)
+    if button:
+        result = top_web_write.save("/api/sessions/s1/answer", {"token": token, "answer": "n"})
+        assert result["answered"] is False
+    else:
+        result = _press("n")
+        assert (result["sent"], result["error"]) == (False, "stillOpen") and "decision" not in result
+    assert result["result"] == remote.REFUSED["unknown" if how == "nothing can be read" else "open"]
+    assert _keys(calls) == ["escape"]
+    assert conn.execute("SELECT answered_at FROM remote_ask WHERE token = ?", (token,)).fetchone() == (None,)
+    assert waittab.answered(conn, "s1") is None and top_web_data._decided(conn, time.time()) == []
+    event, = [row for row in top_web_data._events(conn, time.time(), "/") if "웹에서 권한 거부" in json.dumps(row, ensure_ascii=False)]
+    assert "전하지 못함" in json.dumps(event, ensure_ascii=False)
+    calls["screen"], calls["after"] = shown, "❯ "  # the next press does it
+    assert _press("n")["decision"] == "n"
+
+
+def test_the_next_prompt_is_not_taken_for_the_one_that_was_denied(asked):
+    conn, calls, token, _ = asked
+    calls["after"] = calls["screen"].replace("uv run pytest -q", "uv run pytest -x")
+    assert _press("n")["decision"] == "n"
+
+
+def test_a_card_in_another_terminal_says_that_it_cannot_be_denied_there(asked, monkeypatch):
+    conn, calls, _, _ = asked
+    calls["screen"] = REAL_AUTO_CARD
+    monkeypatch.setattr(remote, "_surface", lambda *a: adapters.Term("herdr", "p1"))
+    result = _press("n")
+    assert (result["sent"], result["error"]) == (False, "stillOpen") and result["result"] == remote.REFUSED["unsupported"]
+    assert calls["keys"] == calls["herdr"] == []
+
+
+def test_the_prompt_of_the_codex_of_today_is_recognized():
+    """Codex 0.179 says first where the command runs. The page showed its raw screen instead of Allow and Deny."""
+    today = codex_prompt("touch a.txt").replace("  $ touch", "  Environment: {}\n\n  Reason: Allow it once?\n\n  $ touch", 1)
+    assert tabscreen.codex_approval(today.format("local")) == {"reason": "Allow it once?", "deny": "3", "prefix": "touch a.txt", "command": "touch a.txt"}
+    assert tabscreen.codex_approval(today.format("build-box"))["reason"] == "Environment: build-box\nAllow it once?"
+
+
+@phones
+def test_an_answered_prompt_of_codex_leaves_the_list_at_once(browser_api, seeded, monkeypatch):
+    """The command can run for long. Until it ended, the prompt looked as if nobody had answered it."""
+    conn, tid = seeded
+    since, keys, shown = time.time() - 60, [], [codex_prompt("make all")]
+    monkeypatch.setattr(remote, "REFUSE_WAITS", (0, .01))
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", sid))
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: shown[0])
+    monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (since,))
+        conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','k','make all',?)", (since + 1,))
+
+    def asks():
+        return [row["ask"]["note"] for row in json.loads(browser_api("/api/responses")[2])["rows"] if row.get("ask")]
+    key = {"hash": tabscreen.fingerprint(shown[0]), "key": "1", "waitSince": since}
+    result = top_web_write.save("/api/sessions/web-sid/keys", key)
+    assert result["error"] == "stillOpen" and keys == ["1"] and asks() == ["codex"]  # the key did nothing: it is still a question
+    assert json.loads(browser_api("/api/board")[2])["given"] == []
+    monkeypatch.setattr(remote, "_cmux", lambda *a: shown.insert(0, "• Running make all") or True)
+    assert top_web_write.save("/api/sessions/web-sid/keys", key)["decision"] == "y"
+    assert asks() == [] and waittab.answered(conn, "web-sid")["refused"] is False
+    with conn:  # another command of the same wait: it may be the one that is open now
+        conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','k2','make more',?)", (time.time() + 1,))
+    assert asks() == ["codex"]

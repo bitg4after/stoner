@@ -353,7 +353,7 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     기록(event_log)·알림만 짧은 트랜잭션으로 남김.
     쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
     dispatcher·보호 중인 세션 탭에는 넣지 않음."""
-    from stoner import answered, guard, remote, tabscreen, top_risk
+    from stoner import answered, guard, remote, tabscreen, top_risk, top_web_data
     if payload.keys() - {"waitSince", "confirm"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in payload.keys() - {"waitSince"}):
         raise ValueError
     if "waitSince" in payload and type(payload["waitSince"]) not in (float, int):
@@ -377,22 +377,31 @@ def _screen_keys(sid: str, payload: dict) -> dict:
         ).fetchone():
             raise Rejected(409, "targetChanged")
         result = tabscreen.press(conn, sid, payload["hash"], key, top_risk.given(payload))
-        row = result.pop("row", None)
+        row, asked = result.pop("row", None), top_web_data.command_text(result.pop("asked", ""))
+        now = time.time()
+        if tried := result.pop("tried", None):  # on record as an answer that did not go in, and the dispatcher hears of it
+            with conn:
+                conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'web_screen_key', ?, ?, 'web')",
+                             (now, "웹 탭 화면의 답: 전하지 못함", json.dumps({"session": sid, "key": key, "answer": tried, "answered": False,
+                                                                    "result": result["result"]}, ensure_ascii=False)))
+                answered.announce(conn, sid, "screen", remote._answer_label({"kind": "permission"}, tried), result["result"], now, what=asked, entered=False)
         if not result["sent"]:
             return result
-        now = time.time()
         label = key
         with conn:
             conn.execute(
                 "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "
                 "VALUES (?, NULL, 'web_screen_key', ?, ?, 'web')",
                 (now, f"웹 탭 화면에서 키: {label}", json.dumps({
-                    "session": sid, "key": label, **({"decision": result["decision"], "wait": payload.get("waitSince")} if "decision" in result and not row else {}),
+                    "session": sid, "key": label,
+                    # The answer to a prompt that has no record of its own (top_history.given).
+                    **({"decision": result["decision"], "answer": result["decision"], "wait": payload.get("waitSince"), "asked": asked[:500],
+                        "work": tasks.current(conn, sid)} if "decision" in result and not row else {}),
                 }, ensure_ascii=False)))
             if key not in ("up", "down"):  # Keep an audit row for navigation without waking anyone.
                 said = remote._answer_label({"kind": "permission"}, result["decision"]) if "decision" in result else label
                 answered.announce(conn, sid, "screen", said, result["result"], now,
-                                  what=" ".join(filter(None, (row["tool_name"], remote.shown(row)))) if row else "")
+                                  what=" ".join(filter(None, (row["tool_name"], remote.shown(row)))) if row else asked)
             if row:
                 _log_permission(conn, row, result["decision"], {**result, "answered": True}, now, None, tasks.current(conn, sid))
     return result

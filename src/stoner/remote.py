@@ -80,6 +80,9 @@ _EN = {
     "화면에 확인 창이 없음": "No dialog on screen",
     "세션 터미널을 모름": "Session terminal unknown",
     "그 세션의 터미널을 찾지 못함 — 컴퓨터의 탭에서 답해 주세요": "The terminal of that session was not found — answer in its tab on the computer",
+    "거부를 보냈지만 확인창이 아직 열려 있음 — 탭에서 확인하세요": "The denial was sent, but the prompt is still open. Check the tab",
+    "거부를 보냈지만 창이 닫혔는지 화면을 읽지 못함 — 탭에서 확인하세요": "The denial was sent, but the screen could not be read to see whether the prompt closed. Check the tab",
+    "이 터미널에는 이 창의 거부 키(ctrl+x d)를 보낼 수 없음 — 탭에서 거부해 주세요": "This terminal cannot take the denial keys of this prompt (ctrl+x d). Deny it in the tab",
     "키 입력 실패": "Key input failed",
     "키 입력 결과를 모름 — 컴퓨터에서 확인": "Key input result unknown — check on the computer",
     "입력함 → {name}": "Typed into {name}",
@@ -2054,6 +2057,51 @@ def deny_card(term: adapters.Term) -> bool:
     return _cmux("send-key", "--force", "--surface", term.id, "ctrl+x") and _cmux("send-key", "--force", "--surface", term.id, "d")
 
 
+REFUSE_WAITS = (0.15, 0.25, 0.4, 0.7)  # 12-25 실측: Claude·Codex 창은 Esc 뒤 0.1초쯤에 닫힘
+REFUSED = {"open": "거부를 보냈지만 확인창이 아직 열려 있음 — 탭에서 확인하세요",
+           "unknown": "거부를 보냈지만 창이 닫혔는지 화면을 읽지 못함 — 탭에서 확인하세요",
+           "unsupported": "이 터미널에는 이 창의 거부 키(ctrl+x d)를 보낼 수 없음 — 탭에서 거부해 주세요",
+           "unsent": "키 입력 실패"}
+
+
+def _same_prompt(before: str, after: str) -> bool:
+    """거부를 보내기 전의 창이 아직 떠 있는지. 가를 수 없으면 떠 있다고 봄."""
+    from stoner import claude_dialog
+    if not dialog_shown(before):
+        return _norm_screen(before).split() == _norm_screen(after).split()
+    if not dialog_shown(after):
+        return False
+    codex = codex_dialog(before), codex_dialog(after)
+    if all(codex):
+        return codex[0]["hash"] == codex[1]["hash"]
+    claude = claude_dialog.read(before), claude_dialog.read(after)
+    return not all(claude) or claude[0] == claude[1]
+
+
+def after_key(term: adapters.Term, screen: str, lines: int = 40) -> tuple[str, str]:
+    """screen 의 창에 답을 보낸 뒤 정말 닫혔는지 다시 읽음: (closed · open · unknown(못 읽음), 지금 화면)."""
+    after = ""
+    for wait in REFUSE_WAITS:
+        time.sleep(wait)
+        after = _screen(term, lines)
+        if after.strip() and not _same_prompt(screen, after):
+            return "closed", after
+    return "open" if after.strip() else "unknown", after
+
+
+def refuse(term: adapters.Term, screen: str, lines: int = 40) -> str:
+    """screen 에 떠 있는 권한 확인창을 거부하고 정말 닫혔는지 다시 읽음: closed · open · unknown(못 읽음) · unsupported · unsent."""
+    card = card_shown(screen)
+    if card and term.kind != "cmux":
+        return "unsupported"
+    if not (deny_card(term) if card else press(term, "permission", "n")):
+        return "unsent"
+    went, after = after_key(term, screen, lines)
+    if went != "closed" and card and _typed(after) == _typed(screen) + "d":  # ctrl+x 가 안 먹음 (_deny_claimed 와 같음)
+        _cmux("send-key", "--force", "--surface", term.id, "backspace")
+    return went
+
+
 def _deny_on_screen(conn, row: dict, shared: bool = False) -> bool:
     """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 거부. 했으면 True.
     예전 형식은 Esc. 새 단축키 줄 창(card_shown)은 ctrl+x d 를 보내고 화면을 다시 읽어 창이 사라졌을 때만 True
@@ -2713,6 +2761,10 @@ def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tupl
         conn.commit()
     if not _still_mine(conn, row):
         return t("다른 곳에서 이미 답함 — 확인창이 남아 있으면 잠시 뒤 다시 답하세요"), None
+    if source == "web" and row["kind"] == "permission" and choice == "n":
+        if (went := refuse(surface, screen)) != "closed":
+            return _unanswered(conn, row, choice, source, t(REFUSED[went]), now), None
+        return close("done", t("🚫 거부함"))
     delivered = press(surface, row["kind"], choice)
     if not delivered:
         if durable_choice and delivered is False:

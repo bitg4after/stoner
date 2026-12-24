@@ -17,13 +17,16 @@ _EN = {
     "키 입력 실패": "Key input failed",
     "보냄: {key}": "Sent: {key}",
     "거부를 보냄": "Denial sent",
+    "허용을 보냄": "Permission sent",
+    "허용을 보냈지만 확인창이 아직 열려 있거나 화면을 읽지 못함 — 탭에서 확인하세요":
+        "The permission was sent, but the prompt is still open or the screen could not be read. Check the tab",
     "'허용' 을 입력해야 함": "Type 'allow' first",
 }
 t = i18n.translator(_EN)
 
 LINES = 40
 # 웹에서 누를 수 있는 키 → (cmux send-key, herdr send-keys, Orca 로 보낼 바이트). 글자 키(숫자·y·n)는 그대로 보냄.
-# 확인창 답에 필요한 키만 (자유 글·Tab 없음). n 은 거부: 권한 확인창이 떠 있으면 거부 단추처럼 Esc 를 넣음 (_refuse): 쓰기 웹 토큰을 같은 계정 작업 세션이 읽어 키를 넣을 수 있어 범위를 좁힘
+# 확인창 답에 필요한 키만 (자유 글·Tab 없음). n 은 거부: 권한 확인창이 떠 있으면 거부 단추처럼 Esc 를 넣음 (remote.refuse): 쓰기 웹 토큰을 같은 계정 작업 세션이 읽어 키를 넣을 수 있어 범위를 좁힘
 KEYS = {
     "enter": ("enter", "enter", "\r"),
     "up": ("up", "up", "\x1b[A"),
@@ -85,10 +88,13 @@ def codex_approval(screen: str) -> dict | None:
     markers = [i for i, line in enumerate(body) if line.lstrip().startswith("$ ")]
     if len(markers) != 1 or any(line.strip().startswith(remote.CODEX_FOOTER) for line in body):
         return None
-    reason = "\n".join(s.strip() for s in body[:markers[0]]).strip()
+    head = [s.strip() for s in body[:markers[0]] if s.strip()]
+    where = head.pop(0) if head and head[0].startswith("Environment: ") else ""  # Codex 0.179 says where it runs
+    reason = "\n".join(head)
     if reason and not reason.startswith("Reason:"):
         return None
-    result = {"reason": reason.removeprefix("Reason:").strip(), "deny": str(len(options))}
+    reason = reason.removeprefix("Reason:").strip()
+    result = {"reason": "\n".join(filter(None, (where if where != "Environment: local" else "", reason))), "deny": str(len(options))}
     if len(options) == 3:
         second, label = options[1]
         tails = lines[second + 1:last]
@@ -149,10 +155,14 @@ def _answers(conn, held: list[dict], screen: str, key: str) -> tuple[dict | None
     return (rows[0], said) if len(rows) == 1 else (None, None)
 
 
-def _refuse(term: adapters.Term, screen: str) -> bool:
-    """The same keys as the button Deny."""
-    from stoner import remote
-    return remote.deny_card(term) if remote.card_shown(screen) else remote.escape(term)
+def _asked(conn, sid: str, screen: str, approval: dict | None) -> str:
+    """What a prompt without a record asks to run, for the record of the answer. Without it nobody can look up later what they allowed."""
+    from stoner import claude_dialog, remote
+    if approval:
+        exact = remote._hook_pending(conn, sid, approval["command"])
+        return exact[1] if exact else approval["command"]
+    dialog = claude_dialog.read(screen)
+    return "\n".join(dialog.body or dialog.head).strip() if dialog else ""
 
 
 def _deliver(term: adapters.Term, key: str) -> bool:
@@ -201,13 +211,20 @@ def _press(conn, sid: str, expected: str, key: str, held: list[dict], confirmed:
     approval = codex_approval(screen)
     refusing = key == "n" and top_risk.asks_permission(conn, sid, screen)
     row, decision = _answers(conn, held, screen, key)
-    if not all(remote._still_mine(conn, r) for r in held) or not (_refuse(term, screen) if refusing else _deliver(term, key)):
+    asked = _asked(conn, sid, screen, approval)  # before the key: it closes the prompt
+    if not all(remote._still_mine(conn, r) for r in held) or not (refusing or _deliver(term, key)):
         return {"sent": False, "error": "keyFailed", "result": t("키 입력 실패")}
+    if refusing and (went := remote.refuse(term, screen, LINES)) != "closed":  # never "denied" while the prompt still waits
+        return {"sent": False, "error": "stillOpen", "result": remote.t(remote.REFUSED[went]), "tried": "n", "asked": asked, **view(conn, sid)}
     # 이어지는 진행 표시용. 뜻이 분명한 키만 (enter 는 고른 줄에 따라 다름)
     if refusing:
         decision = "n"
     elif approval:
         decision = {"y": "y", "1": "y", "2": "y", approval["deny"]: "n"}.get(key)
+    if approval and decision == "y" and remote.after_key(term, screen, LINES)[0] != "closed":  # it would leave "Needs you" while it waits
+        return {"sent": False, "error": "stillOpen", "result": t("허용을 보냈지만 확인창이 아직 열려 있거나 화면을 읽지 못함 — 탭에서 확인하세요"), "tried": "y", "asked": asked, **view(conn, sid)}
     if row and remote.keyed(conn, row, decision):
         return {"sent": True, "result": remote.t("✅ 허용함") if decision == "y" else remote.t("🚫 거부함"), "decision": decision, "row": row}
-    return {"sent": True, "result": t("거부를 보냄") if refusing else t("보냄: {key}", key=key), **({"decision": decision} if (approval or refusing) and decision else {})}
+    if not decision or not (approval or refusing):
+        return {"sent": True, "result": t("보냄: {key}", key=key)}
+    return {"sent": True, "result": t("허용을 보냄") if decision == "y" else t("거부를 보냄"), "decision": decision, "asked": asked}
