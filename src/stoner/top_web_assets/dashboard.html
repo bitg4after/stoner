@@ -17,8 +17,12 @@
   <script src="/side-pane.js" defer></script>
   <script src="/board-answer.js" defer></script>
   <script src="/board-move.js" defer></script>
+  <script src="/board-words.js" defer></script>
   <script src="/board-find.js" defer></script>
+  <script src="/board-glide.js" defer></script>
+  <script src="/board-log.js" defer></script>
   <script src="/board.js" defer></script>
+  <script src="/board-keys.js" defer></script>
   <script src="/dashboard.js" defer></script>
   <script src="/clean.js" defer></script>
 </head>
@@ -50,6 +54,7 @@
         <button id="show-goals" type="button" hidden></button>
         <button id="board-new" type="button" hidden></button>
         <span id="board-heard" role="status"></span>
+        <span id="board-keys" role="status"></span>
         <details id="board-log" hidden><summary></summary><ul></ul></details>
         <div id="board-find" role="search" hidden>
           <button id="find-open" type="button"></button>
@@ -177,6 +182,7 @@
           </div>
         </aside>
       </div>
+      <div id="board-help" role="status"></div>
       <div id="board-stage" hidden>
         <section id="board"></section>
         <aside id="board-pane" hidden></aside>

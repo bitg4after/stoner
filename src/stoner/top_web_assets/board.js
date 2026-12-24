@@ -4,92 +4,17 @@
 // card belongs and never moves one by itself. Answers are sent by board-answer.js. Spec: docs/spec/agent-board.md
 const board = (() => {
   const {add, make, button} = boardParts, answers = boardAnswers, moves = boardMoves, find = boardFind;
+  const {movers, glide} = boardGlide, {note, lost, relog, placeLog, paintLog} = boardLog;
   const root = document.getElementById("board"), stage = document.getElementById("board-stage");
   const pane = document.getElementById("board-pane");
-  const skip = document.getElementById("board-skip"), news = document.getElementById("board-new"), heard = document.getElementById("board-heard"), history = document.getElementById("board-log");
+  const skip = document.getElementById("board-skip"), news = document.getElementById("board-new"), heard = document.getElementById("board-heard");
   const talk = document.getElementById("conversation"), talkHome = talk.previousElementSibling;
   const layout = document.getElementById("task-layout");
   const columns = ["backlog", "work", "mine", "review", "done"];
   const wide = {backlog: 1, work: 1.15, mine: 1.75, review: 1, done: .85};
   const layoutKey = "stoner-top-task-layout";
   const LIMIT = 8, STALE = 3 * 86400, COPYING = 10000, SETTLE = 4000, ROLLS = 200;
-  const labels = {
-    ko: {
-      list: "목록", board: "보드", layout: "보는 방법", loading: "불러오는 중입니다.",
-      columns: {backlog: "백로그", work: "진행 중", mine: "내 답 필요", review: "검토·머지 대기", done: "끝"},
-      empty: {backlog: "맡길 일이 없습니다.", work: "맡은 일을 하는 에이전트가 없습니다.", mine: "나를 기다리는 에이전트가 없습니다.",
-        review: "열린 PR이 없습니다.", done: "하루 안에 끝난 일이 없습니다."},
-      now: "방금", unit: ["일", "시간", "분"], during: span => span + "째", ago: span => span + " 전",
-      status: {running: "일하는 중", starting: "시작하는 중", stopped: "멈춤", unread: "보낸 말을 읽기 전", waiting: "기다리는 중", crew: "기다리는 중",
-        review: "검토 기다리는 중", ended: "맡았던 에이전트가 끝남", dispatcher: "디스패처가 맡고 있음", unassigned: "맡은 에이전트 없음",
-        goal: "담당 없음", done: "끝냄", failed: "실패", declined: "하지 않음", free: "쉬는 중", busy: "할 일 없이 일하는 중"},
-      back: "다시 일하는 중", clear: "다 답했습니다.", busy: n => `에이전트 ${n}명이 일하고 있습니다.`, skip: n => `내 답 필요 ${n}건으로 가기`,
-      groups: {elsewhere: "다른 곳에서 답할 것", chores: "직접 할 일", stopped: "멈춤", going: "일하는 중", waits: "기다리는 중", stale: "3일 넘게 멈춤",
-        again: "다시 맡길 일", goals: "담당 없는 목표", free: "맡은 일 없이 열려 있는 에이전트"},
-      open: n => n > 1 ? `열린 PR ${n}개` : "열린 PR", chores: n => `직접 할 일 ${n}`, risky: n => `위험한 명령 ${n}`, halted: n => `멈춤 ${n}`, more: n => `${n}개 더 보기`, show: n => `${n}개 보기`, less: "줄이기",
-      rail: (name, n) => `${name} ${n}건, 펴기`, others: n => `다른 일 ${n}개`, asks: n => `질문 ${n}개 중 1`, another: n => `이 에이전트의 다음 질문 보기 (${n})`, lead: "목표 담당",
-      crew: ({total, asking}) => asking ? `맡긴 일 ${total}개 중 ${asking}개가 내 답을 기다립니다.` : `맡긴 일 ${total}개의 결과를 기다립니다.`,
-      results: ([done, total]) => `핵심 결과 ${done}/${total}`, left: n => n < 0 ? `${-n}일 지남` : n ? `${n}일 남음` : "오늘까지",
-      workers: n => `일하는 에이전트 ${n}명`, dispatcher: "디스패처",
-      ask: {permission: "명령 실행을 허용할까요?", tool: name => `${name} 사용을 허용할까요?`, danger: "위험한 명령을 허용할까요?",
-        codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "답을 기다립니다. 질문은 대화에 있습니다.",
-        run: via => via ? `${via}에서 실행 승인을 기다립니다.` : "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
-      close: "대화 닫기", next: title => `다음 질문: ${title}`, fresh: n => `새 질문 ${n}개 보기`, few: n => `새 질문 ${n}개`, gone: "이 카드는 보드에서 내려갔습니다.",
-      noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 에이전트가 보드에서 사라져 쓰던 말을 보내지 않음. "${body}"`, unsure: (title, body) => `${title}: 에이전트가 보드에서 사라져, 마지막 말이 갔는지 알 수 없음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
-      other: "다르게 하라고 쓰기", otherText: "그 명령은 실행하지 말고 다른 방법으로 이어서 해 주세요.",
-      after: "그 뒤에 말을 더 보냈습니다.", unread: "보낸 말을 아직 읽지 않았습니다.", sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
-      why: {said: "말을 마침", limit: "사용 한도", login: "로그인 만료", error: "오류", cut: "터미널에서 Esc", unknown: "까닭 모름"},
-      result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
-        silent: "답한 뒤 소식이 없습니다. 오래 걸리는 명령이거나, 터미널에 확인 창이 남아 있을 수 있습니다."},
-      log: "기록", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
-      change: "답을 바꾸는 말 쓰기", changeText: (asked, line, said) => `${asked && `"${asked}"에 `}"${said}"라고 답했는데, 이 답을 바꿉니다. `,
-      did: "했다고 쓰기", didText: title => `"${title}" 일은 제가 했습니다. 이어서 해 주세요.`, task: n => `할 일 #${n} 보기`,
-      veiled: (asks, chores) => asks || chores ? `찾기에 가려진 ${[asks && `질문 ${asks}개`, chores && `직접 할 일 ${chores}개`].filter(Boolean).join(", ")}` : "찾기에 가려진 질문이 없습니다.", unveil: "찾기 지우고 모두 보기", nothing: "맞는 카드가 없습니다.",
-      there: (column, n) => `${column}에 ${n}장`, part: (n, all) => `${all}건 중 ${n}`, by: {task: "할 일", more: "다른 일", next: "다음 질문", repo: "저장소"},
-      moved: (title, column) => `${title}: ${column} 칸으로 옮겨짐`, lost: (title, body) => `${title}: 질문이 닫혀 쓰던 답을 보내지 않음. "${body}"`,
-    },
-    en: {
-      list: "List", board: "Board", layout: "Layout", loading: "Loading…",
-      columns: {backlog: "Backlog", work: "Working", mine: "Needs you", review: "Review or merge", done: "Finished"},
-      empty: {backlog: "Nothing to hand out.", work: "No agent is working on a task.", mine: "No agent is waiting for you.",
-        review: "No open pull requests.", done: "Nothing finished in the last day."},
-      now: "just now", unit: ["d", "h", "m"], during: span => "for " + span, ago: span => span + " ago",
-      status: {running: "Working", starting: "Starting", stopped: "Stopped", unread: "Has not read your message", waiting: "Waiting", crew: "Waiting",
-        review: "Waiting for review", ended: "Its agent ended", dispatcher: "With the dispatcher", unassigned: "No agent",
-        goal: "No lead", done: "Done", failed: "Failed", declined: "Not done", free: "Resting", busy: "Working without a task"},
-      back: "Working again", clear: "All answered.", busy: n => `${n} agent${n > 1 ? "s are" : " is"} working.`, skip: n => `Go to the ${n} that need${n > 1 ? "" : "s"} you`,
-      groups: {elsewhere: "Answer elsewhere", chores: "For you to do", stopped: "Stopped", going: "Working", waits: "Waiting", stale: "Stopped for over 3 days",
-        again: "Hand out again", goals: "Goals without a lead", free: "Open agents without work"},
-      open: n => n > 1 ? `${n} open pull requests` : "Open pull request", chores: n => `${n} to do`, risky: n => `${n} risky`, halted: n => `${n} stopped`, more: n => `Show ${n} more`, show: n => `Show ${n}`, less: "Show fewer",
-      rail: (name, n) => `Open ${name}, ${n}`, others: n => `${n} other task${n > 1 ? "s" : ""}`, asks: n => `Question 1 of ${n}`, another: n => `Show its next question (${n})`,
-      lead: "goal lead",
-      crew: ({total, asking}) => asking ? `${asking} of its ${total} agents need${asking > 1 ? "" : "s"} you.` :
-        `Waiting for ${total} agent${total > 1 ? "s" : ""}.`,
-      results: ([done, total]) => `Key results ${done}/${total}`,
-      left: n => n < 0 ? `${-n} day${n < -1 ? "s" : ""} overdue` : n ? `${n} day${n > 1 ? "s" : ""} left` : "due today",
-      workers: n => `${n} agent${n > 1 ? "s" : ""} working`, dispatcher: "Dispatcher",
-      ask: {permission: "Allow this command?", tool: name => `Allow ${name}?`, danger: "Allow this risky command?",
-        codex: "Codex is waiting for a confirmation.", tab: "Waiting for a confirmation in its terminal tab.",
-        reply: "It is waiting for your answer. The question is in the chat.", run: via => `Waiting for run approval${via ? " in " + via : ""}.`,
-        decisions: n => `${n} decision${n > 1 ? "s" : ""} to make.`, chore: "It did not say what you need to do."},
-      close: "Close chat", next: title => `Next question: ${title}`, fresh: n => `Show ${n} new question${n > 1 ? "s" : ""}`, few: n => `${n} new question${n > 1 ? "s" : ""}`,
-      gone: "This card has left the board.", noTalk: "The chat of this session cannot be opened here.",
-      unsaid: (title, body) => `${title}: the agent left the board, so your message was not sent. "${body}"`, unsure: (title, body) => `${title}: the agent left the board, and it is unknown whether your last message arrived. "${body}"`, nudge: "Ask it to continue",
-      nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
-      after: "You wrote to it after that.", unread: "It has not read your message yet.", sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
-      why: {said: "finished talking", limit: "usage limit", login: "login expired", error: "an error", cut: "Esc in its terminal", unknown: "reason unknown"},
-      result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
-        silent: "Nothing has happened since your answer. The command may take long, or the prompt may still be open in the terminal."},
-      log: "History", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
-      change: "Write to change the answer", changeText: (asked, line, said) => `I answered "${said}"${asked && ` to "${asked}"`}. I want to change this answer. `,
-      did: "Write that you did this", didText: title => `I have done "${title}". Please continue.`,
-      veiled: (asks, chores) => asks || chores ? `Hidden by your search: ${[asks && `${asks} question${asks > 1 ? "s" : ""}`, chores && `${chores} to do`].filter(Boolean).join(", ")}` : "Your search hides no question.", unveil: "Clear and show all", nothing: "No card matches.",
-      there: (column, n) => `${n} in ${column}`, part: (n, all) => `${n} of ${all}`, by: {task: "Task", more: "Other task", next: "Next question", repo: "Repository"},
-      task: n => `Show task #${n}`, moved: (title, column) => `${title}: moved to ${column}`,
-      lost: (title, body) => `${title}: the question closed, so your answer was not sent. "${body}"`,
-    },
-  };
-  const text = () => labels[language], howToConnect = () => words().askNotes.connect;
+  const text = () => boardWords[language], howToConnect = () => words().askNotes.connect;
   let raw = null;  // as the server said it; data has the cards where they were just dropped
   let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = -Infinity, rolling, left = null, from = null;
   let places = new Map(), arrived = new Set();
@@ -99,7 +24,7 @@ const board = (() => {
   let composing = null, moved = 0;
   let pointer = null, touch = matchMedia("(hover: none)").matches;  // where the mouse is; a finger is nowhere after it lifts
   let answered = false;  // something was answered here since the page opened
-  const said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set(), log = [];
+  const said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set();
   const passed = new Set();  // the cards seen since the chat opened
   const gave = new Map(), RECENT = 3600;  // the last answer to each agent, which can still be corrected: [question, answer line, answer, when]
   function learn(id, asked, said, at) {  // the server may not know the newest one yet
@@ -433,40 +358,6 @@ const board = (() => {
     });
   }
 
-  // A card that changes its column travels there, so that the eye can follow it. Only a copy moves: nothing in the board shifts for it.
-  const plain = matchMedia("(prefers-reduced-motion: reduce)");
-  function movers() {
-    const to = new Map(data.cards.map(card => [card.id, kept(card.id) ? "mine" : card.column])), from = [];
-    if (plain.matches || document.hidden) return from;
-    for (const el of root.querySelectorAll("[data-card]")) {
-      const column = to.get(el.dataset.card);
-      if (!column || el.classList.contains(column) || from.length === 6) continue;
-      const box = el.getBoundingClientRect();
-      if (box.bottom > 0 && box.top < innerHeight) from.push([el, box, column]);
-    }
-    return from;
-  }
-  function glide(from) {
-    for (const [old, box, column] of from) {
-      const el = root.querySelector(`[data-card="${CSS.escape(old.dataset.card)}"]`), list = el?.closest(".body").getBoundingClientRect();
-      const at = el?.getBoundingClientRect(), shown = at && at.top < list.bottom - 20 && at.bottom > list.top + 20;
-      const to = shown ? at : root.querySelector(`[data-key="rail:${column}"], [data-key="tab:${column}"], [data-column="${column}"] .name`)?.getBoundingClientRect();
-      if (!to) continue;
-      const copy = old.cloneNode(true);
-      for (const part of [copy, ...copy.querySelectorAll("*")]) {
-        for (const name of ["id", "data-card", "data-key", "data-scroll", "aria-describedby"]) part.removeAttribute(name);
-      }
-      for (const part of copy.querySelectorAll(".answer, .moving, .handle")) part.remove();
-      copy.classList.add("ghost");
-      copy.inert = true;
-      root.append(copy);
-      const px = value => value + "px", timing = {duration: 520, easing: "cubic-bezier(.3, .7, .2, 1)"};
-      copy.animate([{left: px(box.left), top: px(box.top), width: px(box.width), height: px(box.height), opacity: 1}, {opacity: 1, offset: .7},
-        {left: px(to.left), top: px(to.top), width: px(to.width), height: px(to.height), opacity: 0}], timing).onfinish = () => copy.remove();
-      if (shown) el.animate([{opacity: 0}, {opacity: 0, offset: .6}, {opacity: 1}], timing);
-    }
-  }
-
   // A redraw must not take the button from under a press or break up a Korean syllable. The column with text being copied waits a little as well,
   // but not for as long as the text stays selected: the rest of the column would no longer be true.
   function copying(el) {
@@ -511,6 +402,7 @@ const board = (() => {
       return [...seen, ...behind.map(([, says]) => says)];
     });
     const at = document.activeElement, inside = root.contains(at) && at !== root, key = wanted || at?.dataset?.key;
+    const ring = inside && at.matches(":focus-visible");  // Safari forgets that a key brought it there
     const caret = inside && at.matches("textarea, input") && [at.selectionStart, at.selectionEnd, at.scrollTop];
     const column = inside && at.closest("[data-column]")?.dataset.column;
     const typing = inside && at.closest(".answer") && at.closest("[data-card]")?.dataset.card;
@@ -518,7 +410,7 @@ const board = (() => {
     const steady = anchors(at);
     const scrolled = new Map([...root.querySelectorAll("[data-scroll]")].map(el => [el.dataset.scroll, el.scrollTop]));
     tick();
-    const from = movers();
+    const from = movers(new Map(data.cards.map(card => [card.id, kept(card.id) ? "mine" : card.column])));
     place(build());
     glide(from);
     arrived = new Set();
@@ -538,7 +430,7 @@ const board = (() => {
     // Someone who was answering must not type into the next card.
     const next = same && (!column || home?.contains(same)) ? same : typing ? root.querySelector(`[data-key="${CSS.escape("ask:" + typing)}"]`) || home?.querySelector("h2") : others[Math.min(Math.max(index, 0), others.length - 1)] || home?.querySelector("h2") ||
       root.querySelector("h2, .tabs button");
-    next?.focus({preventScroll: true});
+    next?.focus({preventScroll: true, ...(ring && {focusVisible: true})});
     if (caret && next === same) {
       same.setSelectionRange?.(caret[0], caret[1]);
       same.scrollTop = caret[2];
@@ -587,7 +479,7 @@ const board = (() => {
     find.clear();  // it names the number of all questions
     if (limit === 1) tab = "mine";
     paint(true);
-    root.querySelector(".column.mine .answer:not(.left)")?.closest(".card").querySelector(".ask")?.focus();
+    root.querySelector(".column.mine .answer:not(.left)")?.closest(".card").querySelector(".ask")?.focus({focusVisible: true});
   });
   answers.protect(root);
   answers.protect(pane);
@@ -694,6 +586,10 @@ const board = (() => {
     }
     if (overdue.length || gone.length) paint();
   }, 500);
+
+  // The server knows what was answered here in the last day: after a reload and from another window too. An answer that it has not
+  // told of yet comes from this page.
+  const knownAnswers = () => (data?.given || []).map(item => ({...item, said: answers.label(item)}));
 
   /* The chat next to the board: the card's requests, and the conversation that the other pages use (conversation.js). */
   const side = sidePane(pane, {state: "chat", shown: () => active === "board" ? open : null, behind: () => [root, skip], close: () => hide(),
@@ -894,74 +790,6 @@ const board = (() => {
   news.addEventListener("click", reveal);
   root.addEventListener("scroll", () => { if (unseen.size) seen(); }, {capture: true, passive: true});
   document.addEventListener("visibilitychange", () => { if (data && !root.hidden) seen(); });
-  // Moves are many and soon old. What the user answered or wrote stays for the day. Text that was not sent is marked until read:
-  // a phone shows only the name of this list.
-  function note(line, kind = "lost", card, said, answer) {
-    log.unshift([Date.now() / 1000, line, kind, card, said, answer]);
-    const old = log.filter(entry => entry[2] === "move")[30] || log[200];
-    if (old) log.splice(log.indexOf(old), 1);
-    if (kind === "lost") history.classList.add("lost");
-  }
-  // Unsent words that are only in the log stay in this tab like those in a field.
-  const lost = () => log.filter(([at, , kind]) => kind === "lost" && Date.now() / 1000 - at < 86400).slice(0, 30);
-  function relog(entries) {
-    log.push(...entries);
-    if (entries.length) history.classList.add("lost");
-  }
-  history.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || !history.open) return;
-    event.preventDefault();
-    history.open = false;
-    history.querySelector("summary").focus();
-  });
-  // It opens under its name, or as far to the left as it must to fit. What stands before it in the line changes while it is open.
-  function placeLog() {
-    if (!history.open) return;
-    const list = history.lastElementChild;
-    list.style.translate = "";
-    list.style.translate = Math.min(0, document.documentElement.clientWidth - 8 - list.getBoundingClientRect().right) + "px";
-  }
-  history.addEventListener("toggle", () => {
-    if (history.open) history.classList.remove("lost");
-    placeLog();
-  });
-  document.addEventListener("click", event => {  // a press beside the open list closes it, and does nothing else
-    if (!history.open || history.contains(event.target) || !event.detail) return;  // no detail: a key pressed this button
-    history.open = false;
-    event.preventDefault();
-    event.stopPropagation();
-  }, true);
-  // The server knows what was answered here in the last day: after a reload and from another window too. An answer that it has not
-  // told of yet comes from this page.
-  const knownAnswers = () => (data?.given || []).map(item => ({...item, said: answers.label(item)}));
-  function answersGiven() {
-    const known = knownAnswers();
-    const mine = log.filter(([at, , kind, card, said]) => kind !== "answer" || !known.some(item => item.card === card && item.said.slice(0, 60) === said.slice(0, 60) && Math.abs(item.at - at) < 120));
-    return [...mine, ...known.map(({at, card, title, asked, said, kind}) => kind === "said" ? [at, `${title}: ${answers.wrote(said)}`, "said", card] :
-      [at, text().gave(title, asked, answers.saidText({said})), "answer", card, said, [asked, answers.saidText({said}), said, at]])].sort((a, b) => b[0] - a[0]);
-  }
-  function paintLog() {
-    const lines = answersGiven();
-    history.hidden = root.hidden || !lines.length;
-    if (!lines.length) return;
-    const [summary, list] = history.children;
-    const sign = JSON.stringify([language, lines.map(([at, line, , id]) => [Math.round(at / 60), line, Boolean(id && data.cards.some(card => card.id === id && chats(card)))])]);
-    if (list.dataset.sign === sign) return;
-    list.dataset.sign = sign;
-    const on = list.contains(document.activeElement) && document.activeElement.textContent;
-    summary.replaceChildren(make("span", {}, lines[0][1]), make("b", {}, text().log));
-    list.replaceChildren(...lines.map(([at, line, , id, , answer]) => {
-      const card = id && data.cards.find(card => card.id === id);
-      return make("li", {}, make("time", {}, new Date(at * 1000).toLocaleTimeString(language, {hour: "2-digit", minute: "2-digit"})),
-        card && chats(card) ? button("log:" + id + at, line, () => {
-          history.open = false;
-          show(id, answer);
-        }) : line);
-    }));
-    placeLog();
-    if (on) ([...list.querySelectorAll("button")].find(el => el.textContent === on) || summary).focus({preventScroll: true});
-  }
-
   function update(next) {
     raw = next;
     moves.follow(next.cards);
@@ -1012,6 +840,7 @@ const board = (() => {
       }
     },
   });
+  boardLog.start({cards: () => data.cards, known: knownAnswers, chats, show});
   find.start({here: () => active === "board" && !root.hidden,
     changed() {
       looked = find.on();  // with none, the card that was found stays in its place among the others
@@ -1064,7 +893,8 @@ const board = (() => {
     find.render(here, from?.[0] === active);  // a card opened that page, and Escape leads back here
     if (!here) {
       hide(false);
-      news.hidden = history.hidden = skip.hidden = true;
+      news.hidden = skip.hidden = true;
+      boardLog.hide();
       return;
     }
     if (remembered() !== "board") remember("board");  // opened from a link: "Tasks" comes back here as well

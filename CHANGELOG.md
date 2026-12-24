@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Arrow keys go from card to card on the **Board**: up and down in a column, left and right to the card at the same height in the next one. They only move the focus, and never to a button that answers. `Alt+↑↓` still changes the order of the backlog. One line says so when the keyboard first comes to a card, and `?` lists all the keys.
+
 ### Changed
 
 - When an assignment has expired and no other session has taken it over, its owner can keep it with `stoner task heartbeat <task> --epoch <n>`. That was refused, and the dispatcher had to hand the work off again. The notice of an expired assignment now names this command.
@@ -16,6 +20,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - When no tab can be opened for a new working session, the sender hears it at once, with the reason. A herdr or cmux that is off was already refused, but if it answered and then failed to open the tab, the handoff looked started and the notice came three minutes later. For the dispatcher the first failure is told too, with the reason, and again only when the reason changes.
 - A tab that was opened to take over a task, but came too late or lost it to the returning owner, is told that it has nothing to do. The dispatcher is told to close it.
+- The **⋯** button of a **Board** card no longer covers the time.
+- In Safari, a **Board** card that a key leads to shows that it has the focus, also after the mouse was used.
 
 ## [0.2.28] - 2026-12-25
 

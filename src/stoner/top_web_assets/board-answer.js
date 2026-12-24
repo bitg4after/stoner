@@ -23,7 +23,7 @@ const boardParts = (() => {
 // The rules are in docs/spec/agent-board.md, "답하는 동안 지킬 것".
 const boardAnswers = (() => {
   const {add, make, button} = boardParts;
-  const QUIET = 500, STILL_OPEN = 30000, OPENS = ".open, .opens", PRESSED = ".answer button, " + OPENS;
+  const QUIET = 500, AFTER = 800, STILL_OPEN = 30000, OPENS = ".open, .opens", PRESSED = ".answer button, " + OPENS;
   const labels = {
     ko: {hint: "답을 입력하세요", to: name => `${name}의 질문에 답하기`, send: "답 보내기", sending: said => `보내는 중입니다: ${said}`,
       said: said => `보낸 답: ${said}`, allow: "허용", deny: "거부", openToAllow: "대화에서 허용하기", openWhole: "전체 보고 허용하기", openToSee: "대화에서 보고 답하기", screen: "화면 읽고 답하기",
@@ -239,6 +239,10 @@ const boardAnswers = (() => {
   document.addEventListener("keydown", event => {
     if (["PageDown", "PageUp", "ArrowDown", "ArrowUp", "Home", "End", " "].includes(event.key)) byHand = performance.now();
   }, true);
+  // The list of keys opened or closed, and the board moved with it. A press on its way, the second one of a double click, or the Enter that
+  // closed the list was not meant for what is there now, and must not answer it.
+  let paused = -Infinity;
+  const pause = () => { paused = performance.now(); };
   function protect(area) {
     let known = new Map(), press = null, took = null;
     const id = el => el.dataset.key ? el.dataset.key + "\n" + el.textContent : el;
@@ -271,7 +275,7 @@ const boardAnswers = (() => {
     }, 100);
     const steady = (el, when, pointer) => {
       const was = known.get(id(el));
-      return Boolean(was) && when - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, look(el)));
+      return Boolean(was) && when - paused >= AFTER && when - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, look(el)));
     };
     // When the press was made, which is earlier than now on a busy page. A time that cannot be is not believed: one from another
     // clock would let every press through, or none.
@@ -354,7 +358,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {astray: () => text().astray, key, kind, unconnected, left, remains, drop, store, restore, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), wrote: said => text().wrote(said), answeredElsewhere: (asked, said) => text().elsewhereSaid(asked, said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
+  return {astray: () => text().astray, key, kind, unconnected, left, remains, drop, store, restore, done, sending, controls, protect, pause, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), wrote: said => text().wrote(said), answeredElsewhere: (asked, said) => text().elsewhereSaid(asked, said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
     missed: state => state.unsure ? text().unsure(state.unsure) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();
