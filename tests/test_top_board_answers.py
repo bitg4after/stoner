@@ -629,10 +629,10 @@ def test_the_message_box_never_belongs_to_the_card_before(dispatcher_page, seede
     _refresh(page)
     expect(message).to_be_visible()
     expect(message).to_have_value("")
-    message.fill("for b")
+    message.fill("this one is only for b")
     message.press("Enter")
     expect(message).to_have_value("")
-    assert conn.execute("SELECT to_value, body FROM message WHERE sender='user'").fetchall() == [("b", "for b")]
+    assert conn.execute("SELECT to_value, body FROM message WHERE sender='user'").fetchall() == [("b", "this one is only for b")]
     page.unroute("**/api/linked/sessions/a")
     _card(page, "session:a").locator(".open").click()
     expect(message).to_have_value("for a")
