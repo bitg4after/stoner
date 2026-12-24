@@ -223,6 +223,11 @@ def test_a_key_of_the_screen_view_takes_its_turn_too(asked, pair, gap):
     answer_together(asked, pair, gap)
 
 
+def test_two_screen_keys_at_the_same_moment_are_one(asked):
+    """Two windows of the same dashboard: the same process, so the same tag."""
+    answer_together(asked, (screen_key, screen_key), 0)
+
+
 def test_keys_of_the_screen_view_follow_each_other(asked):
     conn, calls, token, ext = asked
     for key in ("down", "up", "2"):

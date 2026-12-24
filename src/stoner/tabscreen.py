@@ -132,7 +132,8 @@ def press(conn, sid: str, expected: str, key: str) -> dict:
     다르면 sent=False·error=screenChanged 와 새 화면. 같은 창에 채널 버튼이나 자동 거부의 키가 함께 들어가지 않게 차례를 잡음."""
     import os
     from stoner import remote
-    held = remote.claim_screen(conn, sid, f"screen-{os.getpid()}")
+    tag = f"screen-{os.getpid()}"
+    held = remote.claim_screen(conn, sid, tag)
     if held is None:
         return {"sent": False, "error": "screenChanged", "result": t("다른 곳에서 방금 답함 — 새 화면을 확인하고 다시 누르세요")}
     result = {}
@@ -140,7 +141,7 @@ def press(conn, sid: str, expected: str, key: str) -> dict:
         result = _press(conn, sid, expected, key)
         return result
     finally:
-        remote.release_screen(conn, held, linger=bool(result.get("sent")))
+        remote.release_screen(conn, held, tag if result.get("sent") else "")
 
 
 def _press(conn, sid: str, expected: str, key: str) -> dict:
