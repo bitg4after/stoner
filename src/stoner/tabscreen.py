@@ -184,18 +184,22 @@ def clear(screen: str) -> bool:
 def follow(db, event: int, sid: str) -> None:
     """After an answer to Codex, look at its screen for as long as the command runs. The answer keeps the request out of "Needs you" only while no
     prompt is there (waittab._answered_by_key): a prompt that no hook reports would stay unseen behind it. When this stops, for whatever
-    reason, the request comes back by itself."""
-    end, wait = time.time() + FOLLOW_MAX, 1.0
+    reason, the request comes back by itself. Only that tab is read: the list of all tabs doubles the cost of a look (12-25, 33 tabs: 0.29 s and 0.14 s)."""
+    from stoner import remote
+    end, wait, at, term = time.time() + FOLLOW_MAX, 1.0, None, None
     while time.time() < end:
         time.sleep(wait)
         wait = FOLLOW_EVERY
         try:
             with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=0.4)) as conn:
-                if not conn.execute("SELECT 1 FROM session_wait w JOIN event_log e ON e.id = ? WHERE w.session_id = ? AND w.cleared_at IS NULL "
-                                    "AND w.since = json_extract(e.payload, '$.wait') AND w.tool_use_id = json_extract(e.payload, '$.prompt')",
-                                    (event, sid)).fetchone():
+                row = conn.execute("SELECT s.pid FROM session_wait w JOIN agent_session s USING (session_id) JOIN event_log e ON e.id = ? "
+                                   "WHERE w.session_id = ? AND w.cleared_at IS NULL AND w.since = json_extract(e.payload, '$.wait') "
+                                   "AND w.tool_use_id = json_extract(e.payload, '$.prompt')", (event, sid)).fetchone()
+                if not row:
                     return
-                screen = _capture(conn, sid)[1]
+                if not term or row != at:  # a session that goes on in another process may be in another tab
+                    at, term = row, remote._surface(conn, sid)
+                screen = remote._screen(term, LINES) if term else ""
                 if not screen.strip():
                     continue
                 seen = clear(screen)

@@ -574,8 +574,25 @@ def test_a_later_prompt_that_no_hook_reports_is_seen_on_the_screen(codex, later,
 def test_the_look_at_the_screen_ends_with_the_command(codex, monkeypatch):
     codex("git status")
     monkeypatch.setattr(tabscreen.time, "sleep", lambda _: waittab.clear(codex.conn, "web-sid", time.time(), event="Stop"))
-    monkeypatch.setattr(tabscreen, "_capture", lambda *_: pytest.fail("nothing is left to look at"))
+    monkeypatch.setattr(remote, "_surface", lambda *_: pytest.fail("nothing is left to look at"))
     tabscreen.follow(*codex.followed[0])
+
+
+@phones
+def test_the_look_at_the_screen_reads_one_tab_and_finds_it_again_after_a_move(codex, monkeypatch):
+    codex("git status")
+    found, read, looks = [], [], []
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid: found.append(sid) or adapters.Term("cmux", f"tab-{len(found)}"))
+    monkeypatch.setattr(remote, "_screen", lambda term, lines: read.append(term.id) or ("› " if len(read) < 5 else PATCH))
+
+    def sleep(_):
+        looks.append(1)
+        if len(looks) == 4:
+            with codex.conn:
+                codex.conn.execute("UPDATE agent_session SET pid = COALESCE(pid, 0) + 1 WHERE session_id = 'web-sid'")
+    monkeypatch.setattr(tabscreen.time, "sleep", sleep)
+    tabscreen.follow(*codex.followed[0])
+    assert read == ["tab-1"] * 3 + ["tab-2"] * 2 and codex.waits() == 1
 
 
 def _kept(conn) -> str:
