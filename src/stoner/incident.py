@@ -180,10 +180,21 @@ def _version() -> str:
         return "?"
 
 
+def _lock(fd: int) -> bool:
+    """0.3초까지만 기다림: 사건 한 줄 때문에 hook 이 제한 시간을 넘기지 않게. 못 잡으면 그 사건은 남기지 않음."""
+    import fcntl
+    for _ in range(30):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            time.sleep(0.01)
+    return False
+
+
 def _append(rec: dict) -> None:
     """한 줄 append. 파일에 flock 을 잡고 크기를 본 뒤 돌림 → 두 프로세스가 동시에 돌려 .1 을 덮어 기록을 잃지 않음
     (Rust hook 도 같은 방식). 기다리는 동안 다른 프로세스가 돌렸으면 새 파일을 열어 씀."""
-    import fcntl
     try:
         p = path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -191,7 +202,8 @@ def _append(rec: dict) -> None:
         for _ in range(3):
             fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                if not _lock(fd):
+                    return
                 try:
                     if os.fstat(fd).st_ino != os.stat(p).st_ino:
                         continue

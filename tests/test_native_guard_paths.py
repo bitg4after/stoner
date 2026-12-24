@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import store
+from stoner import shared, store
 from tests.test_native_compare import PY, base_env, seed_db
 
 SID = "u1"
@@ -192,7 +192,8 @@ def test_plain_calls_stay_in_rust(command, native_dir, box):
     rs = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": "/nonexistent/python"}, payload)
     assert rs == ""
     incidents = tmp / "h/app/data/incidents.jsonl"
-    assert not incidents.exists(), incidents.read_text()
+    lines = incidents.read_text().splitlines() if incidents.exists() else []
+    assert [x for x in lines if json.loads(x)["kind"] != "slow"] == []  # 바쁜 맥의 '느림' 은 넘긴 것이 아님
     assert not (tmp / "h/app/data/hook-errors.log").exists()
 
 
@@ -393,3 +394,170 @@ def test_native_hook_waits_for_the_deadline_answer(native_dir, box):
     for _ in range(3):
         out = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": str(slow)}, payload)
         assert out == "", out
+
+
+def _reason(out: str) -> str:
+    return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_native_hook_denies_unchecked_calls_when_prompts_are_skipped(native_dir, box):
+    """권한 생략 세션은 무응답이면 그대로 실행됨 → 판정을 받지 못하면(시간·자원 부족, Python 없음·비정상 종료·엉뚱한 출력) 거부하고
+    기록함. 보통 세션은 전과 같이 무응답."""
+    import resource
+    import time
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook")]
+    call = bash("rm -rf ~/x", work)
+    bypass = {**call, "permission_mode": "bypassPermissions"}
+
+    def fake(name, body):
+        path = tmp / name
+        path.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\n")
+        path.chmod(0o755)
+        return {**env, "STONER_PYTHON": str(path)}
+
+    slow = fake("slowpy", "exec sleep 20")
+    for lang in ("ko", "en"):
+        started = time.monotonic()
+        out = run_hook(hook, {**slow, "STONER_LANG": lang}, bypass)
+        assert time.monotonic() - started < 5
+        assert decision(out) == "deny" and _reason(out) == shared.STRINGS["guard.unchecked"][lang]
+    assert "제한 시간 안에 판정하지 못해 거부함" in (tmp / "h/app/data/hook-errors.log").read_text()
+    assert decision(run_hook(hook, slow, {**call, "tool_input": {"command": "cat ../h/app/data/db.sqlite"}})) is None
+
+    quiet = {**call, "tool_input": {"command": "cat ../h/app/data/db.sqlite"}}
+    failures = {"guard.unchecked": [fake("killedpy", "kill -9 $$")],
+                "guard.failed": [fake("noisypy", "echo garbage"), fake("listpy", "echo '[1]'")],
+                "guard.no_python": [fake("brokenpy", "exit 1"), {**env, "STONER_PYTHON": "/nonexistent/python"}]}
+    for key, envs in failures.items():
+        for e in envs:
+            out = run_hook(hook, e, bypass)
+            assert decision(out) == "deny" and _reason(out) == shared.STRINGS[key]["ko"], e["STONER_PYTHON"]
+            assert decision(run_hook(hook, e, quiet)) is None, e["STONER_PYTHON"]
+    assert decision(run_hook(hook, fake("okpy", "exit 0"), bypass)) is None  # Python 이 정상으로 낸 무응답은 그대로
+
+    # 프로세스를 더 띄울 수 없음 (EAGAIN)
+    r = subprocess.run([*hook, "claude"], input=json.dumps(bypass), capture_output=True, text=True, env=env, timeout=30,
+                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NPROC, (1, 1)))
+    assert decision(r.stdout) == "deny", (r.stdout, r.stderr)
+
+
+def test_locked_db_denies_only_when_prompts_are_skipped(native_dir, box):
+    """DB 가 끝까지 잠겨 있으면 판정할 수 없음: 권한 생략 세션은 두 hook 모두 5초 안에 거부, 보통 세션은 무응답."""
+    tmp, work, env = box
+    db = env["STONER_DB"]
+    call = bash("rm -rf ~/x", work)
+    for mode, want in (("bypassPermissions", "deny"), ("default", None)):
+        for cmd in ([PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]):
+            holder = sqlite3.connect(db, isolation_level=None)
+            holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+            holder.execute("PRAGMA journal_mode=DELETE")
+            holder.execute("BEGIN EXCLUSIVE")
+            try:
+                got, took = _timed(cmd, env, {**call, "permission_mode": mode})
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
+                reset = sqlite3.connect(db)
+                reset.execute("PRAGMA journal_mode=WAL")
+                reset.close()
+            assert got == want and took < 5, (mode, cmd[0], got, took)
+
+
+def test_deadline_deny_never_waits_on_a_blocked_reader(native_dir, box):
+    """호출자가 출력을 읽지 않아 막혀 있어도 마감 거부를 쓰느라 5초를 넘기지 않음."""
+    import time
+    tmp, work, env = box
+    slow = tmp / "slowpy"
+    slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
+    slow.chmod(0o755)
+    rd, wr = os.pipe()
+    os.set_blocking(wr, False)
+    try:
+        while True:
+            os.write(wr, b"x" * 4096)
+    except BlockingIOError:
+        pass
+    os.set_blocking(wr, True)
+    started = time.monotonic()
+    p = subprocess.Popen([str(native_dir / "stoner-hook"), "claude"], stdin=subprocess.PIPE, stdout=wr,
+                         stderr=subprocess.DEVNULL, env={**env, "STONER_PYTHON": str(slow)})
+    os.close(wr)
+    p.stdin.write(json.dumps({**bash("rm -rf ~/x", work), "permission_mode": "bypassPermissions"}).encode())
+    p.stdin.close()
+    try:
+        p.wait(timeout=8)
+        waited = time.monotonic() - started
+    finally:
+        p.kill()
+        os.close(rd)
+    assert waited < 5, waited
+
+
+def test_push_to_default_branch_is_denied_when_git_is_slow(native_dir, box):
+    """git 조회가 2초를 넘기면 어느 브랜치인지 모르는 채 통과했음 (origin/HEAD 가 develop 인 저장소)."""
+    tmp, work, env = box
+    slow = tmp / "slowbin"
+    slow.mkdir()
+    (slow / "git").write_text("#!/bin/sh\nexec sleep 10\n")
+    (slow / "git").chmod(0o755)
+    e = {**env, "PATH": f"{slow}:{env.get('PATH', '/usr/bin:/bin')}"}
+    payload = {**bash("git push origin HEAD", work), "permission_mode": "bypassPermissions"}
+    for cmd in ([PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]):
+        got, took = _timed(cmd, e, payload)
+        assert got == "deny" and took < 5, (cmd[0], got, took)
+    for command in ("touch ~+/../home/z", "rm -rf ~-/z", "echo x > ~1/z"):
+        for cmd in ([PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]):
+            assert _timed(cmd, env, {**payload, "tool_input": {"command": command}})[0] == "deny", (command, cmd[0])
+
+
+def test_odd_payloads_and_locales_still_get_a_deny(native_dir, box):
+    """serde 가 못 읽는 입력(깊은 중첩·짝 없는 surrogate)과 UTF-8 이 아닌 로캘에서도 권한 생략 세션의 거부가 나감."""
+    tmp, work, env = box
+    broken = tmp / "brokenpy"
+    broken.write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n")
+    broken.chmod(0o755)
+    deep = json.loads("[" * 200 + "]" * 200)
+    base = {**bash("rm -rf ~/x", work), "permission_mode": "bypassPermissions"}
+    odd = [{**base, "extra": deep}, {**base, "extra": "\ud83d"}, bash("git push origin +x\ud83d", work) | {"permission_mode": "bypassPermissions"}]
+    py, rs = [PY, "-m", "stoner.entry", "hook"], [str(native_dir / "stoner-hook")]
+    for payload in odd:
+        for cmd, e in ((py, env), (rs, env), (rs, {**env, "STONER_PYTHON": str(broken)})):
+            assert decision(run_hook(cmd, e, payload)) == "deny", (cmd[0], str(payload)[-80:])
+        assert decision(run_hook(rs, {**env, "STONER_PYTHON": str(broken)}, {**payload, "permission_mode": "default"})) is None
+    for cmd in (py, rs):
+        assert decision(run_hook(cmd, {**env, "LC_ALL": "en_US.ISO8859-1", "PYTHONUTF8": "0"}, base)) == "deny", cmd[0]
+
+
+def test_missing_python_during_an_upgrade_says_how_to_recover(native_dir, box):
+    """Homebrew 설치 모양에서 Python 이 없거나(업그레이드 도중·깨진 설치) 링크가 끊겨도 같은 안내로 거부하고, 돌아오면 바로 판정함."""
+    import shutil
+    tmp, work, env = box
+    env = {k: v for k, v in env.items() if k != "STONER_PYTHON"}
+    old, opt = tmp / "Cellar/app/1/libexec", tmp / "opt/app"
+    (old / "bin").mkdir(parents=True)
+    shutil.copy2(native_dir / "stoner-hook", old / "bin/stoner-hook")
+    (old / ".stoner-homebrew").write_text(f"{opt}\n")
+    payload = {**bash("rm -rf ~/x", work), "permission_mode": "bypassPermissions"}
+    hook = [str(old / "bin/stoner-hook")]
+
+    def denied(lang):
+        out = run_hook(hook, {**env, "STONER_LANG": lang}, payload)
+        return decision(out) == "deny" and _reason(out) == shared.STRINGS["guard.no_python"][lang]
+
+    python = old / "bin/python"
+    assert denied("ko") and denied("en")  # opt 링크도 Python 도 없음
+    python.symlink_to(tmp / "opt/python/bin/python3")  # Python 자체를 업그레이드하는 중: 링크가 끊김
+    assert denied("ko")
+    opt.parent.mkdir()
+    opt.symlink_to(tmp / "Cellar/app/2")  # 새 버전 폴더가 아직 없음
+    assert denied("ko")
+    assert run_hook(hook, env, {**payload, "permission_mode": "default"}) == ""
+    python.unlink()
+    python.write_text(f"#!/bin/sh\nexec {PY} \"$@\"\n")
+    python.chmod(0o755)
+    out = run_hook(hook, env, payload)
+    assert decision(out) == "deny" and "작업 폴더 밖" in _reason(out)
+    for lang in ("ko", "en"):
+        assert "stoner setup" in shared.STRINGS["guard.no_python"][lang]
+        assert "brew reinstall bitg4after/tap/stoner" in shared.STRINGS["guard.no_python"][lang]

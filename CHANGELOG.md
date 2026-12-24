@@ -6,6 +6,12 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- In sessions with permission prompts skipped, a command that the guard could not check (busy Mac, locked database, an error during the check, Python not starting) ran anyway. It is now refused with the reason, and `stoner doctor` lists it under recent incidents. Other sessions are unchanged: Claude Code decides.
+- A word such as `~nosuchuser/…` in a command ended the whole guard check with an error. Writes outside the work folder spelled with `~+` or `~-` are now recognized too.
+- In sessions with permission prompts skipped, a push to the default branch passed when `git` took more than 2 seconds to answer.
+
 ## [0.2.23] - 2026-12-24
 
 ### Added
