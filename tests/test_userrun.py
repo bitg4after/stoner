@@ -3798,6 +3798,30 @@ def test_session_hears_the_outcome_when_the_user_takes_over(benv, env, monkeypat
     assert env.conn.execute("SELECT COUNT(*) FROM watchdog WHERE kind = ?", (rerun.AUTO_KIND,)).fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("down", [120, 1200])
+def test_user_hears_of_it_when_the_channel_was_down_across_a_restart(benv, env, down):
+    """짧게 끊기면 새 요청이 저절로 올라가고, 오래 끊겨 닫혔으면 연결이 돌아온 뒤 '다시 받기' 안내가 감. 말없이 사라지지 않음."""
+    register(env, script(env, "a.sh"))
+    rerun_round(env, T0)
+    userrun.reset()
+    env.ch.fail = env.ch.crowd_fail = True
+    sent, back = len(env.ch.sent), T0 + 60 + down
+    for now in range(int(T0) + 60, int(back), 3):
+        rerun_round(env, now)
+    env.ch.fail = env.ch.crowd_fail = False
+    assert len(env.ch.sent) == sent
+    for now in range(int(back), int(back) + 183, 3):
+        rerun_round(env, now)
+    posts = [t for _, t, _ in env.ch.sent[sent:]]
+    if down == 120:
+        assert len(opened_runs(env)) == 1 and "🔐" in posts[0]
+        return
+    assert opened_runs(env) == [] and len(posts) == 1 and "끝난 요청 1건" in posts[0] and "a.sh" in posts[0]
+    ingest(env, group(1, "/run again"), now=back + 200)
+    post_all(env, back + 201)
+    assert len(opened_runs(env)) == 1
+
+
 @pytest.mark.parametrize("expired", [False, True])
 def test_replacing_its_own_request_does_not_tell_the_session_to_ask_first(env, monkeypatch, expired):
     """방금 새 요청을 등록한 세션이 '다시 등록하기 전에 사용자에게 물을 것' 을 받으면 새 요청도 취소된 줄 앎."""
