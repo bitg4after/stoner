@@ -239,6 +239,8 @@ _EN = {
     "열 수 없는 항목": "nothing to open", "보내기 취소": "send cancelled", "빈 메시지": "empty message",
     "답 보냄 · 읽으면 할 일 목록에 표시됨": "Answer sent · the task list shows when it is read",
     "#{mid} 보냄 · 우편함 저장, 수신 미확인": "#{mid} queued · receipt pending",
+    "확인창이 닫혀 보내지 않음 · 다시 보내면 메시지로 감 · 초안 유지": "The prompt has closed · not sent · send again to send it as a message · draft kept",
+    "허용·거부는 메시지로 보낼 수 없음 · 확인창에서 답하세요 · 초안 유지": "Allow or deny cannot be sent as a message · answer in the prompt · draft kept",
     "대상 변경 또는 종료 · 전송 안 함 · 초안 유지": "Target changed or ended · not sent · draft kept",
     "저장 실패 · 초안 유지": "Could not save · draft kept",
     "초안 보관": "Draft kept", "Esc 초안 보관": "Esc keep draft",
@@ -2359,6 +2361,7 @@ class App:
         self.orca: dict = {}  # 세션 ID → Orca 터미널 handle (세션 상세를 열 때 조회)
         self.detail_w = 0  # 상세 화면 본문 칸 폭 (그릴 때 정해짐, 메모 본문 접기에 씀)
         self.compose: dict | None = None  # 보내기 입력창 {sid, text, mode}
+        self.draft_times, self.writing_since, self.told_closed = {}, 0.0, ("", 0.0)
         self.drafts = {}  # process-local, keyed by destination and assignment, never persisted
         self.kitty = False  # 터미널에 kitty 키보드 프로토콜을 켜 둔 상태인지
         self.visible: dict[int, int] = {}  # 구역별로 마지막에 그린 줄 수 (PgUp/PgDn 이동 폭)
@@ -2821,7 +2824,7 @@ class App:
             c["text"] = delete_line(c["text"])
         elif raw in CANCEL_SEQS:
             if c["text"]:
-                self.drafts[self.draft_key(c)] = c["text"]
+                self.drafts[self.draft_key(c)], self.draft_times[self.draft_key(c)] = c["text"], self.writing_since
             self.compose, self.message = None, t("초안 보관") if c["text"] else t("보내기 취소")
         elif isinstance(raw, str) and raw.startswith("\x1b"):
             pass  # 그 밖의 키 시퀀스는 무시
@@ -2834,9 +2837,19 @@ class App:
         elif isinstance(raw, str) and raw.isprintable():
             c["text"] += raw
 
+    def prompted(self, conn, sid: str, text: str) -> bool:
+        """Whether a permission prompt was open while this was written, unless the notice about it was already shown for these words
+        and no other prompt came since."""
+        told, at = self.told_closed
+        return (text != told or conn.execute("SELECT 1 FROM remote_ask WHERE session_id=? AND kind='permission' AND created_at>?", (sid, at)).fetchone()
+                is not None) and top_message.prompted_since(conn, sid, self.writing_since)
+
     def send_compose(self) -> None:
         c = self.compose
         text = c["text"].strip()
+        if text and text == self.told_closed[0] and time.time() - self.told_closed[1] < 1:
+            self.told_closed = (text, time.time())  # a double press is not a second thought, nor is a key that is held
+            return
         if c["mode"] == "memo_search":
             self.memo_query, self.compose = text, None
             self.cursor[self.active] = 0
@@ -2866,7 +2879,8 @@ class App:
                 if c["mode"] == "stoner":
                     with conn:
                         mid, wake = top_message.send(conn, c["sid"], text, time.time(), subject=text[:40],
-                                                     reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"))
+                                                     reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"),
+                                                     prompted=self.prompted(conn, c["sid"], text))
                     answered = conn.execute("SELECT json_extract(payload, '$.answered.task') FROM event_log WHERE kind = 'top_message' "
                                             "AND summary = ? ORDER BY rowid DESC LIMIT 1", (mid,)).fetchone()[0]
                 else:
@@ -2879,6 +2893,15 @@ class App:
                     ).fetchone():
                         self.message = t("확인 대기·보호 세션에는 직접 입력할 수 없음")
                         return
+                    top_message.check_decision(conn, sid, text, self.prompted(conn, sid, text))
+            except top_message.PromptClosed:
+                self.told_closed = (text, time.time())  # the same words again are a message
+                self.message = t("확인창이 닫혀 보내지 않음 · 다시 보내면 메시지로 감 · 초안 유지")
+                return
+            except top_message.DecideInPrompt:
+                self.told_closed = ("", 0.0)
+                self.message = t("허용·거부는 메시지로 보낼 수 없음 · 확인창에서 답하세요 · 초안 유지")
+                return
             except top_message.StaleTarget:
                 self.message = t("대상 변경 또는 종료 · 전송 안 함 · 초안 유지")
                 return
@@ -2960,6 +2983,8 @@ class App:
                 conn.close()
         c = {"sid": sid, "text": "", "mode": "stoner", **extra}
         c["text"] = self.drafts.pop(self.draft_key(c), "")
+        # A bare yes is not sent when a permission prompt was open at any time while it was written.
+        self.writing_since, self.told_closed = self.draft_times.pop(self.draft_key(c), time.time()), ("", 0.0)
         self.compose = c
 
     def reply_message(self, mid):

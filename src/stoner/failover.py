@@ -480,7 +480,8 @@ def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
         what = f"{row.get('tool_name') or ''} {next(iter((row.get('summary') or '').splitlines()), '')[:80]}".strip()
         ago = watchdog._ago(now - row["created_at"])
         with conn:
-            conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = 'n' WHERE token = ?",
+            conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = 'n' WHERE token = ? "
+                         "AND NOT (state = 'done' AND answered_at IS NOT NULL)",
                          # 가릴 수 없으면 답한 때를 비움: 이 요청의 창이 남아 있을 수 있어 _rivals 가 계속 셈
                          (None if shared else now, row["token"]))
             remote._ledger(conn, now, row["token"])

@@ -176,6 +176,9 @@ const conversation = (() => {
   function change() {
     const {draft} = current;
     draft.body = field.value;
+    draft.closedAt = null;
+    // A bare "yes" written in front of a permission prompt must not be sent as a message, even when the prompt closes first.
+    draft.prompted = Boolean(draft.body.trim()) && (draft.prompted || current.row.ask?.kind === "permission" || Boolean(current.row.aside));
     if (draft.agent && !draft.body.trim()) draft.payload = draft.signature = null;  // thrown away: the same words written later are another message
     draft.mode = mode.value;
     draft.feedback = "";
@@ -575,7 +578,7 @@ const conversation = (() => {
   move.addEventListener("click", () => {
     const {row, draft, key} = current;
     if (draft.sending || !row.message?.to) return;
-    drafts.set(key, {...fresh(row), body: draft.body});
+    drafts.set(key, {...fresh(row), body: draft.body, prompted: draft.prompted});
     render(row);
     focus();
   });
@@ -597,7 +600,7 @@ const conversation = (() => {
     event.preventDefault();
     if (!current || composing || submit.disabled || field.readOnly || form.hidden || (taskList() && !form.getClientRects().length)) return;
     const {draft, row, key} = current;
-    if (draft.address !== identity(row) || draft.sending) return;
+    if (draft.address !== identity(row) || draft.sending || Date.now() - draft.closedAt < 1500) return;  // a double press is not a second thought
     // The last check, whatever went wrong before: the agent on the screen, the owner of these words and the address are the same.
     if (!row.managed && draft.mode !== "answer" && row.message.to !== (row.apart ? draft.agent?.id === board.chatWith() && draft.agent.id : destination.title)) {
       Object.assign(draft, {error: true, feedback: boardAnswers.astray()});
@@ -626,7 +629,7 @@ const conversation = (() => {
     try {
       const path = direct ? row.ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer` :
         row.managed ? "/api/codex" : "/api/messages";
-      const {ok, status, result} = await postWrite(path, payload, draft.request);
+      const {ok, status, result} = await postWrite(path, draft.prompted && !direct && draft.mode !== "answer" ? {...payload, prompted: true} : payload, draft.request);
       if (!direct) draft.uncertain = status >= 500;
       draft.error = !ok || (direct && !result.answered);
       if (direct) {
@@ -645,6 +648,7 @@ const conversation = (() => {
         if (!row.managed) originals.set(result.id, {body:payload.body, key});
         if (originals.size > 100) originals.delete(originals.keys().next().value);
         draft.body = "";
+        draft.prompted = false;
         draft.quote = draft.request = draft.signature = draft.suggestion = null;
         draft.savedId = result.id;
         atEnd = true;  // the next refresh shows what was just sent
@@ -658,6 +662,11 @@ const conversation = (() => {
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {
         draft.rejected = !row.apart && !again && (result.error === "targetChanged" || result.error === "missingRow");  // the board sends it again to the same agent
+        if (["decideInPrompt", "promptClosed"].includes(result.error)) {
+          draft.prompted = result.error === "decideInPrompt";  // once it is closed, the same words again are a message
+          draft.payload = draft.signature = null;
+          if (!draft.prompted) draft.closedAt = Date.now();
+        }
         draft.feedback = words()[result.error] || words().saveFailed;
       }
     } catch {
@@ -670,6 +679,7 @@ const conversation = (() => {
       if (current?.draft === draft) {
         field.value = draft.body;
         update();
+        // Never onto the buttons of the prompt: a second Enter after "no" would press Allow.
         if (form.contains(document.activeElement)) field.focus({preventScroll:true});
         // A lost response may have left a receipt placeholder in the history. A cached retry
         // has no new dashboard revision, so replace it with the original text from this tab.
