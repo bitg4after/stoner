@@ -268,6 +268,8 @@ def _progress(path, now):
         counts = [f"진행 중 {len(opened)}건 · 오늘 완료 {finished}건"]
         counts.extend(f"할 일 #{row.task.id} · {row.shown_state} · {ingress.redact(row.task.title)[:120]}"
                       for row in opened[:20])
+        if line := tasks.hand_out_line(conn, opened):
+            counts.append(line)
         received, = conn.execute("SELECT MAX(received_at) FROM inbound").fetchone()
         if received is not None:
             counts.append(f"최근 listen 수신 {datetime.fromtimestamp(received, KST):%m/%d %H:%M} KST")

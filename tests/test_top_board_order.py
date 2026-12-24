@@ -4,11 +4,11 @@ import time
 
 import pytest
 
-from stoner import store, tasks, top_board
+from stoner import store, tasks
 from tests.test_top_board import _board
 from tests.test_top_board_move import board  # noqa: F401  (fixture)
 from tests.test_top_board_page import _card, _refresh
-from tests.test_top_web import _post, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
+from tests.test_top_web import _claude_session, _post, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.parametrize("browser_api", [True], indirect=True)
 
@@ -33,7 +33,7 @@ def _names(page):
 
 def _saved(conn, ids):
     names = {f"task:{key}": name for name, key in ids.items()}
-    return "".join(names.get(key, "") for key in json.loads(store.get_setting(conn, top_board.ORDER, "[]")))
+    return "".join(names.get(key, "") for key in json.loads(store.get_setting(conn, tasks.BACKLOG_ORDER, "[]")))
 
 
 def _until(page, expect, conn, ids, order):
@@ -90,6 +90,7 @@ def test_the_keyboard_and_the_menu_put_a_card_in_order(backlog):
     page.keyboard.press("m")
     menu = page.locator(".board-move")
     expect(menu).to_contain_text("It is number 4 of 4 in its group.")
+    expect(menu.locator(".note")).to_have_text("The task list and the reports of the dispatcher follow this order. Nothing is handed out by itself.")
     menu.get_by_role("button", name="Down", exact=True).click(force=True)  # it is the last one
     expect(menu).to_be_visible()
     menu.get_by_role("button", name="Up", exact=True).click()
@@ -143,7 +144,39 @@ def test_only_a_connected_browser_puts_the_backlog_in_order(browser_api, seeded)
     for wrong in ([], ["task:0"], ["task:1", "task:1"], ["session:a"], [1], "task:1", ["goal:a b"], [f"task:{n}" for n in range(1, 502)], [["task:1"]]):
         assert post(wrong) == 400, wrong
     assert post(["task:2", "goal:ship"]) == 200 and post(["task:3", "task:2"]) == 200
-    assert top_board.order(conn) == ["task:3", "task:2", "goal:ship"]
+    assert tasks.backlog_order(conn) == ["task:3", "task:2", "goal:ship"]
     with conn:
-        store.set_setting(conn, top_board.ORDER, "{broken")
-    assert top_board.order(conn) == [] and _board(browser_api)
+        store.set_setting(conn, tasks.BACKLOG_ORDER, "{broken")
+    assert tasks.backlog_order(conn) == [] and _board(browser_api)
+
+
+def test_the_task_list_and_the_summary_say_the_order_of_the_board(browser_api, seeded, monkeypatch):  # noqa: F811
+    from stoner import periodic_check
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        conn.execute("DELETE FROM task")
+        store.set_setting(conn, "lang", "en")
+        _claude_session(conn, "gone", now - 900, "gone")
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='gone'", (now - 600,))
+        _claude_session(conn, "busy", now, "busy")
+        ids = {}
+        for n, (name, owner, state) in enumerate((("a", None, "working"), ("b", None, "working"), ("left", "gone", "working"), ("taken", "busy", "working"),
+                                                  ("mine", None, "waiting-user"), ("new", None, "working"))):
+            task = tasks.add(conn, name, now - 100 + n, owner=owner, state=state)
+            ids[name] = getattr(task, "id", task)
+    said = lambda: [line for line in tasks.render(conn, time.time()).splitlines() if "Hand out" in line]
+    assert said() == [] and json.loads(tasks.as_json(conn, now))["backlog_order"] == []
+    with conn:
+        store.set_setting(conn, tasks.BACKLOG_ORDER, json.dumps([f"task:{ids[name]}" for name in ("left", "a", "taken", "b")]))
+    order = [ids[name] for name in ("new", "a", "b", "left")]
+    line = "Hand out in this order (set on the board): " + " → ".join(f"#{key}" for key in order)
+    assert said() == [line] and json.loads(tasks.as_json(conn, now))["backlog_order"] == order
+    assert line in periodic_check._progress(store.db_path(), now)
+    backlog = [card["task"] for card in _board(browser_api)[0]["cards"] if card["column"] == "backlog" and card.get("task")]
+    assert sorted(backlog) == sorted(order)
+    assert [key for key in backlog if key != ids["left"]] == order[:3]  # the page puts what an agent left under its own heading
+    with conn:
+        for n in range(12):
+            tasks.add(conn, f"more {n}", now + n)
+    assert said()[0].count("→") == 9 and said()[0].endswith(" · 6 more")

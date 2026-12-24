@@ -267,8 +267,9 @@ pub fn status_board(conn: &Connection, now: f64, en: bool) -> Result<String> {
     let tx = conn.unchecked_transaction()?;
     if exists(&tx, "SELECT 1 FROM assignment WHERE ended_at IS NULL
         UNION ALL SELECT 1 FROM remote_ask WHERE state='sent' AND kind='permission'
-        UNION ALL SELECT 1 FROM setting WHERE key GLOB 'approval_inbox_*' AND value='ledger' LIMIT 1", [])? {
-        return delegate("live approvals, pending memos, or assignments");
+        UNION ALL SELECT 1 FROM setting WHERE key GLOB 'approval_inbox_*' AND value='ledger'
+        UNION ALL SELECT 1 FROM setting WHERE key='board_backlog_order' LIMIT 1", [])? {
+        return delegate("live approvals, pending memos, assignments, or an order of the backlog");
     }
     let mut memos = tx.prepare("SELECT kind,body FROM memo WHERE done_at IS NULL")?;
     for row in memos.query_map([], |row| {

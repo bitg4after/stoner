@@ -22,7 +22,7 @@ const boardMoves = (() => {
       note: {finish: "할 일만 끝냅니다. 에이전트는 멈추지 않습니다.", merge: "디스패처에게 요청만 보냅니다. 머지 승인은 지금처럼 승인 대화에서 합니다.",
         assign: "디스패처가 에이전트를 골라 맡깁니다. push, PR, 머지 승인은 들어 있지 않습니다."},
       partly: n => `할 일 ${n}개는 끝냈습니다.`, left: {changed: title => `${title}: 그사이 카드가 바뀌어 옮기지 않음`, asleep: title => `${title}: 창이 쉬는 동안이라 옮기지 않음`}, changed: "보고 있던 사이에 이 카드가 바뀌었습니다. 아무것도 하지 않았습니다.",
-      order: (n, all) => `이 묶음 ${all}개 중 ${n}번째입니다.`, to: {top: "맨 위로", up: "위로", down: "아래로", bottom: "맨 아래로"}, place: n => `${n}번째로 옮기기`,
+      order: (n, all) => `이 묶음 ${all}개 중 ${n}번째입니다.`, to: {top: "맨 위로", up: "위로", down: "아래로", bottom: "맨 아래로"}, follows: "디스패처가 보는 할 일 목록과 정기 보고도 이 순서를 따릅니다. 자동으로 맡기지는 않습니다.", place: n => `${n}번째로 옮기기`,
       placed: (n, all) => `${all}개 중 ${n}번째로 옮겼습니다.`, unplaced: "순서를 바꾸지 못했습니다.",
       did: {finish: title => `${title}: 할 일을 끝냄`, again: title => `${title}: 백로그에 다시 둠`, merge: title => `${title}: 머지를 요청함`, assign: title => `${title}: 배정을 요청함`},
       merge: list => `[보드] PR 머지 요청\n${list}\n\n이 메시지는 머지 승인이 아닙니다. 지금 절차대로 승인 대화를 열어 주세요.`,
@@ -42,7 +42,7 @@ const boardMoves = (() => {
       note: {finish: "Only the task is finished. The agent is not stopped.", merge: "This only asks the dispatcher. The merge is approved separately, as always.",
         assign: "The dispatcher picks an agent. This does not approve a push, a pull request or a merge."},
       partly: n => `${n} task${n > 1 ? "s were" : " was"} finished.`, left: {changed: title => `${title}: the card changed meanwhile, so it was not moved`, asleep: title => `${title}: the page was asleep, so it was not moved`}, changed: "This card changed while you were looking at it. Nothing was done.",
-      order: (n, all) => `It is number ${n} of ${all} in its group.`, to: {top: "To the top", up: "Up", down: "Down", bottom: "To the bottom"}, place: n => `Make it number ${n}`,
+      order: (n, all) => `It is number ${n} of ${all} in its group.`, to: {top: "To the top", up: "Up", down: "Down", bottom: "To the bottom"}, follows: "The task list and the reports of the dispatcher follow this order. Nothing is handed out by itself.", place: n => `Make it number ${n}`,
       placed: (n, all) => `Now number ${n} of ${all}.`, unplaced: "The order could not be changed.",
       did: {finish: title => `${title}: task finished`, again: title => `${title}: back in the backlog`, merge: title => `${title}: merge requested`, assign: title => `${title}: agent requested`},
       merge: list => `[Board] Merge request\n${list}\n\nThis message does not approve the merge. Please open the usual approval.`,
@@ -315,7 +315,7 @@ const boardMoves = (() => {
           box.close();
           step(id, key);
         }, {"aria-disabled": off && "true"});
-      }))), make("p", {}, say.where), make("ul", {}, COLUMNS.map(column => {
+      })), card.task && make("p", {class: "note"}, say.follows)), make("p", {}, say.where), make("ul", {}, COLUMNS.map(column => {
       const {kind, why} = rule(card, column);
       return make("li", {}, button("to:" + column, hooks.name(column), () => { if (kind) go(card, column); }, {"aria-disabled": why && "true", "aria-describedby": "board-to-" + column}),
         make("span", {id: "board-to-" + column}, why || say.can[kind]));

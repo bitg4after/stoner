@@ -104,13 +104,12 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
 
 def _board_order(conn, payload: dict) -> dict:
     """What to do first, as the user put it. An order only: nothing is handed out and no task changes."""
-    from stoner import top_board
     ids = payload.get("order")
     if set(payload) != {"order"} or not isinstance(ids, list) or not 0 < len(ids) <= 500 or len({str(key) for key in ids}) != len(ids) or not all(
             isinstance(key, str) and re.fullmatch(r"(?:task:[1-9][0-9]{0,18}|goal:\S{1,64})", key) for key in ids):
         raise ValueError
     # The page sends one group of the column. The others keep their order behind it.
-    store.set_setting(conn, top_board.ORDER, json.dumps([*ids, *(key for key in top_board.order(conn) if key not in ids)][:500], ensure_ascii=False))
+    store.set_setting(conn, tasks.BACKLOG_ORDER, json.dumps([*ids, *(key for key in tasks.backlog_order(conn) if key not in ids)][:500], ensure_ascii=False))
     return {"order": len(ids)}
 
 

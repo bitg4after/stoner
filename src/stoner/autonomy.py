@@ -2,7 +2,7 @@
 import hashlib
 import time
 
-from stoner import goals, guard_exception, mailbox, memo, store
+from stoner import goals, guard_exception, mailbox, memo, store, tasks
 
 LEVELS = ("low", "normal", "high")
 PROTECTED = ("주문", "비용 지출", "계좌", "merge", "삭제", "강제 push", "release", "외부 게시·제출",
@@ -205,8 +205,10 @@ def remind(conn, now):
                 "UPDATE watchdog SET since=? WHERE kind='autonomy' AND ref=? AND since=?", (now, ref, row[0])).rowcount:
             # MCP 메모는 아무 세션이나 남길 수 있으므로 담당자가 쓴 것만 셈
             count = sum(author == sid for _, _, author in _entries(conn, role, row[0], limit=-1))
+            order = role == "dispatcher" and tasks.hand_out_line(conn, tasks.board(conn, now, include_reply=False)[0])
             mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
-                         body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요.")
+                         body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요."
+                         + (f"\n{order}\n맡길 일은 이 순서로 보고하세요. 자동 배정이 아니라 사용자가 보드에서 정한 순서입니다." if order else ""))
     # Avoid acquiring a write lock during an idle watchdog pass.
     stale = [(kind, ref) for kind, ref in conn.execute(
         "SELECT kind,ref FROM watchdog WHERE kind='autonomy' OR (kind='autonomy-context' AND NOT EXISTS "

@@ -7,14 +7,12 @@ pages always count the same requests and answer them through the same routes.
 Cards carry codes and times, not sentences: the page writes the words. Nothing here is more private than what the task,
 session and response lists already show. The operator-only question text is added later (top_history.with_board_questions).
 """
-import json
 import re
 from dataclasses import dataclass
 
 from stoner import answers, assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
 
 BACKLOG, WORK, MINE, REVIEW, DONE = COLUMNS = ("backlog", "work", "mine", "review", "done")
-ORDER = "board_backlog_order"  # setting: ids of backlog cards, what to do first at the top. Only the user changes it (top_web_write)
 UNREAD = 600  # a message that is not read for longer than this needs the user again
 _GOAL_PREFIX = re.compile(r"^\s*\[(?:goal|목표)\s+#[^\]]*\]\s*", re.IGNORECASE)
 
@@ -274,7 +272,7 @@ def snapshot(conn, now, responses) -> dict:
                 session=sid, agent=web._text(info["agent"]), repo=_repo(conn, sid), busy=lanes.view_state(conn, sid, now) == lanes.RUNNING)
     for made in cards.values():
         made["goals"] = [web._text(name) for name in made["goals"]]
-    ranks = {key: at for at, key in enumerate(order(conn))}
+    ranks = {key: at for at, key in enumerate(tasks.backlog_order(conn))}
     return {
         # An agent whose work was finished just now is what the user looks for next, however long it has been silent.
         # Backlog cards that nobody has put in order yet come first: they are new.
@@ -284,14 +282,6 @@ def snapshot(conn, now, responses) -> dict:
         "goals": [web._text(group["name"]) for group in groups],
         "ownActions": len(own),
     }
-
-
-def order(conn) -> list[str]:
-    try:
-        ids = json.loads(store.get_setting(conn, ORDER, "[]"))
-    except ValueError:
-        return []
-    return ids if isinstance(ids, list) and all(isinstance(key, str) for key in ids) else []
 
 
 def _channel(conn, request) -> str:
