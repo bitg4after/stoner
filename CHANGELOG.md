@@ -23,6 +23,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - **Web**: the **Report** counts the sessions that were seen and those that worked in a worktree. Before, it called the second number **Active sessions**.
 - **Web**: when the tab of a worker is not found, the page says that you can still send it a message. Before, it only said that you cannot answer.
 
+### Fixed
+
+- When a launch approved in the run chat could not open its tab, the chat and the dispatcher are told so, with the reason and how to hand the work off again. Before, both read that a worker session was launched.
+
 ## [0.2.29] - 2026-12-25
 
 ### Added
