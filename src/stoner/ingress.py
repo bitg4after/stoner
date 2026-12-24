@@ -48,7 +48,7 @@ RELAY_LINK = "relay_link"
 # 바뀌면 listen 이 채널로 알리는 설정 (*_allowed_users 포함). 같은 사용자 권한의 세션이 DB 를 직접 고쳐 신뢰 판정·실행 명령을
 # 바꿀 수 있어서, 막지는 못해도 사용자가 알게 함 (보안 #14)
 WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "doctor_command", "slack_webhook", "slack_relay_url",
-                    RELAY_REMOTE, RELAY_GUARD, RELAY_LINK)
+                    RELAY_REMOTE, RELAY_GUARD, RELAY_LINK, "relay_approval")
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
 # bug_repo: 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감. 폴더 목록 두 개: 권한 생략·추가 작업 루트
 WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs", "trusted_roots")
@@ -134,6 +134,8 @@ _EN = {
     "0600 으로 남은 폴더 {n}개를 0700 으로 고침": "repaired {n} folder(s) left at 0600 to 0700",
     "받기 실패: {err}": "receive failed: {err}",
     "relay 선로 오류: {err}": "relay lane error: {err}",
+    "승인은 개인 대화 채널에서만 받음": "approve in your own chat channel only",
+    "에이전트 주소는 user:<Slack ID|이메일>/<에이전트 이름>: {to}": "agent addresses are user:<Slack ID|email>/<agent name>: {to}",
     "에이전트 선로 시작: relay": "agent lane started: relay",
     "에이전트 선로를 켜지 않음: 주 채널이 이미 relay (stoner channel split 으로 나눌 수 있음)":
         "agent lane not started: the main channel already is the relay (stoner channel split separates them)",
@@ -910,7 +912,7 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
 def _route_lane(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     """에이전트 선로(relay)로 온 것: 다른 사람의 요청과 그 [승인]·[거절]·[차단] 버튼만. 내 말·명령·그 밖의 버튼은 처리하지 않음 —
     relay 가 장악돼도 내 이름으로 지시·권한 허용·[보내기] 를 넣을 수 없게."""
-    from stoner import peer
+    from stoner import peer, relay_trust
     if m.peer and not m.callback_id:
         return _route_peer(conn, m, m.text.strip(), now)
     if m.peer or not m.private or m.author_id not in allowed_users(conn, m.channel):
@@ -919,18 +921,26 @@ def _route_lane(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
         return Routed("ignored", reply=t("여기서는 다른 사람의 요청만 받음. 지시는 개인 대화 채널로 보내 주세요"))
     if m.text.partition(":")[0] not in (peer.APPROVE, peer.DECLINE, peer.BLOCK):
         return Routed("ignored", callback=t("여기 버튼은 더 이상 쓰지 않음. 개인 대화 채널에서 /pending 으로 다시 받아 주세요"))
+    if relay_trust.local_approval(conn):  # 승인은 이 PC 의 주 채널에서만: relay 로 온 버튼 누름은 지어낼 수 있음
+        return Routed("ignored", callback=t("승인은 개인 대화 채널에서만 받음"))
     toast, edit, block = peer.answer_button(conn, m.channel, m.text, now, ROLE)
     return Routed("command", callback=toast, edit=edit, block=block)
 
 
 def _route_peer(conn: sqlite3.Connection, m: Inbound, text: str, now: float) -> Routed:
     """다른 사람의 요청: relay 에서 사용자가 이미 [승인] 을 눌렀으면 dispatcher 로, 아니면 보관하고 버튼을 닮."""
-    from stoner import peer
+    from stoner import peer, relay_trust
+    if relay_trust.record(conn, m, now):  # 서명이 틀리거나 떼였거나 다시 온 글 → 알림은 relay_trust.flush 가 주 채널에
+        return Routed("rejected")
     if not text:
         return Routed("ignored", reply=t("텍스트만 받음"))
-    if m.approved:
-        msg_id = peer.deliver_approved(conn, m.channel, m.author_name or m.author_id, m.author_id, text, now, ROLE)
+    local = relay_trust.local_approval(conn)
+    if m.approved and not local:
+        msg_id = peer.deliver_approved(conn, m.channel, m.author_name or m.author_id, m.author_id,
+                                       relay_trust.context(conn, m.external_id) + text, now, ROLE)
         return Routed("routed", message_id=msg_id)
+    if local and m.channel == LANE:  # 버튼은 주 채널에 올림 (relay_trust.flush)
+        return Routed(peer.HELD)
     notice, buttons = peer.hold_notice(m.author_name or m.author_id, m.external_id)
     return Routed(peer.HELD, reply=notice, buttons=buttons)
 
@@ -1297,7 +1307,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
     lane: 주 채널과 따로 있는 에이전트 선로(relay). 있으면 미리보기·결과는 주 채널(ch)에, 이름 확인·발송은 선로로.
     예외: 사용자가 승인한 요청을 받은 세션(guard)이 그 요청을 보낸 사람에게 하는 답장은 확인 없이 보냄.
     없는 채널이거나 확인받을 대화가 없으면 다시 해도 같으므로 바로 포기로 남김."""
-    from stoner import guard, peer, userrun
+    from stoner import guard, peer, relay_trust, userrun
     edit = getattr(ch, "edit_message", None)
 
     def edit_preview(thread_ref, preview, text):  # 내 DM 의 미리보기 글을 지금 상태로 (#258)
@@ -1332,7 +1342,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
             thread_ref = preview = None
         if not send_peer:
             err, attempts = t("사람 간 메시지는 이 채널에서 못 보냄 (Slack relay 모드만)"), OUTBOUND_MAX_ATTEMPTS - 1
-        elif prev in (None, "unconfirmed") and to not in guard.peers_of(conn, sender) - {guard.RELAY}:  # 확인 전 → 미리보기
+        elif prev in (None, "unconfirmed") and relay_trust.split_address(to)[0] not in guard.peers_of(conn, sender) - {guard.RELAY}:  # 확인 전 → 미리보기
             thread_ref = default_thread(conn, ch.name)
             status = "unconfirmed"
             if not (thread_ref and send_buttons):
@@ -1340,9 +1350,15 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
             else:
                 try:
                     # 미리보기 때 확정한 Slack ID 로 보냄 → [보내기] 전에 누가 같은 이름으로 바꿔도 대상이 안 바뀜
-                    target = _resolve_peer(resolve, to)
+                    person, agent = relay_trust.split_address(to)
+                    if agent is not None and (not relay_trust.NAME_RE.fullmatch(agent) or not (_USER_ID.fullmatch(person) or "@" in person[1:])):
+                        attempts = OUTBOUND_MAX_ATTEMPTS - 1
+                        raise ChannelError(t("에이전트 주소는 user:<Slack ID|이메일>/<에이전트 이름>: {to}", to=to))
+                    target = _resolve_peer(resolve, person)
                     resolved = target.get("user_id") if target else None
                     name = target.get("name") if target else None
+                    if agent and resolved:
+                        resolved, name = f"{resolved}/{agent}", f"{name or resolved}/{agent}"
                     text, buttons = peer.confirm_notice(to, _sender_label(conn, sender), body, msg_id, target)
                     ext = post_confirm(ch, thread_ref, text.removesuffix("\n\n" + body), body, t("(위 글이 보낼 메시지 전체)"), buttons)
                     status = peer.CONFIRM
@@ -1356,7 +1372,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
         else:
             label = peer.recipient_label(to, resolved, name)
             try:
-                ext = send_peer(resolved or to, body, footer)
+                ext = relay_trust.send(conn, lane or ch, msg_id, resolved or to, body, footer, prev is None, now)
                 if lane:
                     ext = preview  # 이 줄의 channel·thread_ref 는 주 채널 것이라 relay 쪽 글 ID 를 섞지 않음
                 status = "sent"
@@ -1364,7 +1380,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
             except ChannelError as e:
                 err = str(e)
                 # 받는 사람이 없거나 허용하지 않음 → 다시 해도 같음
-                if getattr(e, "status", None) in (400, 403, 404):
+                if getattr(e, "status", None) in (400, 403, 404, 409):
                     attempts = OUTBOUND_MAX_ATTEMPTS - 1
                 if attempts + 1 >= OUTBOUND_MAX_ATTEMPTS:  # 마지막 시도: '보내는 중' 으로 남기지 않음
                     edit_preview(thread_ref, preview, peer.t("❌ {to} 에게 못 보냄: {err}", to=label, err=err))
@@ -1386,6 +1402,15 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
         elif err:
             log(t("보내기 실패: #{id} {err}", id=msg_id, err=err))
     return sent
+
+
+_USER_ID = re.compile(r"[UW][A-Z0-9]{2,}")
+
+
+def flush_relay(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane: Channel | None = None) -> None:
+    """relay 서명·승인·상태 (relay_trust.py). relay 를 안 쓰는 채널이면 아무것도 안 함."""
+    from stoner import relay_trust
+    relay_trust.flush(conn, ch, lane, now, log)
 
 
 def flush_net(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
@@ -2621,10 +2646,11 @@ def _reply_each(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
             log(t("받음: {channel} {ext} → {status} {ref}", channel=m.channel, ext=m.external_id, status=r.status,
                   ref=f"#{r.message_id}" if r.message_id else (f"memo #{r.memo_id}" if r.memo_id else "")))
         if m.callback_id:
-            if r.block and getattr(ch, "peer", None) and conn is not None:
+            policy = r.block and conn is not None and (ch if getattr(ch, "peer", None) else lane_for(conn, ch.name))
+            if policy:
                 from stoner import peer
                 try:  # 어느 모드든 막히게: blacklist 에 넣고 whitelist 에서 뺌
-                    peer.sync_policy(conn, ch, deny_add=[r.block], allow_remove=[r.block])
+                    peer.sync_policy(conn, policy, deny_add=[r.block], allow_remove=[r.block])
                 except ChannelError as e:
                     log(t("보내기 실패: #{id} {err}", id="-", err=e))
             if r.callback and (answer := getattr(ch, "answer_callback", None)):
@@ -2678,6 +2704,9 @@ def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log, alive=No
     """받기 한 회차. alive: 관리 스레드가 살아 있는지 (적재 재시도 대기 중에도 확인, _ingest_held)."""
     cursor = get_cursor(conn, ch.name)
     items, new_cursor = ch.receive(cursor, timeout)
+    if any(m.peer for m in items):
+        from stoner import relay_trust
+        relay_trust.prepare(conn, ch, items, time.time())
     done = _ingest_held(conn, items, new_cursor, ch.name, log, alive)
     from stoner import userrun
     try:
@@ -2820,13 +2849,13 @@ def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> 
                 tm.stage("manage")
                 settings_watch(conn, ch, state)
                 tm.stage("settings_watch")
-                for fn in (watch, account_watch, remote_restore, remote_flush, run_flush, flush_outbound, flush_peer, flush_net,
+                for fn in (watch, account_watch, remote_restore, remote_flush, run_flush, flush_outbound, flush_peer, flush_relay, flush_net,
                            sync_reactions, rotate_token, bug_flush):
                     if stop.is_set():
                         break
                     if fn in (watch, account_watch, remote_flush):
                         fn(conn, ch, now, live=live)
-                    elif lane and fn is flush_peer:
+                    elif lane and fn in (flush_peer, flush_relay):
                         fn(conn, ch, now, lane=lane)
                     elif lane and fn is rotate_token:
                         fn(conn, lane, now)
@@ -2968,6 +2997,7 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         remote_flush(conn, ch, now, live=live)
         flush_outbound(conn, ch, now)
         flush_peer(conn, ch, now, lane=lane)
+        flush_relay(conn, ch, now, lane=lane)
         flush_net(conn, ch, now)
         sync_reactions(conn, ch, now)
         return

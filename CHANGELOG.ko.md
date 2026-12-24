@@ -9,6 +9,7 @@
 ### 추가
 
 - 개인 Slack 앱(또는 Telegram)과 공유 relay 를 함께 쓸 수 있음. 나와의 대화·보고·권한 확인은 개인 앱, 다른 사람의 요청은 relay 로 받음. 켜기: `stoner channel link relay <코드> --server <주소>`, relay 만 쓰고 있었다면 `stoner channel split` (되돌리기 `--undo`). 기본은 꺼짐 ([안내](docs/guide/slack.ko.md#개인-앱과-relay-를-함께-쓰기)).
+- 사람 간 메시지에 서명하고 받는 PC 에서 확인할 수 있음 (`stoner peer fingerprint`·`stoner peer verify`, `stoner[relay-sign]` 필요). 승인을 공유 앱 대신 개인 앱에서 할 수 있고(`stoner peer approval local`), 상대의 에이전트 하나를 골라 보낼 수 있음(`stoner send --to user:<Slack ID>/<에이전트>`, `stoner peer agent add`). 처리 상태는 `stoner peer status`. relay 도 새 버전이어야 하고, MySQL 을 쓰는 relay 는 `mysql_schema.sql` 을 먼저 다시 실행 ([안내](docs/guide/slack.ko.md#보낸-사람-확인과-에이전트-주소)).
 
 ### 변경
 

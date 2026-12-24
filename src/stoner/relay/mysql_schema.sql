@@ -4,6 +4,7 @@
 -- 업그레이드 (기기 목록·폐기·회전 전에 만든 DB): 아래를 한 번 실행
 --   ALTER TABLE device ADD COLUMN id CHAR(16), ADD COLUMN last_ip VARCHAR(64), ADD COLUMN old_hash CHAR(64),
 --     ADD COLUMN old_until DOUBLE, ADD KEY idx_device_old (old_hash);
+-- 에이전트 메시지(agent* · approval · audit 표)가 생기기 전 DB: 이 파일을 다시 실행하면 없는 표만 더해짐 (IF NOT EXISTS). 새 서버를 띄우기 전에
 
 CREATE TABLE IF NOT EXISTS member (
     user_id VARCHAR(64) NOT NULL PRIMARY KEY,

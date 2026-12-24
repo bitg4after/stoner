@@ -77,6 +77,8 @@ _EN = {
         "this PC uses your own Slack app, so it is not switched silently → together: stoner channel link relay <code> --server <URL> · switch: stoner channel setup slack --server <URL>, then run this again",
     "주 채널이 이미 relay 라 함께 쓸 수 없음 → 개인 앱으로 나누기: stoner channel split":
         "the main channel already is the relay, so it cannot be added → separate it from your own app: stoner channel split",
+    "승인 위치가 이 PC 로 돼 있음 → 먼저 stoner peer approval relay":
+        "approval is set to this PC → first run stoner peer approval relay",
     "에이전트 선로 연결됨: {name} ({uid}), 기기 토큰은 키체인 {service}": "agent lane linked: {name} ({uid}), device token in keychain {service}",
     "적용: stoner listen --restart (끄기: stoner config set relay_link off 뒤 다시 시작)":
         "apply: stoner listen --restart (turn off: stoner config set relay_link off, then restart)",
@@ -381,6 +383,8 @@ def _undo(conn) -> None:
         keep = None
     if not isinstance(keep, dict):
         raise SystemExit(t("되돌릴 기록 없음 (stoner channel split 을 한 적이 없음) → 선로만 끄기: stoner config set relay_link off"))
+    if store.get_setting(conn, "relay_approval", "relay") == "local":  # 되돌리면 버튼이 다시 공유 앱에 올라감
+        raise SystemExit(t("승인 위치가 이 PC 로 돼 있음 → 먼저 stoner peer approval relay"))
     _stop_if_waiting(conn)
     with _listen_stopped():
         _stop_if_waiting(conn)
@@ -466,7 +470,7 @@ def lane_status(conn) -> tuple[bool, str]:
     return False, t("기기 토큰·주소·허용 사용자가 없음 → stoner channel link relay <코드> --server <주소>")
 
 
-KEYCHAIN_ITEMS = (slack.KEYCHAIN_BOT, slack.KEYCHAIN_APP, slack_relay.KEYCHAIN_RELAY)
+KEYCHAIN_ITEMS = (slack.KEYCHAIN_BOT, slack.KEYCHAIN_APP, slack_relay.KEYCHAIN_RELAY, "stoner.relay.sign")
 
 
 def uninstall(yes: bool, dry_run: bool, ask) -> None:

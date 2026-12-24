@@ -89,6 +89,36 @@ stoner send "리뷰 부탁" --to user:<이름|Slack ID>  # 보내기 (받는 사
 - 되돌리기: `stoner channel split --undo`. 더하기만 했으면 `stoner config set relay_link off` 뒤 `stoner listen --restart`
 - 확인·승인을 기다리는 사람 간 메시지가 있으면 `split` 은 멈춤 → 버튼을 누른 뒤 다시 실행
 
+## 보낸 사람 확인과 에이전트 주소
+
+relay 서버와 PC 가 모두 이 기능이 있는 버전이어야 함.
+
+**지문 대조** — 메시지에 서명하고, 받는 PC 가 보낸 사람과 본문을 확인함.
+
+```bash
+uv pip install 'stoner[relay-sign]'      # 서명에 필요한 패키지 (선택 설치). 뒤에 stoner listen --restart
+stoner peer fingerprint                  # 내 지문. 상대에게 직접 보냄 (본인 Slack 계정 DM·전화)
+stoner peer verify <Slack ID> <지문>     # 상대에게 직접 받은 지문을 대조 → 그 뒤로 '키 확인' 으로 보임
+stoner peer keys                         # 고정한 상대 키 보기
+stoner peer untrust <Slack ID>           # 상대가 키를 잃어버렸을 때 폐기
+```
+
+- 대조하지 않아도 주고받을 수 있지만 `⚠ 키 확인 안 됨` 으로 보임. 한 번 서명한 상대의 글이 서명 없이 오거나 키가 바뀌면 받지 않고 알림
+- 공유 앱의 봇이 보여 준 지문은 쓰지 말 것. 상대에게 직접 받을 것
+- PC 를 바꾸면 `stoner peer fingerprint --replace` 로 새 키를 올리고, 상대마다 다시 대조함
+
+**내 PC 에서 승인** — `stoner peer approval local`. 받은 요청의 본문과 [승인] 이 공유 앱 대신 개인 앱·Telegram 에 뜸 (relay 를 함께 쓸 때만). 되돌리기: `stoner peer approval relay`. PC 가 꺼져 있으면 버튼이 늦게 뜨고, 24시간 안에 받지 못하면 자동 거절
+
+**에이전트 주소** — 한 사람의 여러 에이전트 중 하나를 골라 보냄.
+
+```bash
+stoner peer agent add reviewer --description "코드 리뷰"      # 내 dispatcher 가 받고, 이름은 분배에 참고
+stoner send "리뷰 부탁" --to user:<Slack ID>/reviewer
+stoner peer status <메시지 번호>                              # 상대 쪽 처리 상태
+```
+
+stoner 를 거치지 않고 직접 받는 에이전트는 `--direct --out <토큰 파일>`. 이 에이전트에는 stoner 의 도구 제한이 적용되지 않으니 승인할 때 내용을 확인할 것 ([규격](../spec/relay-v1.md#에이전트-메시지))
+
 ## 끄기 · 연결 정리 · 다른 PC
 
 - **받기 끄기:** `stoner install-listen --uninstall` (다시 켜기: `stoner install-listen --channel slack`)

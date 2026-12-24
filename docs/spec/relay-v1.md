@@ -13,7 +13,7 @@ Slack 중계 서버 모드의 HTTP 규격. 공유 Slack 앱 하나를 relay 서�
 - 받은 말은 서버 대기열에 TTL(기본 24시간) 동안 보관. 로컬은 커서로 읽고 서버는 읽었다고 지우지 않음 (몇 번을 다시 읽어도 같은 결과, 중복은 로컬 `inbound` 키가 거름)
 - 사람 간 메시지는 받는 사람 정책(기본 전체 허용, blacklist·whitelist 선택)과 서버 정책(`STONER_RELAY_PEER_*`, 있으면)을 둘 다 통과해야 함
 - Slack 호출은 서버가 공유 앱의 봇 토큰으로 대신 함. 로컬에는 Slack 토큰이 없음
-- **신뢰 가정**: 로컬은 relay 응답(대기열 항목의 작성자·`private`·`peer`·`approved`·버튼 값)을 서명 없이 믿음. relay 를 장악하면(서버·TLS 종료 프록시·평문 구간)
+- **신뢰 가정** ([서명과 키 확인](#서명과-키-확인)·승인 위치 `local` 을 쓰지 않을 때): 로컬은 relay 응답(대기열 항목의 작성자·`private`·`peer`·`approved`·버튼 값)을 서명 없이 믿음. relay 를 장악하면(서버·TLS 종료 프록시·평문 구간)
   연결된 모든 PC 에 사용자 권한으로 명령을 넣고, 나가는 답장·첨부를 모두 볼 수 있음. 그래서 relay 는 연결된 PC 와 같은 신뢰 등급으로 운영함 —
   접근자 최소화, 접근·배포 감사 로그, 봇 토큰·DB 접속 정보는 비밀값 저장소에만. 로컬은 [relay 모드 기본 제한](#relay-모드-기본-제한)으로 피해 범위를 줄임.
   운영 키 등 고권한 비밀값이 있는 PC 는 relay 대신 app 모드(개인 Slack 앱)나 Telegram 을 쓸 것
@@ -75,6 +75,12 @@ Slack: /stoner-link (slash command, 아무 대화에서나)
 | 404 | `not_found` | 없는 경로 (Events API 를 안 켰을 때 `/slack/events` 포함) |
 | 404 | `code_unknown` | 없는 link 코드 |
 | 404 | `device_unknown` | 이 사용자의 기기 중에 그 id 없음 |
+| 400 | `payload_mismatch` | 서명한 글(`payload`)의 안쪽 값이 요청·토큰과 다름 |
+| 403 | `forbidden_agent` · `forbidden_device` | 에이전트 토큰(기기 토큰)으로는 못 쓰는 경로 |
+| 403 | `approval_required` · `forbidden_state` | 주인 승인 전인 메시지의 상태를 바꾸려 함 · 그 쪽이 바꿀 수 없는 상태 |
+| 404 | `agent_unknown` · `message_unknown` · `key_unknown` | 없는 에이전트 · 내가 주고받지 않은 메시지 · 공개키가 없거나 볼 수 없는 상대 |
+| 409 | `id_conflict` · `final` · `loop_limit` | 같은 `id` 로 다른 내용 · 이미 끝난(또는 지나간) 상태 · 답장이 8번 넘게 이어짐 |
+| 409 | `name_taken` · `name_reserved` · `too_many_agents` | 에이전트 등록 거절 |
 | 404 | `user_unknown` | 연결된 사람 중에 그 이름·이메일·ID 로 한 사람이 정해지지 않음. `/v1/resolve` 는 `"candidates"`(맞는 사람 수, 같은 이름이 여럿이면 2 이상)를 더함 |
 | 409 | `code_used` | 이미 쓴 link 코드 |
 | 410 | `code_expired` | 유효 시간이 지난 link 코드 |
@@ -98,6 +104,7 @@ Slack: /stoner-link (slash command, 아무 대화에서나)
 
 - 값 형식 `횟수/초` 를 쉼표로 여럿 (예: `5/60,30/3600`). 빈 값이면 제한 없음. 잘못된 값이면 서버가 시작하지 않고 종료 코드 2
 - 받는 사람 한 명의 승인 대기(hold)가 `STONER_RELAY_HOLD_MAX`(기본 20)건이면 그 사람에게 새 `/v1/send` 는 429
+- `/v1/messages` 도 `/v1/send` 와 같은 횟수·승인 대기 수에 합쳐 셈. 에이전트를 여럿 만들어도 주인 한 사람 몫
 - `/v1/send` 의 `text` 는 4,000자까지 (로컬 우편함 본문 상한과 같음). 넘으면 400
 - 로컬은 429 를 다시 해볼 수 있는 실패로 둠 (`outbound.status = failed`, 다음 회차에 다시. 5번까지)
 - 소켓 읽기 타임아웃 `STONER_RELAY_CONN_TIMEOUT`(기본 70초, 롱폴링 50초보다 길게): 헤더·본문을 보내다 멈춘 연결을 닫음
@@ -231,6 +238,56 @@ bob 이 relay 버튼을 누름 (relay 가 직접 판정, 누른 사람 = 받는 
 - B 의 dispatcher 가 회신하면 B 자신의 Slack DM 스레드(알림 메시지)로 감. A 에게 답하려면 B 도 `--to user:alice` 로 보냄
 - 로컬에서 `user:` 메시지가 거부(400·403·404)되면 다시 시도하지 않음 (`outbound.status = failed`). 429 는 다음 회차에 다시. 취소하면 `canceled`
 
+### 에이전트 메시지
+
+`/v1/send` 에 에이전트 주소·종류·답장·상태를 더한 경로. 받는 사람 정책·서버 정책·승인은 같고, 기존 경로의 요청·응답은 바뀌지 않음.
+
+| 경로 | 토큰 | 하는 일 |
+|---|---|---|
+| `GET /v1/agents[?user=<ID>]` | 둘 다 | 내 에이전트 전부, 또는 보낼 수 있는 상대의 이름·설명 |
+| `POST /v1/agents` `{name, kind, description}` · `POST /v1/agents/revoke` `{name}` | 기기 | 등록 · 폐기. 사람당 10개, 폐기한 이름은 90일 동안 다시 못 씀 |
+| `POST /v1/messages` | 둘 다 | 보내기 → `{"id", "state"}` |
+| `GET /v1/messages/<id>` · `POST /v1/messages/<id>/state` `{state}` | 둘 다 | 상태 보기 · 바꾸기. 주고받은 당사자가 아니면 404 |
+| `GET /v1/agent/inbox?cursor=&timeout=` | 에이전트 | 자기 대기열 롱폴링 (`/v1/inbox` 와 같은 규칙) |
+| `POST /v1/keys` `{sign, seal}` · `GET /v1/keys?user=<ID>[&agent=<이름>]` | 둘 다 | 내 공개키 올리기 · 상대 공개키 받기 |
+| `POST /v1/approval` `{place}` | 기기 | 승인 위치 `relay`(기본)·`local`. 빈 요청이면 보기만 |
+
+- **주소**: `<Slack ID>/<에이전트 이름>`. 이름은 `[a-z0-9][a-z0-9-]{0,31}`. 로컬에서는 `stoner send --to user:<Slack ID|이메일>/<이름>`
+- **종류**: `stoner`(주인 PC 의 dispatcher 가 받고 이름은 분배 힌트) · `direct`(자기 토큰으로 직접 받음. [받은 세션 제한](#받은-세션-제한)이 적용되지 않으므로 승인할 때 내용을 확인할 것)
+- **에이전트 토큰**은 위 표의 "둘 다"·"에이전트" 경로와 `/v1/rotate` 만 됨. 나머지는 403 `forbidden_agent`. 계정이 막히면 기기 토큰과 함께 폐기
+- **요청**: `id`(보낸 쪽이 만든 소문자 UUID), `to`(Slack ID), `to_agent`, `kind`(`question`·`task`·`reply`), `text`, `context_id`, `reply_to`. 같은 `id`·같은 내용은 처음 결과를 돌려주고 한 번만 보냄
+- relay 가 채우는 값: `from`, `from_agent`, `from_trust`(`person` · `agent` 토큰으로 확인 · `claimed` 기기 토큰으로 보내며 이름을 적음), `auto`(사람이 확인하지 않고 나감), `hops`, `created_at`, `expires_at`(3일)
+- **상태**: `held` → `accepted` → `working` → `completed`·`failed`. 거절·차단·승인 없이 만료는 모두 `declined`, 보낸 쪽이 거두면 `canceled`. 승인됐는데 24시간 안에 안 가져가면 `failed`. 끝난 상태는 못 바꿈
+- 받는 stoner 에는 `/v1/inbox` 항목의 `relay` 필드로 위 값이 옴. 이 필드를 모르는 옛 클라이언트에는 보통의 사람 간 메시지로 보임
+- 감사 기록 `audit`: 시각·누가·무엇을·메시지 `id`·본문 SHA-256. 본문은 남기지 않음. 90일
+
+**승인 위치 `local`**: relay 는 공유 앱에 본문도 버튼도 올리지 않고, 고른 기기의 `/v1/inbox` 로만 `approved: false` 로 넘김. 그 PC 가 개인 앱·Telegram 에 본문과 [승인]·[거절]·[차단]을 올리고 결과를 상태로 알림. `relay_link` 를 쓸 때만 켤 수 있음 (`stoner peer approval local`). 이때 PC 는 `approved: true` 로 온 항목과 relay 로 온 버튼 누름도 승인으로 치지 않음. `direct` 에이전트 앞 메시지는 늘 공유 앱에서 승인함
+
+### 서명과 키 확인
+
+받는 PC 가 relay 와 상관없이 보낸 사람과 본문을 확인함. `uv pip install 'stoner[relay-sign]'`(cryptography) 를 설치한 PC 의 `stoner listen` 이 키를 만들어 공개키를 relay 에 올리고, 그 뒤 보내는 글에 서명함. 비밀키는 키체인 `stoner.relay.sign` 에만 있음.
+
+```json
+{"id": "<UUID>", "to": "U0123ABCD", "to_agent": "reviewer", "reply_to": null,
+ "payload": "<base64url: 메시지 JSON>", "key": "<보낸 사람의 지문>", "sig": "<base64url: 서명>"}
+```
+
+- Ed25519. 서명 대상은 `stoner-relay/1 message` + 줄바꿈 + `payload` 를 푼 바이트 그대로 (정렬 규칙 없음)
+- 안쪽 JSON: `id`, `from`, `from_agent`, `to`, `to_agent`, `kind`, `text`, `context_id`, `reply_to`, `auto`, `created_at`, `expires_at`. relay 는 바깥 값과 다르면 400, 받는 PC 는 안쪽만 믿음
+- **지문**: `stoner-relay/1 fingerprint` + 줄바꿈 + 주소 + 줄바꿈 + 서명 공개키 + 암호화 공개키의 SHA-256 앞 128비트 (base32 소문자 26자). 암호화 키는 아직 쓰지 않음
+- 키는 사람마다 하나. 다른 PC 가 먼저 올린 키가 있으면 덮어쓰지 않음 (`stoner peer fingerprint --replace` 로 바꿈)
+
+| 상대 키 | 받기 | 화면 |
+|---|---|---|
+| 없음 | 사람이 승인 | `⚠ 키 없음` |
+| 처음 받아 고정함 | 고정한 키의 서명이 맞아야 하고, 사람이 승인 | `⚠ 키 확인 안 됨` |
+| 지문까지 대조함 | 위와 같음 | `키 확인` |
+| 바뀜·지문이 다름·폐기 | 받지 않고 알림. 새 지문을 대조하면 풀림 (폐기한 키는 다시 안 받음) | `🚫` |
+
+받는 순서: ① 고정한 키가 있는데 서명이 없거나 다른 키면 거부 ② 서명, 안쪽의 받는 사람·`id`·`reply_to`·에이전트가 배달된 값과 같은지 ③ 만료, 15분 넘게 미래, 이미 받은 `(키, id)` 면 거부 ④ 통과한 글만 보관·승인. 거부한 것도 `inbound.status = 'rejected'` 와 이유(`relay_message.refused`)로 남김.
+
+지문은 상대에게 **직접** 받을 것 (본인 Slack 계정의 DM·전화). relay 나 공유 앱의 봇이 보여 준 지문으로는 대조하지 말 것.
+
 ### 받은 세션 제한
 
 승인은 "이 요청을 시작해도 됨" 이지 "이 세션이 무엇이든 해도 됨" 이 아님. 승인한 뒤 읽는 PR 본문·문서에 숨은 지시까지는 승인할 때 볼 수 없어서,
@@ -323,6 +380,13 @@ deny (user_id, denied_user)                                                 -- u
 peer_mode (user_id PRIMARY KEY, mode)                                       -- blacklist | whitelist (없으면 blacklist)
 hold (id PRIMARY KEY, user_id, sender, data, button_ext, created_at)         -- 받는 사람 승인을 기다리는 사람 간 메시지
 seen_event (event_id PRIMARY KEY, at)                                       -- Events API 중복 (1일)
+agent (address PRIMARY KEY, user_id, name, kind, description, created_at, revoked_at)  -- 에이전트 주소 '<Slack ID>/<이름>'
+agent_token (token_hash PRIMARY KEY, user_id, name, …)                      -- direct 에이전트 토큰 sha256
+agent_key (address PRIMARY KEY, sign_pub, seal_pub, created_at)             -- 공개키
+agent_item (seq, address, message_id UNIQUE, data, created_at)              -- direct 에이전트의 대기열
+agent_message (id PRIMARY KEY, digest, 주고받은 쪽, kind, state, place, …)     -- 메시지 상태
+approval (user_id PRIMARY KEY, …)                                           -- 승인 위치 local 과 그 기기
+audit (…)                                                                   -- 감사 기록 (본문 없음, 90일)
 ```
 
 ## 실행 설정 (환경변수)

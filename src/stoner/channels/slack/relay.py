@@ -111,6 +111,8 @@ class SlackRelay:
         items = []
         for it in r.get("items") or []:
             data = {k: v for k, v in it.items() if k in _INBOUND_FIELDS}
+            if not isinstance(data.get("relay"), dict):
+                data.pop("relay", None)
             try:
                 items.append(Inbound(channel=self.name, **data))
             except TypeError:  # 필수 필드가 빠진 항목은 건너뜀 (커서는 넘어감)
@@ -154,6 +156,35 @@ class SlackRelay:
 
     def send_peer(self, to: str, text: str, footer: str | None = None) -> str | None:
         return self._call("POST", "/v1/send", {"to": to, "text": text, "footer": footer}).get("external_id")
+
+    # ---------- 에이전트 메시지 (relay-v1.md#에이전트-메시지). 이 기능이 없는 relay 는 404 not_found ----------
+
+    def send_message(self, request: dict) -> str:
+        return self._call("POST", "/v1/messages", request).get("state") or ""
+
+    def message(self, message_id: str) -> dict:
+        return self._call("GET", f"/v1/messages/{message_id}")
+
+    def set_message_state(self, message_id: str, state: str) -> None:
+        self._call("POST", f"/v1/messages/{message_id}/state", {"state": state})
+
+    def get_key(self, user: str, agent: str | None = None) -> dict:
+        return self._call("GET", "/v1/keys", params={"user": user, **({"agent": agent} if agent else {})})
+
+    def put_key(self, sign: str, seal: str) -> None:
+        self._call("POST", "/v1/keys", {"sign": sign, "seal": seal})
+
+    def agents(self, user: str | None = None) -> list[dict]:
+        return self._call("GET", "/v1/agents", params={"user": user} if user else None).get("agents") or []
+
+    def add_agent(self, name: str, kind: str, description: str) -> dict:
+        return self._call("POST", "/v1/agents", {"name": name, "kind": kind, "description": description})
+
+    def revoke_agent(self, name: str) -> None:
+        self._call("POST", "/v1/agents/revoke", {"name": name})
+
+    def approval(self, place: str | None = None) -> dict:
+        return self._call("POST", "/v1/approval", {"place": place} if place else {})
 
     def allow(self, add: list[str] = (), remove: list[str] = ()) -> list[dict]:
         if add or remove:

@@ -258,6 +258,39 @@ CREATE INDEX IF NOT EXISTS idx_inbound_message ON inbound(message_id);
 -- 계보의 채널 답장 가지 (stoner 가 보낸 글 outbound.external_id ← 사용자가 채널에서 단 답장)
 CREATE INDEX IF NOT EXISTS idx_inbound_reply_ext ON inbound(channel, reply_to_ext) WHERE reply_to_ext IS NOT NULL;
 -- 채널로 보낸 stoner 메시지 (to channel:<채널>)
+-- relay 에이전트 메시지 (relay_trust.py, docs/spec/relay-v1.md#서명과-키-확인). 상대의 고정한 공개키
+CREATE TABLE IF NOT EXISTS relay_peer_key (
+    address         TEXT NOT NULL,      -- U… | U…/에이전트
+    fingerprint     TEXT NOT NULL,
+    sign_pub        TEXT NOT NULL,
+    seal_pub        TEXT NOT NULL,
+    state           TEXT NOT NULL,      -- pinned | verified | blocked | replaced | revoked
+    first_seen      REAL NOT NULL,
+    changed_at      REAL NOT NULL,
+    PRIMARY KEY (address, fingerprint)
+);
+-- 이미 받은 서명한 글 (보낸 키, 서명 안의 id). 글이 만료될 때까지 보관
+CREATE TABLE IF NOT EXISTS relay_seen (
+    fingerprint     TEXT NOT NULL,
+    message_id      TEXT NOT NULL,
+    expires_at      REAL NOT NULL,
+    PRIMARY KEY (fingerprint, message_id)
+);
+CREATE TABLE IF NOT EXISTS relay_message (
+    direction       TEXT NOT NULL,      -- in | out
+    ref             TEXT NOT NULL,      -- in: inbound.external_id, out: message.id
+    relay_id        TEXT,
+    address         TEXT,               -- in: 회신할 주소 U… | U…/에이전트
+    sender          TEXT,               -- in: 화면에 보일 보낸 쪽과 확인 수준
+    to_agent        TEXT,
+    kind            TEXT,
+    refused         TEXT,               -- in: 받지 않은 이유
+    request         TEXT,               -- out: 보낸 요청 JSON (다시 보낼 때 같은 것)
+    state           TEXT,               -- in: relay 에 알린 상태
+    notified_at     REAL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (direction, ref)
+);
 CREATE TABLE IF NOT EXISTS outbound (
     message_id      TEXT PRIMARY KEY,
     channel         TEXT NOT NULL,

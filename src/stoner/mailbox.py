@@ -455,7 +455,9 @@ def reply_target(conn: sqlite3.Connection, message_id: str,
         ref = inbox.reply_ref(conn, message_id)
         return ("net", ref, orig[1]) if ref else None
     if orig[0] == EXTERNAL_PREFIX + "relay":  # 에이전트 선로로 받아 승인한 요청 → 보낸 사람 (그 채널에는 내 대화가 없음)
-        row = conn.execute("SELECT author_id FROM inbound WHERE channel = 'relay' AND message_id = ? AND peer = 1",
+        row = conn.execute("SELECT COALESCE(r.address, i.author_id) FROM inbound i LEFT JOIN relay_message r "
+                           "ON r.direction = 'in' AND r.ref = i.external_id "
+                           "WHERE i.channel = 'relay' AND i.message_id = ? AND i.peer = 1",
                            (message_id,)).fetchone()
         return ("user", row[0], orig[1]) if row else None
     if orig[0].startswith(EXTERNAL_PREFIX):

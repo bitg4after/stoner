@@ -132,14 +132,16 @@ def answer_button(conn, channel: str, data: str, now: float, dispatcher: str
         conn.execute("UPDATE outbound SET status = ?, updated_at = ? WHERE message_id = ?", (state, now, ref))
         # 버튼 글을 이 문구로 바꾸므로 누른 사람에게만 보이는 같은 글은 따로 보내지 않음 (#258: 같은 글이 두 번 보였음)
         return None, text, None
-    row = conn.execute("SELECT author_id, author_name, text FROM inbound "
-                       "WHERE channel = ? AND external_id = ? AND status = ?", (channel, ref, HELD)).fetchone()
+    # relay: 에이전트 선로로 받아 주 채널에 버튼을 올린 것 (relay_trust._notify)
+    row = conn.execute("SELECT author_id, author_name, text, channel FROM inbound WHERE channel IN (?, 'relay') "
+                       "AND external_id = ? AND status = ?", (channel, ref, HELD)).fetchone()
     if not row:
         return t("이미 처리됨"), None, None
-    uid, name, text = row
+    uid, name, text, channel = row
     name = one_line(name or uid)
     if kind == APPROVE:
-        msg_id = deliver_approved(conn, channel, name, uid, text, now, dispatcher)
+        from stoner import relay_trust
+        msg_id = deliver_approved(conn, channel, name, uid, relay_trust.context(conn, ref) + text, now, dispatcher)
         conn.execute("UPDATE inbound SET status = 'routed', peer = 1, message_id = ? WHERE channel = ? AND external_id = ?",
                      (msg_id, channel, ref))
         done = t("✅ 승인함 → dispatcher #{id}", id=msg_id)

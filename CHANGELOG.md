@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - Use your own Slack app (or Telegram) together with the shared relay: your chat, reports and permission prompts stay in your own app, and requests from other people come over the relay. Turn it on with `stoner channel link relay <code> --server <url>`, or with `stoner channel split` if you used the relay only (undo: `--undo`). Off by default ([guide](docs/guide/slack.md#your-own-app-together-with-the-relay)).
+- Messages between people can be signed and checked on the receiving PC (`stoner peer fingerprint`, `stoner peer verify`; needs `stoner[relay-sign]`), approved in your own app instead of the shared one (`stoner peer approval local`), and sent to one of a person's agents (`stoner send --to user:<Slack ID>/<agent>`, `stoner peer agent add`). `stoner peer status` shows how a message is going. Needs an updated relay; MySQL relays run `mysql_schema.sql` again first ([guide](docs/guide/slack.md#checking-the-sender-and-agent-addresses)).
 
 ### Changed
 

@@ -56,6 +56,7 @@ HTTP 규격: [docs/spec/relay-v1.md](../../../docs/spec/relay-v1.md). 표준 라
 Pod 재시작에도 기기 토큰·대기열이 남아야 하는 배포용. 드라이버는 extra `relay-mysql` 에만 있음 (stoner CLI 는 의존성 0).
 
 - 서버는 표를 만들지 않음. 관리자 계정으로 [mysql_schema.sql](mysql_schema.sql) 을 먼저 실행 (MySQL 8.0+). 표가 없으면 서버가 표 이름을 대며 멈춤
+- 서버를 올릴 때도 이 파일을 **먼저** 다시 실행할 것 (없는 표만 더함). 옛 서버는 새 표를 안 쓰므로 순서대로 하면 끊기지 않고, 이전 버전으로 되돌려도 표는 그대로 둬도 됨
 - 앱 계정 권한은 그 DB 의 `SELECT, INSERT, UPDATE, DELETE` 만
 - replica 는 1개만. 롱폴링 깨우기(`threading.Condition`)와 Socket Mode 연결이 프로세스 안에 있어서 여러 개면 새 항목을 늦게 받음
 - 테스트: `STONER_RELAY_TEST_MYSQL=user:password@host:port uv run --extra relay-mysql pytest tests/test_relay.py` — 서버마다 새 DB 를 만들어 같은 블랙박스 테스트를 MySQL 로 돌림

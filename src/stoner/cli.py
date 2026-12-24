@@ -422,6 +422,8 @@ _EN = {
     "relay 하나로 받던 것을 개인 Slack 앱(나와의 대화) + relay(다른 사람 요청)로 나눔":
         "separate relay-only receiving into your own Slack app (your chat) + the relay (requests from others)",
     "나누기 전으로 되돌림": "go back to how it was before the split",
+    "local 이면 받은 요청을 개인 앱·Telegram 에서 승인 (바꾸기: stoner peer approval relay|local, 기본 relay)":
+        "local: approve received requests in your own app or Telegram (change with stoner peer approval relay|local, default relay)",
     "on 이면 개인 앱·Telegram 과 함께 relay 로 다른 사람 요청도 받음 (켜기: stoner channel link relay, 기본 off)":
         "on: receive requests from others over the relay together with your own app or Telegram (set by stoner channel link relay, default off)",
     "relay_link 로 연결한 내 Slack user_id (stoner channel link relay 가 채움)":
@@ -1257,6 +1259,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "slack_relay_url": "Slack relay 서버 주소",
                "relay_link": "on 이면 개인 앱·Telegram 과 함께 relay 로 다른 사람 요청도 받음 (켜기: stoner channel link relay, 기본 off)",
                "relay_allowed_users": "relay_link 로 연결한 내 Slack user_id (stoner channel link relay 가 채움)",
+               "relay_approval": "local 이면 받은 요청을 개인 앱·Telegram 에서 승인 (바꾸기: stoner peer approval relay|local, 기본 relay)",
                "slack_relay_remote": "on 이면 relay 모드에서도 권한 확인 버튼·입력 대기 답장·직접 연결을 처리 (기본 off)",
                "slack_codex_approval_notices": "off 면 Slack의 Codex 승인 대기 상태 알림 끔 (기본 on)",
                "slack_relay_guard": "off 면 relay 로 온 명령을 받은 세션에 도구 제한 표시를 안 붙임 (기본 on)",
@@ -1572,6 +1575,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit("relay_link: off | on")
             elif args.key == "relay_link" and args.value == "on" and slack_lane_conflict(conn):
                 raise SystemExit(t("주 채널이 이미 relay 라 함께 쓸 수 없음 → 개인 앱으로 나누기: stoner channel split"))
+            elif args.key == "relay_approval":  # relay 와 이 PC 를 함께 바꿔야 함
+                raise SystemExit("stoner peer approval relay|local")
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
             elif args.key == nudge.DAY and args.value.strip().lower() not in nudge.DAYS:
@@ -1879,6 +1884,8 @@ def _main() -> None:
     cdx = cd.add_mutually_exclusive_group()
     cdx.add_argument("--revoke", metavar="ID", help=t("이 기기 연결을 끊음"))
     cdx.add_argument("--revoke-others", action="store_true", help=t("이 기기만 남기고 모두 끊음"))
+    from stoner import peer_cli
+    peer_cli.add_parser(sub)
     prs = sub.add_parser("pr-digest", help="Show my open PRs and incoming review requests")
     prs.add_argument("--repo", action="append", required=True, metavar="OWNER/REPO")
     prs.add_argument("--slack", action="store_true", help=t("Slack webhook 으로 보냄"))
@@ -1973,7 +1980,7 @@ def _main() -> None:
                       help=t("본문을 파일에서 읽음 (- 는 표준 입력). 긴 지시문은 파일로 넘겨 명령을 짧게 — 원격 승인 버튼이 붙음"))
     send.add_argument("--to", default="broadcast",
                       help="session:<id> | ticket:<KEY> | worktree:<path> | agent:<claude|codex> | role:dispatcher | "
-                           "channel:telegram|slack | user:<name|SlackID> (Slack relay) | net:<agentRef> (agentnet) | broadcast | "
+                           "channel:telegram|slack | user:<name|SlackID>[/<agent>] (Slack relay) | net:<agentRef> (agentnet) | broadcast | "
                            "new[:<cwd>] (dispatcher)")
     send.add_argument("--kind", choices=["event", "handoff"], default="event")
     send.add_argument("--subject")
@@ -2448,6 +2455,9 @@ def _main() -> None:
             slack_cli.devices(args.revoke, args.revoke_others)
         else:
             slack_cli.peers(args.mode, args.allow, args.block, args.remove)
+    elif args.command == "peer":
+        from stoner import peer_cli
+        peer_cli.main(args)
     elif args.command == "net":
         from stoner.agentnet import cli as net_cli
         net_cli.main(args)

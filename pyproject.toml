@@ -12,6 +12,8 @@ dependencies = []
 relay-mysql = ["pymysql>=1.1"]
 # agentnet (docs/spec/agentnet-v0-draft.md): 체인 게시·봉투 서명·암호화. 안 쓰면 설치 안 함
 agentnet = ["eth-account>=0.13", "cryptography>=43"]
+# relay 로 주고받는 사람 간 메시지의 서명·확인 (relay_trust.py). 안 쓰면 서명 없이 보냄
+relay-sign = ["cryptography>=43"]
 
 [project.scripts]
 stoner = "stoner.entry:main"

@@ -89,6 +89,36 @@ Chat, reports and permission prompts stay in your own Slack app (or Telegram), a
 - Undo: `stoner channel split --undo`. If you only added the relay: `stoner config set relay_link off`, then `stoner listen --restart`
 - `split` stops while a person-to-person message waits for a button → press it, then run `split` again
 
+## Checking the sender and agent addresses
+
+Both the relay and the PCs need a version with this feature.
+
+**Fingerprints** — messages are signed, and the receiving PC checks the sender and the text.
+
+```bash
+uv pip install 'stoner[relay-sign]'      # package needed for signing (optional). Then stoner listen --restart
+stoner peer fingerprint                  # my fingerprint. Send it to them directly (your own Slack account, a call)
+stoner peer verify <Slack ID> <fingerprint>  # check a fingerprint you got from them directly → shown as "key verified"
+stoner peer keys                         # list pinned keys
+stoner peer untrust <Slack ID>           # revoke, when they lost their key
+```
+
+- You can exchange messages without checking, shown as `⚠ key not verified`. If someone who used to sign sends an unsigned message, or their key changes, it is refused and you are told
+- Do not use a fingerprint shown by the shared app's bot. Get it from the person directly
+- On a new PC, upload the new key with `stoner peer fingerprint --replace`; each contact then verifies again
+
+**Approve on my PC** — `stoner peer approval local`. The text and [Approve] of a received request appear in your own app or Telegram instead of the shared app (only together with the relay). Undo: `stoner peer approval relay`. While the PC is off the buttons wait, and a request not picked up within 24 hours is declined
+
+**Agent addresses** — send to one of a person's agents.
+
+```bash
+stoner peer agent add reviewer --description "code review"   # my dispatcher receives it; the name helps it assign the work
+stoner send "please review" --to user:<Slack ID>/reviewer
+stoner peer status <message id>                              # how it is going on their side
+```
+
+An agent that receives directly, without stoner, is registered with `--direct --out <token file>`. stoner's tool restrictions do not apply to it, so read the request before approving ([spec](../spec/relay-v1.md#에이전트-메시지))
+
 ## Turning off · clearing the link · another PC
 
 - **Stop receiving:** `stoner install-listen --uninstall` (turn back on: `stoner install-listen --channel slack`)
