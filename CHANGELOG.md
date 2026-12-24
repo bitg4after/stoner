@@ -17,6 +17,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A request that no longer matches the message its buttons came with is not allowed, and the option buttons of a question can never allow a permission prompt. After listen restarts, permission prompts need new buttons from `/pending`. After `/revoke`, the buttons already sent for risky actions no longer allow them (they can still deny).
 - Buttons are never placed under a cut command: one that grows when hidden characters are spelled out is posted in full first, a long session title no longer pushes the command out, and in Slack the buttons are removed when the command could not be posted.
 - Characters that nobody can see, or that turn the text around, are spelled out (`\u{202e}`) in the commands sent to a channel.
+- A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
 
 ## [0.2.23] - 2026-12-24
 
