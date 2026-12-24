@@ -10,7 +10,7 @@ session and response lists already show. The operator-only question text is adde
 import re
 from dataclasses import dataclass
 
-from stoner import answers, assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
+from stoner import account, answers, assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
 
 BACKLOG, WORK, MINE, REVIEW, DONE = COLUMNS = ("backlog", "work", "mine", "review", "done")
 UNREAD = 600  # a message that is not read for longer than this needs the user again
@@ -123,6 +123,9 @@ def snapshot(conn, now, responses) -> dict:
     task_tags = tags.by_task(conn)
     prs = _open_prs(conn, now, live)
 
+    failing = {sid: kind for kind, sids in conn.execute("SELECT kind, sessions FROM account_issue WHERE kind IN ('login', 'limit') ORDER BY kind = 'login'")
+               for sid in account._sessions(sids)}
+
     asks, loose = {}, []
     for row in responses:
         sid = _asked_by(row)
@@ -213,6 +216,9 @@ def snapshot(conn, now, responses) -> dict:
         if answered and status in ("running", "stopped"):
             silent = now - answered >= UNREAD and (info.get("seen") or 0) <= answered + UNREAD / 10
             made["answered"] = "refused" if refused else "silent" if silent else "given"
+        if made["status"] == "stopped" and not refused:
+            # Why it stands still, as far as the ledger knows. The end of its record may say more (top_history._why_stopped).
+            made["why"] = failing.get(sid) or ("said" if (info.get("turn_ended") or 0) >= (info.get("prompt") or 0) and info.get("turn_ended") else "unknown")
         if status == "waiting":
             made["note"] = next((web._text(row.task.next_step) for row in rows if row.task.state == "waiting-session"), "")
         return made

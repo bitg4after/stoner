@@ -10,6 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Drag a card on the **Board** to finish a task, to put finished work back into the backlog, or to ask the dispatcher for an agent or a merge. Columns light up where the card can go and say why not elsewhere. Nothing is sent for 8 seconds, so **Undo** leaves no trace; reloading or closing the page, or a computer that goes to sleep, sends nothing either. An agent without work stays on the board, under **Finished**. The **⋯** menu and `M` do the same without a mouse. A drag never allows a command and never merges.
 - Put the backlog of the **Board** in order: drag a card up or down, press `Alt+↑` or `Alt+↓`, or use its **⋯** menu. The order is kept for every browser, and new work comes first. `stoner status`, `stoner task` and the periodic report of the dispatcher name the tasks in the same order. Nothing is handed out by itself.
+- A stopped card of the **Board** says why: `finished talking`, `usage limit`, `login expired`, `an error`, `Esc in its terminal`, or `reason unknown`. A connected browser also shows the last words of the agent, with secrets hidden.
 - In a narrow window a folded column of the **Board** takes a dragged card anywhere down to its lower edge, not only on its name.
 
 ### Changed
