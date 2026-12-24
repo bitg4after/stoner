@@ -187,7 +187,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         result = report(remote._answer(conn, row, answer, now, source="web")[0])
         _log_permission(conn, row, answer, result, now, ref, work)
         if answer == "n" and result["answered"]:
-            _say_why(conn, owner, payload, now, result)
+            _say_why(conn, owner, payload, now, result, work)
         return result
     if row["danger"]:
         raise Rejected(403, "permissionAtTerminal")
@@ -204,14 +204,16 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     return result
 
 
-def _say_why(conn, sid: str, payload: dict, now: float, result: dict) -> None:
+def _say_why(conn, sid: str, payload: dict, now: float, result: dict, work: int | None) -> None:
     """What the user wrote beside a denial. It goes out as a message, and only after the prompt has closed: typed into the terminal
     it could answer the next one. It is a moment later than the denial, which stands before it in the chat. Its first words say what it is, so that no bare "no" is taken for an answer (check_decision)."""
     why = payload.get("why", "").strip()
     if not why:
         return
+    task = tasks.get(conn, work) if work else None  # under its assignment, so that the chat of the task shows it as well
+    under = {"reply_to": task.handoff_id, "bound": top_message.binding(conn, task), "aside": True} if task and task.handoff_id and task.owner == sid else {}
     try:
-        _, wake = top_message.send(conn, sid, t("거부한 까닭: {why}", why=why), now + .01, receipt=(str(uuid.uuid4()), None), sure=True)
+        _, wake = top_message.send(conn, sid, t("거부한 까닭: {why}", why=why), now + .01, receipt=(str(uuid.uuid4()), None), sure=True, **under)
     except (top_message.StaleTarget, top_message.DecideInPrompt, ValueError):
         result.update(why="missed", result=f"{result['result']} · {t('까닭은 보내지 못함. 대화에 써 주세요')}")
         return
@@ -434,7 +436,7 @@ def _screen_keys(sid: str, payload: dict) -> dict:
                 _log_permission(conn, row, result["decision"], {**result, "answered": True}, now, None, tasks.current(conn, sid))
         if result.get("decision") == "n":
             with conn, i18n.using_language(top_web_data.language(conn)):
-                _say_why(conn, sid, payload, now, result)
+                _say_why(conn, sid, payload, now, result, tasks.current(conn, sid))
     if prompt:
         _follow(db, event, sid)
     return _woken(result)

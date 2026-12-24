@@ -81,6 +81,38 @@ def test_the_reason_stays_here_while_the_prompt_is_open(prompt, agent):
 
 
 @phones
+@agents
+def test_the_reason_stands_in_the_chat_of_the_task(prompt, browser_api, agent):
+    conn = prompt["conn"]
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="lead", to_type="session", to_value="web-sid", subject="Push", body="Push it", now=time.time() - 300)
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (mid, prompt["task"]))
+        conn.execute("DELETE FROM task WHERE id<>?", (prompt["task"],))
+    prompt["refuse"](agent, prompt["open"](agent), why="Use another branch")
+    rows = json.loads(browser_api(f"/api/sessions/web-sid/timeline?task={prompt['task']}")[2])["rows"]
+    assert "Why it was denied: Use another branch" in [row.get("text") for row in rows]
+
+
+@phones
+def test_a_finished_task_shows_what_was_done(browser_api, seeded, dispatcher_page):
+    """Its page had a number and two times. What came of it was only in the chat of its session, among other work."""
+    conn, tid = seeded
+    page, expect = dispatcher_page
+    now = time.time()
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="desk", sender_verified=True, to_type="session", to_value="web-sid", subject="Logs", body="Tidy the logs", now=now - 300)
+        conn.execute("DELETE FROM task WHERE id<>?", (tid,))
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (mid, tid))
+        mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=mid, body="Packed the old logs. 12 GB are free.", sender_verified=True, now=now - 60)
+        tasks.update(conn, tid, now, state="done")
+    page.goto(page.url.split("?")[0].split("#")[0] + "?view=tasks")
+    page.get_by_role("button", name="Done").first.click()
+    page.locator("#rows .row-title").first.click()
+    expect(page.locator("#conversation")).to_contain_text("Packed the old logs. 12 GB are free.")
+    expect(page.locator("#reply-send")).to_be_disabled()
+
+
+@phones
 def test_a_reason_beside_a_yes_is_not_sent(prompt, browser_api):
     prompt["open"]("claude")
     browser_api(f"/api/tasks/{prompt['task']}/answer", method="POST", same_origin=True, payload={"token": "one", "answer": "y", "confirm": "allow", "why": "Use another branch"})
@@ -156,6 +188,34 @@ def test_a_turn_that_went_on_after_a_denial_is_not_called_refused(prompt):
     with conn:
         conn.execute("UPDATE agent_session SET last_seen_at=?, turn_ended_at=? WHERE session_id='web-sid'", (time.time() + 300, time.time() + 300))
     assert waittab.refused(conn, "web-sid") is None
+
+
+@phones
+@agents
+@pytest.mark.parametrize("cleared", [True, False])
+def test_the_first_hook_after_a_denial_ends_it(prompt, browser_api, agent, cleared):
+    """It goes on in another way, and its first command takes minutes without a word."""
+    conn, since = prompt["conn"], prompt["open"](agent)
+    assert prompt["refuse"](agent, since)[0] == 200
+    if cleared:
+        waittab.clear(conn, "web-sid", time.time())
+    card = lambda: _board(browser_api)[1]["session:web-sid"]["status"]  # noqa: E731
+    assert card() == "stopped"
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at=? WHERE session_id='web-sid'", (time.time() + 4,))
+    assert card() == "running"
+
+
+@phones
+@pytest.mark.parametrize("closes", [True, False])
+def test_the_number_of_a_no_sends_the_reason_only_after_the_prompt_has_closed(prompt, browser_api, closes):
+    since = prompt["open"]("claude")
+    if not closes:
+        prompt["after"] = prompt["screen"]
+    _, _, raw = browser_api("/api/sessions/web-sid/keys", method="POST", same_origin=True, payload={
+        "hash": tabscreen.fingerprint(prompt["screen"]), "key": "3", "waitSince": since, "confirm": "allow", "why": "Use another branch"})
+    result = json.loads(raw)
+    assert result["sent"] is closes and prompt["said"]() == (["Why it was denied: Use another branch"] if closes else [])
 
 
 @phones

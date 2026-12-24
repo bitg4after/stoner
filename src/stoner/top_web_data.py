@@ -643,7 +643,10 @@ def _task_row(conn, r, now, jira_base, writable):
             row["stateEdit"]["waitingNote"] = _text(task.next_step)
         # 맡은 세션에 메시지 (원 handoff 에 이어서). 세션이 없거나 끝났으면 버튼을 끄고 이유를 보임
         if task.state in tasks.DONE_STATES:
-            row["message"] = {"reason": "taskEnded"}
+            from stoner import guard
+            # What was done stands in its conversation, which stays there to read.
+            readable = task.owner and task.handoff_id and not guard.guarded(conn, task.owner) and not mailbox.is_dispatcher(conn, task.owner)
+            row["message"] = {"reason": "taskEnded", **({"past": {"session": task.owner, "task": task.id}} if readable else {})}
         elif task.owner and top_message.live(conn, task.owner):
             row["message"] = {"to": task.owner, "replyTo": task.handoff_id}
             row["binding"] = top_message.binding(conn, task)

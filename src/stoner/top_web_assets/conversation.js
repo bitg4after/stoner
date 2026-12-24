@@ -229,7 +229,7 @@ const conversation = (() => {
   };
   const worker = row => personal && !row?.managed && (
     (page() === "sessions" && row?.session && row.session.role !== "dispatcher") ||
-    (page() === "tasks" && row?.message?.to && row.canNote)
+    (page() === "tasks" && (row?.message?.past || row?.message?.to && row.canNote))  // past: a finished task, only to read
   );
   let atEnd = true, room = "";
   function jumpToEnd() {
@@ -372,6 +372,7 @@ const conversation = (() => {
     if (!current || !writable || document.hidden) return;
     if (page() === "responses" && !requests.querySelector(".response-updates")) return;
     const timeline = worker(current.row);
+    const past = timeline && current.view === "tasks" && current.row.message.past;
     if (!timeline && !current.row.message?.to) return;
     if (current.row.managed) return viewHistory(current.row.managed.history);
     const selected = current;
@@ -379,8 +380,8 @@ const conversation = (() => {
     const request = new AbortController();
     loading = request;
     try {
-      const sid = timeline && selected.view === "sessions" ? selected.row.id : selected.row.message.to;
-      const scoped = timeline && selected.view === "tasks" && selected.row.message.replyTo && selected.row.binding?.task;
+      const sid = timeline && selected.view === "sessions" ? selected.row.id : past ? past.session : selected.row.message.to;
+      const scoped = past ? past.task : timeline && selected.view === "tasks" && selected.row.message.replyTo && selected.row.binding?.task;
       const path = timeline ? "timeline" + (scoped ? "?task=" + scoped : "") : "conversation";
       const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/${path}`, {
         headers: apiHeaders(timeline), cache: "no-store", signal: request.signal

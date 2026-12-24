@@ -527,6 +527,7 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
   #conversation .approval-head small { font-size: .76rem; }
   #conversation .approval-scope { font-size: .82rem; margin-inline: auto; }
   #conversation .ask-compact :is(.approval-once,.approval-deny) { padding: .56rem .96rem; flex: 1 1 36%; }
+  #conversation .ask-compact .deny-row .approval-deny { flex: 0 0 auto; }
   #conversation .approval-summary pre { font-size: .8rem; padding-bottom: .65rem; }
   #approval-review { padding: 1.05rem; }
   #approval-review button { padding-inline: .6rem; }
