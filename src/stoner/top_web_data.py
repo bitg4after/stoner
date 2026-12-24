@@ -346,7 +346,9 @@ def _hide(kind, tool, summary, full, command, truncated):
 
 def unread(row) -> bool:
     """A permission whose end the page cannot show (_text). Nobody can allow it here, because nobody has read it."""
-    return row["kind"] == "permission" and (bool(row.get("truncated") and not row["full_summary"])
+    from stoner import remote
+    # _oversize: longer than a hook can leave. Only "…" is shown of it.
+    return row["kind"] == "permission" and (bool(row.get("truncated") and not row["full_summary"]) or remote._oversize(row)
                                             or len(_shown(row)[0]) > 4000)
 
 

@@ -796,6 +796,7 @@ const board = (() => {
     news.hidden = !unseen.size;
     heard.textContent = unseen.size ? text().few(unseen.size) : "";
     news.textContent = unseen.size ? (limit === 1 ? text().few : text().fresh)(unseen.size) : "";
+    placeLog();
   }
   function reveal() {
     const [key, card] = requestsOf(data.cards).find(([key]) => unseen.has(key)) || [];
@@ -831,12 +832,16 @@ const board = (() => {
     history.open = false;
     history.querySelector("summary").focus();
   });
-  history.addEventListener("toggle", () => {
+  // It opens under its name, or as far to the left as it must to fit. What stands before it in the line changes while it is open.
+  function placeLog() {
     if (!history.open) return;
-    history.classList.remove("lost");
-    const list = history.lastElementChild;  // it opens under its name, or as far to the left as it must to fit
+    const list = history.lastElementChild;
     list.style.translate = "";
     list.style.translate = Math.min(0, document.documentElement.clientWidth - 8 - list.getBoundingClientRect().right) + "px";
+  }
+  history.addEventListener("toggle", () => {
+    if (history.open) history.classList.remove("lost");
+    placeLog();
   });
   document.addEventListener("click", event => {  // a press beside the open list closes it, and does nothing else
     if (!history.open || history.contains(event.target) || !event.detail) return;  // no detail: a key pressed this button
@@ -871,6 +876,7 @@ const board = (() => {
           show(id, answer);
         }) : line);
     }));
+    placeLog();
     if (on) ([...list.querySelectorAll("button")].find(el => el.textContent === on) || summary).focus({preventScroll: true});
   }
 
