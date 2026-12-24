@@ -178,8 +178,11 @@ _EN = {
     "Claude 권한 확인·입력 대기 hook: 채널로 원격 해소할 내용을 기록":
         "Claude permission/input-wait hook: record what to answer remotely over the channel",
     "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)": "off: do not send permission prompts or input waits to the channel (default on)",
-    "off 면 권한 확인·질문·알림을 dispatcher 를 거치지 않고 채널로 바로 보냄 (기본 on)":
-        "off: send permission prompts, questions and notices straight to the channel instead of via the dispatcher (default on)",
+    "buttons(기본): 버튼으로 답하는 권한 확인만 채널로 바로, 위험 작업·질문·알림은 dispatcher 를 거침 · on: 모두 거침 · off: 모두 바로":
+        "buttons (default): permission prompts answered with buttons go straight to the channel; risky commands, questions and "
+        "notices go via the dispatcher · on: everything goes via the dispatcher · off: everything goes straight",
+    "remote_via_dispatcher on 일 때: 버튼으로 답하는 권한 확인을 dispatcher 가 이만큼(초) 보내지 않으면 stoner 가 대신 보냄 (기본 0 = 끔)":
+        "with remote_via_dispatcher on: seconds after which stoner itself sends a permission prompt with buttons that the dispatcher has not sent (default 0 = off)",
     "dispatcher 가 넘겨받은 질문의 실제 내용·버튼을 이 글 아래에 붙임 (channel 주소만, 여러 번 가능)":
         "post the real details and buttons of an ask the dispatcher received under this message (channel addresses only, repeatable)",
     "권한 확인·질문 원격 해소 (dispatcher 용)": "remote answers to permission prompts and questions (for the dispatcher)",
@@ -972,7 +975,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                                   supersedes=args.supersedes, lineage=lineage, choices=choices,
                                   follow_up=args.follow_up, scope=args.scope)
             from stoner import remote
-            attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
+            ask_notes: list[str] = []
+            attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type, notes=ask_notes)
             if plan:
                 # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
                 plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr)
@@ -997,8 +1001,8 @@ def cmd_send(args: argparse.Namespace) -> None:
     for old, new in zip(dict.fromkeys(args.ask or []), attached):
         if old != new:
             print(remote.t("{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함", old=old, new=new), file=sys.stderr)
-    if r.notice:
-        print(r.notice, file=sys.stderr)
+    for line in [*ask_notes, *([r.notice] if r.notice else [])]:
+        print(line, file=sys.stderr)
     if r.to_type != "top":
         _push(conn)
 
@@ -1277,7 +1281,8 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "remote_away_policy": "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)",
                "remote_safe_commands": "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)",
                "remote_safe_mcp": "보호 중인 세션에서 외부로 내보내기 확인 없이 쓸 MCP 도구 (쉼표로, 이름 전체 일치)",
-               "remote_via_dispatcher": "off 면 권한 확인·질문·알림을 dispatcher 를 거치지 않고 채널로 바로 보냄 (기본 on)",
+               "remote_via_dispatcher": "buttons(기본): 버튼으로 답하는 권한 확인만 채널로 바로, 위험 작업·질문·알림은 dispatcher 를 거침 · on: 모두 거침 · off: 모두 바로",
+               "remote_relay_max_sec": "remote_via_dispatcher on 일 때: 버튼으로 답하는 권한 확인을 dispatcher 가 이만큼(초) 보내지 않으면 stoner 가 대신 보냄 (기본 0 = 끔)",
                "remote_dispatcher_danger_detail": "위험 작업 권한 확인을 dispatcher 에 넘길 때 비밀값을 가린 전문·요약(종류·대상·force·작업 폴더)을 붙임 (기본 on, 채널 글은 늘 가림)",
                **{k: help_ for k, (_, help_) in account.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},

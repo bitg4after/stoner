@@ -1,7 +1,7 @@
-"""listen 관리 흐름이 회차 사이에 쉬는 동안, 새로 저장된 채널 글과 승인 요청을 바로 보냄.
+"""listen 관리 흐름이 회차 사이에 쉬는 동안, 새로 저장된 채널 글과 승인 요청·권한 확인을 바로 보냄.
 전에는 다음 회차를 기다려 답장이 저장된 뒤 최대 3초 넘게 늦었음 (2026-12-24 실측: 기다림 중간 0.9초, 최대 2.9초).
 
-- 관리 스레드에서만 돌고 보내기는 회차와 같은 함수 (ingress.flush_outbound·run_flush) → 두 스레드가 같은 글을 보내지 않음
+- 관리 스레드에서만 돌고 보내기는 회차와 같은 함수 (ingress.flush_outbound·run_flush·remote_flush) → 두 스레드가 같은 글을 보내지 않음
 - 쉬는 비용: 0.2초마다 PRAGMA data_version 하나. 다른 연결이 커밋해 값이 바뀐 때만 새 행이 있는지 봄
 - 처음 보내는 것만. 못 보낸 글이 하나라도 다시 보내기를 기다리면 나서지 않고 회차에 맡김
   → 채널이 막혔을 때 다시 부르는 간격이 전보다 짧아지지 않고, 뒤에 온 글이 앞 글을 앞지르지 않음
@@ -22,6 +22,7 @@ class QuickSend:
         self.version: int | None = None  # 마지막으로 본 data_version. None = 다음에 꼭 봄 (이 연결의 커밋은 값을 안 바꿈)
         self.row = 0                     # 이미 본 마지막 메시지 행
         self.runs: set[str] = set()      # 이미 본 실행 요청. 한 요청으로는 한 번만 나섬
+        self.asks: set[str] = set()      # 이미 본 권한 확인·질문. 세션 화면을 읽을 수 있어 한 건에 한 번만
 
     def rest(self, wake: threading.Event, seconds: float) -> None:
         """wake 가 켜지거나 seconds 가 지날 때까지 쉼."""
@@ -47,6 +48,9 @@ class QuickSend:
             return False
         self.version = version
         failed = False
+        if self._new_ask():
+            self.version = None
+            ingress.remote_flush(self.conn, self.ch, time.time(), self.log)
         if self._new_run():
             self.version = None
             ingress.run_flush(self.conn, self.ch, time.time(), self.log)
@@ -71,6 +75,10 @@ class QuickSend:
 
     def _requested(self) -> list[tuple[str, int]]:
         return self.conn.execute("SELECT id, attempts FROM user_run WHERE state = 'requested'").fetchall()
+
+    def _new_ask(self) -> bool:
+        seen, self.asks = self.asks, {r[0] for r in self.conn.execute("SELECT token FROM remote_ask WHERE state = 'queued'")}
+        return bool(self.asks - seen)
 
     def _new_run(self) -> bool:
         rows = self._requested()

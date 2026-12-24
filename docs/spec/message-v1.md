@@ -21,7 +21,7 @@
 | `ticket_key`, `subject`, `body`(4000자 상한), `refs`(URL·파일 목록) | |
 | `reply_to` | 답장 대상 메시지 ID |
 | `tags` | 작업 태그 JSON 목록 (handoff 만). 손으로 준 `--tag` 뒤에 자동 태그(받는 worktree·티켓의 레포, 글·refs 의 레포 이름·GitHub URL·`pr-N`, 티켓 키; 5개까지)를 합침. `ticket_key`·`worktree` 주소면 그 작업에 바로, 받은 세션이 이 메시지 뒤(다음 handoff 전에 처음 손댄) 실제로 작업한 worktree 의 작업에도 붙음 (`work_tag`). sync 는 worktree 작업에 레포·브랜치 종류·주제·PR 번호 태그를 붙임 (`source=branch`, 뗀 태그는 다시 안 붙음) |
-| `priority` | `normal` · `wake`(쉬는 세션도 깨우는 어댑터 사용) |
+| `priority` | `normal` · `wake`(쉬는 세션도 깨우는 어댑터 사용) · `low`(stoner 가 dispatcher 에 남기는 참고. 깨우지 않고 다음 활동 때 전달) |
 | `state` | event·reply: `open` / handoff: 아래 상태 |
 | `created_at`, `expires_at` | 기본 만료 3일 |
 

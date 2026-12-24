@@ -6,6 +6,24 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Permission prompts name the kind of risky work: deleting, deploying or publishing, sending data out, reading secrets, writing startup or CI files, rewriting git history, installing software, and more. These go through the dispatcher and keep their buttons. For a script the message names the file and says when it lies outside the work folder. When stoner does not recognize a command, it says so and asks you to read it.
+- `stoner run request` prints when the request expires, and warns when `--ttl` was cut to `run_ttl_sec`.
+- `remote_relay_max_sec` sends a permission prompt that has buttons for the dispatcher when it takes longer than this. It only matters with `remote_via_dispatcher on`, and is off by default.
+
+### Changed
+
+- Permission prompts that have buttons now go straight to the channel instead of waiting for the dispatcher, which is only told that they were sent. Risky work, questions and notices still go through the dispatcher, also during a remote approval session. `stoner config set remote_via_dispatcher on` brings back the old way.
+- Prompts that go through the dispatcher reach it sooner, and an idle dispatcher wakes in about 0.2 seconds instead of up to 3.
+- When `stoner listen` restarts, a permission prompt that is still open gets new buttons on its own. The old ones could no longer allow it, and you had to send `/pending`. Risky commands with buttons from a remote approval session still need `/pending`.
+- A long command whose full text was recorded can get new buttons too.
+
+### Fixed
+
+- The dispatcher can send the buttons of an open prompt again with the token it first got, as often as needed. It was told "already sent to the channel or handled" once the buttons had been renewed. The buttons of the earlier message are taken away.
+- Buttons that could not be posted because the channel was down can be sent again with `/pending`.
+
 ## [0.2.27] - 2026-12-24
 
 ### Added
