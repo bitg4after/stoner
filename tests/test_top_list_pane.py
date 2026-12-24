@@ -146,7 +146,7 @@ def test_other_pages_take_the_detail_back(filled, seeded):
 def test_the_pane_of_a_message_says_who_gets_the_answer(filled):
     """The title is that of the message. The answer goes to its sender or to its receiver."""
     page, expect, pane, titles = filled("messages")
-    titles.nth(1).click()
+    titles.filter(has_text="Subject 7").click()
     expect(pane.locator("#reply-body")).to_be_visible()
     expect(pane.locator("#reply-target")).to_be_visible()
     expect(pane.locator("#reply-target")).to_contain_text("web-sid"[:8])
