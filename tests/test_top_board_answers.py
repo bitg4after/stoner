@@ -3249,9 +3249,12 @@ def test_a_command_is_allowed_only_after_its_beginning_was_on_the_screen(dispatc
     button = box.get_by_role("button", name="Allow", exact=True)
     button.focus()  # with the keyboard, which goes to the end of the command
     page.keyboard.press("Enter")
+    page.wait_for_timeout(60)
+    page.keyboard.press("Enter")  # pressed twice, as a hurried hand does
     page.wait_for_timeout(300)
+    assert "a-2" not in [token for token, _ in delivered]
     expect(box).to_contain_text("Not sent yet. Read it from its beginning, then press again.")
-    page.keyboard.press("Enter")  # at once again: the button has the focus, and is below the window now
+    page.keyboard.press("Enter")  # and once more: the button has the focus, and is below the window now
     page.wait_for_timeout(300)
     assert "a-2" not in [token for token, _ in delivered]
     top = code.evaluate("el => el.getBoundingClientRect().top")
