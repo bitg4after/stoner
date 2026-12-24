@@ -85,8 +85,10 @@ const boardAnswers = (() => {
   const place = box => [box.closest("#board, #board-pane")?.id, box.dataset.asks, asks(box)?.textContent].join("\n");
   function inView(el) {
     if (!el) return false;
+    if (!el.textContent.trim() && !el.matches(".row, .write")) return true;  // nothing to read
+    const {offsetTop: from, height} = visualViewport;  // what is left of the window when it is pinched larger, or under a keyboard
     const {top, bottom} = el.getBoundingClientRect(), line = Math.min(bottom, top + 16);
-    if (line <= top || top < -1 || line > innerHeight + 1) return false;
+    if (line <= top || top < from - 1 || line > from + height + 1) return false;
     for (let up = el.parentElement; up && up !== document.body; up = up.parentElement) {
       if (up.scrollHeight <= up.clientHeight + 1 || getComputedStyle(up).overflowY === "visible") continue;
       const box = up.getBoundingClientRect();
@@ -107,11 +109,13 @@ const boardAnswers = (() => {
   async function send(row, card, box, said, answer, more) {
     const state = entry(row), {ask} = row;
     if (state.sending || state.done) return;
+    Object.assign(state, {said, card});  // what a refused press leaves is told like any other answer that did not go out
     if (astray(row, card, box)) {
       state.error = text().astray;
       return changed(card, state);
     }
-    if (!(begun.get(place(box)) >= QUIET || inView(asks(box)))) {  // now in view together with the button: all of it is
+    // In view together with the button, all of it is. The keyboard also reaches a button that is not in view: there the end was not read.
+    if (!(begun.get(place(box)) >= QUIET || inView(asks(box))) || !inView(box.querySelector(".row, .option, .write"))) {
       state.error = text().begin;
       changed(card, state);
       const again = [...document.querySelectorAll(".answer[data-asks]")].find(el => el.dataset.asks === state.key), says = again && asks(again);
