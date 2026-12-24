@@ -298,7 +298,7 @@ def test_only_the_original_card_decides_a_remote_item_or_issues_a_grant(mixed, c
     monkeypatch.setattr(store, "approvals_trusted", lambda: True)
     with mixed:
         mixed.execute("UPDATE remote_ask SET state='sent', external_id='original', thread_ref='chat', mode='away', "
-                      "grant_kind='Bash: git log', grant_root='/tmp' WHERE token='shared'")
+                      "grant_kind='Bash: git log', grant_root='/tmp', full_summary=NULL, command=NULL WHERE token='shared'")
         approval.follow(mixed, "remote", ["shared"], NOW)
     assert remote._grantable(mixed, remote._rows(mixed, "token = ?", ("shared",))[0])
     if mode == "ledger":
@@ -306,6 +306,8 @@ def test_only_the_original_card_decides_a_remote_item_or_issues_a_grant(mixed, c
     with mixed:
         # A forged display row claims the other card approved it; only the source card check may decide.
         mixed.execute("UPDATE approval SET state='approved', receipt_ref='different-card' WHERE source_kind='remote'")
+        from stoner import hiddenask
+        hiddenask.posted(remote._rows(mixed, "token = ?", ("shared",))[0], "telegram")
         _, edited = remote.answer_button(mixed, "chat", card, "ask:shared:g", NOW, author="telegram:owner")
     asked = mixed.execute("SELECT state, answer FROM remote_ask WHERE token='shared'").fetchone()
     grants = mixed.execute("SELECT COUNT(*) FROM remote_grant").fetchone()[0]

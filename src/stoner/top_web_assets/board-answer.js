@@ -26,7 +26,7 @@ const boardAnswers = (() => {
   const QUIET = 500, STILL_OPEN = 30000, OPENS = ".open, .opens", PRESSED = ".answer button, " + OPENS;
   const labels = {
     ko: {hint: "답을 입력하세요", to: name => `${name}의 질문에 답하기`, send: "답 보내기", sending: said => `보내는 중입니다: ${said}`,
-      said: said => `보낸 답: ${said}`, allow: "허용", deny: "거부", openToAllow: "대화에서 허용하기", openWhole: "전체 보고 허용하기", openToSee: "대화에서 보고 답하기", masked: "비밀값 같은 부분을 가렸습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요.", screen: "화면 읽고 답하기",
+      said: said => `보낸 답: ${said}`, allow: "허용", deny: "거부", openToAllow: "대화에서 허용하기", openWhole: "전체 보고 허용하기", openToSee: "대화에서 보고 답하기", screen: "화면 읽고 답하기",
       elsewhere: "이 요청이 있는 화면 열기", retry: "전달됐는지 알 수 없습니다. 같은 답을 다시 보내도 두 번 전달되지 않습니다.",
       check: "이미 전달됐을 수 있습니다. 대화를 확인한 뒤 다시 답해 주세요.",
       still: "답을 보냈지만 에이전트가 아직 기다리고 있습니다.", closed: "질문이 그사이 닫히거나 바뀌었습니다.",
@@ -36,7 +36,7 @@ const boardAnswers = (() => {
       missed: (said, why) => `전달되지 않은 답: ${said}. ${why}`,
       unsure: said => `전달됐는지 확인하지 못한 답: ${said}. 대화에서 확인해 주세요.`},
     en: {hint: "Type your answer", to: name => `Answer ${name}`, send: "Send answer", sending: said => `Sending: ${said}`,
-      said: said => `You answered: ${said}`, allow: "Allow", deny: "Deny", openToAllow: "Allow in the chat", openWhole: "See all of it to allow", openToSee: "See it and answer in the chat", masked: "A part that looks like a secret is hidden. Check the whole command in the tab of that session, then type 'allow'.", screen: "Read the screen and answer",
+      said: said => `You answered: ${said}`, allow: "Allow", deny: "Deny", openToAllow: "Allow in the chat", openWhole: "See all of it to allow", openToSee: "See it and answer in the chat", screen: "Read the screen and answer",
       elsewhere: "Open the page with this request", retry: "It is unknown whether this arrived. Sending the same answer again delivers it only once.",
       check: "It may have arrived. Check the chat before you answer again.",
       still: "Your answer was sent, but the agent is still waiting.", closed: "The question closed or changed in the meantime.",
@@ -114,9 +114,11 @@ const boardAnswers = (() => {
       state.error = text().astray;
       return changed(card, state);
     }
-    // In view together with the button, all of it is. The keyboard also reaches a button that is not in view: there the end was not read.
-    if (!(begun.get(place(box)) >= QUIET || inView(asks(box))) || !inView(box.querySelector(".row, .option, .write"))) {
-      state.error = text().begin;
+    // The page has just gone back to the beginning. A second press of the same hand comes before anybody has read it.
+    if (performance.now() - (state.refused ?? -Infinity) < QUIET) return;
+    // In view together with a button, all of it is. The keyboard also reaches a button that is not in view: there the end was not read.
+    if (!(begun.get(place(box)) >= QUIET || inView(asks(box))) || ![...box.querySelectorAll(".row, .option, .write")].some(inView)) {
+      Object.assign(state, {error: text().begin, refused: performance.now()});
       changed(card, state);
       const again = [...document.querySelectorAll(".answer[data-asks]")].find(el => el.dataset.asks === state.key), says = again && asks(again);
       says?.scrollIntoView({block: "start"});
@@ -217,7 +219,7 @@ const boardAnswers = (() => {
         }});
       typed.value = state.confirm;
       allow.disabled = !["허용", "allow"].includes(typed.value.trim().toLowerCase());
-      return add(box, ask.danger && make("p", {class: "risk"}, words().askDanger(ask.danger)), ask.masked && make("p", {class: "risk"}, t.masked), make("div", {class: "row"}, typed, allow, act("deny", t.deny, "n")));
+      return add(box, ask.danger && make("p", {class: "risk"}, words().askDanger(ask.danger)), ask.masked && make("p", {class: "risk"}, words().askMasked(ask.masked)), make("div", {class: "row"}, typed, allow, act("deny", t.deny, "n")));
     }
     if (what === "choice") {
       return add(box, ask.options.map((label, i) => add(act("pick" + i, label, String(i + 1), "option"),

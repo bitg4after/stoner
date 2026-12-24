@@ -292,9 +292,13 @@ def _gh_api_reason(args: list[str], pos: list[str]) -> str | None:
 def _git(cwd: str | None, *rest: str) -> str:
     try:
         out = subprocess.run(["git", *(["-C", cwd] if cwd else []), *rest], capture_output=True, text=True, timeout=2)
-        return out.stdout.strip() if out.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
+    except FileNotFoundError:  # git 이나 폴더가 없음: push 도 되지 않음
         return ""
+    except subprocess.TimeoutExpired:  # 어느 브랜치인지 모르는 채 통과시키지 않음
+        raise guard.Unjudged("git 조회가 제한 시간을 넘김") from None
+    if out.returncode < 0:
+        raise guard.Unjudged("git 조회가 강제로 끝남")
+    return out.stdout.strip() if out.returncode == 0 else ""
 
 
 def _protected(cwd: str | None) -> set[str]:
@@ -319,6 +323,9 @@ def _push_reason(args: list[str], cwd: str | None) -> str | None:
         dst = spec.split(":", 1)[-1].removeprefix("refs/heads/")
         if dst == "HEAD":
             dst = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD") or "HEAD"
+            if dst == "HEAD" and cwd and any((d / ".git").exists() for d in (Path(cwd), *Path(cwd).parents)) \
+                    and not _git(cwd, "rev-parse", "HEAD"):  # 저장소인데 git 이 답하지 못함 (분리된 HEAD 는 답함)
+                raise RuntimeError("지금 브랜치를 알 수 없음")
         if dst in protected:
             return f"{t('기본 브랜치 push')}: {spec}"
     return None

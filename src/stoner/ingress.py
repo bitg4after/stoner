@@ -811,8 +811,16 @@ def _route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     if m.callback_id and not m.peer:  # 권한 확인·질문 버튼 (remote.py)
         if _relay_locked(conn, m):
             return Routed("command", callback=locked)
-        toast, edit = remote.answer_button(conn, m.thread_ref, m.reply_to_ext, m.text, now,
-                                           author=f"{m.channel}:{m.author_id}")
+        from stoner import hiddenask
+        author = f"{m.channel}:{m.author_id}"
+        if hiddenask.is_button(m.text):  # [그래도 허용][취소]
+            toast, edit = hiddenask.answer(conn, m.channel, m.thread_ref, m.text, author, now)
+            return Routed("command", callback=toast, edit=edit)
+        try:
+            toast, edit = remote.answer_button(conn, m.thread_ref, m.reply_to_ext, m.text, now, author=author)
+        except remote.HiddenParts as e:
+            toast, post, buttons = hiddenask.ask(conn, e.args[0], m.thread_ref, author, now)
+            return Routed("command", callback=toast, reply=post, buttons=buttons)
         return Routed("command", callback=toast, edit=edit)
     text = m.text.strip()
     if not text:

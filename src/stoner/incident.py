@@ -84,6 +84,7 @@ _TICKET = re.compile(r"\b(?!(?:UTF|ISO|SHA|RFC|CVE|TLS|HTTP|X|PEP|GPT|EUC|CP)-)[
 # chat_id=123, "chat_id": -100123 꼴 (텔레그램 대화·사용자 ID) + 단독으로 나온 텔레그램 그룹 ID(-100…)
 _CHAT = re.compile(r"((?:chat|user|from|author)_?id[\s\"':=]{1,4})-?\d{5,}", re.I)
 _GROUP_ID = re.compile(r"(?<![\w-])-100\d{8,}\b")
+_DONE = r"(?!\[(?:토큰 |비밀값 )?가림\](?!\w))"   # 이미 가린 자리. 그 글자를 흉내 내고 값을 이어 붙인 것은 아님
 # channels.redact 가 모르는 토큰 모양: GitHub·Anthropic·OpenAI·AWS 키, JWT, Bearer/Basic, key=value 꼴 비밀값
 _TOKENS = (
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "[토큰 가림]"),
@@ -92,8 +93,38 @@ _TOKENS = (
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[토큰 가림]"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}"), r"\1 [가림]"),
     (re.compile(r"(?i)(?<![a-z0-9])((?:secret[_-]?access[_-]?key|access[_-]?key|api[_-]?key|private[_-]?key|password|passwd|"
-                r"pwd|secret|token|authorization|auth)[\"']?\s*[=:]\s*[\"']?)(?!\[)[^\s\"',;&]+"), r"\1[가림]"),
+                r"pwd|secret|token|authorization|auth)[\"']?\s*(?:\+?=|:)\s*[\"']?)" + _DONE + r"(?!(?<=[Tt]oken=)\d{1,4}\b|(?<=TOKEN=)\d{1,4}\b)[^\s\"',;&]+"), r"\1[가림]"),
 )
+# 명령 인자로 준 비밀값. 이름이 비밀번호처럼 생기지 않아 (-p, -u 사용자:값) 위 모양으로는 못 잡음.
+# $변수는 값이 아니라 남김. 앞 토막 길이를 묶어 둔 것은 긴 글에서 느려지지 않게
+_VALUE = r"(?!\"?\$(?!'))(?![\"']?\[(?:토큰 |비밀값 )?가림\])(?:\$'(?:[^'\\\n]|\\.)*'|'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"|;&<>()]+)"
+_PLAIN = r"(?!(?:\d{1,4}|true|false|on|off|yes|no|ok|none|null|string|boolean|number|undefined|str|bool|int)(?![^\s\"',;&|)]))"  # PASS=12 · MAX_TOKEN=4096 은 비밀값이 아님
+_WITHIN = r"[^|;&\n]{0,400}?\s"
+_ARGS = tuple((re.compile(pattern), r"\1[가림]") for pattern in (
+    r"((?<![\w.-])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlsh|mariadb|mariadb-dump|7z|7za)\s(?:" + _WITHIN + r")??-p)" + _VALUE,
+    r"((?<![\w.-])sshpass\s(?:" + _WITHIN + r")??-p\s*)" + _VALUE,
+    r"((?<![\w.-])(?:docker|podman|nerdctl|oras|crane|skopeo|helm\s+registry)\s+login\s(?:" + _WITHIN + r")??-p[\s=]*)" + _VALUE,
+    r"((?<![\w.-])mongo(?:sh|dump|restore|export|import)?\s(?:" + _WITHIN + r")??-p(?!ort\b)\s*)" + _VALUE,
+    r"((?<![\w.-])redis-cli\s(?:" + _WITHIN + r")??-a\s*)" + _VALUE,
+    r"((?<![\w.-])(?:zip|unzip)\s(?:" + _WITHIN + r")??-P\s*)" + _VALUE,
+    r"((?<![\w.-])openssl\s(?:" + _WITHIN + r")??(?:-(?:k|K)\s+|pass:))" + _VALUE,
+    r"((?<![\w.-])htpasswd\s+(?:-\w+\s+)*-\w*b\w*\s+(?:-\w+\s+)*\S+\s+\S+\s+)" + _VALUE,
+    r"((?<![\w.-])aws\s+configure\s+set\s+\S*(?:secret|token|access_key)\S*\s+)" + _VALUE,
+    # curl -u 사용자:비밀번호. 비밀번호 없이 '키:' 만 쓰는 API 도 있어 그때는 앞쪽을 가림
+    r"((?<![\w.-])(?:curl|wget|http|https|xh)\s(?:" + _WITHIN + r")??(?:-[a-zA-Z]{0,8}[uU]|--(?:proxy-)?user|--auth)[\s=]*[\"']?(?![$\"'])[^\s:\"'$|;&]+:)[^\s\"'|;&]+",
+    r"((?<![\w.-])(?:curl|wget|http|https|xh)\s(?:" + _WITHIN + r")??(?:-[a-zA-Z]{0,8}[uU]|--(?:proxy-)?user|--auth)[\s=]*[\"']?)(?![$\"'\[])[^\s:\"'$|;&]+(?=:(?:\s|$|[\"'](?:\s|$)))",
+    # 비밀번호만 따옴표로 감싼 것: -u 이름:'값'
+    r"((?<![\w.-])(?:curl|wget|http|https|xh)\s(?:" + _WITHIN + r")??(?:-[a-zA-Z]{0,8}[uU]|--(?:proxy-)?user|--auth)[\s=]*[^\s:\"'$|;&]+:)(?:'[^'\n]+'|\"[^\"\n]+\")",
+    r"((?<![\w-])--(?:[a-z]+-)*(?:password|passwd|passphrase|pass|token|secret|api-?key|access-key|secret-key|private-key)[ \t]+)(?!-|\d{1,6}(?!\S)|id=)" + _VALUE,
+    r"((?<![\w-])--(?:[a-z]+-)*(?:password|passwd|passphrase|pass|token|secret|api-?key|access-key|secret-key|private-key)=)" + _VALUE,
+    r"((?i:(?<![\w-])(?:[a-z0-9]+_)*(?:pass|passphrase))\+?=)" + _PLAIN + _VALUE,
+    r"((?<![A-Za-z0-9])[a-z][A-Za-z0-9]{0,40}(?:Token|Secret|Password|Passwd|ApiKey|AccessKey|SecretKey|PrivateKey)[\"']?\s*[=:]\s*[\"']?)" + _PLAIN + _DONE + r"[^\s\"',;&]+",
+    r"((?<![\w$])(?:(?:[A-Z0-9]+_)*(?:PASS|[A-Z0-9]*(?:PASSWORD|PASSWD|PASSPHRASE|TOKEN|SECRET|APIKEY|API_KEY|ACCESS_KEY|SECRET_KEY))|(?:[A-Z0-9]+_)+PWD)\+?=)" + _PLAIN + _VALUE,
+    r"((?i:aws_(?:secret_access_key|session_token))[ \t]+)" + _DONE + r"[!-~]{8,}",
+    r"((?i:authorization)[\"']?\s*[=:]\s*[\"']?[A-Za-z][\w-]{0,30}\s+)(?!\[)[^\s\"']+",
+    r"((?<![\w.-])(?:echo|printf)\s+(?:-n\s+)?)" + _VALUE + r"(?=\s*\|[^|;&\n]{0,400}--password-stdin)",
+    r"(\b[a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^\s:/@\"']{0,200}:)(?![$\[])[^\s/\"']+(?=@)",
+))
 _SEG = r"[^\s'\"<>:,()\[\]{}]"
 _SEG_NS = r"[^\s'\"<>:,()\[\]{}/]"
 # 따옴표 안 절대 경로 (traceback 의 File "…" 등, 공백이 있어도 통째로)
@@ -141,8 +172,15 @@ def scrub_credentials(text: str, secrets: tuple[str, ...] = ()) -> str:
 
     for s in sorted((s for s in secrets if s and len(s) >= 6), key=len, reverse=True):
         text = text.replace(s, "[가림]")
-    text = redact(text)
+    text = hide_arguments(redact(text))
     for rx, rep in _TOKENS:
+        text = rx.sub(rep, text)
+    return text
+
+
+def hide_arguments(text: str) -> str:
+    """명령 인자·환경 변수·주소로 준 비밀번호 (mysql -p값, curl -u 이름:값, PGPASSWORD=값)."""
+    for rx, rep in _ARGS:
         text = rx.sub(rep, text)
     return text
 
@@ -180,10 +218,21 @@ def _version() -> str:
         return "?"
 
 
+def _lock(fd: int) -> bool:
+    """0.3초까지만 기다림: 사건 한 줄 때문에 hook 이 제한 시간을 넘기지 않게. 못 잡으면 그 사건은 남기지 않음."""
+    import fcntl
+    for _ in range(30):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            time.sleep(0.01)
+    return False
+
+
 def _append(rec: dict) -> None:
     """한 줄 append. 파일에 flock 을 잡고 크기를 본 뒤 돌림 → 두 프로세스가 동시에 돌려 .1 을 덮어 기록을 잃지 않음
     (Rust hook 도 같은 방식). 기다리는 동안 다른 프로세스가 돌렸으면 새 파일을 열어 씀."""
-    import fcntl
     try:
         p = path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -191,7 +240,8 @@ def _append(rec: dict) -> None:
         for _ in range(3):
             fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                if not _lock(fd):
+                    return
                 try:
                     if os.fstat(fd).st_ino != os.stat(p).st_ino:
                         continue

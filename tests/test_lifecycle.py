@@ -937,6 +937,20 @@ def test_brew_update_keeps_unchanged_launch_agents(fake_homebrew, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+@pytest.mark.parametrize("chosen", [None, "Adaptive"])
+def test_brew_update_gives_old_listen_registration_app_priority(fake_homebrew, monkeypatch, chosen):
+    """예전 등록에는 ProcessType 이 없음 → listen 에만 넣고, 직접 고른 값은 바꾸지 않음."""
+    exe, link, calls, plists, *_ = fake_homebrew
+    monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
+    if chosen:
+        plists[1].write_bytes(plistlib.dumps({**plistlib.loads(plists[1].read_bytes()), "ProcessType": chosen}))
+    assert lifecycle.update() == 0
+    kinds = {path.stem: plistlib.loads(path.read_bytes()).get("ProcessType") for path in plists}
+    assert kinds.pop("dev.stoner.listen") == (chosen or "Interactive")
+    assert set(kinds.values()) == {None}
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
 def test_brew_update_leaves_listen_up_even_if_it_was_down(fake_homebrew, monkeypatch):
     """update 끝에 listen 은 반드시 떠 있어야 함: update 전에 내려가 있던(print 실패) listen 도 끝에서 올림."""
     from stoner import install
