@@ -114,6 +114,7 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 :is(#board, .side-pane) .moving { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; margin-top: .45rem; padding: .35rem .55rem; border-radius: .4rem; background: color-mix(in srgb, var(--strong) 12%, var(--surface)); color: var(--ink); font-size: var(--small); }
 :is(#board, .side-pane) .moving span { flex: 1 1 9rem; min-width: 0; }
 :is(#board, .side-pane) .moving.failed span { flex-basis: 100%; }
+:is(#board, .side-pane) .moving i { position: absolute; inset: auto 0 0; height: 3px; border-radius: 2px; background: var(--strong); transform-origin: left; }
 :is(#board, .side-pane) .moving button { min-height: 2rem; padding: .2rem .7rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); }
 #board.dragging { cursor: grabbing; user-select: none; }
 #board.dragging * { cursor: inherit; }
@@ -124,10 +125,13 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board.dragging :is(.column, .rail) { position: relative; border-radius: .5rem; }
 #board.dragging .can { outline: 2px dashed var(--strong); outline-offset: 2px; }
 #board.dragging .can.aim { outline-style: solid; background: color-mix(in srgb, var(--strong) 12%, transparent); }
-#board.dragging .cannot > * { opacity: .45; }
-#board .drop { position: absolute; z-index: 2; inset: 3rem .5rem auto; margin: 0; padding: .6rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--surface); color: var(--ink); font-size: var(--small); text-align: center; pointer-events: none; }
+#board.dragging .cannot > * { opacity: .5; }
+#board.dragging .cannot > .body { opacity: .18; }
+#board .drop { position: absolute; z-index: 2; inset: 2.5rem 0 auto; margin: 0; padding: .6rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--surface); color: var(--ink); font-size: var(--small); text-align: center; pointer-events: none; }
 #board.dragging .cannot > .drop { opacity: 1; color: var(--soft); }
-#board.dragging .can > .drop { border-color: var(--strong); font-weight: 600; }
+/* Where it can go, all of the column takes the card, and nothing of what is there shows through the words. */
+#board.dragging .can > .drop { bottom: 0; padding-top: 2.4rem; border: 0; background: color-mix(in srgb, var(--strong) 9%, var(--bg)); color: var(--strong); font-size: 1rem; font-weight: 650; }
+#board.dragging .can.aim > .drop { background: color-mix(in srgb, var(--strong) 22%, var(--bg)); color: var(--ink); }
 .board-move { width: min(27rem, calc(100vw - 2rem)); box-sizing: border-box; max-height: calc(100dvh - 2rem); overflow: auto; padding: 1.1rem 1.2rem; border: 1px solid var(--line); border-radius: .6rem; background: var(--surface); color: var(--ink); word-break: keep-all; overflow-wrap: anywhere; }
 .board-move::backdrop { background: rgb(8 10 20 / .5); }
 .board-move h2 { margin: 0 0 .5rem; font-size: 1.05rem; line-height: 1.4; }

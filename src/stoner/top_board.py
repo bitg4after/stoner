@@ -264,14 +264,18 @@ def snapshot(conn, now, responses) -> dict:
             cards[key] = card(key, DONE, task.state, row.latest_completion, task=task.id, title=title(task.title),
                               goals=goals_of([task.id]), repo=repo, session=task.owner,
                               agent=web._text(_named(conn, task.owner).get("agent")))
+    for sid, info in live.items():  # open, but it holds nothing: it stays in sight, and more work can be given to it
+        if f"session:{sid}" not in cards and sid not in dispatchers:
+            cards[f"session:{sid}"] = card(
+                f"session:{sid}", DONE, "free", info["turn_ended"] or info["seen"] or None, title=web._text(info["title"]) or title((_past_task(conn, sid, now) or (0, sid[:8]))[1]),
+                session=sid, agent=web._text(info["agent"]), repo=_repo(conn, sid), busy=lanes.view_state(conn, sid, now) == lanes.RUNNING)
     for made in cards.values():
         made["goals"] = [web._text(name) for name in made["goals"]]
-    resting = [sid for sid in live if f"session:{sid}" not in cards and sid not in dispatchers]
     return {
         "cards": sorted(cards.values(), key=lambda made: (
             COLUMNS.index(made["column"]), (made["since"] or 0) * (1 if made["column"] == MINE else -1), made["id"])),
         "goals": [web._text(group["name"]) for group in groups],
-        "ownActions": len(own), "resting": len(resting),
+        "ownActions": len(own),
     }
 
 

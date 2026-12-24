@@ -419,6 +419,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, result)
                 return
             payload = json.loads(body)
+            # Taking the work from its agent is a decision of the user, unlike the other changes of a task (TOKEN_POSTS).
+            if self.path.startswith("/api/tasks/") and isinstance(payload, dict) and "release" in payload and not self._connected():
+                self._json(403, {"error": "operatorRequired"})
+                return
             if report_publish:
                 result = getattr(server, report_publish).start(payload)
             elif self.path == "/api/codex" and server.codex:

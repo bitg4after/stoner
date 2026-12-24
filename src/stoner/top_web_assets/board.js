@@ -22,15 +22,15 @@ const board = (() => {
       now: "방금", unit: ["일", "시간", "분"], during: span => span + "째", ago: span => span + " 전",
       status: {running: "일하는 중", starting: "시작하는 중", stopped: "멈춤", unread: "보낸 말을 읽기 전", waiting: "기다리는 중", crew: "기다리는 중",
         review: "검토 기다리는 중", ended: "맡았던 에이전트가 끝남", dispatcher: "디스패처가 맡고 있음", unassigned: "맡은 에이전트 없음",
-        goal: "담당 없음", done: "끝냄", failed: "실패", declined: "하지 않음"},
+        goal: "담당 없음", done: "끝냄", failed: "실패", declined: "하지 않음", free: "쉬는 중", busy: "할 일 없이 일하는 중"},
       back: "다시 일하는 중", clear: "다 답했습니다.", busy: n => `에이전트 ${n}명이 일하고 있습니다.`, skip: n => `내 답 필요 ${n}건으로 가기`,
       groups: {elsewhere: "다른 곳에서 답할 것", chores: "직접 해 줘야 하는 일", stopped: "멈춤", going: "일하는 중", waits: "기다리는 중", stale: "3일 넘게 멈춤",
-        again: "다시 맡길 일", goals: "담당 없는 목표"},
+        again: "다시 맡길 일", goals: "담당 없는 목표", free: "맡은 일 없이 열려 있는 에이전트"},
       open: n => n > 1 ? `열린 PR ${n}개` : "열린 PR", chores: n => `직접 할 일 ${n}`, risky: n => `위험한 명령 ${n}`, halted: n => `멈춤 ${n}`, more: n => `${n}개 더 보기`, show: n => `${n}개 보기`, less: "줄이기",
       rail: (name, n) => `${name} ${n}건, 펴기`, others: n => `다른 일 ${n}개`, asks: n => `질문 ${n}개 더`, another: n => `이 에이전트의 다음 질문 보기 (${n})`, lead: "목표 담당",
       crew: ({total, asking}) => asking ? `맡긴 일 ${total}개 중 ${asking}개가 내 답을 기다립니다.` : `맡긴 일 ${total}개의 결과를 기다립니다.`,
       results: ([done, total]) => `핵심 결과 ${done}/${total}`, left: n => n < 0 ? `${-n}일 지남` : n ? `${n}일 남음` : "오늘까지",
-      workers: n => `일하는 에이전트 ${n}명`, resting: n => `일을 마치고 열려 있는 세션 ${n}개`, dispatcher: "디스패처",
+      workers: n => `일하는 에이전트 ${n}명`, dispatcher: "디스패처",
       ask: {permission: "명령 실행을 허용할까요?", tool: name => `${name} 사용을 허용할까요?`, danger: "위험한 명령을 허용할까요?",
         codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "답을 기다립니다. 질문은 대화에 있습니다.",
         run: via => via ? `${via}에서 실행 승인을 기다립니다.` : "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
@@ -53,10 +53,10 @@ const board = (() => {
       now: "just now", unit: ["d", "h", "m"], during: span => "for " + span, ago: span => span + " ago",
       status: {running: "Working", starting: "Starting", stopped: "Stopped", unread: "Has not read your message", waiting: "Waiting", crew: "Waiting",
         review: "Waiting for review", ended: "Its agent ended", dispatcher: "With the dispatcher", unassigned: "No agent",
-        goal: "No lead", done: "Done", failed: "Failed", declined: "Not done"},
+        goal: "No lead", done: "Done", failed: "Failed", declined: "Not done", free: "Resting", busy: "Working without a task"},
       back: "Working again", clear: "All answered.", busy: n => `${n} agent${n > 1 ? "s are" : " is"} working.`, skip: n => `Go to the ${n} that need${n > 1 ? "" : "s"} you`,
       groups: {elsewhere: "Answer elsewhere", chores: "For you to do", stopped: "Stopped", going: "Working", waits: "Waiting", stale: "Stopped for over 3 days",
-        again: "Hand out again", goals: "Goals without a lead"},
+        again: "Hand out again", goals: "Goals without a lead", free: "Open agents without work"},
       open: n => n > 1 ? `${n} open pull requests` : "Open pull request", chores: n => `${n} to do`, risky: n => `${n} risky`, halted: n => `${n} stopped`, more: n => `Show ${n} more`, show: n => `Show ${n}`, less: "Show fewer",
       rail: (name, n) => `Open ${name}, ${n}`, others: n => `${n} other task${n > 1 ? "s" : ""}`, asks: n => `${n} more question${n > 1 ? "s" : ""}`, another: n => `Show its next question (${n})`,
       lead: "goal lead",
@@ -64,7 +64,7 @@ const board = (() => {
         `Waiting for ${total} agent${total > 1 ? "s" : ""}.`,
       results: ([done, total]) => `Key results ${done}/${total}`,
       left: n => n < 0 ? `${-n} day${n < -1 ? "s" : ""} overdue` : n ? `${n} day${n > 1 ? "s" : ""} left` : "due today",
-      workers: n => `${n} agent${n > 1 ? "s" : ""} working`, resting: n => `${n} open session${n > 1 ? "s" : ""} without work`, dispatcher: "Dispatcher",
+      workers: n => `${n} agent${n > 1 ? "s" : ""} working`, dispatcher: "Dispatcher",
       ask: {permission: "Allow this command?", tool: name => `Allow ${name}?`, danger: "Allow this risky command?",
         codex: "Codex is waiting for a confirmation.", tab: "Waiting for a confirmation in its terminal tab.",
         reply: "It is waiting for your answer. The question is in the chat.", run: via => `Waiting for run approval${via ? " in " + via : ""}.`,
@@ -132,9 +132,10 @@ const board = (() => {
   const waiting = card => (card.requests || []).filter(row => !answers.done(row));
   const first = card => waiting(card)[0] || card.requests?.[0];
   const isNow = card => data.cards.some(item => item === card);
+  const holds = card => card.status !== "free";  // an open agent without work is on the board, but nothing that is finished
   // A card answered here still stands in "needs you", but it counts where its agent is now: the numbers move with each answer.
-  const back = column => data.cards.filter(card => card.column === column && kept(card.id)).length;
-  const tally = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.length + back(column);
+  const back = column => data.cards.filter(card => card.column === column && holds(card) && kept(card.id)).length;
+  const tally = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.filter(holds).length + back(column);
   const name = card => card.dispatcher ? text().dispatcher : card.title;
 
   // shown: where the answer is given. A command that may hold a secret is not on the card, which stands open for everyone to see.
@@ -150,7 +151,7 @@ const board = (() => {
   }
 
   // The chat opens next to the board. Read-only and unpaired browsers go to the page that has the card's work.
-  const chats = card => personal && writable && !card.managed && ["work", "mine", "review"].includes(card.column) && Boolean(card.session || asked(card));
+  const chats = card => personal && writable && !card.managed && (["work", "mine", "review"].includes(card.column) || !holds(card)) && Boolean(card.session || asked(card));
   function visit(id) {
     const card = data.cards.find(item => item.id === id) || said.get(id)?.card;  // what it holds now, not when it was drawn
     if (!card) return paint(true);  // it left during the press
@@ -182,6 +183,7 @@ const board = (() => {
     const {status: names} = text();
     if (card.column === "review") return ["", card.prs ? text().open(card.prs.length) : names.review, clock(ago, card.since)];
     if (card.status === "goal") return ["", names.goal, card.due && clock(day => text().left(Math.round((new Date(day + "T00:00") - new Date().setHours(0, 0, 0, 0)) / 864e5)), card.due)];
+    if (!holds(card)) return card.busy ? ["live", names.busy] : ["", names.free, clock(during, card.since)];
     if (card.column === "backlog") return ["", names[card.status], clock(ago, card.since)];
     return [{running: "live", stopped: "halt"}[card.status] || "", names[card.status], clock(during, card.since)];
   }
@@ -230,6 +232,10 @@ const board = (() => {
       add(el, moves.line(card.id));
       return el;
     }
+    if (!holds(card)) {
+      const [mark, label, time] = status(card);
+      return add(el, title, make("div", {class: "foot", id}, make("span", {class: mark}, label, time && ", ", time), make("span", {}, agents[card.agent] || card.agent)));
+    }
     if (card.column === "done") {
       add(el, title, make("div", {class: "foot", id}, make("span", {class: card.status === "failed" && "failed"},
         words.status[card.status] + ", ", clock(ago, card.since)), make("span", {}, agents[card.agent] || card.agent)), moves.line(card.id), moves.handle(card));
@@ -262,7 +268,7 @@ const board = (() => {
       return [["", cards.filter(card => asked(card) && here(card)), Infinity],
         [words.elsewhere, cards.filter(card => asked(card) && !here(card)), Infinity], [words.chores, cards.filter(card => !asked(card)), Infinity]];
     }
-    return [["", cards, LIMIT]];
+    return [["", cards.filter(holds), LIMIT], [text().groups.free, cards.filter(card => !holds(card)), 3]];
   }
 
   function body(column, cards) {
@@ -282,8 +288,7 @@ const board = (() => {
     if (column === "mine" && calm(cards)) {
       const n = data.cards.filter(card => card.status === "running").length;
       el.append(make("p", {class: answered ? "clear" : "none"}, answered ? words.clear : words.empty.mine, n > 0 && make("span", {}, " " + words.busy(n))));
-    } else if (!cards.length && !(column !== "mine" && back(column))) el.append(make("p", {class: "none"}, words.empty[column]));
-    if (column === "done" && data.resting) el.append(button("resting", words.resting(data.resting), () => openView("sessions"), {class: "link"}));
+    } else if (!cards.some(holds) && !(column !== "mine" && back(column))) el.append(make("p", {class: "none"}, words.empty[column]));
     return el;
   }
 
@@ -887,14 +892,14 @@ const board = (() => {
   function update(next) {
     raw = next;
     moves.follow(next.cards);
-    next = {...next, cards: next.cards.map(card => moves.shown(card, limit > 1))};
+    next = {...next, cards: next.cards.map(card => moves.shown(card, fit() > 1))};
     const now = new Map(next.cards.map(card => [card.id, card.column])), before = data && new Set(requestsOf(data.cards).map(([key]) => key));
     const requests = requestsOf(next.cards), keys = new Set(requests.map(([key]) => key));
     // A question that closed without an answer from here: "all answered" would not be true.
     if (data && data.cards.some(card => waiting(card).some(row => !answers.sending(row) && !keys.has(answers.key(row))))) answered = false;
     arrived = new Set(data ? next.cards.filter(card => places.get(card.id) !== card.column).map(card => card.id) : []);
     // The answer itself is already in the log, and says more than the move that it caused.
-    for (const card of next.cards) if (data && arrived.has(card.id) && places.has(card.id) && !kept(card.id)) note(text().moved(name(card), text().columns[card.column]), "move");
+    for (const card of next.cards) if (data && arrived.has(card.id) && places.has(card.id) && holds(card) && !kept(card.id)) note(text().moved(name(card), text().columns[card.column]), "move");
     places = now;
     data = next;
     for (const {card, asked, said, at, kind} of knownAnswers()) if (kind !== "said" && Date.now() / 1000 - at < RECENT) learn(card, asked, said, at);
@@ -913,7 +918,7 @@ const board = (() => {
     // id: a card that was just moved here, or taken back. Its column opens when it is folded, and a keyboard goes on from the card.
     changed(id = null, sent = false) {
       if (!raw) return;
-      data = {...raw, cards: raw.cards.map(card => moves.shown(card, limit > 1))};
+      data = {...raw, cards: raw.cards.map(card => moves.shown(card, fit() > 1))};
       places = new Map(data.cards.map(card => [card.id, card.column]));
       const card = id && data.cards.find(card => card.id === id);
       if (moves.dragging()) {  // a card is in the hand: the columns say where it can go
@@ -921,7 +926,7 @@ const board = (() => {
         return;
       }
       if (card && limit > 1 && !unfoldedColumns().includes(card.column)) rail = card.column;
-      paint(true);
+      paint(Boolean(id));  // what happens by itself waits for a button that is held down and for a syllable that is being typed
       if (card) root.querySelector(`[data-card="${CSS.escape(id)}"]`)?.scrollIntoView({block: "nearest"});
       if (card && !pane.contains(document.activeElement)) root.querySelector(["undo:", "card:"].map(key => `[data-key="${CSS.escape(key + id)}"]`).find(at => root.querySelector(at)))?.focus({preventScroll: true});
       if (sent && active === "board") {
