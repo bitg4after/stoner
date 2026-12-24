@@ -5963,9 +5963,9 @@ def test_cleanup_says_what_it_does_before_the_ai_starts(dispatcher_page):
     page.locator("#clean-open").click()
     dialog = page.locator("#clean-dialog")
     expect(dialog).to_be_visible()
-    expect(dialog.locator("#clean-status")).to_contain_text("적용하기 전에는 아무것도 지우지 않습니다")
+    expect(dialog.locator("#clean-status")).to_contain_text("Nothing is removed until you apply what you pick")
     expect(dialog.locator("#clean-apply")).to_be_hidden()
     assert started == []
-    dialog.get_by_role("button", name="살펴보기 시작").click()
-    expect(dialog.locator("#clean-status")).to_contain_text("판정 중")
+    dialog.get_by_role("button", name="Start looking").click()
+    expect(dialog.locator("#clean-status")).to_contain_text("Judging")
     assert started == [1]

@@ -3,8 +3,7 @@
 // 버튼(작업·세션 화면 도구, 보이기는 dashboard.js)은 창만 열고, 창의 시작 버튼이 판정을 뒤에서 돌림 (창을 닫아도 계속).
 // 진행은 머리줄 오른쪽 작은 표시(clean-chip), 끝나면 '정리 후보 n건' → 눌러서 결과 창. token·postWrite 는 dashboard.js 것.
 (() => {
-  const en = document.documentElement.lang === "en";
-  const L = (ko, eng) => (en ? eng : ko);
+  const L = (ko, eng) => (document.documentElement.lang === "en" ? eng : ko);
   const $ = (id) => document.getElementById(id);
   const ui = {
     open: $("clean-open"), dialog: $("clean-dialog"), status: $("clean-status"), items: $("clean-items"),
@@ -16,10 +15,21 @@
   const seenKey = "stoner-top-clean-seen";
   const seen = () => { try { return sessionStorage.getItem(seenKey); } catch { return null; } };
   const markSeen = () => { try { sessionStorage.setItem(seenKey, String(state.finished_at || "")); } catch { /* disabled */ } };
-  ui.open.textContent = $("clean-title").textContent = L("정리(AI)", "Cleanup (AI)");
-  ui.all.textContent = L("추천 전부", "All suggested");
-  ui.close.textContent = L("닫기", "Close");
-  $("clean-only-label").textContent = L("고를 수 있는 것만", "Selectable only");
+  function label() {
+    ui.open.textContent = $("clean-title").textContent = L("정리(AI)", "Cleanup (AI)");
+    ui.all.textContent = L("추천 전부", "All suggested");
+    ui.close.textContent = L("닫기", "Close");
+    $("clean-only-label").textContent = L("고를 수 있는 것만", "Selectable only");
+  }
+  label();
+  // The language can change while the page is open (dashboard.js).
+  let shown = L("ko", "en");
+  new MutationObserver(() => {
+    if (shown === L("ko", "en")) return;  // every refresh of the page sets it again
+    shown = L("ko", "en");
+    label();
+    render();
+  }).observe(document.documentElement, {attributeFilter: ["lang"]});
   ui.only.addEventListener("change", () => render());
   let state = {};
   let picked = new Set();
@@ -261,17 +271,26 @@
 // 끝난 탭: 완료 레인(✓·✗·↪) 탭마다 닫을 수 있는지·안 닫는 이유 (GET /api/tabs/done, 운영자만).
 // 닫을 수 있는 탭은 전부 닫기, stoner 가 띄우지 않은 탭은 하나씩만. 닫기는 두 번 눌러야 함 (첫 번은 확인 단계).
 (() => {
-  const en = document.documentElement.lang === "en";
-  const L = (ko, eng) => (en ? eng : ko);
+  const L = (ko, eng) => (document.documentElement.lang === "en" ? eng : ko);
   const $ = (id) => document.getElementById(id);
   const ui = {
     open: $("finished-open"), dialog: $("finished-dialog"), status: $("finished-status"), items: $("finished-items"),
     all: $("finished-all"), reload: $("finished-reload"), close: $("finished-close")
   };
   if (!ui.open || typeof personal === "undefined" || !personal) return;
-  ui.open.textContent = $("finished-title").textContent = L("끝난 탭", "Finished tabs");
-  ui.reload.textContent = L("다시 확인", "Check again");
-  ui.close.textContent = L("닫기", "Close");
+  function label() {
+    ui.open.textContent = $("finished-title").textContent = L("끝난 탭", "Finished tabs");
+    ui.reload.textContent = L("다시 확인", "Check again");
+    ui.close.textContent = L("닫기", "Close");
+  }
+  label();
+  let shown = L("ko", "en");
+  new MutationObserver(() => {
+    if (shown === L("ko", "en")) return;  // every refresh of the page sets it again
+    shown = L("ko", "en");
+    label();
+    render();
+  }).observe(document.documentElement, {attributeFilter: ["lang"]});
   let tabs = [];
   let confirming = null;  // "all" 또는 세션 ID
   let busy = false;

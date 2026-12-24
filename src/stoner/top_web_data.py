@@ -24,7 +24,7 @@ t = i18n.translator({
     "거절": "Declined", "실패": "Failed", "회신 {n}": "replies {n}",
     "맡은 일": "Assigned task", "지금": "Now", "버전": "Version", "환경": "Env", "외 {n}건": "+{n} more",
     "권한": "Permission", "선택": "Choice", "질문": "Question", "답장": "Reply", "확인": "Action",
-    "내 답 필요": "Needs you", "진행 중": "Working", "유휴": "Idle", "턴 끝남": "Turn ended",
+    "내 답 필요": "Needs you", "진행 중": "Working", "쉬는 중": "Idle", "맡은 일 끝남": "Work finished", "목표 작업자": "Goal worker",
     "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
     "작업 경로": "Worktrees", "티켓": "Ticket",
     "Codex 화면에서 확인": "Review the Codex screen", "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
@@ -723,7 +723,7 @@ def _session_now(conn, sid, now):
         (sid, *tasks.OPEN_STATES),
     ).fetchall()
     if wait and (answer := waittab.answered(conn, sid)):
-        return (t("유휴"), "", open_tasks) if answer["refused"] else (t("진행 중"), "ok", open_tasks)
+        return (t("쉬는 중"), "", open_tasks) if answer["refused"] else (t("진행 중"), "ok", open_tasks)
     if wait:
         reason, since = wait
         detail = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(reason, reason)),
@@ -732,7 +732,7 @@ def _session_now(conn, sid, now):
             detail = f"{t('할 일 없음')} · {detail}"
         return detail, "warn", open_tasks
     lane = lanes.view_state(conn, sid, now)
-    label, tone = {lanes.RUNNING: ("진행 중", "ok"), lanes.IDLE: ("유휴", ""), lanes.DONE: ("턴 끝남", "")}.get(lane, ("", ""))
+    label, tone = {lanes.RUNNING: ("진행 중", "ok"), lanes.IDLE: ("쉬는 중", ""), lanes.DONE: ("맡은 일 끝남", "")}.get(lane, ("", ""))
     return t(label) if label else "", tone, open_tasks
 
 
@@ -1097,7 +1097,7 @@ def _session_and_work(conn, now, root, processes, *, writable=False):
         row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work, now, writable=writable)
         if names := live[sid].get("goals"):
             row["session"]["goals"] = [_text(name) for name in names]
-            row["filters"].append(top.t("목표 담당" if sid in leads else "목표 워커"))
+            row["filters"].append(top.t("목표 담당") if sid in leads else t("목표 작업자"))
         for uid in related:
             sessions_by_unit.setdefault(uid, []).append((sid, row["cells"][2]))
         session_rows.append(row)
@@ -1402,11 +1402,11 @@ def _messages(conn, now, _root, *, writable=False):
         "COALESCE(m.ticket_key, parent.ticket_key) FROM message m LEFT JOIN message parent ON parent.id = m.reply_to "
         "ORDER BY m.created_at DESC, m.id DESC LIMIT 50"
     ):
-        status, tone = (top.t("로컬 저장"), "ok") if to_type == "top" else top.message_status(now, expires, delivered, acked, sent)
+        status, tone = (top.t("도착"), "ok") if to_type == "top" else top.message_status(now, expires, delivered, acked, sent)
         audience = top.message_audience(sender, to_type)
         route = f"{top.party(sender, names)} → {top.party(target, names, to_type)}"
         label = _message_label(kind, sender, audience)
-        subject, topic = (_FOCUS_SUBJECT.sub(lambda m: t("디스패처 문답 · #{n}", n=m[1]), (text or "").strip()) for text in (subject, topic))
+        subject, topic = (_FOCUS_SUBJECT.sub(lambda m: t("디스패처 문답 · #{n}", n=m[1]), (top_message.own_subject(text) or "").strip()) for text in (subject, topic))
         title = subject or " · ".join(filter(None, (t(label), topic or key)))
         path = _thread_path(conn, mid)
         if path[-1] not in threads:
@@ -1436,7 +1436,7 @@ def _messages(conn, now, _root, *, writable=False):
                 [_text(cid), depth, _when(cts),
                  _text(" · ".join(filter(None, (t(_message_label(ckind, csender, top.message_audience(csender, ctype))),
                                                  _stage(ckind, cstate))))),
-                 _text(f"{top.party(csender, names)} → {top.party(ctarget, names, ctype)}"), _text((csubject or "").strip())]
+                 _text(f"{top.party(csender, names)} → {top.party(ctarget, names, ctype)}"), _text((top_message.own_subject(csubject) or "").strip())]
                 for (cid, ckind, cstate, csender, ctype, ctarget, csubject, cts), depth in thread
             ]
         rows.append({**row, "audience": audience})

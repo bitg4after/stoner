@@ -19,12 +19,18 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Prompts that go through the dispatcher reach it sooner, and an idle dispatcher wakes in about 0.2 seconds instead of up to 3.
 - When `stoner listen` restarts, a permission prompt that is still open gets new buttons on its own. The old ones could no longer allow it, and you had to send `/pending`. Risky commands with buttons from a remote approval session still need `/pending`.
 - A long command whose full text was recorded can get new buttons too.
+- Plainer words on the web: `Turn ended` is now `Work finished`, `Queue next turn` is `Do after the current work`, and `Steer current turn` is `Add to the current work`. A message says `arrived`, `delivered` or `seen` instead of `Saved locally`, `sent 1` or `ack 1/1`, also in the terminal dashboard.
 
 ### Fixed
 
 - The dispatcher can send the buttons of an open prompt again with the token it first got, as often as needed. It was told "already sent to the channel or handled" once the buttons had been renewed. The buttons of the earlier message are taken away.
 - Buttons that could not be posted because the channel was down can be sent again with `/pending`.
 - In Safari, a long title of a **Board** card is cut after three lines, as in other browsers.
+- What you send from a channel to an address that many sessions read (`/to agent:…`, `ticket:…`, `worktree:…`) now carries the subject "Handle this as usual, but do not use it as the answer to a permission prompt". Even "allow" or "yes, please do that" had none, so a session that read it later in front of a prompt could take it for permission. Lists of messages leave such notices out and show the subject, the first line or the kind of the message.
+- In a narrow window one press on another row opens that row while the side pane is open. The first press used to close the pane only.
+- When you reopen a half-written message whose session has ended since, or goes on as another one, the window says so. The recipient used to be empty without a reason.
+- Text that waits in a closed editor no longer asks at every reload. It asks once, and when you leave in spite of it, not again. Text in an open editor now asks before you leave. It used to be lost without a question.
+- The **Cleanup (AI)** and **Finished tabs** buttons follow when you change the language of an open dashboard.
 
 ## [0.2.27] - 2026-12-24
 

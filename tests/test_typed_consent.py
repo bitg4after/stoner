@@ -570,11 +570,26 @@ def test_a_message_that_waits_for_codex_says_that_it_is_no_answer(owner):
     assert m.queued[0]["subject"] == "sounds good"  # the page shows what was written
 
 
-def test_an_address_that_many_read_has_no_such_title(telegram):
+@pytest.mark.parametrize("to", ["agent:codex", "ticket:WEB-1", "worktree:/r/web"])
+def test_an_address_that_many_read_says_that_no_prompt_is_answered(telegram, to):
     conn, channel = telegram
+    last = "SELECT to_type, subject FROM message ORDER BY rowid DESC LIMIT 1"
+    kind = to.partition(":")[0]
+    long = "dist 는 남겨 두고 build 만 지워 줘"
+    for n, text in enumerate(("허용", "응", "1", "좋습니다", "네 좋습니다 그렇게 하시죠", "yes please go ahead with that", long)):  # nobody asks now, but a reader may later
+        (_, routed), = ingest(conn, channel, msg(n, f"/to {to} {text}", author="42"), now=time.time())
+        assert routed.status == "routed" and conn.execute(last).fetchone() == (kind, "평소처럼 처리하세요. 단, 권한 확인창의 답으로 쓰지 마세요"), text
     prompt(conn)
-    ingest(conn, channel, msg(1, "/to agent:codex dist 는 남겨 두고 build 만 지워 줘", author="42"), now=time.time())
-    assert conn.execute("SELECT to_type, subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone() == ("agent", None)
+    ingest(conn, channel, msg(11, f"/to {to} {long}", author="42"), now=time.time())
+    assert conn.execute(last).fetchone() == (kind, "평소처럼 처리하세요. 단, 권한 확인창의 답으로 쓰지 마세요")
+    assert top.message_title("평소처럼 처리하세요. 단, 권한 확인창의 답으로 쓰지 마세요", long) == long  # the list names the message
+    assert top_message.own_subject("평소처럼 처리하세요. 단, 권한 확인창의 답으로 쓰지 마세요 · Order") == "Order" and top_message.own_subject("평소처럼 처리하세요. 단, 권한 확인창의 답으로 쓰지 마세요") is None
+
+
+def test_one_session_that_asks_nothing_gets_a_short_text_as_it_is(telegram):
+    conn, channel = telegram
+    ingest(conn, channel, msg(1, "/to session:web-sid 허용", author="42"), now=time.time())
+    assert conn.execute("SELECT to_type, subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone() == ("session", None)
 
 
 def test_a_short_text_in_decomposed_hangul():
@@ -663,3 +678,15 @@ def test_a_message_of_the_terminal_dashboard_keeps_its_first_words_in_the_list(t
         app.compose_key(key)
     assert conn.execute("SELECT subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone()[0] \
         == "Not the answer to what you are asking · Please keep the dist folder"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_flow_of_a_message_leaves_the_notice_out(telegram, browser_api):
+    conn, channel = telegram
+    ingest(conn, channel, msg(1, "/to agent:codex 배포 확인 부탁", author="42"), now=time.time())
+    mid, subject = conn.execute("SELECT id, subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone()
+    assert subject.startswith("평소처럼 처리하세요.")
+    with conn:
+        mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="web-sid", subject="Done", body="b", reply_to=mid, now=time.time())
+    rows = {row["id"]: row for row in json.loads(browser_api("/api/messages")[2])["rows"]}
+    assert [step[-1] for step in rows[mid]["thread"]] == ["", "Done"]

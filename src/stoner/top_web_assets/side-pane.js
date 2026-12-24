@@ -8,12 +8,13 @@
      shown: () => id or null,     // what is open now; null as well while another page is shown
      behind: () => [list],        // what takes no press or focus under it, beside the parts of the page that are always there
      home: id => element or null, // where the focus goes when it closes: the row that was picked
-     close: () => {...}           // Escape or a press beside it: the page closes it as its own × does
+     close: () => {...},          // Escape or a press beside it: the page closes it as its own × does
+     pick: element => true        // may be left out: a press beside it landed on this. True: the page has shown that instead
    });
    To open, or to show another row in the open pane: fill it, then side.open(true).
    To close: empty it, then side.closed(id); side.closed() leaves the focus alone, for a change of page.
    In the page's render: side.fit() when the size may have changed, and if (side.left()) close it: the user went Back. */
-function sidePane(pane, {state, shown, behind, home, close}) {
+function sidePane(pane, {state, shown, behind, home, close, pick}) {
   const scrim = document.createElement("div");
   scrim.className = "side-scrim";
   scrim.hidden = true;
@@ -49,7 +50,18 @@ function sidePane(pane, {state, shown, behind, home, close}) {
     at?.focus({preventScroll: true});
     at?.scrollIntoView({block: "nearest"});  // the list may have moved on below the pane
   }
-  scrim.addEventListener("click", () => close());
+  // Another row can be seen beside the pane. A press on it shows that row, and does not only close the pane.
+  function under({clientX, clientY}) {
+    scrim.hidden = true;
+    for (const el of [...always(), ...behind()]) if (el) el.inert = false;  // what is inert is not found, but what lies below it is
+    const el = document.elementFromPoint(clientX, clientY);
+    fit();
+    return el;
+  }
+  scrim.addEventListener("click", event => {
+    const el = pick && under(event);
+    if (!el || !pick(el)) close();
+  });
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape" || shown() == null || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
     if (document.getElementById("desk").contains(event.target) || event.target.matches?.('input[type="search"]')) return;  // there it clears the field
