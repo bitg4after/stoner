@@ -228,7 +228,7 @@ def _enqueue(conn, payload, now, request_id, send, pinned):
     # The HTTP server's short cache can be evicted or restarted. Keep the receipt with the message,
     # without copying its contents to the event stream. BEGIN IMMEDIATE serializes competing retries.
     if request_id:
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps({k: v for k, v in payload.items() if k != "prompted"}, sort_keys=True).encode()).hexdigest()
         saved = conn.execute("SELECT payload FROM event_log WHERE ts>=? AND kind='top_message' AND source='web' "
                              "AND summary=? ORDER BY ts DESC LIMIT 1", (now - 86400, request_id)).fetchone()
         if saved:

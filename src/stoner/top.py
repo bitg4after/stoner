@@ -2359,6 +2359,7 @@ class App:
         self.orca: dict = {}  # 세션 ID → Orca 터미널 handle (세션 상세를 열 때 조회)
         self.detail_w = 0  # 상세 화면 본문 칸 폭 (그릴 때 정해짐, 메모 본문 접기에 씀)
         self.compose: dict | None = None  # 보내기 입력창 {sid, text, mode}
+        self.draft_times, self.writing_since = {}, 0.0
         self.drafts = {}  # process-local, keyed by destination and assignment, never persisted
         self.kitty = False  # 터미널에 kitty 키보드 프로토콜을 켜 둔 상태인지
         self.visible: dict[int, int] = {}  # 구역별로 마지막에 그린 줄 수 (PgUp/PgDn 이동 폭)
@@ -2821,7 +2822,7 @@ class App:
             c["text"] = delete_line(c["text"])
         elif raw in CANCEL_SEQS:
             if c["text"]:
-                self.drafts[self.draft_key(c)] = c["text"]
+                self.drafts[self.draft_key(c)], self.draft_times[self.draft_key(c)] = c["text"], self.writing_since
             self.compose, self.message = None, t("초안 보관") if c["text"] else t("보내기 취소")
         elif isinstance(raw, str) and raw.startswith("\x1b"):
             pass  # 그 밖의 키 시퀀스는 무시
@@ -2867,7 +2868,7 @@ class App:
                     with conn:
                         mid, wake = top_message.send(conn, c["sid"], text, time.time(), subject=text[:40],
                                                      reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"),
-                                                     prompted=c.get("prompted", False))
+                                                     prompted=top_message.prompted_since(conn, c["sid"], self.writing_since))
                     answered = conn.execute("SELECT json_extract(payload, '$.answered.task') FROM event_log WHERE kind = 'top_message' "
                                             "AND summary = ? ORDER BY rowid DESC LIMIT 1", (mid,)).fetchone()[0]
                 else:
@@ -2880,12 +2881,12 @@ class App:
                     ).fetchone():
                         self.message = t("확인 대기·보호 세션에는 직접 입력할 수 없음")
                         return
+                    top_message.check_decision(conn, sid, text, top_message.prompted_since(conn, sid, self.writing_since))
             except top_message.PromptClosed:
-                c["prompted"] = False  # the same words again are a message
+                self.writing_since = time.time()  # the same words again are a message
                 self.message = t("확인창이 닫혀 보내지 않음 · 다시 보내면 메시지로 감 · 초안 유지")
                 return
             except top_message.DecideInPrompt:
-                c["prompted"] = True
                 self.message = t("허용·거부는 메시지로 보낼 수 없음 · 확인창에서 답하세요 · 초안 유지")
                 return
             except top_message.StaleTarget:
@@ -2957,12 +2958,6 @@ class App:
         return (c["sid"], c.get("reply_to"), bound.get("task"), bound.get("epoch"), bound.get("question"), c.get("quote"))
 
     def message_session(self, sid, **extra):
-        conn = store.connect()
-        try:
-            prompted = conn.execute("SELECT 1 FROM session_wait WHERE session_id=? AND reason='permission' AND cleared_at IS NULL",
-                                    (sid,)).fetchone() is not None
-        finally:
-            conn.close()
         if not extra:
             conn = store.connect()
             try:
@@ -2973,8 +2968,10 @@ class App:
                     extra = {"reply_to": task.handoff_id, "binding": top_message.binding(conn, task)}
             finally:
                 conn.close()
-        c = {"sid": sid, "text": "", "mode": "stoner", **({"prompted": True} if prompted else {}), **extra}
+        c = {"sid": sid, "text": "", "mode": "stoner", **extra}
         c["text"] = self.drafts.pop(self.draft_key(c), "")
+        # A bare yes is not sent when a permission prompt was open at any time while it was written.
+        self.writing_since = self.draft_times.pop(self.draft_key(c), time.time())
         self.compose = c
 
     def reply_message(self, mid):

@@ -1,6 +1,7 @@
 """A yes or a no written as a message neither answers a permission prompt nor reaches the agent as a consent."""
 import json
 import time
+import unicodedata
 
 import pytest
 
@@ -12,13 +13,13 @@ from tests.test_top_web import browser_api, dispatcher_page, seeded  # noqa: F40
 # ruff: noqa: F811  (fixtures)
 
 
-def prompt(conn, sid="web-sid", token="p1", now=None):
+def prompt(conn, sid="web-sid", token="p1", now=None, danger="rm -rf"):
     now = now or time.time() - 5
     with conn:
         conn.execute("INSERT INTO session_wait(session_id, reason, since) VALUES(?, 'permission', ?) ON CONFLICT(session_id) DO UPDATE "
                      "SET reason='permission', since=excluded.since, cleared_at=NULL", (sid, now))
         conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,danger,state,created_at,thread_ref,external_id) "
-                     "VALUES (?, ?, 'permission', 'Bash', 'rm -rf build', 'rm -rf', 'sent', ?, '55', ?)", (token, sid, now, "ask-" + token))
+                     "VALUES (?, ?, 'permission', 'Bash', 'rm -rf build', ?, 'sent', ?, '55', ?)", (token, sid, danger, now, "ask-" + token))
 
 
 def close(conn, sid="web-sid", token="p1", answer="n"):
@@ -33,13 +34,15 @@ def mail(conn, sid="web-sid"):
 
 
 @pytest.mark.parametrize("text", ["허용", "거부", "응", "네", "ㅇㅇ", "ok", "OK!", "yes", "y", "n", "1", "2", " 네, 허용해 주세요. ", "승인합니다",
-                                  "진행해줘", "한 번만 허용", "allow once", "go ahead", "아니요", "안 돼요", "Yes please"])
+                                  "진행해줘", "한 번만 허용", "allow once", "go ahead", "아니요", "안 돼요", "Yes please",
+                                  "그래", "좋아요", "네네", "응응", "ㄱㄱ", "진행하세요", "허용해도 돼", "허용한다", "1번", "하지마", "yeah", "do it", "allow it", "👍",
+                                  "네。", "허용！", "\"허용\"", "네^^", unicodedata.normalize("NFD", "허용")])
 def test_words_that_read_as_a_decision(text):
     assert top_message.decides(text)
 
 
 @pytest.mark.parametrize("text", ["지우지 말고 build 폴더만 옮겨 줘", "네 그런데 dist 는 왜 지우나요?", "ok 다음은 문서도 고쳐줘", "1번 파일만", "왜?", "잠깐",
-                                  "yes, but keep the dist folder", "no idea what this does", "허용 목록에 pytest 를 넣어 줘", "12", "y" * 4000, "네 " * 2000])
+                                  "yes, but keep the dist folder", "no idea what this does", "허용 목록에 pytest 를 넣어 줘", "12", "do it tomorrow", "좋아요 그런데 하나만 더", "그래도 되나요?", "", "y" * 4000, "네 " * 2000])
 def test_ordinary_text_is_not_a_decision(text):
     started = time.perf_counter()
     assert not top_message.decides(text)
@@ -79,21 +82,23 @@ def test_the_page_keeps_the_words_and_points_at_the_prompt(browser_api, seeded, 
     field.press("Enter")
     expect(status).to_contain_text("Allow or deny in the prompt")
     expect(field).to_have_value("허용")
-    expect(page.locator(".task-ask-actions input")).to_be_focused()
+    expect(field).to_be_focused()
     close(conn)
     page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
     expect(page.locator(".task-ask-allow")).to_have_count(0)
     field.press("Enter")
     expect(status).to_contain_text("the prompt has closed")
     expect(field).to_have_value("허용")
+    field.press("Enter")  # a double press is not a second thought
     assert mail(conn) == []
+    page.wait_for_timeout(1600)
     field.press("Enter")  # after that notice it is a message
     expect(field).to_have_value("")
     assert mail(conn) == ["허용"]
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
-def test_the_list_says_the_answer_and_not_what_was_written_before_it(browser_api, seeded, dispatcher_page):
+def test_the_list_says_the_answer_and_not_what_was_written_before_it(browser_api, seeded, dispatcher_page, monkeypatch):
     page, expect = dispatcher_page
     conn, _ = seeded
     now = time.time()
@@ -105,16 +110,19 @@ def test_the_list_says_the_answer_and_not_what_was_written_before_it(browser_api
     task, = (row[0] for row in conn.execute("SELECT id FROM task WHERE handoff_id=?", (root,)))
     prompt(conn)
     with conn:
-        top_message.send(conn, "web-sid", "Yes, but keep dist", now - 1, reply_to=root)
+        monkeypatch.setattr(top_message, "check_decision", lambda *a: None)  # what an earlier version sent
+        top_message.send(conn, "web-sid", "Yes", now - 1, reply_to=root)
     close(conn)
     page.reload()
     snippet = page.locator(f'#rows [data-id="{task}"] .task-snippet')
     expect(snippet).to_contain_text("Denied")
     expect(snippet).not_to_contain_text("Yes")
     with conn:
-        top_message.send(conn, "web-sid", "Try again later", time.time(), reply_to=root)
+        conn.execute("UPDATE message SET created_at = created_at - 3 WHERE sender = 'user'")
+        conn.execute("UPDATE event_log SET ts = ts - 3 WHERE kind = 'top_message'")
+        top_message.send(conn, "web-sid", "Yes, but keep dist", now - 2, reply_to=root)
     page.reload()
-    expect(snippet).to_contain_text("Try again later")
+    expect(snippet).to_contain_text("Yes, but keep dist")  # a sentence says more than the answer to some prompt
 
 
 @pytest.fixture
@@ -142,17 +150,70 @@ def test_telegram_does_not_pass_a_decision_on_to_the_session(telegram, linked):
     ingest(conn, channel, msg(2, say("dist 는 남겨 줘"), author="42"), now=time.time())
     close(conn)
     ingest(conn, channel, msg(3, say("응"), author="42", reply_to="ask-p1"), now=time.time())
-    assert "닫혀" in channel.sent[-1][1]
+    assert "버튼으로 답해" in channel.sent[-1][1]
     assert [text.splitlines()[-1] for text in mail(conn)] == ["dist 는 남겨 줘"]
     ingest(conn, channel, msg(4, say("응"), author="42"), now=time.time())
     assert mail(conn)[-1] == "응"
 
 
-def test_the_terminal_dashboard_keeps_the_draft(seeded, monkeypatch):
-    conn, _ = seeded
-    monkeypatch.setattr(top.adapters, "deliver_later", lambda sid=None: None)
+def test_telegram_checks_every_address_that_reaches_the_session(telegram):
+    conn, channel = telegram
     prompt(conn)
-    app = top.App("/r", 5)
+    for n, to in enumerate(("ticket:WEB-1", "worktree:/r/web", "agent:codex")):
+        ingest(conn, channel, msg(n, f"/to {to} 허용", author="42"), now=time.time())
+        assert "/pending" in channel.sent[-1][1], to
+    (_, routed), = ingest(conn, channel, msg(9, "/to role:dispatcher 응", author="42"), now=time.time())
+    assert routed.message_id
+    assert conn.execute("SELECT to_type FROM message WHERE sender LIKE 'external:%' AND id != 'msg'").fetchall() == [("role",)]
+
+
+def test_a_reply_to_the_prompt_of_another_session_goes_nowhere(telegram):
+    from stoner import direct
+    conn, channel = telegram
+    with conn:
+        direct.link(conn, "telegram", "55", "web-sid", time.time())
+    prompt(conn, sid="other-sid", token="p2")
+    ingest(conn, channel, msg(1, "허용", author="42", reply_to="ask-p2"), now=time.time())
+    assert "버튼으로 답해" in channel.sent[-1][1] and mail(conn) == []
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("danger", [None, "rm -rf"])
+def test_enter_after_a_typed_no_never_allows(browser_api, seeded, dispatcher_page, danger):
+    """The focus must not go to the buttons of the prompt: the first of them is Allow."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    prompt(conn, danger=danger)
+    page.reload()
+    answers = []
+    page.on("request", lambda request: answers.append(request.url) if request.url.endswith("/answer") else None)
+    page.locator(f'#rows [data-id="{tid}"] .row-title').click()
+    field = page.locator("#reply-body")
+    field.fill("거부")
+    page.keyboard.press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text("Allow or deny in the prompt")
+    for _ in range(3):
+        page.keyboard.press("Enter")
+    page.wait_for_timeout(1600)
+    page.keyboard.press("Enter")
+    page.keyboard.press("Space")
+    page.wait_for_timeout(300)
+    expect(field).to_be_focused()
+    assert not answers and mail(conn) == []
+
+
+@pytest.fixture
+def terminal(seeded, monkeypatch):
+    conn, _ = seeded
+    typed = []
+    monkeypatch.setattr(top.adapters, "deliver_later", lambda sid=None: None)
+    monkeypatch.setattr(top.adapters, "herdr_agents", lambda: typed.append(1) or {})
+    return conn, top.App("/r", 5), typed
+
+
+def test_the_terminal_dashboard_keeps_the_draft(terminal):
+    conn, app, _ = terminal
+    prompt(conn)
     app.message_session("web-sid")
     app.compose_key("y")
     app.compose_key("\n")
@@ -164,7 +225,29 @@ def test_the_terminal_dashboard_keeps_the_draft(seeded, monkeypatch):
     assert mail(conn) == ["y"]
 
 
-def test_a_decision_is_not_queued_for_codex(owner):
+@pytest.mark.parametrize("how", ["opened later", "kept draft", "direct input"])
+def test_the_terminal_dashboard_remembers_the_prompt(terminal, how):
+    conn, app, typed = terminal
+    if how == "opened later":
+        app.message_session("web-sid")
+        prompt(conn, now=time.time())
+    else:
+        prompt(conn)
+        app.message_session("web-sid")
+    app.compose_key("y")
+    if how == "kept draft":
+        app.compose_key("\x1b")
+    close(conn)
+    if how == "kept draft":
+        app.message_session("web-sid")
+        assert app.compose["text"] == "y"
+    if how == "direct input":
+        app.compose_key("\t")
+    app.compose_key("\n")
+    assert app.compose["text"] == "y" and "closed" in app.message and not mail(conn) and not typed
+
+
+def test_a_decision_is_not_sent_or_queued_for_codex(owner):
     m, _ = start(owner)
     m.read(command(m))
     with pytest.raises(top_web_write.Rejected) as refused:
@@ -172,3 +255,9 @@ def test_a_decision_is_not_queued_for_codex(owner):
     assert refused.value.args[1] == "decideInPrompt" and not m.queued
     m.post({**m.target(), "mode": "queue", "body": "Then write the notes"})
     assert m.queued
+    token, = m.pending
+    m.post({"token": token, "answer": "n"})
+    with pytest.raises(top_web_write.Rejected) as refused:
+        m.post({**m.target(), "mode": "steer", "body": "허용", "prompted": True})
+    assert refused.value.args[1] == "promptClosed"
+    m.post({**m.target(), "mode": "steer", "body": "허용"})

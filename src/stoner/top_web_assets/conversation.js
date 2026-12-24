@@ -532,7 +532,7 @@ const conversation = (() => {
   move.addEventListener("click", () => {
     const {row, draft, key} = current;
     if (draft.sending || !row.message?.to) return;
-    drafts.set(key, {...fresh(row), body: draft.body});
+    drafts.set(key, {...fresh(row), body: draft.body, prompted: draft.prompted});
     render(row);
     focus();
   });
@@ -554,13 +554,13 @@ const conversation = (() => {
     event.preventDefault();
     if (!current || composing || submit.disabled || field.readOnly || form.hidden || (taskList() && !form.getClientRects().length)) return;
     const {draft, row, key} = current;
-    if (draft.address !== identity(row) || draft.sending) return;
+    if (draft.address !== identity(row) || draft.sending || Date.now() - draft.closedAt < 1500) return;  // a double press is not a second thought
     const responding = current.view === "responses";
     const direct = draft.mode === "answer" && webQuestion(row);
     const payload = direct ? {token: row.ask.token, answer: field.value.trim()} :
       draft.mode === "answer" ? {token: row.ask.token, text: field.value.trim()} :
       {...row.message, mode: draft.mode, body:field.value.trim()};
-    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""}, draft.prompted && {prompted:true});
+    if (!row.managed && !direct) Object.assign(payload, {binding: row.binding, subject:""});
     if (!direct && draft.quote) payload.quote = draft.quote.id;
     const signature = JSON.stringify(payload);
     const retry = signature === draft.signature;
@@ -568,8 +568,8 @@ const conversation = (() => {
       draft.request = crypto.randomUUID();
       draft.signature = signature;
     }
+    if (draft.prompted && !direct && draft.mode !== "answer") payload.prompted = true;  // not part of what is sent
     draft.sending = true;
-    let decide = false;
     update();
     try {
       const path = direct ? row.ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer` :
@@ -605,8 +605,11 @@ const conversation = (() => {
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {
         draft.rejected = result.error === "targetChanged" || result.error === "missingRow";
-        if (result.error === "decideInPrompt") draft.prompted = decide = true;
-        if (result.error === "promptClosed") draft.prompted = false;  // the same words again are a message
+        if (["decideInPrompt", "promptClosed"].includes(result.error)) {
+          draft.prompted = result.error === "decideInPrompt";  // once it is closed, the same words again are a message
+          draft.signature = null;
+          if (!draft.prompted) draft.closedAt = Date.now();
+        }
         draft.feedback = words()[result.error] || words().saveFailed;
       }
     } catch {
@@ -619,9 +622,8 @@ const conversation = (() => {
       if (current?.draft === draft) {
         field.value = draft.body;
         update();
-        const control = decide && requests.querySelector("input:not(:disabled), button:not(:disabled)");
-        if (control) control.focus();
-        else if (form.contains(document.activeElement)) field.focus({preventScroll:true});
+        // Never onto the buttons of the prompt: a second Enter after "no" would press Allow.
+        if (form.contains(document.activeElement)) field.focus({preventScroll:true});
         // A lost response may have left a receipt placeholder in the history. A cached retry
         // has no new dashboard revision, so replace it with the original text from this tab.
         if (retry && !draft.error && !row.managed && !direct) {

@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- A bare "allow", "yes", "ok" or "1" typed into the message box while a session waits for a permission is no longer sent as a message. It never answered the prompt, but the agent read it afterwards, even when the prompt had been denied. The web, `stoner top` and Telegram (`/to session:…` and direct links) now say to answer in the prompt. In the web and `stoner top` the text stays in the box, also when the prompt closes while you write. Ordinary sentences are sent as before.
+- A bare "allow", "yes", "ok" or "1" typed into the message box while a session waits for a permission is no longer sent as a message. It never answered the prompt, but the agent read it afterwards, even when the prompt had been denied. The web, `stoner top` and Telegram (`/to …` and direct links) now say to answer in the prompt. In the web and `stoner top` the text stays in the box, also when the prompt closes while you write. Ordinary sentences are sent as before.
 - The list of tasks says "Denied" or "Allowed" after such an answer. It kept showing the last message, so a denied task could read "You → worker · allow".
 - The web says which answer it sent to a Codex prompt. Allow and deny showed the same line.
 

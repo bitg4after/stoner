@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 
 from stoner import assignment, lanes, mailbox, shared, tasks, waittab
 
@@ -11,10 +12,11 @@ DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
 # Words that only make sense as an answer to a permission prompt. A message cannot give that answer, and an agent that is
 # refused afterwards would still read "allow" from the user.
 _DECISION = re.compile(
-    r"(?:(?:네|넵|예|응|ㅇㅇ|ㅇㅋ|오케이|아니(?:요|오)?|안\s?돼(?:요)?|한\s?번만?|항상"
-    r"|(?:허용|허락|승인|거부|거절|진행|실행|계속)(?:해|함|합니다|할게요?)?(?:\s?(?:줘|줘요|요|주세요))?"
-    r"|ok|okay|yes|yep|y|no|nope|n|please|once|always|allow(?:ed)?|approved?|deny|denied|reject(?:ed)?|proceed|go|ahead|[123])"
-    r"(?:[\s.,!~]+|$))+", re.I)
+    r"(?:(?:네|넵|넹|예|응|어|ㅇ|ㅇㅇ|ㅇㅋ|ㄱㄱ|ㄴㄴ|오케이|그래요?|좋아요?|아니(?:요|오)?|안\s?돼(?:요)?|하지\s?마(?:요|세요)?|취소|한\s?번만?|항상"
+    r"|(?:허용|허락|승인|거부|거절|진행|실행|계속)(?:하세요|해도\s?돼요?|한다|해|함|합니다|할게요?)?(?:\s?(?:줘|줘요|요|주세요))?|해\s?(?:줘|줘요|주세요)"
+    r"|ok|okay|yes|yep|yeah|sure|y|no|nope|n|please|it|do|once|always|allow(?:ed)?|approved?|deny|denied|reject(?:ed)?|proceed|go|ahead"
+    r"|[123]번?|[👍👌✅❌])(?:\s+|$))+", re.I)
+_REPEATED = re.compile(r"\b(네|예|응|넵)\1+\b")
 
 
 class DecideInPrompt(Exception):
@@ -26,7 +28,16 @@ class PromptClosed(DecideInPrompt):
 
 
 def decides(text):
-    return len(text) <= 40 and _DECISION.fullmatch(text.strip()) is not None
+    if len(text) > 40:
+        return False
+    words = re.sub(r"[^\w\s👍👌✅❌]", " ", unicodedata.normalize("NFC", text)).strip()  # "네!", "허용。", "「ok」"
+    return _DECISION.fullmatch(_REPEATED.sub(r"\1", words)) is not None
+
+
+def prompted_since(conn, sid, since):
+    """Whether a permission prompt was open at any time since then."""
+    return conn.execute("SELECT 1 FROM session_wait WHERE session_id=? AND reason='permission' AND (cleared_at IS NULL OR cleared_at>=?)",
+                        (sid, since)).fetchone() is not None
 
 
 def check_decision(conn, sid, text, prompted=False):

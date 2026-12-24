@@ -131,15 +131,18 @@ class Thread:
                 raise ValueError
             self._answer(data["token"], data["answer"])
             return {"id": self.thread, "result": "✓"}
-        if data.keys() != {"to", "turn", "generation", "mode", "body"}:
+        if data.keys() - {"prompted"} != {"to", "turn", "generation", "mode", "body"} or data.get("prompted", True) is not True:
             raise ValueError
         if type(data["generation"]) is not int or any(data[k] != v for k, v in self.target().items()) or self.requests:
             stale()
         body, mode = data["body"], data["mode"]
         if not isinstance(body, str) or not body.strip() or len(body) > 4000:
             raise ValueError
-        if top_message.decides(body) and any(card["kind"] == "permission" for card in self.pending.values()):
-            raise top_web_write.Rejected(409, "decideInPrompt")  # queued, it would be read after the answer
+        if top_message.decides(body):  # sent or queued, it would be read after the answer
+            if any(card["kind"] == "permission" for card in self.pending.values()):
+                raise top_web_write.Rejected(409, "decideInPrompt")
+            if "prompted" in data:
+                raise top_web_write.Rejected(409, "promptClosed")
         can_start = not self.turn and (mode == "start" or (mode == "plan" and self.model))
         can_steer = mode == "steer" and self.turn and not self.pending
         if mode == "queue" and self.turn and not self.queued:

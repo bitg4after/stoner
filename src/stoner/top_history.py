@@ -8,7 +8,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-from stoner import guard, mailbox, top_web_data as web, top_web_write
+from stoner import guard, mailbox, top_message, top_web_data as web, top_web_write
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ROWS = 120
@@ -214,14 +214,18 @@ def task_previews(conn, rows):
         END, source='operator' FROM ranked c WHERE pos=1
     """, [value for target in targets for value in target])
     previews = {}
+    answers = set()
     for task, mid, ts, body, mine in messages:
+        if mine and top_message.decides(body):
+            answers.add(task)
         line = " ".join(body.split())
         if line:
             previews[task] = {"id": mid, "time": ts, "mine": bool(mine), "text": line[:120] + ("…" if len(line) > 120 else "")}
-    # What was written in front of a permission prompt is not its answer. Say the answer that followed.
+    # A bare yes that was written in front of a permission prompt is not its answer. Say the answer that followed.
     owners = {task: sid for task, sid, _ in targets}
-    for task, item in previews.items():
-        decided = item["mine"] and conn.execute(
+    for task in answers & previews.keys():
+        item = previews[task]
+        decided = conn.execute(
             "SELECT answer FROM remote_ask WHERE session_id=? AND kind='permission' AND state='done' AND answer IN ('y','n') "
             "AND created_at<=? AND answered_at>=? ORDER BY answered_at DESC LIMIT 1", (owners[task], item["time"], item["time"])).fetchone()
         if decided:
