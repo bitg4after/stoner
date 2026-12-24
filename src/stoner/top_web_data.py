@@ -175,6 +175,7 @@ def install_reply_projection(conn):
         CREATE TEMP VIEW {SESSIONS_VIEW} AS
         SELECT m.id, m.sender, m.to_value AS receiver, top_web_reply_text(m.body) AS text FROM message m
          WHERE m.kind IN ('event','reply') AND m.to_type='session'
+           AND (m.reply_choices IS NULL OR (json_valid(m.reply_choices) AND json_extract(m.reply_choices,'$.show_on_web')=1))
            AND EXISTS (SELECT 1 FROM agent_session s WHERE s.session_id=m.sender)
            AND NOT EXISTS (SELECT 1 FROM inbound i WHERE i.message_id=m.id)
            AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id=m.id)
@@ -571,7 +572,8 @@ def _task_row(conn, r, now, jira_base, writable):
     row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base),
                reason=_text(" · ".join(reasons)), quiet=r.quiet_since is not None)
     if answered:
-        row["answered"] = "late" if answered.startswith("⚠") else "ok"
+        # An agent that read the answer and stands still has stopped again
+        row["answered"] = "late" if answered.startswith("⚠") else "read" if r.answer.stage == "read" else "ok"
     if r.choices:
         _choice_hints(row, r.choices)
     if r.shown_state == "waiting-session":

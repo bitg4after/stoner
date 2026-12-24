@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from stoner import ingress, tasks
+from stoner import ingress, mailbox, memo, tasks, top_message
 from tests.test_top_list_pane import filled  # noqa: F401  (fixture)
 from tests.test_top_web import browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
 
@@ -24,8 +24,10 @@ def test_own_work_is_finished_where_it_is_opened(filled, seeded, width):
     expect(done).to_be_in_viewport(ratio=1)
     expect(pane.locator("#facts")).to_be_visible()  # nobody to talk to, so what is known about it
     expect(pane.locator(".task-ask")).not_to_contain_text("tell the session")
-    done.click()
+    done.focus()
+    page.keyboard.press("Enter")
     expect(pane.locator(".task-ask-done")).to_have_count(0)
+    expect(page.locator("#close")).to_be_focused()
     assert tasks.get(conn, tid).state == "done"
 
 
@@ -76,6 +78,92 @@ def test_escape_keeps_the_text_of_a_memo(filled, seeded):
     expect(body).to_have_value("Saved text")
 
 
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_kept_text_does_not_go_over_a_memo_that_changed(filled, seeded, reloaded):
+    conn, _ = seeded
+    page, expect, pane, titles = filled("memos")
+    titles.filter(has_text="Note 3").first.click()
+    edit, body, note = pane.locator("#edit-item"), page.locator('#edit-fields [name="body"]'), page.locator(".unsaved-note")
+    edit.click()
+    body.fill("My old draft")
+    page.keyboard.press("Escape")
+    with conn:
+        mid, = conn.execute("SELECT id FROM memo WHERE body LIKE 'Note 3\n%'").fetchone()
+        memo.edit(conn, mid, "Note 3\nNewer text", now=time.time() + 1, notify=False)
+    page.reload() if reloaded else page.evaluate("stopPolling(); poll()")
+    expect(pane.locator("#message-text")).to_contain_text("Newer text")
+    for _ in range(2):  # to look at it and to leave again does not lose the draft
+        edit.click()
+        expect(note).to_contain_text("This memo has changed since.")
+        expect(body).to_have_value("Newer text")
+        page.keyboard.press("Escape")
+        expect(page.locator("#editor")).to_be_hidden()
+    edit.click()
+    page.locator("#save-edit").click()  # nothing typed, nothing saved
+    expect(page.locator("#editor")).to_be_hidden()
+    assert conn.execute("SELECT COUNT(*) FROM memo WHERE body LIKE '%Newer text'").fetchone()[0] == 1
+    edit.click()
+    note.get_by_role("button", name="Replace with my text").click()
+    expect(body).to_have_value("My old draft")
+    page.locator("#save-edit").click()
+    expect(page.locator("#editor")).to_be_hidden()
+    assert conn.execute("SELECT COUNT(*) FROM memo WHERE body LIKE '%My old draft'").fetchone()[0] == 1
+
+
+def test_kept_text_that_was_typed_back_does_not_return(filled):
+    page, expect, pane, titles = filled("memos")
+    titles.filter(has_text="Note 3").first.click()
+    edit, body = pane.locator("#edit-item"), page.locator('#edit-fields [name="body"]')
+    edit.click()
+    body.fill("A draft")
+    page.keyboard.press("Escape")
+    edit.click()
+    body.fill("Text of note 3")
+    page.locator("#save-edit").click()
+    expect(page.locator("#editor")).to_be_hidden()
+    edit.click()
+    expect(page.locator(".unsaved-note")).to_have_count(0)
+
+
+def _pick(page, name):
+    recipient = page.locator('#edit-fields [name="recipient_query"]')
+    recipient.fill(name)
+    page.locator("#recipient-list [role=option]").first.click()
+    return recipient.input_value()
+
+
+def test_kept_text_belongs_to_whom_it_was_written_for(filled):
+    page, expect, _, _ = filled("messages")
+    body, recipient = page.locator('#edit-fields [name="body"]'), page.locator('#edit-fields [name="recipient_query"]')
+    page.evaluate("openEditor('messages', {id: 'web-sid'})")
+    expect(recipient).to_have_value("Web task")
+    other = _pick(page, "Disp")
+    assert other != "Web task"
+    body.fill("For the other one")
+    page.keyboard.press("Escape")
+    page.evaluate("openEditor('messages', {id: 'web-sid'})")
+    expect(recipient).to_have_value("Web task")
+    expect(body).to_have_value("")
+    page.keyboard.press("Escape")
+    page.evaluate("openEditor('messages', {id: 'desk'})")
+    expect(recipient).to_have_value(other)
+    expect(body).to_have_value("For the other one")
+
+
+def test_a_new_message_comes_back_with_its_recipient(filled):
+    page, expect, _, _ = filled("messages")
+    body, recipient = page.locator('#edit-fields [name="body"]'), page.locator('#edit-fields [name="recipient_query"]')
+    page.locator("#new-item").click()
+    name = _pick(page, "Disp")
+    body.fill("Half a message")
+    page.keyboard.press("Escape")
+    page.reload()
+    page.locator("#new-item").click()
+    expect(body).to_have_value("Half a message")
+    expect(recipient).to_have_value(name)
+    expect(page.locator("#save-edit")).to_be_enabled()
+
+
 def test_text_for_one_memo_never_appears_in_another(filled):
     page, expect, pane, titles = filled("memos")
     body = page.locator('#edit-fields [name="body"]')
@@ -116,7 +204,6 @@ def test_a_memo_shows_when_it_was_written(filled, width):
 
 
 def test_what_was_just_answered_is_not_called_stopped(filled, seeded):
-    from stoner import top_message
     conn, tid = seeded
     now = time.time()
     with conn:
@@ -131,3 +218,18 @@ def test_what_was_just_answered_is_not_called_stopped(filled, seeded):
     expect(status).to_have_text("Answered")
     page.locator(f'#rows [data-id="{tid}"] .row-title').click()
     expect(pane.locator("#detail-line")).to_contain_text("Answered")
+
+
+def test_an_agent_that_read_the_answer_and_stands_still_is_stopped(filled, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'ask-text')", (now - 900,))
+        mid, *_ = top_message.send(conn, "web-sid", "Use 24 of them", now - 800, bound={"task": tid, "epoch": None}, wait_since=now - 900)
+        mailbox.mark_delivered(conn, [mid], "web-sid", "hook-inject", now - 799)
+        conn.execute("UPDATE session_wait SET cleared_at=? WHERE session_id='web-sid'", (now - 799,))
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, turn_ended_at=?, last_seen_at=? WHERE session_id='web-sid'", (now - 798, now - 700, now - 700))
+    page, expect, _, _ = filled("tasks")
+    row = page.locator(f'#rows tr[data-id="{tid}"]')
+    expect(row).to_contain_text("answer read")
+    expect(row.locator("td").first).to_have_text("Stopped")

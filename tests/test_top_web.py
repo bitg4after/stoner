@@ -3603,7 +3603,16 @@ def test_a_workers_reply_can_be_read_where_it_is_listed(browser_api, seeded, dis
     assert json.loads(browser_api(f"/api/messages/{order}")[2])["text"] == "PRIVATE_ORDER"
     assert json.loads(browser_api(f"/api/messages/{aside}")[2])["text"] == "ASIDE_BODY"  # between two sessions of this computer
     assert b"ASIDE_BODY" not in raw  # only where the message is opened
-    for hidden in (doubtful,):
+    with conn:
+        # What its sender did not open to the web, and what came from a channel or belongs to a guarded assignment
+        choices = {"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}
+        closed, opened = (mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=order, body="CHOICE_BODY",
+                                       sender_verified=True, now=now - 39, choices={**choices, "show_on_web": shown}) for shown in (False, True))
+        guarded, inbound = (mailbox.send(conn, kind="event", sender="web-sid", to_type="session", to_value="desk", body="KEPT", now=now - 38) for _ in "ab")
+        conn.execute("INSERT INTO message_guard VALUES(?, 'p')", (guarded,))
+        conn.execute("INSERT INTO inbound(channel, external_id, thread_ref, author_id, text, message_id, status, received_at) VALUES('telegram', 'x1', '1', '1', 'KEPT', ?, 'routed', ?)", (inbound, now))
+    assert json.loads(browser_api(f"/api/messages/{opened}")[2])["text"] == "CHOICE_BODY"
+    for hidden in (doubtful, closed, guarded, inbound):
         assert json.loads(browser_api(f"/api/messages/{hidden}")[2]) == {"id": hidden, "text": None}
     assert browser_api("/api/messages/missing")[0] == 404
     # 내가 보낸 말, 그 회신, 확인창에 답한 결과도 여기서 읽음. 발신을 확인하지 못한 회신은 빼고

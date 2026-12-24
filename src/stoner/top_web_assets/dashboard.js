@@ -50,7 +50,7 @@ const labels = {
     askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
     askMasked: runs => "비밀값 같은 부분을 가렸습니다. " + (runs === "runs" ? "가린 곳 안에서도 명령이 실행될 수 있습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요." : "명령을 확인하고 '허용'을 입력하세요."),
-    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 이 컴퓨터의 세션이 보낸 글만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
+    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 이 컴퓨터의 세션이 보낸 것으로 확인된 글만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
     screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "이 작업자의 탭을 찾지 못해 여기서는 답할 수 없습니다. 컴퓨터에서 그 탭을 열어 답하세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
@@ -151,7 +151,7 @@ const labels = {
     askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
     askMasked: runs => "A part that looks like a secret is hidden. " + (runs === "runs" ? "A command may run inside it. Check the whole command in the tab of that session, then type 'allow'." : "Check the command, then type 'allow'."),
-    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only what the sessions on this computer wrote is.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
+    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only text that is confirmed to come from a session on this computer is.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
     openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", focusSession: "⇥ Go to session tab", focusFailed: "Could not focus", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
     screenChanged: "The screen changed — check the new screen and press again", noTerminal: "The tab of this worker was not found, so it cannot be answered here. Open that tab on the computer and answer there.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
@@ -280,10 +280,11 @@ function tellServer(state = pageState()) {
 // Answers and messages that were being written stay in this tab, also when a phone drops the page or it is reloaded. They are gone when
 // the tab closes. The dispatcher keeps its own draft.
 const draftKey = "stoner-top-unsent";
+const unsavedText = new Map();  // of the editor (keepTyping)
 function keepDrafts() {
   if (!personal) return;
   try {
-    const kept = {board: board.store(), talk: conversation.keep(), lost: board.lost(), moves: boardMoves.store()};
+    const kept = {board: board.store(), talk: conversation.keep(), lost: board.lost(), moves: boardMoves.store(), typed: [...unsavedText]};
     if (Object.values(kept).some(list => list.length)) sessionStorage.setItem(draftKey, JSON.stringify(kept));
     else sessionStorage.removeItem(draftKey);
   } catch { /* no storage: leaving still asks */ }
@@ -305,8 +306,9 @@ if (personal) try {
   conversation.restore(kept.talk || []);
   board.relog(kept.lost || []);
   boardMoves.restore(kept.moves || []);
+  (kept.typed || []).forEach(([key, text]) => unsavedText.set(key, text));
 } catch { /* written by another version */ }
-addEventListener("beforeunload", event => { if (conversation.unsent() || board.unsent()) event.preventDefault(); });
+addEventListener("beforeunload", event => { if (conversation.unsent() || board.unsent() || unsavedText.size) event.preventDefault(); });
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".
 addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });
 addEventListener("pageshow", () => { leaving = false; });
@@ -905,7 +907,7 @@ function renderRows(state, preserveSelect = true) {
           const note = node("div", row.decisions ? words().decisions(row.decisions.length) + " · " + row.reason : row.reason);
           note.className = "task-reason";
           note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user" || row.answered === "late");
-          if (row.answered === "ok") note.dataset.answered = "";
+          if (["ok", "read"].includes(row.answered)) note.dataset.answered = "";
           td.append(note);
         }
         if (active === "messages" && row.reply) button.textContent = "↳ " + button.textContent;
@@ -2409,7 +2411,10 @@ function askPanel(row) {
       done.type = "button";
       done.className = "task-ask-done";
       done.disabled = Boolean(quickTaskDone?.pending);
-      done.onclick = () => ui["task-quick-done"].click();
+      done.onclick = () => {
+        ui["task-quick-done"].click();
+        ui.close.focus({preventScroll: true});  // this button is drawn again
+      };
       if (quickTaskDone?.id === row.id) status.textContent = words()[quickTaskDone.error || "saving"] || words().saveFailed;
       actions.append(done, status);
       box.append(actions);
@@ -2788,13 +2793,13 @@ function taskMessageButton({to, replyTo, reason}) {
   return button;
 }
 
-// Escape closes the editor, also by accident. The text of a memo or a message waits for the next time that it is opened.
-const unsavedText = new Map();
+// Escape closes the editor, also by accident. The text of a memo or a message waits for the next time that it is opened (unsavedText).
 const typedFields = () => [...ui["edit-fields"].querySelectorAll('[name="title"], [name="subject"], [name="body"]')];
 const typedText = () => Object.fromEntries(typedFields().map(field => [field.name, field.value]));
+const textKey = ({view, data}, id, replyTo) => JSON.stringify([view, id ?? null, replyTo ?? null, data?.dispatch ?? null]);
 function keepTyping(context, id) {
   if (!["memos", "messages"].includes(context.view)) return;
-  context.textKey = JSON.stringify([context.view, id ?? null, context.replyTo, context.data?.dispatch ?? null]);
+  context.textKey = textKey(context, id, context.replyTo);
   context.written = typedText();
   const kept = unsavedText.get(context.textKey);
   if (!kept) return;
@@ -2802,20 +2807,39 @@ function keepTyping(context, id) {
     field.value = values[field.name] ?? field.value;
     field.dispatchEvent(new Event("input", {bubbles: true}));
   });
-  const note = node("p", inLanguage("저장하지 않은 글을 되살렸습니다. ", "Your unsaved text is back. "));
-  const drop = node("button", inLanguage("버리기", "Discard"));
+  const note = node("p"), said = node("span"), actions = node("span"), drop = node("button", inLanguage("버리기", "Discard"));
+  const back = () => {
+    context.withheld = false;
+    said.textContent = inLanguage("저장하지 않은 글을 되살렸습니다.", "Your unsaved text is back.");
+    fill(kept.values);
+  };
   note.className = "unsaved-note";
   note.setAttribute("role", "status");
   drop.type = "button";
   drop.onclick = () => {
     unsavedText.delete(context.textKey);
-    fill(context.written);
+    if (!context.withheld) fill(context.written);
+    context.withheld = false;
     note.remove();
     typedFields().at(-1).focus();
   };
-  note.append(drop);
+  actions.append(drop);
+  note.append(said, actions);
   ui["edit-fields"].prepend(note);
-  fill(kept);
+  // Someone else changed the memo since. The old text must not go over the new one unseen.
+  if (kept.version !== context.data?.version) {
+    context.withheld = true;
+    said.textContent = inLanguage("그사이 메모가 바뀌었습니다. 아래는 바뀐 글입니다.", "This memo has changed since. Below is the new text.");
+    const use = node("button", inLanguage("쓰던 글로 바꾸기", "Replace with my text"));
+    use.type = "button";
+    use.onclick = () => {
+      back();
+      use.remove();
+      typedFields().at(-1).focus();
+    };
+    actions.prepend(use);
+  } else back();
+  context.keptTo = kept.to;
   return typedFields().at(-1);
 }
 
@@ -2892,7 +2916,7 @@ async function openEditor(view, row, editingState = false, replyTo = null) {
     if (!response.ok) return editError(response.status === 401 ? "auth" : "unavailable");
     const {rows} = await response.json();
     if (editContext !== context || !ui.editor.open) return;
-    setRecipients(rows, row?.id);
+    setRecipients(rows, row?.id ?? context.recipient ?? context.keptTo);
     if (!rows.length) editError("noSessions");
   } catch {
     if (editContext === context && ui.editor.open) editError("offline");
@@ -2938,16 +2962,20 @@ ui["task-quick-done"].addEventListener("click", async () => {
   }
 });
 ui["cancel-edit"].addEventListener("click", () => {
-  unsavedText.delete(editContext.textKey);
+  if (!editContext.withheld) unsavedText.delete(editContext.textKey);
   ui.editor.close();
 });
 ui.editor.addEventListener("cancel", event => {
   if (saving) return event.preventDefault();
-  const {textKey, written} = editContext;
-  if (!textKey) return;
-  const values = typedText();
-  if (JSON.stringify(values) === JSON.stringify(written)) unsavedText.delete(textKey);
-  else unsavedText.set(textKey, values);
+  const context = editContext;
+  if (!context.textKey) return;
+  const values = typedText(), same = JSON.stringify(values) === JSON.stringify(context.written);
+  if (same && context.withheld) return;
+  unsavedText.delete(context.textKey);
+  if (same) return;
+  // The text belongs to whom it was written for, not to whom the window was opened for.
+  const opened = JSON.parse(context.textKey)[1], to = context.recipient;
+  unsavedText.set(opened && to && to !== opened ? textKey(context, to) : context.textKey, {values, version: context.data?.version, to});
 });
 ui["edit-form"].addEventListener("submit", async event => {
   event.preventDefault();
@@ -2972,7 +3000,10 @@ ui["edit-form"].addEventListener("submit", async event => {
   } else if (view === "memos" && data?.dispatch) {
     payload = {...data.dispatch, title: values.title, body: values.body};
   } else if (view === "memos" && id) {
-    if (values.title === data.title && values.body === data.body) return ui.editor.close();
+    if (values.title === data.title && values.body === data.body) {
+      if (!editContext.withheld) unsavedText.delete(editContext.textKey);
+      return ui.editor.close();
+    }
     payload = {title: values.title, body: values.body, version: data.version};
   } else if (view === "settings") {
     let parsed;
