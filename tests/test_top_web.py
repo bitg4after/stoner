@@ -1276,6 +1276,48 @@ def test_a_command_with_a_hidden_part_reads_as_in_the_channels_and_takes_two_ste
         assert answer("y")[0] == 200 and allowed == ["y"]
 
 
+@pytest.mark.parametrize("command", ["vault login hunter2value", "sqlcmd -S db -P hunter2value", "gh auth login --with-token <<< hunter2value",
+                                     "SSHPASS=hunter2value sshpass -e ssh host"])
+@pytest.mark.parametrize("answer", ["y", "n"])
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_record_of_a_web_approval_keeps_no_secret(browser_api, seeded, monkeypatch, command, answer):
+    """The record hides what the page hid. It used an older rule, which knew fewer programs."""
+    from stoner import remote
+    conn, task_id = seeded
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: ("✅ 허용함", None))
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token, session_id, kind, tool_name, summary, command, state, created_at) VALUES ('t1', 'web-sid', 'permission', 'Bash', ?, ?, 'sent', ?)",
+                     (command, command, time.time()))
+    status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True, payload={"token": "t1", "answer": answer, "confirm": "allow"})
+    assert status == 200, raw
+    (summary, payload), = conn.execute("SELECT summary, payload FROM event_log WHERE kind = 'web_approval'").fetchall()
+    assert "hunter2value" not in summary + payload and "[가림]" in summary
+    assert command.split()[0].partition("=")[0] in summary  # which command it was can still be read
+
+
+@pytest.mark.parametrize("field", ["command", "summary", "full_summary"])
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_request_too_long_to_show_is_never_allowed(browser_api, seeded, monkeypatch, field):
+    """No hook leaves such a row, but any session can write one. The page shows "…" for it."""
+    from stoner import remote
+    conn, task_id = seeded
+    allowed = []
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (allowed.append(choice) or "✅ 허용함", None))
+    row = {"token": "t1", "session_id": "web-sid", "kind": "permission", "tool_name": "Bash", "summary": "make", "state": "sent", "created_at": time.time()}
+    row[field] = "make " + "x" * (remote.FULL_MAX + 11)
+    with conn:
+        conn.execute(f"INSERT INTO remote_ask({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
+
+    def answer(value):
+        status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True, payload={"token": "t1", "answer": value, "confirm": "allow"})
+        return status, json.loads(raw).get("error")
+
+    assert answer("y") == (403, "permissionAtTerminal") and allowed == []
+    ask, = [row["ask"] for row in _rows(browser_api, "responses") if row.get("ask", {}).get("kind") == "permission"]
+    assert ask["note"] == "cut" and ask["summary"] == "…"
+    assert answer("n")[0] == 200 and allowed == ["n"]
+
+
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_web_ask_names_the_tokens_it_replaced(browser_api, seeded):
     conn, task_id = seeded

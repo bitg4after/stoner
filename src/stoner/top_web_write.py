@@ -155,7 +155,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         if answer == "y" and (row["danger"] or top_web_data._shown(row)[2]) and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")
         result = report(remote._answer(conn, row, answer, now, source="web")[0])
-        what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]
+        what = top_web_data._shown(row)[0][:200]  # as the person who allowed it read it
         conn.execute(
             "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
             (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
@@ -214,7 +214,8 @@ def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> i
 
 
 def _message(conn, payload: dict, now: float, request_id=None):
-    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "aside"} != {"to", "subject", "body"}:
+    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "aside", "prompted"} != {"to", "subject", "body"} \
+            or payload.get("prompted", True) is not True:
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
     reply_to, bound, quote = payload.get("replyTo"), payload.get("binding"), payload.get("quote")
@@ -241,7 +242,8 @@ def _message(conn, payload: dict, now: float, request_id=None):
         # The agent would take "yes, looks good" for the answer to what it is asking.
         title = subject.strip() or (top_web_data.t("지금 묻고 있는 것의 답이 아님") if aside and top_web_data.asking(conn, recipient, now) else None)
         return top_message.send(conn, recipient, body, now, subject=title, reply_to=reply_to, bound=bound, quote=quote,
-                                note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside=aside)
+                                note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside=aside,
+                                prompted="prompted" in payload)
     return _enqueue(conn, payload, now, request_id, send, bound is not None or since is not None)
 
 
@@ -249,7 +251,7 @@ def _enqueue(conn, payload, now, request_id, send, pinned):
     # The HTTP server's short cache can be evicted or restarted. Keep the receipt with the message,
     # without copying its contents to the event stream. BEGIN IMMEDIATE serializes competing retries.
     if request_id:
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps({k: v for k, v in payload.items() if k != "prompted"}, sort_keys=True).encode()).hexdigest()
         saved = conn.execute("SELECT payload FROM event_log WHERE ts>=? AND kind='top_message' AND source='web' "
                              "AND summary=? ORDER BY ts DESC LIMIT 1", (now - 86400, request_id)).fetchone()
         if saved:
@@ -259,6 +261,10 @@ def _enqueue(conn, payload, now, request_id, send, pinned):
             return previous["id"], False
     try:
         mid, wake = send((request_id, digest) if request_id else None)
+    except top_message.PromptClosed:
+        raise Rejected(409, "promptClosed") from None
+    except top_message.DecideInPrompt:
+        raise Rejected(409, "decideInPrompt") from None
     except top_message.StaleTarget:
         if pinned:
             raise Rejected(409, "targetChanged") from None

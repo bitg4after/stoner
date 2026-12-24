@@ -21,6 +21,7 @@
 import hmac
 import json
 import secrets
+import time
 from dataclasses import dataclass, field
 
 from stoner import i18n, runsummary
@@ -29,6 +30,7 @@ from stoner.channels import ChannelError
 _EN = {
     "{n}번만 거부": "Decline item {n} only",
     "사용자가 묶음에서 거부함": "declined by the user in the batch",
+    "처음 {when}": "first made {when}",
     "📦 승인 대기 {n}건 · 한 번에 승인": "📦 {n} approvals waiting · approve together",
     "🟢 낮음": "🟢 low", "🟡 중간": "🟡 medium", "🔴 높음": "🔴 high",
     "실행": "run", "위험 확인": "risky prompt", "권한 확인": "permission",
@@ -134,7 +136,7 @@ def _ask_level(row: dict) -> str:
 
 def items(conn, cfg, now: float) -> list[Item]:
     """지금 묶을 수 있는 열린 승인 (줄 선 것·이미 가져간 것 제외)."""
-    from stoner import remote, runask, userrun
+    from stoner import remote, rerun, runask, userrun
     out: list[Item] = []
     with _lock():
         queued = {q[0] for q in _queue}
@@ -150,7 +152,9 @@ def items(conn, cfg, now: float) -> list[Item]:
         if p.id not in created:
             continue
         level = runsummary.HIGH if p.armed else p.level
-        out.append(Item("run", p.id, level, f"#{p.id} `{userrun._plain(p.path)}` · {_short(p.summary)}",
+        first = rerun.made(conn, {"id": p.id, "created_at": created[p.id][0]})  # 다시 받은 요청이면 처음 만든 때도
+        age = "" if first >= created[p.id][0] else " · " + t("처음 {when}", when=time.strftime("%m-%d %H:%M", time.localtime(first)))
+        out.append(Item("run", p.id, level, f"#{p.id} `{userrun._plain(p.path)}` · {_short(p.summary)}{age}",
                         created[p.id][0], p.expires_at))
     for a in asks:
         rows = remote._rows(conn, "token = ?", (a.token,))

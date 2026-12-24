@@ -1,10 +1,68 @@
 """Top composes local mailbox events, never terminal keystrokes or permission answers."""
 
 import json
+import re
+import time
+import unicodedata
 
 from stoner import assignment, lanes, mailbox, shared, tasks, waittab
 
 DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
+
+
+# Words that only make sense as an answer to a permission prompt. A message cannot give that answer, and an agent that is
+# refused afterwards would still read "allow" from the user.
+_DECISION = re.compile(
+    r"(?:(?:네|넵|넹|예|응|어|ㅇ|ㅇㅇ|ㅇㅋ|ㄱㄱ|ㄴㄴ|오케이|그래요?|좋아요?|아니(?:요|오)?|안\s?돼(?:요)?|괜찮아(?:요)?|하지\s?마(?:요|세요)?|취소|한\s?번만?|항상"
+    r"|(?:허용|허락|승인|거부|거절|진행|실행|계속)(?:하세요|하시죠|해도\s?돼요?|한다|해|함|합니다|할게요?)?(?:\s?(?:줘|줘요|요|주세요))?|해\s?(?:줘|줘요|주세요)"
+    r"|ok|okay|yes|yep|yeah|sure|y|no|nope|n|please|it|do|once|always|allow(?:ed)?|approved?|deny|denied|reject(?:ed)?|proceed|go|ahead|stop"
+    r"|[123]번?|[👍👌✅❌])(?:\s+|$))+", re.I)
+_REPEATED = re.compile(r"\b(네|예|응|넵|ㅇㅋ)\1+\b")
+
+
+class DecideInPrompt(Exception):
+    """The session waits at a permission prompt and the text is only a yes or a no: it belongs in the prompt."""
+
+
+class PromptClosed(DecideInPrompt):
+    """It was written in front of a prompt that has closed since. Another prompt, or none, is what it would meet now."""
+
+
+def decides(text):
+    if len(text) > 40 or "?" in text or "\uff1f" in text or len(re.findall(r"\d", text)) > 1:  # "네?", "1, 2"
+        return False
+    words = re.sub(r"[^\w\s👍👌✅❌]", " ", unicodedata.normalize("NFC", text)).strip()  # "네!", "허용。", "「ok」"
+    return _DECISION.fullmatch(_REPEATED.sub(r"\1", words)) is not None
+
+
+def at_prompt(conn, sid):
+    """Whether the session waits at a permission prompt. The wait of a prompt that was answered stays open until its command ends:
+    only when its own request was answered and no other is open there is no prompt."""
+    wait = conn.execute("SELECT since, tool_use_id FROM session_wait WHERE session_id=? AND reason='permission' AND cleared_at IS NULL",
+                        (sid,)).fetchone()
+    if not wait:
+        return False
+    asked = conn.execute(
+        "SELECT wait_key, state='done' AND answered_at IS NOT NULL FROM remote_ask WHERE session_id=? AND kind='permission' "
+        "AND closed_at IS NULL AND state<>'reissued' AND COALESCE(origin_at, created_at)>=?", (sid, wait[0] - 5)).fetchall()
+    return not wait[1] or (wait[1], 1) not in asked or not all(done for _, done in asked)
+
+
+def prompted_since(conn, sid, since):
+    """Whether a permission prompt was open at any time since then. A later question takes the place of its wait, so look at the requests too."""
+    return conn.execute("SELECT 1 FROM session_wait WHERE session_id=?1 AND reason='permission' AND (cleared_at IS NULL OR cleared_at>=?2) "
+                        "UNION ALL SELECT 1 FROM remote_ask WHERE session_id=?1 AND kind='permission' "
+                        "AND MAX(created_at, COALESCE(answered_at, 0), COALESCE(closed_at, 0))>=?2", (sid, since)).fetchone() is not None
+
+
+def check_decision(conn, sid, text, prompted=False):
+    """Refuse a bare yes or no while the session waits for a permission. prompted: the writer had a prompt in view."""
+    if not decides(text):
+        return
+    if at_prompt(conn, sid):
+        raise DecideInPrompt
+    if prompted and prompted_since(conn, sid, time.time() - 6 * 3600):  # the board says it of every question
+        raise PromptClosed
 
 
 class StaleTarget(Exception):
@@ -166,7 +224,7 @@ def check(conn, sid, reply_to=None, bound=None, quote=None, aside=False):
 
 
 def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None,
-         dispatch=None, wait_since=None, aside=False):
+         dispatch=None, wait_since=None, aside=False, prompted=False):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
     assignment.begin(conn)
     # Beside a question (the board), a quote only names a message: it is no thread, so it may be from work that has ended.
@@ -177,6 +235,9 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         raise ValueError
     if note and mailbox.is_dispatcher(conn, sid):  # the dispatcher always wakes on events
         raise StaleTarget
+    # The dispatcher asks its own yes/no questions in chat, so what is sent through its panel stays a message.
+    if dispatch is None:
+        check_decision(conn, sid, body, prompted)
     question = (quote or bound.get("question")) if bound else None
     # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
     # aside: the board shows the question in its own box, and says that this text is not the answer.

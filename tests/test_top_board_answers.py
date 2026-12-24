@@ -1618,6 +1618,7 @@ def test_a_new_question_under_the_chat_stays_unseen(dispatcher_page, seeded, del
     _open(page, 1100, 800)
     _button(_card(page, "session:a"), "Work of a").click()
     allow = _button(page.locator("#board-pane"), "Allow")
+    expect(page.locator("#reply-compose")).to_be_visible()  # the chat has come: the button may move 3 pixels with it
     was = allow.bounding_box()
     _ask(conn, "b", "b-1", 10)
     _refresh(page)
@@ -2539,8 +2540,20 @@ def test_the_history_opens_inside_the_window(dispatcher_page, seeded, delivered,
     deny.click()
     expect(page.locator("#board-log")).to_be_visible()
     page.locator("#board-log summary").click()
-    box = page.locator("#board-log ul").bounding_box()
-    assert box["x"] >= 0 and box["x"] + box["width"] <= width
+    inside = """width => { const {left, right} = document.querySelector("#board-log ul").getBoundingClientRect(); return left >= 0 && right <= width; }"""
+    page.wait_for_function(inside, arg=width)  # it takes its place just after it opened
+    # More questions come while it is open: the line before it grows and pushes it.
+    at = page.locator("#board-log").bounding_box()["x"]
+    for n in range(4, 11):
+        _ask(conn, f"n{n}", f"n{n}-1", 1)
+    _refresh(page)
+    expect(page.locator("#board-new")).to_contain_text("1")
+    page.evaluate("() => { document.getElementById('board-new').style.paddingInline = '30px'; }")  # a longer language
+    _ask(conn, "last", "last-1", 1)
+    _refresh(page)
+    expect(_card(page, "session:last")).to_have_count(1)
+    assert page.locator("#board-log").bounding_box()["x"] > at + 6
+    page.wait_for_function(inside, arg=width)
 
 
 def test_a_message_beside_a_question_is_confirmed_where_it_was_written(dispatcher_page, seeded):
@@ -3177,7 +3190,7 @@ def test_an_answer_never_goes_to_another_agent_than_the_card_shows(dispatcher_pa
     assert delivered == []
     if kind == "question":
         expect(card.locator("textarea")).to_have_value("Oak")
-    page.unroute(board)
+    page.unroute_all(behavior="ignoreErrors")  # one answer may be on its way through _swap
     conn.execute("UPDATE task SET title='Work of b again' WHERE owner='b'")
     conn.commit()
     _refresh(page)

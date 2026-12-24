@@ -11,17 +11,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - **Needs you** follows a permission you allowed or denied, also in a Codex prompt, the way it follows an answer: delivered, command running, working again. A request shows what the worker said just before it asked and the folder where the command runs.
 - **Needs you** shows what you answered next to how far the work got, in a connected browser.
 - **Messages** shows the message you open, and a line of each reply in the list. It used to open the chat of the recipient, where the reply could not be read. Only a connected browser gets the text, and only of verified assignments and their replies. Values that look like secrets stay hidden.
-- Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered, and what you were writing stays on the card, to send in the chat. A message to the agent in that chat stays whole when its work changes or a question comes or goes, and the agent is told when it does not answer what it is asking. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press, and neither does one whose question was not on the screen from its beginning. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
 
 ### Changed
 
 - A stopped task whose pull requests are all closed and at least one merged says so ("PR #18 merged · not marked done").
 - **Messages** also shows what you sent, the replies to it, and what became of your answers to prompts. It says how far the list goes back and links to older questions.
 - A stopped task says why: its session finished its turn, you denied it, or its turn is still open with no news. For delegated work it also says whether a reply came and only the done mark is missing. The list, `stoner task` and `stoner top` now use the word of the board, "Stopped", for what they called "Idle".
-- Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
 - A finished task whose pull request is still open says so in the list ("PR #18 in review"). The board already showed that work under review, so the two seemed to disagree.
 - **Cleanup (AI)** in the web opens with what it does and starts only when you press **Start looking**. The button used to start the AI at once.
-- The web has no Allow button for a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `\u{202e}`.
 
 ### Fixed
 
@@ -33,12 +30,41 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - `stoner top` ends when its terminal is gone. Under a parent that ignores hangups (such as `nohup`), it used to keep running and take a whole CPU core.
 - Opening a choice in the web puts the cursor on the question. It used to go to the reply box, where a typed answer left as a message and the question stayed open. After an answer from the keyboard, the focus no longer drops to the top of the page.
 - The web keeps Allow, Deny and the choices for as long as the prompt is open. They used to go away without a word ten minutes after the request, and the open page went back to the list. The page also stays on the same request when the hook of a worker stops waiting and the normal prompt opens. Channel buttons still expire.
+
+## [0.2.25] - 2026-12-24
+
+Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.
+
+### Added
+
+- When you get expired run requests again, the notice shows when each was made (`yesterday 22:51 (13h ago)`) and lets you get them one by one. The new approval post also says when it was first made.
+- A run request that is no longer needed can be withdrawn even after it expired: `stoner run cancel <ID>`. When a new request replaces an earlier one, `stoner run request … --replaces <ID>` withdraws the earlier one too. A withdrawn request can no longer be got again.
+- Answer permissions, choices and questions on a **Board** card, or open the agent's chat next to the board. An answer goes only to the question that was on screen: if it closed or changed in the meantime, the card says that the answer was not delivered, and what you were writing stays on the card, to send in the chat. A message to the agent in that chat stays whole when its work changes or a question comes or goes, and the agent is told when it does not answer what it is asking. Risky commands can only be denied on a card; allowing one still needs `allow` typed in the chat. A button that has just appeared or moved takes no press, and neither does one whose question was not on the screen from its beginning. A browser that is not connected only reads the board, which says how to connect ([spec, in Korean](docs/spec/agent-board.md)).
+
+### Changed
+
+- A run request made more than 6 hours ago is posted again only after you confirm once more. The session that registered it and the dispatcher are told at that moment, so they can withdraw work that is already done. Before, one press brought back every request, including a deploy script that had already been replaced.
+- Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
+- The web has no Allow button for a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `\u{202e}`.
+
+### Fixed
+
+- A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
+- That prompt also stays in **Needs you** and in the task list while it is on the screen. It used to disappear there when the main conversation went on.
+- The notice shows run requests that a session withdrew. The name that session gave is not verified, so it reads `unknown (self-reported: …)`. If the file changes while a request is being posted again, it is not posted under the earlier request's name.
 - A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
 - A question that an agent asked in plain text takes one answer. A second window could answer it again.
 - A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. It also survives a reload in the same tab, and closing the page asks first.
 - A task whose agent waits for a run approval, or for the answer to a question in a channel, is shown as "needs you" in the task list, `stoner task` and the terminal `stoner top`. It was shown as idle or working.
 - When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
 - The web hides only the characters of a secret in a command, as the channels do. It used to hide what runs behind the secret as well. A command with a hidden part takes a typed "allow" on every page.
+- A secret in a session title is hidden in the notice that a prompt was answered.
+- The record of a permission answered on the web hides every secret that the page hides. It used an older rule, so a password after `vault login` or `sqlcmd -P` stayed in the local history.
+- A bare "allow", "yes", "ok" or "1" typed into the message box while a session waits for a permission is no longer sent as a message. It never answered the prompt, but the agent read it afterwards, even when the prompt had been denied. The web, `stoner top` and Telegram (`/to …` and direct links) now say to answer in the prompt. In the web and `stoner top` the text stays in the box, also when the prompt closes while you write. Ordinary sentences are sent as before.
+- The list of tasks says "Denied" or "Allowed" after such an answer. It kept showing the last message, so a denied task could read "You → worker · allow".
+- The web says which answer it sent to a Codex prompt. Allow and deny showed the same line.
+- One permission request takes one key. When the web answered at the same moment as the code or button of a risky command, as the automatic denial while away, or as a key of the screen view, two keys went into the terminal, and the second could have answered the next prompt. The second answer now says "Already answered elsewhere". A key that did not go in can be sent again.
+- Denying a request of a subagent no longer sends Escape into a prompt whose head is not visible. It could have been a prompt of the main conversation, which Escape stops.
 
 ## [0.2.24] - 2026-12-24
 
@@ -82,7 +108,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- During a remote approval session, a risky command whose text had to be partly hidden, such as `token=[hidden]`, still got an Allow button in the channel. The hidden part can hold another command. It now gets no button and says to check on the computer.
+- During a remote approval session, the full text of a long risky command, posted separately in the channel, did not hide values that look like secrets. Allow and Deny buttons stay.
 - Reading a tab screen in the web dashboard needs a connected browser. The access token alone could show commands that the lists hide because they may hold secrets.
 - In a writable dashboard, answering a request, typing into a tab, sending a message, changing a setting and applying a cleanup now need a connected browser (the one that opened first, or one linked with **More → Connect another browser**). The access token alone, which worker sessions on the same account can read, was enough before. A browser that is not connected no longer receives the means to answer or commands that may hold secrets, and says how to connect.
 - Allow and Deny from the web, Telegram and Slack no longer go to a different prompt that is on screen. When Claude calls several tools together, it shows one prompt at a time, and allowing the later command could approve the command shown first. Keys are now sent only when the command inside the open prompt is the requested one. Otherwise you are told that nothing was sent. Tools whose prompt stoner does not recognize, such as `Skill`, must be answered in the tab.

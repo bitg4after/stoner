@@ -27,20 +27,15 @@ def subjects() -> list[str]:
     return [text for key in ("확인창 답", "확인창 답 실패") for text in (key, _EN[key])]
 
 
-def _name(conn, sid: str) -> str:
-    row = conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
-    return f"{row[0]} ({sid[:8]})" if row and row[0] else sid[:8]
-
-
 def announce(conn, sid: str, source: str, answer: str, result: str, now: float, what: str = "", *,
              entered: bool = True) -> list[str]:
     """그 세션과 (살아 있고 답한 쪽이 아니면) dispatcher 에 결과 event. 보낸 메시지 ID 목록 (실패하면 빈 목록).
     entered=False: 답이 창에 들어가지 않음 → 그 세션에는 안 보냄. '허용' 이 적힌 글을 작업 세션이 허락으로 읽지 않게."""
     try:
-        from stoner import remote
+        from stoner import remote  # 제목은 채널 글과 같은 규칙으로 가림: 이 글은 dispatcher 가 채널로 옮길 수 있음
         body = t("{answer} → {result} · {name} 의 확인창 ({who}에서 답함)" if entered else
                  "{who}에서 {name} 의 확인창에 답하려 했으나 넣지 못함: {result}\n창은 아직 답을 기다릴 수 있음. 이 알림은 허락이나 거부가 아님 (고른 답: {answer})", who=t(SOURCES.get(source, source)),
-                 name=_name(conn, sid), answer=answer, result=result)
+                 name=remote._name(conn, sid), answer=answer, result=result)
         what = " ".join((what or "").split())
         if what:
             body += "\n" + incident.scrub_credentials(what)[:WHAT_MAX]

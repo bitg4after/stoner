@@ -538,7 +538,7 @@ def flush(conn, ch, now: float, log=lambda *_: None) -> None:
             why = t("만료")
         elif row is None or row["state"] not in ELIGIBLE_STATES or row.get("answered_at"):
             why = t("처리됨")
-        elif remote._moved_on(conn, row):
+        elif remote._moved_on(conn, row) and not remote._subagent_open(conn, row):
             why = t("컴퓨터에서 처리됨")
         if why:
             with _lock():

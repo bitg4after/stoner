@@ -246,6 +246,21 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
     return row is not None
 
 
+def reopen(conn, session_id: str, since: float, key: str, instead: str | None = None) -> bool:
+    """본 대화의 활동으로 풀린 하위 에이전트 확인 창의 대기를 다시 엶 (remote.keep_subagent_waits). 그사이 다른 창의 대기가
+    열렸거나 탭을 되돌리는 중이면 안 엶. 탭은 옮기지 않음: 본 대화가 계속 쓰는 탭임.
+    이미 연 대기는 지금 앞에 떠 있는 다른 하위 에이전트의 창으로 바꿈 (instead: 지금 대기의 키)."""
+    with conn:
+        if instead:
+            return conn.execute("UPDATE session_wait SET since = ?, tool_use_id = ? WHERE session_id = ? AND cleared_at IS NULL "
+                                "AND tool_use_id = ?", (since, key, session_id, instead)).rowcount > 0
+        return conn.execute(
+            "UPDATE session_wait SET since = ?, reason = 'permission', tool_use_id = ?, reply_id = NULL, cleared_at = NULL, "
+            "dispatcher_wait_key = NULL, dispatcher_wait_since = NULL, mode = NULL, target = NULL, origin = NULL, "
+            "origin_index = NULL, old_title = NULL, restore_failures = 0 WHERE session_id = ? AND cleared_at IS NOT NULL AND restore_failures NOT BETWEEN 1 AND 2",
+            (since, key, session_id)).rowcount > 0
+
+
 def retry_restores(conn, now: float, live: dict[str, int]) -> None:
     """A final Stop may leave a restore pending with no subsequent hook."""
     pending = conn.execute(
