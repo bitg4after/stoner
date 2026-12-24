@@ -25,6 +25,7 @@ Approval buttons sent before the upgrade no longer allow anything once `stoner l
 ### Fixed
 
 - A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
+- That prompt also stays in **Needs you** and in the task list while it is on the screen. It used to disappear there when the main conversation went on.
 - The notice shows run requests that a session withdrew, and who did. If the file changes while a request is being posted again, it is not posted under the earlier request's name.
 - A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
 - A question that an agent asked in plain text takes one answer. A second window could answer it again.
@@ -32,7 +33,6 @@ Approval buttons sent before the upgrade no longer allow anything once `stoner l
 - A task whose agent waits for a run approval, or for the answer to a question in a channel, is shown as "needs you" in the task list, `stoner task` and the terminal `stoner top`. It was shown as idle or working.
 - When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
 - The web hides only the characters of a secret in a command, as the channels do. It used to hide what runs behind the secret as well. A command with a hidden part takes a typed "allow" on every page.
-- That prompt also stays in **Needs you** and in the task list while it is on the screen. It used to disappear there when the main conversation went on.
 - A secret in a session title is hidden in the notice that a prompt was answered.
 
 ## [0.2.24] - 2026-12-24
