@@ -481,10 +481,10 @@ const dispatcher = (() => {
     quickButton.hidden = !source;
     refreshRecipientMarks();
     if (!direct.hidden) {
-      const name = row.recipient || row.cells[3] || shortSessionId(sid);
-      direct.replaceChildren(node("span", name), node("span", tr("에게 직접", " · Direct")));
+      const name = row.recipient || row.cells[3] || shortSessionId(sid);  // the head of the pane shows it
+      direct.textContent = tr("맡은 세션", "Session");
       direct.title = tr(name + "에게 직접 보내기", "Message " + name + " directly");
-      quickButton.replaceChildren(stone(), node("b", label()), node("span", tr("에게 질문", "")));
+      quickButton.replaceChildren(stone(), node("b", label()));
     } else quickButton.textContent = label();
     syncRecipient();
     quickButton.title = tr("이 일에 관해 디스패처에게 묻기", "Ask the dispatcher about this work") + " · ⌘ J / Ctrl J";

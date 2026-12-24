@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
+- **Tasks**, **Messages** and **Memos** open what you select in a pane at the right, as the board does. The list stays where it is, the request and the message box are at the end of the pane, and its head shows the state, the number and how long it has waited. A narrow window shows the pane over the list, a phone on the whole screen.
 - **Needs you** follows a permission you allowed or denied, also in a Codex prompt, the way it follows an answer: delivered, command running, working again. A request shows what the worker said just before it asked and the folder where the command runs.
 - **Needs you** shows what you answered next to how far the work got, in a connected browser.
 - **Messages** shows the message you open, and a line of each reply in the list. It used to open the chat of the recipient, where the reply could not be read. Only a connected browser gets the text, and only of verified assignments and their replies. Values that look like secrets stay hidden.

@@ -16,7 +16,7 @@ const conversation = (() => {
       disconnected: "Codex 연결 종료 · 전송할 수 없습니다.", queueHint: "지금 작업이 성공하면 다음 턴을 시작합니다.",
       write: "바로 답장을 입력하세요", to: "받는 세션", message: "메시지", reply: "답장", send: "보내기",
       note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 닫기",
-      noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 허락이나 거부가 되지 않습니다. 확인창에 따로 답하세요.",
+      owner: "맡은 세션", noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 허락이나 거부가 되지 않습니다. 확인창에 따로 답하세요.",
       changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기", tooLong: (now, most) => `지금 ${now}자입니다. ${most}자까지 보낼 수 있습니다.`,
       taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "저장됨 · 수신 미확인",
       history: "최근 대화 · 공개 제목, 이 탭에서 보낸 글과 Top에 온 회신", me: "나", quote: "인용 답장", unquote: "인용 해제",
@@ -41,7 +41,7 @@ const conversation = (() => {
       disconnected: "Codex disconnected. Sending is disabled.", queueHint: "Starts another turn if the current turn succeeds.",
       write: "Type a reply", to: "Recipient", message: "Message", reply: "Reply", send: "Send",
       note: "Note for later", leave: "Leave note", shortcuts: "Enter send · Shift+Enter new line · Esc close",
-      noteHint: "Available at the session’s next activity without waking it.", blocked: "Messages cannot grant permission. Use the controls above.",
+      owner: "Session", noteHint: "Available at the session’s next activity without waking it.", blocked: "Messages cannot grant permission. Use the controls above.",
       changed: "The assignment or question changed. Your draft is safe.", move: "Move draft to new target", tooLong: (now, most) => `${now} characters. At most ${most} can be sent.`,
       taskEnded: "This task has ended. Open the session for a new request.", saved: "Saved · awaiting receipt",
       history: "Recent conversation · public subjects, messages sent here and local replies", me: "Me", quote: "Quote", unquote: "Clear quote",
@@ -294,8 +294,6 @@ const conversation = (() => {
     if (current.historyKey === signature) return;
     const initial = !current.historyKey;
     current.historyKey = signature;
-    // Focus can stay in the editor while the user scrolls to other tasks.
-    const before = taskList() && (initial ? box : form).getBoundingClientRect();
     const position = history.scrollTop;
     const bottom = initial || atEnd;
     filters.hidden = !timeline || taskList();
@@ -330,7 +328,7 @@ const conversation = (() => {
       }
       const at = new Date(m.time * 1000).toLocaleTimeString(language, {hour:"2-digit", minute:"2-digit"});
       const head = node("div");
-      const author = m.mine ? text().me : m.kind === "handoff" ? text().handoff : current.name;
+      const author = m.mine ? text().me : m.kind === "handoff" ? text().handoff : paneList() ? text().owner : current.name;  // the head of the pane has the name
       head.append(node("strong", author), node("time", at));
       if (m.source) head.append(node("span", text()[m.source]));
       if (m.mine || row.managed) head.append(node("span", m.stage === "reply" ? text().replyStage : text()[m.stage] || ""));
@@ -361,7 +359,6 @@ const conversation = (() => {
     if (bottom) jumpToEnd();
     else history.scrollTop = position;
     latest.hidden = !timeline || bottom;
-    if (before && (before.bottom <= 0 || before.top >= innerHeight)) return;
     if (initial && taskList()) revealTask(row.id);
     else if (bottom && !composing && document.activeElement === field) revealInput();
   }
@@ -458,7 +455,8 @@ const conversation = (() => {
     }
     current = {key, row, draft, name, view:page(), source:states[active].source || "all",
       rows: changed ? [] : current.rows, historyKey: changed ? null : current.historyKey};
-    const ask = row.ask && askPanel(row);
+    // A question asked in the conversation is right above the box that answers it.
+    const ask = row.ask && !(taskList() && row.ask.kind === "reply" && !row.ask.options.length) && askPanel(row);
     if ((ask || null) !== requests.firstElementChild) {
       current.historyKey = null;
       clearRequests();
