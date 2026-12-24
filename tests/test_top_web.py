@@ -1753,14 +1753,14 @@ def test_commands_with_secrets_reach_only_the_prompt_that_can_answer_them(browse
         conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - 60,))
     live = row()
     assert "hunter2" not in live["reason"] and "may contain a secret" in live["reason"]
-    assert ("hunter2" in json.dumps(live)) == writable == ("token" in live["ask"])
+    assert "hunter2" not in json.dumps(live) and writable == ("token" in live["ask"])
     for state, age in (("done", 700), ("expired", 700), ("recorded", 700)):
         with conn:
             conn.execute("UPDATE remote_ask SET state = ?, created_at = ?", (state, now - age))
             conn.execute("UPDATE session_wait SET since = ?", (now - age,))
             conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - age,))
         assert "hunter2" not in row()["reason"] and row()["ask"]["danger"], state
-        assert ("hunter2" in json.dumps(row())) == writable, state
+        assert "hunter2" not in json.dumps(row()), state
     with conn:
         conn.execute("UPDATE remote_ask SET state = 'skipped'")
     assert "hunter2" not in json.dumps(row()) and row()["ask"]["note"] == "tab"
@@ -2362,7 +2362,7 @@ def test_the_shared_token_alone_cannot_act_as_the_user(browser_api, closed_promp
         _closed_prompt(conn, now, created_at=now - 5, summary="./db-shell password hunter2 shop", command="./db-shell password hunter2 shop",
                        danger=remote.SECRET)
     ours, = [row["ask"] for row in _rows(browser_api, "responses") if row.get("ask", {}).get("token")]
-    assert "hunter2" in ours["summary"] and ours["keys"]
+    assert "[가림]" in ours["summary"] and "hunter2" not in ours["summary"] and ours["keys"]
     shown = [row["ask"] for row in _rows(browser_api, "responses", operator=False)]
     assert [ask["note"] for ask in shown] == ["connect"] and not shown[0].keys() & {"token", "keys", "screen", "listed"}
     for path in ("/api/responses", "/api/tasks", "/api/sessions", "/api/board", "/api/linked/sessions/tab-sid"):

@@ -169,15 +169,15 @@ def _session_name(conn, token: str, remote) -> str:
 
 def mask(text: str) -> str:
     from stoner import incident, userrun
-    # 채널 글에서 가리는 규칙(incident)을 모두 품음: 여기서 '비밀값 없음' 인 명령이 거기서 가려지는 일이 없게
-    text = incident.scrub_credentials(text)
     for pattern, shown in _CMD_SECRETS:
         text = pattern.sub(shown, text)
-    return userrun.redact_output(text)
+    # 채널 글에서 가리는 규칙(incident)을 모두 품음: 여기서 '비밀값 없음' 인 명령이 거기서 가려지는 일이 없게
+    return incident.scrub_credentials(userrun.redact_output(text))
 
 
 def has_secret(command: str) -> bool:
-    return mask(command) != command
+    from stoner import shellmask
+    return mask(command) != command or shellmask.hide(command).hidden > 0  # 채널에서 가리는 명령은 승인 대화에도 원문을 안 올림
 
 
 def _hidden(command: str) -> bool:

@@ -27,7 +27,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - The worker no longer gets a message that says "allowed" when that answer never reached its prompt. The dispatcher is told that nothing was allowed or denied.
 - "Last reply" of a task is the newest one, also when it answers what you wrote back. After your answer it still showed the old question. In `stoner top`, the reason a direct input was refused is no longer cut off at the edge of the screen.
 - When one of two identical `cd …` commands in different folders ends, another prompt that is still open keeps its "Needs you". The automatic denial of a dispatcher prompt no longer denies and reports the same request of an identical pair again.
-- Passwords given as command arguments are hidden in channels, the web and reports, and such commands count as risky: `mysql -p…`, `curl -u name:…`, `docker login -p …`, `PGPASSWORD=…`, `scheme://name:…@host` and others. They went to the channel as they were. These commands no longer get an Allow button in a channel.
 - Small orange, green and accent text in the web is readable in every color theme (contrast of 4.5 or more). In most light themes it was between 2 and 4. The theme colors themselves stay the same.
 - `stoner top` ends when its terminal is gone. Under a parent that ignores hangups (such as `nohup`), it used to keep running and take a whole CPU core.
 - Opening a choice in the web puts the cursor on the question. It used to go to the reply box, where a typed answer left as a message and the question stayed open. After an answer from the keyboard, the focus no longer drops to the top of the page.
@@ -38,6 +37,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. It also survives a reload in the same tab, and closing the page asks first.
 - A task whose agent waits for a run approval, or for the answer to a question in a channel, is shown as "needs you" in the task list, `stoner task` and the terminal `stoner top`. It was shown as idle or working.
 - When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
+- Passwords given as command arguments are hidden in channels, the web and reports, and such commands count as risky: `--password …`, `--token …`, `mysql -p…`, `curl -u name:…`, `docker login -p …`, `PGPASSWORD=…`, `scheme://name:…@host` and others. They went to the channel as they were. Also when only the password is quoted, or when a long command is cut in the middle of it.
+- A request that no longer matches the message its buttons came with is not allowed, and the option buttons of a question can never allow a permission prompt. After listen restarts, permission prompts need new buttons from `/pending`. After `/revoke`, the buttons already sent for risky actions no longer allow them (they can still deny).
+- Buttons are never placed under a cut command: one that grows when hidden characters are spelled out is posted in full first, a long session title no longer pushes the command out, and in Slack the buttons are removed when the command could not be posted.
+- Characters that nobody can see, or that turn the text around, are spelled out (`\u{202e}`) in the commands sent to a channel.
 
 ## [0.2.23] - 2026-12-24
 

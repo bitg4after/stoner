@@ -32,6 +32,7 @@ t = i18n.translator(_EN)
 PREFIX = "rh"
 WINDOW = 60.0
 MAX_OPEN = 100
+MAX_POSTED = 1000
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class _Ask:
 
 _lock = threading.Lock()
 _open: dict[str, _Ask] = {}      # token → 마지막 확인 하나
+_posted: dict[str, tuple] = {}   # 버튼과 함께 보낸 token → (그때의 요청, 위험 작업인지, 채널) (다음에 DB 의 행이 바뀌었는지 봄)
 _settled: dict[str, str] = {}    # 두 번째 버튼으로 끝난 token → 결과. 첫 글의 버튼을 내릴 차례 (remote.flush)
 
 
@@ -53,8 +55,31 @@ def is_button(data: str) -> bool:
 
 
 def _digest(row: dict) -> str:
-    return hashlib.sha256(json.dumps([row.get(k) for k in ("session_id", "tool_name", "summary", "full_summary", "command", "danger", "cwd")]
+    return hashlib.sha256(json.dumps([row.get(k) for k in ("session_id", "kind", "tool_name", "summary", "full_summary", "truncated", "command", "options",
+                                                     "cwd", "wait_key", "mode")]
                                      ).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Seen:
+    same: bool      # 지금 기록이 보낸 글의 요청과 같음
+    risky: bool     # 원격 승인 세션이라서 버튼을 붙인 위험 작업
+    channel: str
+
+
+def posted(row: dict, channel: str) -> None:
+    """버튼 글을 보낼 때의 요청을 기억. 사용자가 본 것은 이 글이라, 허용할 때 기록이 이와 같아야 함."""
+    with _lock:
+        while len(_posted) >= MAX_POSTED:
+            del _posted[next(iter(_posted))]
+        _posted[row["token"]] = (_digest(row), bool(row.get("waived")), channel)
+
+
+def seen(row: dict) -> Seen | None:
+    """그 token 으로 보낸 글. listen 이 다시 떴으면 모름(None)."""
+    with _lock:
+        held = _posted.get(row["token"])
+    return Seen(hmac.compare_digest(held[0], _digest(row)), *held[1:]) if held else None
 
 
 def ask(conn, row: dict, thread_ref: str, author: str, now: float) -> tuple[str, str, list]:
@@ -77,7 +102,7 @@ def ask(conn, row: dict, thread_ref: str, author: str, now: float) -> tuple[str,
 
 def answer(conn, channel: str, thread_ref: str, data: str, author: str, now: float) -> tuple[str, str | None]:
     """두 번째 버튼 누름 → (짧은 글, 확인 글을 바꿀 본문. None 이면 버튼이 남음)."""
-    from stoner import approval_session, remote
+    from stoner import remote
     late = t("확인 시간이 지났거나 이미 쓴 버튼입니다. 위 글의 [허용]부터 다시 눌러 주세요.")
     parts = data.split(":")
     if len(parts) != 4 or parts[2] not in ("y", "n"):
@@ -96,9 +121,8 @@ def answer(conn, channel: str, thread_ref: str, data: str, author: str, now: flo
     row = next(iter(remote._rows(conn, "token = ?", (token,))), None)
     if not row or row["state"] != "sent" or row["thread_ref"] != thread_ref or _digest(row) != held.digest:
         return remote.t("이미 처리됐거나 만료됨"), late
-    if row["danger"] and approval_session.active(channel, now) is None:
-        text = t("원격 승인 세션이 끝나 허용하지 않았습니다. 이 대화에 말을 보낸 뒤 /pending 을 보내 주세요.")
-        return text, text
+    if why := remote.refused(row, "y", now):
+        return why, why
     text, _ = remote._answer(conn, row, "y", now)
     if conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone()[0] != "sent":
         with _lock:
@@ -116,4 +140,5 @@ def settled() -> dict[str, str]:
 def reset() -> None:
     with _lock:
         _open.clear()
+        _posted.clear()
         _settled.clear()
