@@ -38,6 +38,8 @@ Approval buttons sent before the upgrade no longer allow anything once `stoner l
 - A bare "allow", "yes", "ok" or "1" typed into the message box while a session waits for a permission is no longer sent as a message. It never answered the prompt, but the agent read it afterwards, even when the prompt had been denied. The web, `stoner top` and Telegram (`/to …` and direct links) now say to answer in the prompt. In the web and `stoner top` the text stays in the box, also when the prompt closes while you write. Ordinary sentences are sent as before.
 - The list of tasks says "Denied" or "Allowed" after such an answer. It kept showing the last message, so a denied task could read "You → worker · allow".
 - The web says which answer it sent to a Codex prompt. Allow and deny showed the same line.
+- One permission request takes one key. When the web answered at the same moment as the code or button of a risky command, as the automatic denial while away, or as a key of the screen view, two keys went into the terminal, and the second could have answered the next prompt. The second answer now says "Already answered elsewhere". A key that did not go in can be sent again.
+- Denying a request of a subagent no longer sends Escape into a prompt whose head is not visible. It could have been a prompt of the main conversation, which Escape stops.
 
 ## [0.2.24] - 2026-12-24
 
