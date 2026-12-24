@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- When you get expired run requests again, the notice shows when each was made (`yesterday 22:51 (13h ago)`) and lets you get them one by one. The new approval post also says when it was first made.
+- A run request that is no longer needed can be withdrawn even after it expired: `stoner run cancel <ID>`. When a new request replaces an earlier one, `stoner run request … --replaces <ID>` withdraws the earlier one too. A withdrawn request can no longer be got again.
+
+### Changed
+
+- A run request made more than 6 hours ago is posted again only after you confirm once more. The session that registered it and the dispatcher are told at that moment, so they can withdraw work that is already done. Before, one press brought back every request, including a deploy script that had already been replaced.
+
 ## [0.2.24] - 2026-12-24
 
 **After upgrading, run `stoner install-listen --channel <your channel>` once** (for example `telegram`). Replies and approvals get the higher priority below only after that. Approval buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones: `/pending` for permission prompts, `/run again` in the approval chat for run requests.
