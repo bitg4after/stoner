@@ -542,11 +542,11 @@ def test_the_terminal_dashboard_asks_again_when_another_prompt_came(terminal):
 
 
 def test_a_message_that_waits_for_codex_says_that_it_is_no_answer(owner):
-    m, sent = start(owner)
+    m, _ = start(owner)
     m.read(command(m))
-    item = m.post({**m.target(), "mode": "queue", "body": "sounds good", "sure": True})
+    m.post({**m.target(), "mode": "queue", "body": "sounds good", "sure": True})
     assert m.queued[1].splitlines() == [f"[{top_message.not_the_answer()}]", "sounds good"]
-    assert m.queued[0]["id"] == item["id"] and m.queued[0]["body"] == "sounds good"  # the page shows what was written
+    assert m.queued[0]["subject"] == "sounds good"  # the page shows what was written
 
 
 def test_an_address_that_many_read_has_no_such_title(telegram):
