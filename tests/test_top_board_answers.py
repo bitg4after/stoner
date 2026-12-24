@@ -409,6 +409,7 @@ def test_a_question_asked_in_a_reply_gets_its_own_answer(dispatcher_page, seeded
     page, expect = dispatcher_page
     conn, tid = seeded
     first = _reply_question(conn, tid, "Blue or green?", 60)
+    _ask(conn, "other", "other-1", 5)
     _open(page)
     card = _card(page, "session:web-sid", "mine")
     expect(card.locator(".ask")).to_contain_text("Blue or green?")
@@ -427,7 +428,12 @@ def test_a_question_asked_in_a_reply_gets_its_own_answer(dispatcher_page, seeded
     field.press("Enter")
     expect(card).to_contain_text("You answered: Yes")
     assert conn.execute(answers).fetchall() == [("Yes", second)] and first != second
-    assert conn.execute("SELECT count(*) FROM session_wait WHERE cleared_at IS NULL").fetchone()[0] == 0
+    card.hover()  # another card waits, so this one stays while the mouse is on it
+    for _ in range(2):
+        _refresh(page)
+    expect(card).to_contain_text("You answered: Yes")  # beside the text that was not sent
+    expect(card.locator(".left textarea")).to_have_value("Blue")
+    assert conn.execute("SELECT count(*) FROM session_wait WHERE session_id='web-sid' AND cleared_at IS NULL").fetchone()[0] == 0
 
 
 def test_a_prompt_without_a_recorded_question_is_answered_on_its_screen(dispatcher_page, seeded, monkeypatch):
@@ -2640,10 +2646,10 @@ def test_the_newest_message_is_in_view(dispatcher_page, seeded, delivered, size)
 def test_text_beside_an_answer_from_another_window_says_so(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
-    now = time.time()
     _ask(conn, "a", "a-1", kind="question", summary="Which name?")
     _open(page)
     _card(page, "session:a").locator("textarea").fill("Oak")
+    now = time.time()
     with conn:
         conn.execute("UPDATE remote_ask SET state='done', answer='Forest', answered_at=? WHERE token='a-1'", (now,))
         conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source) VALUES(?,'web_answer','x',?,'top')",
@@ -2764,3 +2770,107 @@ def test_the_terminal_shows_a_question_that_only_a_channel_holds(browser_api, se
     conn, _ = seeded
     _ask(conn, "a", "q-1", 30, "question", "Which name?")
     assert top.waiting_for(conn, "a", time.time()) == "Which name?"
+
+
+def _job(conn, tid, body="Do it"):
+    """The one open task of web-sid, from a dispatcher. Its handoff ID."""
+    now = time.time() - 300
+    with conn:
+        conn.execute("UPDATE task SET state='done', done_at=? WHERE owner='web-sid'", (now,))
+        root = mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid", subject=body, body=body, sender_verified=True, now=now)
+        mailbox.mark_delivered(conn, [root], "web-sid", "hook-inject", now)
+        mailbox.ack(conn, root, "web-sid", now, "accepted")
+    return root
+
+
+@pytest.mark.parametrize("change", ["done", "added", "another"])
+@pytest.mark.parametrize("begun", ["reply", "list"])
+def test_no_word_is_lost_when_the_work_changes(dispatcher_page, seeded, change, begun):
+    """"Please stop before you delete the table": only "you delete the table" was sent."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    root = _job(conn, tid)
+    now = time.time()
+    with conn:
+        report = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=root, body="Report number 2", sender_verified=True, now=now - 90)
+        _turn(conn, "web-sid", now - 200, now - 80)
+        _pr(conn, "web-sid", 7, now)
+    job, = conn.execute("SELECT id FROM task WHERE handoff_id=?", (root,)).fetchone()
+    field = page.locator("#reply-body")
+    if begun == "list":
+        page.evaluate(f"openView('tasks', '{job}')")
+        field.fill("Please stop before")
+        page.evaluate("openView('tasks')")
+    _open(page)
+    page.locator('#board [data-card="session:web-sid"] .open').click()
+    if begun == "reply":
+        page.locator("#board-pane #reply-history article", has_text="Report number 2").get_by_role("button", name="Reply").click()
+        page.keyboard.type("Please stop before")
+    expect(field).to_have_value("Please stop before")
+    field.focus()
+    page.keyboard.press("End")
+    if change == "done":
+        with conn:
+            tasks.update(conn, job, time.time(), state="done")
+    elif change == "added":
+        with conn:
+            tasks.add(conn, "Another job", time.time(), owner="web-sid")
+    else:
+        _job(conn, tid, "Something else")
+    _refresh(page)
+    page.wait_for_timeout(700)
+    page.keyboard.type(" you delete the table")
+    expect(field).to_have_value("Please stop before you delete the table")
+    page.keyboard.press("Enter")
+    expect(field).to_have_value("")
+    body, refs = conn.execute("SELECT body, refs FROM message WHERE sender='user'").fetchone()
+    assert body == "Please stop before you delete the table"
+    assert begun == "list" or "#" + report in json.loads(refs)
+
+
+@pytest.mark.parametrize("event", ["comes", "goes"])
+def test_a_question_that_comes_or_goes_does_not_lock_the_message(dispatcher_page, seeded, event):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    root = _job(conn, tid)
+    now = time.time()
+    with conn:
+        _turn(conn, "web-sid", now - 200, now - 80)
+
+    def comes():
+        with conn:
+            reply = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=root, body="Shall I delete the old table?",
+                                 sender_verified=True, now=time.time())
+        waittab.mark(conn, "web-sid", lanes.REPLY_REASON, time.time(), move=False, reply_id=reply)
+    if event == "goes":
+        comes()
+    _open(page)
+    page.locator('#board [data-card="session:web-sid"] .open').click()
+    field = page.locator("#reply-body")
+    field.click()
+    page.keyboard.type("Please stop before")
+    if event == "comes":
+        comes()
+    else:
+        waittab.clear(conn, "web-sid", time.time())
+        conn.commit()
+    _refresh(page)
+    page.wait_for_timeout(700)
+    page.keyboard.type(" you delete the table")
+    expect(field).to_have_value("Please stop before you delete the table")
+    page.keyboard.press("Enter")
+    expect(field).to_have_value("")
+    subject, body = conn.execute("SELECT subject, body FROM message WHERE sender='user'").fetchone()
+    assert body == "Please stop before you delete the table"
+    assert (subject == "Not the answer to what you are asking") == (event == "comes")  # and the agent is told so
+    assert conn.execute("SELECT count(*) FROM session_wait WHERE cleared_at IS NULL").fetchone()[0] == (event == "comes")
+
+
+def test_a_question_of_the_dispatcher_marks_none_of_its_tasks(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    _ask(conn, "a", "q-1", 100, "question", "All merged. Shall I deploy?")
+    assert tasks.question_since(conn, "a", now)
+    with conn:  # it holds many, and which one it means is not known
+        conn.execute("INSERT OR REPLACE INTO session_role(session_id, role, assigned_at) VALUES('a', 'dispatcher', ?)", (now,))
+    assert tasks.question_since(conn, "a", now) is None

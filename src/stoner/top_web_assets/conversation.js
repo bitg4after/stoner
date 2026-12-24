@@ -72,7 +72,8 @@ const conversation = (() => {
     if (page() === "responses" || row.managed || !row.message?.to) return true;
     return answerModes.get(answerKey(row)) ?? (page() !== "sessions");
   }
-  const identity = row => JSON.stringify([row.message?.to, row.message?.replyTo, row.message?.quote, row.message?.waitSince, row.binding,
+  // On the board the box holds words for the agent, whatever it works on or asks: only another agent makes them stale.
+  const identity = row => row.apart ? JSON.stringify([row.message?.to]) : JSON.stringify([row.message?.to, row.message?.replyTo, row.message?.quote, row.message?.waitSince, row.binding,
     row.message?.turn, row.message?.generation, answeringQuestion(row) ? [row.ask.token, row.ask.summary] : null]);
   const keyFor = row => answeringQuestion(row) ? answerKey(row) :
     page() === "responses" ? `response:${row.id}` :
@@ -91,12 +92,14 @@ const conversation = (() => {
   function follow(row, key) {
     const at = home(row), now = drafts.get(key);
     if (!at || now?.body || now?.sending) return;
+    // What stands in the box of this chat belongs to it, also when it was begun on another page.
+    const shown = current?.view === page() && current.row.id === row.id ? current.draft : null;
     for (const [old, draft] of drafts) {
-      if (old === key || draft.home !== at || !draft.body || draft.sending || draft.quote || draft.mode === "answer") continue;
+      if (old === key || (draft.home !== at && draft !== shown) || !draft.body || draft.sending || draft.mode === "answer") continue;
       drafts.delete(old);
       drafts.set(key, draft);
       // The same agent reads it. When a question came or went in between, the text waits for the user to move it.
-      if (row.message?.to && draft.waits === (row.message.waitSince ?? null)) draft.address = identity(row);
+      if (row.message?.to && (row.apart || draft.waits === (row.message.waitSince ?? null))) draft.address = identity(row);
       return;
     }
   }
@@ -145,7 +148,7 @@ const conversation = (() => {
     const enabled = (draft.mode === "answer" ? canAnswer(row) : Boolean(row.message?.to)) && !stale && !draft.sending && !draft.answered && !live?.closed;
     const blocked = live && (live.busy || (draft.mode === "steer" && row.pending) || (draft.mode === "queue" && live.queued));
     const note = draft.mode === "note";
-    field.readOnly = !enabled;
+    field.readOnly = !enabled && !(stale && !draft.sending && !draft.answered && !live?.closed);  // it cannot be sent as it is, but no key is lost
     mode.disabled = !enabled;
     field.maxLength = answering && webQuestion(row) ? 2000 : 4000;
     field.placeholder = answering ? text().replyHint : beside(current) ? text().aside : webQuestion(row) && !note ? text().chatHint : text().write;
@@ -632,7 +635,7 @@ const conversation = (() => {
         }
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {
-        draft.rejected = result.error === "targetChanged" || result.error === "missingRow";
+        draft.rejected = !row.apart && (result.error === "targetChanged" || result.error === "missingRow");  // the board sends it again to the same agent
         draft.feedback = words()[result.error] || words().saveFailed;
       }
     } catch {

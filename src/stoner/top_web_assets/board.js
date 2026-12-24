@@ -84,7 +84,7 @@ const board = (() => {
     },
   };
   const text = () => labels[language], howToConnect = () => words().askNotes.connect;
-  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = 0, rolling, left = null, from = null;
+  let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = -Infinity, rolling, left = null, from = null;
   let places = new Map(), arrived = new Set();
   const unfolded = new Set();
   // Answering. Every question shows its buttons at once: nothing unfolds, so nothing moves under the pointer. said: cards answered here,
@@ -202,7 +202,7 @@ const board = (() => {
       // The next question of the same agent does not take the place of the one just answered: the hand is still there.
       const row = more > 0 && !last?.sent && waiting(card)[0], shown = last?.sent ? last.row : row || first(card);
       const [says, command, detail] = shown ? question(shown, card.via) : [card.chores[0].text || words.ask.chore], cut = long(command || says);
-      const left = answers.left(card.id), ended = left.length > 0 && !isNow(card);
+      const left = answers.left(card.id), ended = left.length > 0 && !isNow(card) && !last;
       el.classList.toggle("long", cut);
       add(el, make("div", {class: "line"}, title, !ended && clock(during, card.since)), open !== card.id && left.map(state => answers.remains(state, carrier(card.id))));
       if (!ended) add(el, make("p", {class: "ask", id, tabindex: "-1", "data-key": "ask:" + card.id}, says),
@@ -409,7 +409,7 @@ const board = (() => {
   }
   // While a button is held down or a syllable is being composed, nothing is drawn. A field that left the page never ends its composition.
   const ours = new WeakMap();  // where this page put each list: only another place was the user's doing
-  const busy = () => held || Boolean(composing?.isConnected) || Date.now() - rolled < ROLLS;
+  const busy = () => held || Boolean(composing?.isConnected) || performance.now() - rolled < ROLLS;
   // What the user looks at stays where it is on the screen when cards above it come, go or grow: the card with the
   // focus, or else under the mouse, or else the first visible one that is still there. A mouse that rests on a card without
   // buttons must not make the ones with buttons move. Other columns that show their top go on showing it.
@@ -487,7 +487,7 @@ const board = (() => {
   root.addEventListener("scroll", event => {
     if (ours.get(event.target) === event.target.scrollTop) return;
     ours.delete(event.target);
-    rolled = Date.now();
+    rolled = performance.now();
     clearTimeout(rolling);
     rolling = setTimeout(resume, ROLLS + 20);
   }, {capture: true, passive: true});
@@ -535,7 +535,7 @@ const board = (() => {
   // Text for a question that closed stays on the card, where it was being written, until it is sent in the chat or thrown away.
   function strand(state, why = "") {
     if (!state.card) return note(text().lost(state.title, state.body.trim()));
-    const given = !why && knownAnswers().find(item => item.card === state.card.id && item.asked && item.kind !== "said" && Date.now() / 1000 - item.at < 60 && state.asked.startsWith(item.asked.slice(0, 200)));
+    const given = !why && knownAnswers().find(item => item.card === state.card.id && item.asked && item.kind !== "said" && item.at > state.born && Date.now() / 1000 - item.at < 60 && state.asked.startsWith(item.asked.slice(0, 200)));
     Object.assign(state, {closed: Date.now(), why: given ? answers.answeredElsewhere(state.asked, given.said) : why});
     if (!rank.has(state.card.id)) rank.set(state.card.id, state.card.since || 0);
     answered = false;

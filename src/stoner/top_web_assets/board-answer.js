@@ -50,7 +50,7 @@ const boardAnswers = (() => {
   const key = row => JSON.stringify([row.id, row.ask?.token || null, row.message?.waitSince ?? null]);
   function entry(row) {
     const id = key(row);
-    if (!entries.has(id)) entries.set(id, {key: id, body: "", confirm: "", title: row.cells[1]});
+    if (!entries.has(id)) entries.set(id, {key: id, body: "", confirm: "", title: row.cells[1], born: Date.now() / 1000});
     return entries.get(id);
   }
 
@@ -280,7 +280,7 @@ const boardAnswers = (() => {
 
   // What was typed survives a reload in this tab. "allow" is typed again. An answer on its way keeps its request ID: sent again, it counts once.
   const store = () => [...entries.values()].filter(state => !state.done && (state.sending || state.body.trim()))
-    .map(({key, body, title, error, unsure, signature, request, said, card, sending, asked, closed, why}) => ({key, body, title, signature, request, said, card, asked, closed, why, confirm: "",
+    .map(({key, body, title, error, unsure, signature, request, said, card, sending, asked, closed, why, born}) => ({key, body, title, born, signature, request, said, card, asked, closed, why, confirm: "",
       error: sending ? text().retry : error, unsure: sending ? unsure || said : unsure}));
   const restore = kept => { for (const state of kept) if (!entries.has(state.key)) entries.set(state.key, state); };
 
