@@ -204,6 +204,7 @@ const boardAnswers = (() => {
     if (ask.listed && !pane) return add(box, button("open:" + id, t.openToSee, open, {class: "opens"}));
     const act = (name, label, answer, cls) => button(`${name}:${id}`, label, () => send(row, card, box, label, answer), {class: cls});
     if (cut && ["choice", "question"].includes(what)) return add(box, button("open:" + id, t.openToSee, open, {class: "opens"}));
+    if (what === "permission" && ask.unknown) box.append(make("p", {class: "why"}, words().askUnknown));
     if (what === "permission" && !cut && !ask.masked) return add(box, make("div", {class: "row"}, act("allow", t.allow, "y", "main"), act("deny", t.deny, "n")));
     if (what === "danger" || what === "permission") {
       if (!pane) return add(box, make("div", {class: "row"}, button("open:" + id, cut && !ask.danger ? t.openWhole : t.openToAllow, open, {class: "opens"}), act("deny", t.deny, "n")));

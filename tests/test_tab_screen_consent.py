@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from stoner import adapters, remote, tabscreen, top_web_data, top_web_write, waittab
+from stoner import adapters, remote, tabscreen, tasks, top_risk, top_web_data, top_web_write, waittab
 from tests.test_one_key import asked, env  # noqa: F401  (fixtures)
 from tests.test_remote import perm
 from tests.test_top_board_answers import _ask, _close
@@ -137,7 +137,7 @@ def test_the_screen_of_a_risky_request_asks_for_the_same_word(phone):
 
 
 @phones
-def test_the_word_is_asked_for_when_only_the_server_knows_the_risk(phone):
+def test_the_screen_names_the_risk_when_the_request_cannot(phone):
     conn, keys, start = phone
     _ask(conn, "a", "a-1", 60, summary="rm -rf build", danger="rm -rf")
     _ask(conn, "a", "a-2", 50, summary="ls")
@@ -149,13 +149,11 @@ def test_the_word_is_asked_for_when_only_the_server_knows_the_risk(phone):
     panel = page.locator(".task-ask .tab-screen")
     panel.get_by_role("button", name="tab screen").click()
     yes = panel.get_by_role("button", name="1. Yes", exact=True)
-    yes.click()
-    expect(panel.locator("[role=status]")).to_contain_text("Type 'allow' first")
+    expect(panel).to_contain_text("Risky action (rm -rf)")
     expect(yes).to_be_disabled()
-    assert keys == []
     panel.locator("input").fill("allow")
     yes.click()
-    expect(panel.locator("[role=status]")).not_to_contain_text("first")
+    page.wait_for_timeout(200)
     assert keys == ["1"]
 
 
@@ -183,3 +181,138 @@ def test_a_list_that_comes_back_by_itself_says_why_and_takes_no_press_at_once(ph
     page.wait_for_timeout(700)
     other.click()
     expect(page.locator(".task-ask-allow")).to_be_visible()
+
+
+# ---------- one rule for every way in (top_risk) ----------
+
+RISKY = ["rm -rf build", "git push origin fix/one", "pip install requests", "curl -X POST https://x.example -d @a", "./deploy.sh", "bash -c 'rm -rf build'"]
+
+
+def codex_prompt(command):
+    return (f"Would you like to run the following command?\n\n  $ {command}\n\n› 1. Yes, proceed (y)\n"
+            f"  2. Yes, and don't ask again for commands that start with `{command}` (p)\n"
+            "  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel")
+
+
+@pytest.fixture
+def way(browser_api, seeded, monkeypatch):
+    """Allow a command on one of the ways that the web has. Returns the error of the server, or None when it went through."""
+    conn, tid = seeded
+    pressed, screen = [], [""]
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", sid))
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: screen[0])
+    monkeypatch.setattr(remote, "_cmux", lambda *a: pressed.append(a[-1]) or True)
+    monkeypatch.setattr(remote, "press", lambda *a: pressed.append(a[-1]) or True)
+    now = time.time() - 30
+
+    def post(path, **payload):
+        status, _, raw = browser_api(path, method="POST", same_origin=True, payload=payload)
+        result = json.loads(raw)
+        assert status in (200, 400), result
+        return result.get("error")
+
+    def allow(how, command, **more):
+        pressed.clear()
+        with conn:
+            for table in ("remote_ask", "session_wait", "codex_pending_command"):
+                conn.execute(f"DELETE FROM {table}")
+            conn.execute("UPDATE agent_session SET agent = ? WHERE session_id = 'web-sid'", ("codex" if how.startswith("codex") else "claude",))
+            conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (now,))
+            if how.startswith("answer") or how == "key on record":
+                conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,command,state,created_at) "
+                             "VALUES('one','web-sid','permission','Bash',?,?,'sent',?)", (command, command, now))
+        screen[0] = codex_prompt(command) if how.startswith("codex") else SCREEN.replace("rm -rf build ", command)
+        if how == "answer of a task":
+            error = post(f"/api/tasks/{tid}/answer", token="one", answer="y", **more)
+        elif how == "answer of a session":
+            error = post("/api/sessions/web-sid/answer", token="one", answer="y", **more)
+        else:
+            if how == "a prompt that nobody can read":
+                screen[0] = f"{command}\nSome new question?\n❯ 1. Yes\n  2. No\n"
+            key = "2" if how == "codex always" else "enter" if how == "codex enter" else "1"
+            error = post("/api/sessions/web-sid/keys", hash=tabscreen.fingerprint(screen[0]), key=key, **more)
+        assert bool(pressed) is (error is None)
+        return error
+    return allow
+
+
+WAYS = ["answer of a task", "answer of a session", "key on record", "key without a record", "codex", "codex enter", "codex always"]
+
+
+@phones
+@pytest.mark.parametrize("how", WAYS)
+def test_no_way_of_the_web_allows_a_risky_command_in_one_step(way, how):
+    for command in RISKY:
+        assert way(how, command) == "confirmDanger", command
+        assert way(how, command, confirm="yes") == "confirmDanger", command
+        assert way(how, command, confirm="허용") is None, command
+    for command in ("uv run pytest -q", "git status", "frobnicate --all"):  # the last one is unknown: the page says so
+        assert way(how, command) is None, command
+
+
+@phones
+def test_a_prompt_that_cannot_be_read_takes_the_word_too(way):
+    assert way("a prompt that nobody can read", "git status") == "confirmDanger"
+    assert way("a prompt that nobody can read", "git status", confirm="allow") is None
+
+
+@phones
+def test_the_page_says_when_it_does_not_know_a_command(browser_api, seeded):
+    conn, _ = seeded
+    for n, command in enumerate(("frobnicate --all", "git status", "pip install requests")):
+        _ask(conn, f"s{n}", f"t{n}", summary=command)
+    asks = {row["ask"]["token"]: row["ask"] for row in json.loads(browser_api("/api/responses")[2])["rows"]}
+    assert [(asks[t].get("danger"), asks[t].get("unknown")) for t in ("t0", "t1", "t2")] == [(None, True), (None, None), ("installs software", None)]
+
+
+@phones
+def test_a_question_on_the_screen_is_no_permission(browser_api, seeded, monkeypatch):
+    conn, _ = seeded
+    screen = "Do you want the blue one?\n❯ 1. Yes\n  2. No\n"
+    monkeypatch.setattr(tabscreen, "_capture", lambda *_: (adapters.Term("cmux", "x"), screen))
+    monkeypatch.setattr(tabscreen, "_deliver", lambda *_: True)
+    with conn:
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'question')", (time.time(),))
+    assert top_risk.of_screen(conn, "web-sid", screen) == {}
+    status, _, raw = browser_api("/api/sessions/web-sid/keys", method="POST", same_origin=True, payload={"hash": tabscreen.fingerprint(screen), "key": "1"})
+    assert status == 200 and json.loads(raw)["sent"]
+
+
+@phones
+@pytest.mark.parametrize("command,note", [("git push origin fix/one", "Risky action (deploy or publish)"), ("frobnicate --all", "Kind not recognized")])
+def test_a_codex_prompt_says_its_risk(phone, monkeypatch, command, note):
+    conn, keys, start = phone
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: codex_prompt(command))
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (time.time() - 60,))
+    page, expect, titles = start()
+    titles.first.click()
+    panel = page.locator(".codex-request")
+    once, always = panel.locator(".approval-once"), panel.locator(".approval-scope")
+    expect(panel).to_contain_text(note)
+    expect(panel.locator(".approval-deny")).to_be_enabled()
+    if "Risky" in note:
+        expect(once).to_be_disabled()
+        expect(always).to_be_disabled()
+        panel.locator("input").fill("allow")
+        expect(always).to_be_enabled()
+    page.wait_for_timeout(900)
+    once.click()
+    expect(panel.locator("[role=status]")).to_contain_text("Allow sent")
+    assert keys == ["1"]
+
+
+@phones
+def test_the_number_on_the_page_is_the_one_of_the_tasks(phone, seeded):
+    conn, _, start = phone
+    _ask(conn, "a", "a-1", 60)
+    with conn:
+        tasks.add(conn, "Attach the table", time.time(), state="waiting-user", next_step="Attach it")
+    page, expect, _ = start()
+    badge = page.locator('#views [data-view="responses"] small')
+    expect(badge).to_have_text("2")  # one question, and one thing to do by hand
+    expect(page.locator("#own-actions")).to_contain_text("1 to do yourself")
+    page.evaluate("openView('tasks')")
+    expect(page.locator("#task-states button", has_text="Needs you")).to_contain_text("2")
+    expect(badge).to_have_text("2")

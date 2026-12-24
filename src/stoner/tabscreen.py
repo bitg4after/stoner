@@ -8,7 +8,7 @@
 import hashlib
 import re
 
-from stoner import adapters, i18n, incident
+from stoner import adapters, i18n, incident, top_risk
 
 _EN = {
     "세션 터미널을 모름": "The session's terminal is unknown",
@@ -49,7 +49,7 @@ def view(conn, sid: str) -> dict:
     term, screen = _capture(conn, sid)
     if not term:
         return {"error": "noTerminal", "message": t("세션 터미널을 모름")}
-    return {"screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind}
+    return {"screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind, **top_risk.of_screen(conn, sid, screen)}
 
 
 def codex_approval(screen: str) -> dict | None:
@@ -124,14 +124,6 @@ def allows(screen: str, key: str) -> bool:
     return key not in ("up", "down", "n") and not re.match(r"No\b", _label(screen, key))
 
 
-def _risky(held: list[dict], screen: str) -> bool:
-    """Whether the prompt on this screen may be a risky request, or one with a hidden part. Several can be open, and the page then
-    cannot tell which one is shown."""
-    from stoner import claude_dialog, top_web_data
-    dialog = claude_dialog.read(screen)
-    return dialog is not None and any((row["danger"] or top_web_data._shown(row)[2]) and claude_dialog.could_be(row, dialog) for row in held)
-
-
 def _answers(conn, held: list[dict], screen: str, key: str) -> tuple[dict | None, str | None]:
     """The recorded request that this screen shows, and what the key says to it. Nothing unless both are certain."""
     from stoner import remote
@@ -156,31 +148,32 @@ def _deliver(term: adapters.Term, key: str) -> bool:
     return remote._cmux("send", "--force", "--surface", term.id, key)
 
 
-def press(conn, sid: str, expected: str, key: str, confirmed: bool = True, risky: bool = False) -> dict:
+def press(conn, sid: str, expected: str, key: str, confirmed: bool = False) -> dict:
     """화면 해시가 expected 와 같을 때만 키를 넣음. 결과: {'result': 글, 'sent': bool, ...새 화면(view)}.
     다르면 sent=False·error=screenChanged 와 새 화면. 확인창에 답한 키면 decision(y·n), 기록이 있는 요청이면 그 답으로 적고 row.
-    confirmed: '허용' 을 입력함. risky: 웹이 위험하다고 보인 요청 (화면의 창이 그런 요청일 수 있으면 여기서도 가림, _risky). 같은 창에 채널 버튼이나 자동 거부의 키가 함께 들어가지 않게 차례를 잡음."""
+    confirmed: '허용' 을 입력함. 화면의 창이 위험하면 이것 없이 허용할 수 있는 키를 넣지 않음 (top_risk.of_screen). 같은 창에 채널 버튼이나 자동 거부의 키가 함께 들어가지 않게 차례를 잡음."""
     from stoner import remote
     held = remote.claim_screen(conn, sid)
     if held is None:
         return {"sent": False, "error": "answering", "result": t("방금 키를 넣음 — 잠시 뒤 화면을 다시 확인하고 누르세요")}
     result = {}
     try:
-        result = _press(conn, sid, expected, key, held, confirmed, risky)
+        result = _press(conn, sid, expected, key, held, confirmed)
         return result
     finally:
         remote.release_screen(conn, held, linger=bool(result.get("sent")) and key not in ("up", "down"))  # an arrow closes no prompt
 
 
-def _press(conn, sid: str, expected: str, key: str, held: list[dict], confirmed: bool, risky: bool) -> dict:
+def _press(conn, sid: str, expected: str, key: str, held: list[dict], confirmed: bool) -> dict:
     from stoner import remote
     term, screen = _capture(conn, sid)
     if not term:
         return {"sent": False, "error": "noTerminal", "result": t("세션 터미널을 모름")}
     if fingerprint(screen) != expected:
         return {"sent": False, "error": "screenChanged", "result": t("화면이 바뀜 — 새 화면을 확인하고 다시 누르세요"),
-                "screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind}
-    if not confirmed and allows(screen, key) and (risky or _risky(held, screen)):
+                "screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind,
+                **top_risk.of_screen(conn, sid, screen)}
+    if not confirmed and allows(screen, key) and top_risk.needs_word(top_risk.of_screen(conn, sid, screen)):
         return {"sent": False, "error": "confirmDanger", "result": t("'허용' 을 입력해야 함")}
     approval = codex_approval(screen)
     row, decision = _answers(conn, held, screen, key)

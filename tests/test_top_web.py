@@ -1277,7 +1277,7 @@ def test_web_answers_risky_permission_after_channel_notice(browser_api, seeded, 
 @pytest.mark.parametrize("command, shown, runs", [
     ("echo auth=x|make production|cat", "echo auth=[가림]|make production|cat", True),
     ("mysql -u root --password hunter2 shop", "mysql -u root --password [가림] shop", True),
-    ("PASSWORD=$(cat /tmp/p) ./deploy.sh", "PASSWORD=$(cat /tmp/p) ./deploy.sh", False),
+    ("PASSWORD=$(cat /tmp/p) ./check.sh", "PASSWORD=$(cat /tmp/p) ./check.sh", False),
 ])
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_a_command_with_a_hidden_part_reads_as_in_the_channels_and_takes_two_steps(browser_api, seeded, monkeypatch, command, shown, runs):
@@ -2224,10 +2224,11 @@ def test_web_tab_screen_shows_the_tab_and_types_only_into_the_same_screen(browse
     status, result = press(hash=old, key="1")
     assert status == 200 and result["sent"] is False and result["error"] == "screenChanged" and sent == []
     assert result["hash"] == tabscreen.fingerprint(screen[0]) and "don't ask again" in result["screen"]
-    # 같은 화면이면 넣음: 글자 키는 send --force, 특수 키는 send-key --force
-    assert press(hash=result["hash"], key="1")[1]["sent"] is True
+    # 같은 화면이면 넣음: 글자 키는 send --force, 특수 키는 send-key --force. 무엇을 묻는지 읽을 수 없는 창이라 '허용' 이 필요
+    assert result["danger"] and press(hash=result["hash"], key="1")[1]["error"] == "confirmDanger" and sent == []
+    assert press(hash=result["hash"], key="1", confirm="allow")[1]["sent"] is True
     assert press(hash=result["hash"], key="down")[1]["sent"] is True
-    assert press(hash=result["hash"], key="enter")[1]["sent"] is True
+    assert press(hash=result["hash"], key="enter", confirm="allow")[1]["sent"] is True
     assert sent == [("send", "--force", "--surface", "surface:9", "1"),
                     ("send-key", "--force", "--surface", "surface:9", "down"),
                     ("send-key", "--force", "--surface", "surface:9", "enter")]
@@ -5765,6 +5766,8 @@ def test_a_codex_answer_is_followed_like_any_other(browser_api, seeded, monkeypa
     with conn:
         conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
         conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (stamp,))
+        conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','k',?,?)",
+                     ("env HOME=/tmp/web STONER_HOME=/tmp/isolated python -m pytest tests/test_top.py", stamp + 1))
     monkeypatch.setattr(tabscreen, "_capture", lambda *_: (adapters.Term("cmux", "sandbox"), _wrapped_prompt()))
     monkeypatch.setattr(tabscreen, "_deliver", lambda *_: True)
     path = "/api/sessions/web-sid/screen"

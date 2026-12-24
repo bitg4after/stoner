@@ -362,3 +362,24 @@ def test_text_answer_requires_explicit_other_on_the_current_non_secret_question(
     with pytest.raises(ValueError):
         m.post({"token": permission, "text": "y"})
     assert permission in m.pending and not m.scope
+
+
+def test_a_risky_command_takes_the_word_here_too(owner):
+    m, sent = start(owner)
+    m.read(command(m, 1, "/bin/zsh -lc 'pip install requests'"))
+    (token,) = m.pending
+    assert m.overlay("responses", "en")[0]["ask"]["danger"]
+    before = len(sent)
+    for more in ({}, {"confirm": "yes"}):
+        for answer in ("y", "scope"):
+            with pytest.raises(top_web_write.Rejected):
+                m.post({"token": token, "answer": answer, **more})
+    assert len(sent) == before and token in m.pending
+    m.post({"token": token, "answer": "y", "confirm": "allow"})
+    assert sent[-1] == {"id": 1, "result": {"decision": "accept"}}
+    m.read(command(m, 2, "/bin/zsh -lc 'pip install requests'"))
+    (token,) = m.pending
+    m.post({"token": token, "answer": "n"})  # a refusal is taken at once
+    m.read(command(m, 3, "frobnicate --all"))
+    ask = m.overlay("responses", "en")[0]["ask"]
+    assert ask["unknown"] and "danger" not in ask

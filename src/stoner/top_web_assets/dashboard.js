@@ -47,7 +47,7 @@ const labels = {
       run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다."},
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
-    responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
+    askUnknown: "❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요", responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
     askMasked: runs => "비밀값 같은 부분을 가렸습니다. " + (runs === "runs" ? "가린 곳 안에서도 명령이 실행될 수 있습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요." : "명령을 확인하고 '허용'을 입력하세요."),
     askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 이 컴퓨터의 세션이 보낸 것으로 확인된 글만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
@@ -149,7 +149,7 @@ const labels = {
       run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it."},
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
-    responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
+    askUnknown: "❔ Kind not recognized: read the command before you press", responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
     askMasked: runs => "A part that looks like a secret is hidden. " + (runs === "runs" ? "A command may run inside it. Check the whole command in the tab of that session, then type 'allow'." : "Check the command, then type 'allow'."),
     askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only text that is confirmed to come from a session on this computer is.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
@@ -359,7 +359,8 @@ function rememberToken() {
 const states = Object.fromEntries(views.map(view => [view, {search: "", filter: "", audience: "", status: "", selected: null, data: null}]));
 if (personal) states.dispatcher = {data:null};
 let active = views[0];
-let responseCount = 0;
+let responseCount = 0;  // questions
+let ownActions = 0;  // to do by hand: "Needs you" of the tasks counts them too, so the badge does
 let language = document.documentElement.lang;
 let timer;
 let inFlight;
@@ -1607,7 +1608,7 @@ function renderReport(periods) {
 function render() {
   const state = states[active];
   document.documentElement.lang = language;
-  document.title = (responseCount ? `(${responseCount}) ` : "") + "stoner top";
+  document.title = (responseCount + ownActions ? `(${responseCount + ownActions}) ` : "") + "stoner top";
   renderSectionToggle();
   // 정리(AI) 는 할 일·작업·세션 화면의 도구 (버튼 하나·백그라운드 작업 하나를 같이 씀)
   const clean = element("clean-open");
@@ -1650,8 +1651,8 @@ function render() {
   for (const button of ui.views.querySelectorAll("button[data-view]")) {
     const view = button.dataset.view;
     button.textContent = words().views[views.indexOf(view)];
-    if (view === "responses" && responseCount) {
-      button.append(node("small", String(responseCount)));
+    if (view === "responses" && responseCount + ownActions) {
+      button.append(node("small", String(responseCount + ownActions)));
     }
     button.setAttribute("aria-current", String(view === (active === "board" ? "tasks" : active)));
   }
@@ -1750,6 +1751,7 @@ async function poll() {
       const opened = chosen(state);
       state.data = data;
       responseCount = data.responseCount ?? responseCount;
+      ownActions = data.ownActions ?? ownActions;
       language = data.lang;
       if (view === "responses") {
         conversation.reconcileResponses(data.rows);
@@ -2377,7 +2379,9 @@ function askPanel(row) {
   box.setAttribute("aria-label", words().askKinds[ask.kind] || ask.kind);
   if (writable && ask.kind === "permission" && ask.note === "codex" && ask.screen) {
     box.classList.add("codex-request");
-    box.append(approvalPanel(ask));
+    const approval = approvalPanel(ask);
+    box.withdraw = approval.withdraw;
+    box.append(approval);
     askPanels.clear();
     askPanels.set(key, box);
     return box;
@@ -2422,7 +2426,8 @@ function askPanel(row) {
   const status = node("span");
   status.setAttribute("role", "status");
   const controls = () => box.querySelectorAll("button, input");
-  async function send(answer, confirm) {
+  let consent = null;  // the box for the word that a risky request asks for
+  async function send(answer, confirm = consent?.value.trim().toLowerCase()) {
     if (!box.isConnected || box.getAttribute("aria-busy") === "true") return;
     box.setAttribute("aria-busy", "true");
     const pressed = document.activeElement, keyboard = box.contains(pressed);
@@ -2432,7 +2437,7 @@ function askPanel(row) {
     status.textContent = words().saving;
     try {
       const {ok, result} = await postWrite(ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer`,
-        {token: ask.token, answer, ...(confirm ? {confirm} : {})},
+        {token: ask.token, answer, ...(confirm && answer !== "n" ? {confirm} : {})},
         crypto.randomUUID());
       const missed = !ok || result.answered === false;
       const why = ok ? result.result : words()[result.error] || words().saveFailed;
@@ -2496,6 +2501,7 @@ function askPanel(row) {
     if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
     box.append(node("p", words().askElsewhere));
   } else if (ask.kind === "permission") {
+    if (ask.unknown) box.append(node("p", words().askUnknown));
     // 권한: 허용·거부. 위험 확인은 명령 원문을 보여 주고 '허용' 을 입력해야 허용
     if (ask.danger) {
       box.append(dangerNote(words().askDanger(ask.danger)));
@@ -2510,9 +2516,10 @@ function askPanel(row) {
     deny.addEventListener("click", () => send("n"));
     if (ask.danger || ask.masked) {
       const {typed, clear} = typedConsent(given => { allow.disabled = !given; });
+      consent = typed;
       allow.disabled = true;
       box.withdraw = clear;
-      allow.addEventListener("click", () => send("y", typed.value.trim().toLowerCase()));
+      allow.addEventListener("click", () => send("y"));
       actions.append(typed);
     } else {
       allow.addEventListener("click", () => send("y"));
@@ -2601,11 +2608,22 @@ function approvalPanel(ask) {
   box.append(bar, summary, raw, keys, manual, status);
   original.hidden = manual.hidden = raw.hidden = true;
   let view, busy = false;
+  const {typed, clear} = typedConsent(given => { for (const el of box.querySelectorAll("[data-allows]")) el.disabled = !given; });
+  box.withdraw = clear;
+  // A risky command takes the same word as anywhere else. The server asks for it too (top_risk).
+  const allowing = button => {
+    if (view.danger || view.masked) {
+      button.dataset.allows = "";
+      button.disabled = true;
+    }
+    return button;
+  };
   function usable() {
     return box.isConnected && !busy && view?.waitSince && view?.hash && ask.keys;
   }
   function invalidate() {
     view = null;
+    clear();
     keys.replaceChildren();
     manual.open = false;
     manual.hidden = true;
@@ -2671,10 +2689,13 @@ function approvalPanel(ask) {
         const option = SCREEN_OPTION.exec(line);
         if (option) choices.add(option[1]);
       }
+      summary.append(...riskNotes(view));
       const controls = node("div");
       controls.className = "task-ask-actions";
+      if (view.danger || view.masked) controls.append(typed);
       for (const k of [...choices, "y","n","up","down","enter"]) {
-        controls.append(button("manual-key", ({up:"↑",down:"↓",enter:"Enter"})[k] || k, () => press(k)));
+        const key = button("manual-key", ({up:"↑",down:"↓",enter:"Enter"})[k] || k, () => press(k));
+        controls.append(["n", "up", "down"].includes(k) ? key : allowing(key));
       }
       manual.replaceChildren(manual.firstElementChild, controls);
       manual.hidden = false;
@@ -2685,11 +2706,12 @@ function approvalPanel(ask) {
     const heading = node("small", tr("실행할 명령", "Command to run"));
     const command = node("pre", details.command);
     command.dir = "ltr";
-    summary.append(reason, heading, command);
-    keys.append(button("approval-once", words().allowOnce, () => press("1", true)),
+    summary.append(reason, heading, command, ...riskNotes(view));
+    if (view.danger || view.masked) keys.append(typed);
+    keys.append(allowing(button("approval-once", words().allowOnce, () => press("1", true))),
       button("approval-deny", words().deny, () => press(details.deny, false)));
     box.closest(".task-ask")?.screenRead?.();
-    if (details.prefix) keys.append(button("approval-scope", words().reviewScope + " ›", reviewScope));
+    if (details.prefix) keys.append(allowing(button("approval-scope", words().reviewScope + " ›", reviewScope)));
     // On a small display sticky choices can sit over the tail. Make that overflow explicit.
     requestAnimationFrame(() => {
       if (!command.isConnected || command.getBoundingClientRect().bottom <= keys.getBoundingClientRect().top) return;
@@ -2722,13 +2744,13 @@ function approvalPanel(ask) {
   }
   async function press(key, allow) {
     if (!usable()) return;
-    const {hash, waitSince} = view;
+    const {hash, waitSince} = view, confirm = typed.value.trim().toLowerCase();
     busy = refresh.disabled = true;
     keys.replaceChildren();
     manual.hidden = true;
     status.textContent = words().saving;
     try {
-      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince}, crypto.randomUUID());
+      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince, ...(confirm ? {confirm} : {})}, crypto.randomUUID());
       if (ok && result.sent) {
         const sent = allow === undefined ? tr("키 전달됨", "Key sent") : allow ? tr("✓ 허용 전달됨", "✓ Allow sent") : tr("✕ 거부 전달됨", "✕ Deny sent");
         status.textContent = sent + tr(" · Codex의 처리 결과를 기다립니다.", " · waiting for Codex.");
@@ -2759,6 +2781,8 @@ function markReviewed(ask, view) {
 }
 
 // answered: called when a key was a clear answer to the request of this panel.
+const riskNotes = found => [found.danger && dangerNote(words().askDanger(found.danger)), found.masked && dangerNote(words().askMasked(found.masked)),
+  found.unknown && node("p", words().askUnknown)].filter(Boolean);
 function screenPanel(ask, answered) {
   const box = node("div");
   box.className = "tab-screen";
@@ -2774,8 +2798,9 @@ function screenPanel(ask, answered) {
     manual.append(node("summary", language === "ko" ? "직접 키 선택" : "Choose a key manually"), keys);
     manual.hidden = true;
   }
-  // The same step as the button Allow. The server asks for it too (tabscreen.allows).
-  let risky = ask.kind === "permission" && Boolean(ask.danger || ask.masked);
+  // The same step as the button Allow. The server asks for it too, by what the screen shows (top_risk).
+  let risky = false;
+  const note = node("div");
   const {typed, clear} = typedConsent(gate);
   const mayAllow = button => !["up", "down", "n"].includes(button.dataset.key) && !/^[1-9]\. No\b/.test(button.textContent);
   function gate(given) {
@@ -2800,7 +2825,9 @@ function screenPanel(ask, answered) {
     pre.textContent = view.screen;
     keys.replaceChildren();
     clear();
+    risky = Boolean(view.danger || view.masked);
     if (manual) manual.hidden = true;
+    note.replaceChildren(...(ask.danger || ask.masked || ask.unknown ? [] : riskNotes(view)));
     if (!ask.keys || !view.screen?.trim() || (ask.note === "codex" && !waitSince)) return;
     if (ask.kind === "question" && ask.token && !ask.note) return;
     const options = new Map();
@@ -2870,7 +2897,7 @@ function screenPanel(ask, answered) {
     free();
   }
   open.addEventListener("click", load);
-  box.append(open, checked, pre, manual || keys, status);
+  box.append(open, checked, pre, note, manual || keys, status);
   return box;
 }
 

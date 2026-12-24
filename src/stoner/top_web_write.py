@@ -170,11 +170,11 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError
-        from stoner import top_web_data
+        from stoner import top_risk, top_web_data
         if answer == "y" and top_web_data.unread(row):
             raise Rejected(403, "permissionAtTerminal")
         # A risky command, or one with a hidden part, takes two steps, as in the channels (hiddenask).
-        if answer == "y" and (row["danger"] or top_web_data._shown(row)[2]) and payload.get("confirm", "").strip() not in ("허용", "allow"):
+        if answer == "y" and top_risk.needs_word(top_web_data._request(row)) and not top_risk.given(payload):
             raise Rejected(400, "confirmDanger")
         result = report(remote._answer(conn, row, answer, now, source="web")[0])
         _log_permission(conn, row, answer, result, now, ref, work)
@@ -353,7 +353,7 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     기록(event_log)·알림만 짧은 트랜잭션으로 남김.
     쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
     dispatcher·보호 중인 세션 탭에는 넣지 않음."""
-    from stoner import answered, guard, remote, tabscreen, top_web_data
+    from stoner import answered, guard, remote, tabscreen, top_risk
     if payload.keys() - {"waitSince", "confirm"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in payload.keys() - {"waitSince"}):
         raise ValueError
     if "waitSince" in payload and type(payload["waitSince"]) not in (float, int):
@@ -376,9 +376,7 @@ def _screen_keys(sid: str, payload: dict) -> dict:
             "AND reason IN ('permission','question') AND since=?", (sid, payload["waitSince"]),
         ).fetchone():
             raise Rejected(409, "targetChanged")
-        risky = any(ask["kind"] == "permission" and (ask.get("danger") or ask.get("masked"))
-                    for _, ask, _ in top_web_data._open_asks(conn, sid, time.time()))
-        result = tabscreen.press(conn, sid, payload["hash"], key, payload.get("confirm", "").strip() in ("허용", "allow"), risky)
+        result = tabscreen.press(conn, sid, payload["hash"], key, top_risk.given(payload))
         row = result.pop("row", None)
         if not result["sent"]:
             return result

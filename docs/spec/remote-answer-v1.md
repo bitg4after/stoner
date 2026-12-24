@@ -266,11 +266,11 @@ Claude 대화형은 PermissionRequest 결정을 따르지 않지만 PreToolUse �
 웹 '내 답 필요' 의 각 확인에 **탭 화면 보기**: `GET /api/sessions/<id>/screen` 이 그 세션 터미널(cmux·herdr·Orca) 화면 40줄을 그대로(비밀값 모양만 가림) 돌려주고, `POST /api/sessions/<id>/keys` `{hash, key}` 로 키를 넣는다. 키: `1`–`9`·`y`·`n`·`enter`·`up`·`down` 만 (자유 글·Esc·Tab 없음 — 쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있어 확인창 답 범위로 좁힘). dispatcher·보호 중인 세션 탭은 403 `protectedSession`.
 
 - 넣기 직전 화면을 다시 읽어 **보여 준 화면과 해시가 정확히 같을 때만** 넣음 (sha256, 줄 끝 공백·끝 빈 줄만 무시). 다르면 넣지 않고 새 화면·해시를 돌려줌 → 비슷한 창 오입력·'창 없음' 거짓 실패 대신 사용자가 지금 화면을 보고 다시 누름
-- 열린 권한 요청에 `danger` 나 가린 곳이 있으면, 허용할 수 있는 키(`tabscreen.allows`: 위·아래·`n`·'No' 보기를 뺀 모두)는 `confirm`('허용'·`allow`)이 있어야 넣음. 없으면 `sent: false`, `error: confirmDanger`
+- 화면의 창이 위험하거나 가린 곳이 있거나 읽을 수 없으면(`top_risk.of_screen`: 기록과 같은 창이면 그 기록, Codex 는 hook 이 남긴 원문, 없으면 화면의 명령을 `actkind`·`DANGER` 로), 허용할 수 있는 키(`tabscreen.allows`: 위·아래·`n`·'No' 보기를 뺀 모두)는 `confirm`('허용'·`allow`)이 있어야 넣음. 없으면 `sent: false`, `error: confirmDanger`
 - 화면의 창이 기록한 요청 하나와 확실히 같고(`remote._is_open`) 고른 보기가 Yes·No 로 시작하면 `remote.keyed` 가 `_answer` 와 같게 `done`·`answer` 를 적고 `web_approval` 도 남김. `y` 처럼 뜻이 확실하지 않은 키나 다른 창이면 키만 넣고 답으로 적지 않음
 - remote_ask 기록이 없거나 여러 개인 창(Codex·MCP·여러 보기 질문 등)도 답할 수 있음
 - 쓰기 모드에서만 (보기 전용 모드는 405). 화면 읽기·키 입력은 DB 쓰기 잠금 밖에서, 기록(`event_log` `web_screen_key`)·알림만 짧은 트랜잭션
-- 웹 권한 답(`/answer`)은 위험 작업 허용에 `confirm`('허용'·`allow`) 재입력이 필요하고, 위험 작업의 보기·글 답은 403 `permissionAtTerminal` (main 과 같음)
+- 웹 권한 답(`/answer`)과 웹이 띄운 Codex 대화(`/api/codex`)도 같은 `top_risk` 로 위험 작업 허용에 `confirm`('허용'·`allow`) 재입력이 필요하고, 위험 작업의 보기·글 답은 403 `permissionAtTerminal` (main 과 같음)
 
 ### 가린 곳이 있는 명령 (`shellmask.py`·`hiddenask.py`)
 

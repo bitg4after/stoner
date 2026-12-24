@@ -326,6 +326,9 @@ def _request(row) -> dict:
         ask["summary"] = (core if row["danger"] else core + rest)[:4000]
         if hidden:
             ask["masked"] = "runs" if unsure else True  # not all of it can be read here, so one press does not allow it
+        if not row["danger"]:
+            from stoner import top_risk
+            ask.update(top_risk.of_row(row if isinstance(row, dict) else dict(row)))
     return ask
 
 
@@ -1579,17 +1582,18 @@ def views(conn, view, now, root, processes, *, writable=False):
     with i18n.using_language(lang):
         if view == "dispatcher" and writable:
             from stoner import top_dispatch
+            own = {"ownActions": len(own_actions(conn, now))}
             return {view: {"lang": lang, "palette": palette, **top_dispatch.snapshot(conn, now),
-                           "responseCount": len(_responses(conn, now, root, writable=True)[1])}}
+                           "responseCount": len(_responses(conn, now, root, writable=True)[1]), **own}}
         if view == "report":
             return {view: {"lang": lang, "palette": palette, "periods": _report(conn, now)}}
         if view == "board":
             from stoner import top_board
             columns, rows = _responses(conn, now, root, writable=writable)
             board = top_board.snapshot(conn, now, rows)
-            shared = {"lang": lang, "palette": palette, "responseCount": len(rows)}
+            shared = {"lang": lang, "palette": palette, "responseCount": len(rows), "ownActions": board["ownActions"]}
             return {view: {**shared, **board},
-                    "responses": {**shared, "columns": columns, "rows": rows, "ownActions": board["ownActions"],
+                    "responses": {**shared, "columns": columns, "rows": rows,
                                   "answered": _just_answered(conn, now)}}
         if view in ("sessions", "work"):
             session_columns, sessions, work_columns, work, groups = _session_and_work(conn, now, root, processes, writable=writable)
@@ -1603,10 +1607,10 @@ def views(conn, view, now, root, processes, *, writable=False):
         if view in ("tasks", "sessions", "work"):
             results["responses"] = _responses(conn, now, root, writable=writable)
         answered = _just_answered(conn, now) if "responses" in results else []  # 걸린 시간의 말도 이 언어로
-    badges = {"responseCount": len(results["responses"][1])} if "responses" in results else {}
+    badges = {"responseCount": len(results["responses"][1]), "ownActions": len(own_actions(conn, now))} if "responses" in results else {}
     extras = {}
     if "responses" in results:  # 다른 화면을 읽을 때도 내 응답이 함께 저장됨
-        extras["responses"] = {"ownActions": len(own_actions(conn, now)), "answered": answered}
+        extras["responses"] = {"answered": answered}
     if view == "tasks":
         count, leads = goals.role_summary(conn)
         extras["tasks"] = {"goalCount": count}
