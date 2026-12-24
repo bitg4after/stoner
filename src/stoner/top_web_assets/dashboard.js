@@ -5,7 +5,7 @@ const labels = {
     views: ["할 일", "세션", "내 응답", "작업", "이벤트", "메시지", "메모", "설정", "문서", "리포트", "할 일"],
     navigation: "현황 화면", search: "현재 목록 검색", filter: "필터", all: "전체",
     taskStates: "할 일 상태", taskTag: "태그", allTags: "모든 태그",
-    stateLabels: {"": "전체", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 조용", idle: "유휴", review: "리뷰",
+    stateLabels: {"": "전체", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 소식 없음", idle: "멈춤", review: "리뷰",
       "waiting-session": "세션 대기", "owner-ended": "세션 종료", done: "완료", failed: "실패", declined: "거절"},
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
@@ -50,9 +50,9 @@ const labels = {
     askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
     askMasked: runs => "비밀값 같은 부분을 가렸습니다. " + (runs === "runs" ? "가린 곳 안에서도 명령이 실행될 수 있습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요." : "명령을 확인하고 '허용'을 입력하세요."),
-    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
+    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 확인된 작업 배정과 그 회신만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
-    screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "연결된 탭을 찾지 못했습니다. 원래 세션에서 확인하거나 메모를 남기세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
+    screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "이 작업자의 탭을 찾지 못해 여기서는 답할 수 없습니다. 컴퓨터에서 그 탭을 열어 답하세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
@@ -106,7 +106,7 @@ const labels = {
     views: ["Tasks", "Sessions", "Needs you", "Work", "Events", "Messages", "Memos", "Settings", "Docs", "Report", "Tasks"],
     navigation: "Dashboard views", search: "Search this list", filter: "Filter", all: "All",
     taskStates: "Task status", taskTag: "Tag", allTags: "All tags",
-    stateLabels: {"": "All", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ Quiet", idle: "Idle", review: "Review",
+    stateLabels: {"": "All", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ No news", idle: "Stopped", review: "Review",
       "waiting-session": "Waiting for session", "owner-ended": "Session ended", done: "Done", failed: "Failed", declined: "Declined"},
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
@@ -151,9 +151,9 @@ const labels = {
     askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
     askMasked: runs => "A part that looks like a secret is hidden. " + (runs === "runs" ? "A command may run inside it. Check the whole command in the tab of that session, then type 'allow'." : "Check the command, then type 'allow'."),
-    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
+    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only verified assignments and their replies are.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
     openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", focusSession: "⇥ Go to session tab", focusFailed: "Could not focus", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
-    screenChanged: "The screen changed — check the new screen and press again", noTerminal: "No terminal found. Check the original session or leave a note.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
+    screenChanged: "The screen changed — check the new screen and press again", noTerminal: "The tab of this worker was not found, so it cannot be answered here. Open that tab on the computer and answer there.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
     saving: "Saving…", stored: "Saved", sent: "Message queued",
     selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
@@ -350,7 +350,9 @@ let quickTaskDone, focusConversation;
 const compact = matchMedia("(max-width: 1000px)");
 const touchPointer = matchMedia("(pointer: coarse)");
 const taskList = () => personal && active === "tasks";
-const inlineDetail = () => taskList() || (compact.matches && !document.body.classList.contains("worker-open"));
+// These lists stay whole. What is picked opens in the pane at the right (side-pane.js).
+const paneList = () => personal && ["tasks", "messages", "memos"].includes(active);
+const inlineDetail = () => !paneList() && compact.matches && !document.body.classList.contains("worker-open");
 
 // Hidden table columns no longer take up space. A wider colspan would create
 // empty columns and squeeze the title when a session is opened or resized.
@@ -380,7 +382,7 @@ function placeDetail() {
     // Measure after insertion. An undocked detail temporarily hides columns.
     const spans = ui.rows.querySelectorAll(".inline-detail > td, .task-section > td");
     if (!spans.length) return;
-    const columns = taskList() || !selected ? ui.headers.querySelectorAll("th") : selected.cells;
+    const columns = !selected ? ui.headers.querySelectorAll("th") : selected.cells;
     const span = [...columns].filter(cell => getComputedStyle(cell).display !== "none").length;
     for (const cell of spans) if (cell.colSpan !== span) cell.colSpan = span;
   };
@@ -471,11 +473,6 @@ function refreshTaskSummaries() {
     const row = rows.get(tr.dataset.id);
     const line = tr.querySelector(".task-summary");
     if (!row || !line) continue;
-    if (state.selected === row.id) {
-      line.replaceChildren();
-      delete line.dataset.key;
-      continue;
-    }
     const desk = dispatcher.taskActivity(row.id);
     const worker = state.data?.previews?.[row.id];
     const latest = !worker || desk.last?.time > worker.time ? desk.last : worker;
@@ -542,7 +539,7 @@ function visibleRows(state) {
     (!query || [...row.cells, ...row.filters, ...row.facts.map(([, value]) => value), row.goalLead ? "#" + row.goalLead : "",
       ...(row.session ? [row.session.role, goalNames(row), goalLabel(row), ...row.session.tags.map(([name]) => "#" + name),
         ...row.session.worktrees.worked.flat(), ...row.session.worktrees.looked.flat()] : []),
-      row.reason || "", row.id, row.ask?.summary || "", row.message?.to || "", rowTitle(row),
+      row.reason || "", row.preview || "", row.id, row.ask?.summary || "", row.message?.to || "", rowTitle(row),
       active === "tasks" ? words().stateLabels[taskState(row)] || "" : ""].some(
       text => text.toLocaleLowerCase(language).includes(query)
     ))
@@ -857,7 +854,8 @@ function renderRows(state, preserveSelect = true) {
           chooseRow(row.id);
           ui.detail.scrollTop = 0;
           // A tap opens the transcript without raising the on-screen keyboard.
-          if (touchPointer.matches || !conversation.focus()) ui.close.focus({preventScroll:taskList()});
+          if (!touchPointer.matches && conversation.focus()) return;
+          if (!paneList() || listPane.covers()) ui.close.focus({preventScroll:paneList()});  // beside the list, the keys go on in the list
         });
         td.append(button);
         if (taskList()) {
@@ -902,6 +900,11 @@ function renderRows(state, preserveSelect = true) {
           td.append(note);
         }
         if (active === "messages" && row.reply) button.textContent = "↳ " + button.textContent;
+        if (active === "messages" && row.preview) {
+          const preview = node("div", row.preview);
+          preview.className = "message-preview";
+          td.append(preview);
+        }
         if (personal && active === "messages" && row.dispatchQuestion) {
           const viewQA = node("button", language === "ko" ? "문답 보기" : "View Q&A");
           viewQA.className = "message-qa";
@@ -1162,18 +1165,11 @@ function focusRow(id, previous) {
   (action || row?.querySelector("button, select") || ui.search).focus({preventScroll: true});
 }
 
-// Scroll only as far as needed to reveal the expansion, keeping its title in view.
+// The pane has its own place, so only the row has to be in view.
 function revealTask(id) {
   requestAnimationFrame(() => {
     if (!taskList()) return;
-    const row = [...ui.rows.children].find(el => el.dataset.id === id);
-    if (!row) return;
-    const top = row.getBoundingClientRect().top - 8;
-    const end = states.tasks.selected === id ? ui.detail : row;
-    const bar = element("desk");
-    const bottom = end.getBoundingClientRect().bottom + (ui.detail.contains(bar) ? 0 : bar.offsetHeight) + 8;
-    if (top < 0) window.scrollBy(0, top);
-    else if (bottom > innerHeight) window.scrollBy(0, Math.min(top, bottom - innerHeight));
+    [...ui.rows.children].find(el => el.dataset.id === id)?.scrollIntoView({block: "nearest"});
   });
 }
 
@@ -1246,6 +1242,7 @@ function sessionDetails(row) {
 }
 
 function threadDetails(row) {
+  renderMessage(row);
   const steps = active === "messages" ? row.thread || [] : [];
   ui.thread.hidden = !steps.length;
   ui["thread-title"].textContent = words().flow;
@@ -1274,6 +1271,57 @@ function threadDetails(row) {
     return item;
   }));
   if (focused) ui["thread-steps"].querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus({preventScroll: true});
+}
+
+// The list opened the chat of the recipient, so the message that was clicked could not be read anywhere.
+const messageTexts = new Map();
+const inLanguage = (ko, en) => language === "ko" ? ko : en;
+const memoFact = (row, ko, en) => row.facts.find(([label]) => label === inLanguage(ko, en))?.[1] || "";
+async function renderMessage(row) {
+  const box = element("message-text");
+  if (active === "memos") {  // what was written comes first; when and where it belongs take one line
+    const [state, , work, when] = row.cells;
+    const head = node("p", [state, when, work].filter(Boolean).join(" · "));
+    head.className = "message-route";
+    head.title = memoFact(row, "정확한 시각", "Exact time");
+    const text = memoFact(row, "내용", "Content");
+    const body = node("p", text || inLanguage("적은 내용이 더 없습니다.", "Nothing else was written."));
+    body.className = text ? "message-body" : "message-note";
+    delete box.dataset.id;
+    box.hidden = false;
+    box.replaceChildren(head, body);
+    return;
+  }
+  const shown = active === "messages" && personal;
+  box.hidden = !shown;
+  if (!shown) return;
+  const draw = said => {
+    const head = node("p", [row.cells[2], row.cells[4]].filter(Boolean).join(" · "));
+    head.className = "message-route";
+    const body = node("p", said?.text || (said?.error ? words().offline : said ? words().messageHidden : words().loading));
+    body.className = said?.text ? "message-body" : "message-note";
+    box.replaceChildren(head, body);
+  };
+  const known = messageTexts.get(row.id);
+  if (box.dataset.id === row.id && box.dataset.known === String(Boolean(known))) return;
+  box.dataset.id = row.id;
+  box.dataset.known = String(Boolean(known));
+  draw(known);
+  if (known) return;
+  let said;
+  try {
+    const response = await fetch(`/api/messages/${encodeURIComponent(row.id)}`, {headers: apiHeaders(true), cache: "no-store"});
+    said = response.ok ? await response.json() : {error: true};
+  } catch {
+    said = {error: true};
+  }
+  if (!said.error) {
+    messageTexts.set(row.id, said);
+    if (messageTexts.size > 100) messageTexts.delete(messageTexts.keys().next().value);
+  }
+  if (box.dataset.id !== row.id) return;
+  box.dataset.known = String(!said.error);
+  draw(said);
 }
 
 // TUI 의 g 와 같음: 웹 서버가 도는 컴퓨터의 herdr·Orca·cmux 탭으로 포커스 이동
@@ -1310,6 +1358,7 @@ function renderDetail() {
     dispatcher.resume(true);
   }
   ui.detail.hidden = !row;
+  placePane(row);
   const worker = Boolean(personal && row && (active === "sessions" ||
     (["tasks","responses"].includes(active) && (row.ask || row.message?.to))));
   document.body.classList.toggle("worker-open", worker && !taskList());
@@ -1382,10 +1431,11 @@ function renderDetail() {
   editItem.title = task ? words().editTags : editItem.textContent;
   editItem.setAttribute("aria-label", editItem.title);
   editItem.classList.toggle("task-edit-icon", task);
-  if (!task) ui.facts.before(editItem);
   if (focusedReference >= 0) (ui.references.children[focusedReference] || ui.close).focus({preventScroll: true});
-  const fields = states[active].data.columns.map((label, i) => [label, row.cells[i]])
-    .filter(([label, value], i) => label && value && i !== keyColumn[active]);
+  // The text and the flow of a message, and the text of a memo, are what a person opened the row for.
+  const message = active === "messages" && personal, memo = active === "memos";
+  const fields = memo ? [] : states[active].data.columns.map((label, i) => [label, row.cells[i]])
+    .filter(([label, value], i) => label && value && i !== keyColumn[active] && !(message && i !== 3));
   ui.facts.classList.toggle("session-facts", Boolean(row.session));
   if (goalLabel(row)) {
     fields.push([words().sessionRole, goalLabel(row) + " " + goalNames(row)]);
@@ -1393,7 +1443,17 @@ function renderDetail() {
     fields.push([words().sessionRole, row.session.role === "dispatcher" ? words().dispatcherRole : row.session.role]);
   }
   const tagLabel = words().taskDetailTags;
-  const facts = task ? row.facts.filter(([label]) => label !== tagLabel) : row.facts;
+  const facts = task ? row.facts.filter(([label]) => label !== tagLabel)
+    : memo ? row.facts.filter(([, value]) => ![memoFact(row, "내용", "Content"), memoFact(row, "정확한 시각", "Exact time")].includes(value))
+    : row.facts;
+  const moreFacts = element("more-facts");
+  moreFacts.hidden = !message;
+  moreFacts.querySelector("summary").textContent = inLanguage("전달 정보", "Delivery");
+  if (message && !moreFacts.contains(ui.facts)) moreFacts.append(ui.facts);
+  if (!message && moreFacts.contains(ui.facts)) moreFacts.before(ui.facts);
+  if (!task) ui.facts.before(editItem);
+  if (message) element("message-text").after(ui.thread);
+  else moreFacts.after(ui.thread);
   if (task) fields.splice(1, 0, [tagLabel, row.facts.find(([label]) => label === tagLabel)?.[1] || words().noTags]);
   ui.facts.replaceChildren(...[...fields, ...facts].filter(([, value]) => value)
     .flatMap(([label, value]) => {
@@ -1421,6 +1481,46 @@ function renderDetail() {
   }
   ui.links.replaceChildren(...[...(relatedView ? [] : internalLinks), doc].filter(Boolean));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
+  if (paneList()) openPane(row);
+}
+
+/* The detail is a pane in three of the lists, and part of the page in the others. */
+let paneRow = null;  // the row in the open pane
+function placePane(row) {
+  const on = paneList(), body = element("detail-body"), talk = element("conversation"), requests = element("reply-requests");
+  ui.detail.classList.toggle("side-pane", on);
+  ui.detail.classList.toggle("sticks", on);
+  // In the pane the keyboard goes from the text to the question and the message box, in the order that they are seen.
+  requests.classList.toggle("requests", on);
+  if (on !== (body.nextElementSibling === talk)) {
+    if (on) talk.before(body);
+    else talk.after(body);
+    if (on) element("reply-latest").after(requests);
+    else talk.prepend(requests);
+  }
+  const open = on && Boolean(row);
+  document.body.classList.toggle("pane-open", open);
+  if (!open && paneRow != null) {
+    paneRow = null;
+    listPane.closed();
+    ui.detail.hidden = !row;
+  }
+  const line = element("detail-line"), owner = element("detail-owner");
+  line.hidden = owner.hidden = !(open && active === "tasks");
+  if (line.hidden) return;
+  const state = taskState(row), what = node("span", (words().stateLabels[state] || row.cells[0]) + " " + row.cells[1]);
+  what.className = state === "working" ? "live" : state === "idle" ? "halt" : "";
+  // The first part of the reason says how long it has waited: "Reply question waiting 38m · …"
+  line.replaceChildren(what, node("time", row.reason?.split(" · ")[0].replace(/^⚠ /, "") || row.cells[4]));
+  owner.textContent = row.cells[3];
+  owner.hidden = !row.cells[3] || row.cells[3] === rowTitle(row);
+}
+function openPane(row) {
+  const fresh = paneRow !== active + ":" + row.id;
+  paneRow = active + ":" + row.id;
+  ui.detail.style.setProperty("--pane-top", document.querySelector("main").offsetTop + 8 + "px");
+  if (fresh) listPane.open(true);
+  else listPane.fit();
 }
 
 function renderTaskStates(state) {
@@ -1509,6 +1609,11 @@ function render() {
   own.hidden = !ownCount;
   own.textContent = language === "ko" ? `답할 창 없이 직접 할 일 ${ownCount}건은 할 일에서 보기 ›` :
     `${ownCount} to do yourself, with no prompt to answer. View in Tasks ›`;
+  // A list that ends without a word reads as "there is nothing older".
+  const reach = element("list-reach");
+  reach.hidden = !personal || active !== "messages" || !state.data;
+  reach.textContent = language === "ko" ? "최근 메시지 50건까지 보입니다. 지난 질문과 답 찾기 ›" : "Shows the latest 50 messages. Search earlier questions and answers ›";
+  reach.onclick = () => dispatchHistory.open({filter:"all"});
   for (const button of ui.views.querySelectorAll("button[data-view]")) {
     const view = button.dataset.view;
     button.textContent = words().views[views.indexOf(view)];
@@ -1535,6 +1640,7 @@ function render() {
   ui.report.hidden = !isReport;
   document.body.dataset.page = active;
   dispatcher.render();
+  if (!paneList()) placePane(null);
   board.render(isBoard ? state.data : null);
   ui.search.hidden = isBoard;
   if (isReport || isBoard) {
@@ -2086,8 +2192,8 @@ const answeredItems = () => {
 const followingAnswers = () => active === "responses" && answeredItems().some(
   item => ["sent", "read"].includes(item.stage) && Date.now() / 1000 - item.sentAt < 60);
 
-function answerSent(id, title) {
-  justSent.unshift({id, title, name:"", stage:"sent", sentAt:Date.now() / 1000});
+function answerSent(id, title, said) {
+  justSent.unshift({id, title, said, name:"", stage:"sent", sentAt:Date.now() / 1000});
   renderAnswered();
 }
 
@@ -2110,6 +2216,17 @@ function renderAnswered() {
     replied: () => tr("작업자가 회신했습니다", "The worker replied"),
     done: () => tr("일이 끝났습니다", "The task is finished")
   };
+  const decided = {
+    y: {sent: () => tr("허용을 보냈습니다. Codex 가 받았는지 확인하는 중입니다", "Allow was sent. Checking that Codex took it"),
+      read: () => tr("허용했습니다. 명령이 도는 중입니다", "Allowed. The command is running"),
+      working: () => tr("허용한 명령이 끝나고 계속 일하는 중입니다", "Allowed. The command ended and the work goes on"),
+      done: () => tr("허용한 명령이 끝났습니다", "Allowed. The command ended"), ended: () => tr("허용한 뒤 세션이 끝났습니다", "Allowed. The session ended after that")},
+    n: {sent: () => tr("거부를 보냈습니다. Codex 가 받았는지 확인하는 중입니다", "Deny was sent. Checking that Codex took it"),
+      read: () => tr("거부했습니다. 작업자는 멈춰서 다음 말을 기다립니다", "Denied. The worker stopped and waits for your next word"),
+      working: () => tr("거부했습니다. 작업자가 다른 방법으로 이어 갑니다", "Denied. The worker goes on another way"),
+      done: () => tr("거부했습니다", "Denied"), ended: () => tr("거부했고 세션이 끝났습니다", "Denied. The session ended")}
+  };
+  const line = item => (item.decision ? decided[item.decision] : says)[item.stage](item);
   const news = [];
   const rows = items.map(item => {
     let row = answeredRows.get(item.id);
@@ -2120,19 +2237,20 @@ function renderAnswered() {
       track.className = "answered-track";
       track.setAttribute("aria-hidden", "true");
       track.append(node("i"), node("i"), node("i"));
-      row.append(track, node("strong"), node("span"), node("small"));
+      row.append(track, node("strong"), node("span"), node("small"), node("q"));
       answeredRows.set(item.id, row);
     }
-    const [, title, said, when] = row.children;
+    const [, title, said, when, answer] = row.children;
     const minutes = Math.floor((Date.now() / 1000 - item.sentAt) / 60);
-    for (const [part, text] of [[title, item.title], [said, says[item.stage](item)],
+    answer.hidden = !item.said;
+    for (const [part, text] of [[title, item.title], [said, line(item)], [answer, item.said || ""],
       [when, minutes < 1 ? tr("방금", "just now") : tr(`${minutes}분 전`, `${minutes}m ago`)]]) {
       if (part.textContent !== text) part.textContent = text;
     }
     // Read out a new stage only, not the time that changes every minute.
     // An answer that was already there when the page opened is not news.
     const told = answeredTold.get(item.id);
-    if (told ? told !== item.stage : justSent.includes(item)) news.push(item.title + ". " + says[item.stage](item));
+    if (told ? told !== item.stage : justSent.includes(item)) news.push(item.title + ". " + line(item));
     answeredTold.set(item.id, item.stage);
     // The page draws the earlier stage first, so the step to the next one is seen.
     requestAnimationFrame(() => { row.dataset.stage = item.stage; });
@@ -2158,15 +2276,33 @@ function dangerNote(text) {
 
 function askPanel(row) {
   const {ask} = row;
-  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, ask]);
+  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, row.says, row.folder, ask]);
   if (askPanels.has(key)) {
     const panel = askPanels.get(key);
+    if (!panel.isConnected) panel.withdraw?.();  // consent typed before the panel was closed
     const age = panel.querySelector(".request-heading small");
     if (age) age.textContent = row.cells[3];
     return panel;
   }
   const box = node("section");
-  box.className = "task-ask";
+  const paned = paneList();
+  // A refresh can put a request under a finger that is already on its way down. It takes no press until it was seen.
+  let settled, unread = false;
+  const hold = () => {
+    clearTimeout(settled);
+    box.classList.add("settling");
+    settled = setTimeout(() => box.classList.remove("settling"), 800);
+  };
+  box.settle = () => { unread = true; hold(); };
+  box.screenRead = () => { if (unread) hold(); unread = false; };  // its command and its buttons are only here now
+  box.addEventListener("click", event => {
+    if (!box.classList.contains("settling") || !event.target.closest("button") || event.target.closest(".screen-refresh")) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
+  box.className = paned ? "task-ask request" : "task-ask";
+  box.tabIndex = -1;
+  box.setAttribute("aria-label", words().askKinds[ask.kind] || ask.kind);
   if (writable && ask.kind === "permission" && ask.note === "codex" && ask.screen) {
     box.classList.add("codex-request");
     box.append(approvalPanel(ask));
@@ -2196,10 +2332,16 @@ function askPanel(row) {
     for (const question of row.decisions) list.append(node("li", question));
     box.append(list, background());
   } else if (said) {
-    const summary = node(row.managed && ask.kind === "permission" ? "code" : "p", said);
+    const summary = node((row.managed || paned) && ask.kind === "permission" ? "code" : "p", said);
     box.append(summary);
     if (question && ask.summary) box.append(background());
   }
+  if (row.says && ask.kind === "permission") {
+    const says = node("blockquote", row.says);
+    says.setAttribute("aria-label", words().saidBefore);
+    box.append(says);
+  }
+  if (row.folder && ask.kind === "permission") box.append(node("small", words().runsIn + " " + row.folder));
   if (ask.reissued) {
     const since = new Date(ask.reissued.since * 1000).toLocaleTimeString(language);
     box.append(node("p", words().askReissued(since, ask.reissued.tokens.join(", "))));
@@ -2211,6 +2353,8 @@ function askPanel(row) {
   async function send(answer, confirm) {
     if (!box.isConnected || box.getAttribute("aria-busy") === "true") return;
     box.setAttribute("aria-busy", "true");
+    const pressed = document.activeElement, keyboard = box.contains(pressed);
+    if (keyboard) box.focus({preventScroll:true});  // a disabled button drops the focus to the top of the page
     const enabled = [...controls()].filter(el => !el.disabled);
     enabled.forEach(el => { el.disabled = true; });
     status.textContent = words().saving;
@@ -2218,17 +2362,29 @@ function askPanel(row) {
       const {ok, result} = await postWrite(ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer`,
         {token: ask.token, answer, ...(confirm ? {confirm} : {})},
         crypto.randomUUID());
-      status.textContent = ok ? result.result : words()[result.error] || words().saveFailed;
-      if (ok && focused && result.result) responseNotice(target + " · " + result.result);
+      const missed = !ok || result.answered === false;
+      const why = ok ? result.result : words()[result.error] || words().saveFailed;
+      status.textContent = missed ? (result.unsure ? words().answerUnsure : words().answerMissed) + " " + why : why;
+      status.dataset.missed = String(missed);
+      if (ok && !missed && focused && result.result) responseNotice(target + " · " + result.result);
       if (ok && box.isConnected) {
         stopPolling();
         await poll();
       }
     } catch {
-      status.textContent = words().offline;
+      status.textContent = words().answerUnsure + " " + words().offline;
+      status.dataset.missed = "true";
     }
     box.removeAttribute("aria-busy");
     enabled.forEach(el => { el.disabled = false; });
+    box.withdraw?.();
+    if (!keyboard || touchPointer.matches) return;
+    if (box.isConnected) {
+      if (document.activeElement === box) pressed.focus({preventScroll:true});
+    } else if (document.activeElement === document.body && !conversation.focus()) {
+      ui.heading.tabIndex = -1;
+      ui.heading.focus({preventScroll:true});
+    }
   }
   if (ask.note) {
     // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)
@@ -2270,8 +2426,15 @@ function askPanel(row) {
       typed.placeholder = words().typeAllow;
       typed.setAttribute("aria-label", words().typeAllow);
       allow.disabled = true;
-      typed.addEventListener("input", () => { allow.disabled = !["허용", "allow"].includes(typed.value.trim()); });
-      allow.addEventListener("click", () => send("y", typed.value.trim()));
+      // Consent is for now. It must not stay armed next to Deny, or for whoever picks up the phone later.
+      let armed;
+      box.withdraw = () => { clearTimeout(armed); typed.value = ""; allow.disabled = true; };
+      typed.addEventListener("input", () => {
+        allow.disabled = !["허용", "allow"].includes(typed.value.trim().toLowerCase());
+        clearTimeout(armed);
+        if (typed.value) armed = setTimeout(box.withdraw, 60000);
+      });
+      allow.addEventListener("click", () => send("y", typed.value.trim().toLowerCase()));
       actions.append(typed);
     } else {
       allow.addEventListener("click", () => send("y"));
@@ -2438,6 +2601,7 @@ function approvalPanel(ask) {
     summary.append(reason, heading, command);
     keys.append(button("approval-once", words().allowOnce, () => press("1", true)),
       button("approval-deny", words().deny, () => press(details.deny, false)));
+    box.closest(".task-ask")?.screenRead?.();
     if (details.prefix) keys.append(button("approval-scope", words().reviewScope + " ›", reviewScope));
     // On a small display sticky choices can sit over the tail. Make that overflow explicit.
     requestAnimationFrame(() => {
@@ -3138,7 +3302,7 @@ function closeDetail() {
   if (board.backFrom(active, id)) return;
   chooseRow(null);
   focusRow(id);
-  if (compact.matches) document.activeElement.scrollIntoView({block:"nearest"});
+  if (compact.matches || paneList()) document.activeElement.scrollIntoView({block:"nearest"});
 }
 function taskInfoLabel() {
   if (states.tasks.info) return language === "ko" ? "대화로 돌아가기" : "Back to chat";
@@ -3202,6 +3366,18 @@ document.addEventListener("keydown", event => {
   }
   if (event.key === "Escape" && !ui.editor.open
       && !ui.detail.hidden && event.target !== ui.search) closeDetail();
+});
+// After the keys above: Escape first closes a menu of the pane. The address already names the row, so Back closes the pane by itself.
+const listPane = sidePane(ui.detail, {shown: () => paneList() && !ui.detail.hidden ? states[active].selected : null,
+  behind: () => [element("list"), element("task-states")], home: () => null, close: closeDetail});
+// The head stays while the pane scrolls (dispatcher.css). Its height depends on the title, and what is scrolled to must end up below it.
+const measureHead = () => ui.detail.style.setProperty("--head", ui.detail.querySelector("header").offsetHeight + "px");
+new ResizeObserver(measureHead).observe(ui.detail.querySelector("header"));
+matchMedia("(max-width: 1199px), (max-height: 600px)").addEventListener("change", () => {
+  if (!paneList()) return;
+  const held = element("list").contains(document.activeElement);  // the pane now covers the row that had the focus
+  listPane.fit();
+  if (held && listPane.covers()) ui.close.focus();
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
@@ -3337,9 +3513,12 @@ const topNav = (() => {
     ready();
   }
   window.addEventListener("popstate", () => {
+    const view = active, was = states[active].selected;
     stopPolling();
     restore();
     render();
+    if (paneList() && active === view && was && !states[active].selected &&
+        (document.activeElement === document.body || ui.detail.contains(document.activeElement))) focusRow(was);
     if (active === "report") {
       refreshWeekly();
       refreshReceipt();

@@ -464,6 +464,7 @@ def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
     if deny_sec <= 0 or not role:
         return False
     rows = remote._rows(conn, f"session_id = ? AND kind = 'permission' AND {OPEN_ASK_SQL} "
+                              "AND answer IS NOT 'n' "  # 가릴 수 없는 창을 거부한 요청 (아래에서 답한 때를 비움). 다시 고르면 짝의 창에 또 씀
                               "AND mode IS NOT ? AND created_at <= ? AND created_at > ? ORDER BY created_at DESC",
                         (role.session_id, remote.CODEX_WORKER, now - deny_sec, now - watchdog.WINDOW))
     # 함께 부른 도구의 창은 앞 창에 답해야 뜸 → 요청한 때가 아니라 이 세션의 마지막 요청·답·끝남부터 셈 (방금 뜬 창을 거부하지 않게)

@@ -40,7 +40,7 @@ t = i18n.translator({
     "가드 예외 사용": "Guard exception used", "웹 권한 답": "Web permission answer", "웹 질문 답": "Web answer", "메모 완료": "Memo done",
     "메모 완료 해제": "Memo reopened", "Jira 상태 바뀜": "Jira status changed", "PR 새로 열림": "PR opened", "PR 머지됨": "PR merged", "PR 닫힘": "PR closed",
     "PR 상태 바뀜": "PR state changed", "worktree 정리": "Worktree cleaned",
-    "웹에서 권한 허용": "Permission allowed on the web", "웹에서 권한 거부": "Permission denied on the web",
+    "웹에서 권한 허용": "Permission allowed on the web", "웹에서 권한 거부": "Permission denied on the web", "전하지 못함": "not delivered", "디스패처 문답 · #{n}": "Dispatcher Q&A · #{n}",
     "요청됨": "requested", "승인 요청 보냄": "approval asked", "승인됨": "approved", "실행 중": "running",
     "끝남": "finished", "성공": "succeeded", "오류": "error", "취소": "canceled", "거부": "denied", "만료": "expired",
     "끊김": "lost", "사용됨": "used",
@@ -108,6 +108,7 @@ PROMPT_LINKS_VIEW = "_top_web_prompt_links"
 TOP_REPLIES_VIEW = "_top_web_local_replies"
 TOP_OPERATOR_VIEW = "_top_web_operator_messages"
 WORKER_VIEW = "_top_web_worker_messages"
+NOTICE_VIEW = "_top_web_answer_notices"
 
 
 def install_reply_projection(conn):
@@ -155,6 +156,16 @@ def install_reply_projection(conn):
                 OR EXISTS (SELECT 1 FROM task_followup f WHERE f.message_id=h.id))
            AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id IN (m.id,h.id))
            AND NOT EXISTS (SELECT 1 FROM message_unverified_sender u WHERE u.message_id IN (m.id,h.id))
+    """)
+
+    # What became of an answer to a prompt. Only stoner may send as "stoner" (mailbox.send), and it masks the command.
+    from stoner import answered
+    subjects = ",".join("'" + name.replace("'", "''") + "'" for name in answered.subjects())
+    conn.execute(f"""
+        CREATE TEMP VIEW {NOTICE_VIEW} AS
+        SELECT m.id, top_web_reply_text(m.body) AS text FROM message m
+         WHERE m.sender='stoner' AND m.kind='event' AND m.subject IN ({subjects})
+           AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id=m.id)
     """)
 
 
@@ -284,7 +295,8 @@ def _ask_fields(kind, tool, summary, options, danger, command, full=None):
     """full: the whole text when summary is only its beginning."""
     if kind == "permission":
         summary, command = _seen(full or summary), _seen(command)
-    ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
+    text = command or summary if danger else summary
+    ask = {"kind": kind, "tool": _text(tool), "summary": _text(text),
            "options": [_text(str(option)) for option in (json.loads(options) if options else [])]}
     if danger:
         from stoner import remote
@@ -352,15 +364,30 @@ def _open_asks(conn, sid, now):
             ask["reissued"] = {"since": row["origin_at"], "tokens": [old for (old,) in conn.execute(
                 "SELECT token FROM remote_ask WHERE session_id = ? AND state = 'reissued' "
                 "AND COALESCE(origin_at, created_at) = ? ORDER BY created_at", (sid, row["origin_at"]))]}
-        # A non-secret row identifier also works in read-only mode. Never put a decision token in an URL.
-        ref, = conn.execute("SELECT rowid FROM remote_ask WHERE token=?", (row["token"],)).fetchone()
-        found.append((f"request:{ref}", ask, row["created_at"]))
+        found.append((_request_ref(conn, row), ask, row["created_at"]))
     # 글 질문은 답이 와도 한동안 남음. 그것만 있으면 지금 떠 있는 확인창을 가리지 않게 앞에 둠
     wait = conn.execute("SELECT since, tool_use_id FROM session_wait WHERE session_id=? AND cleared_at IS NULL", (sid,)).fetchone()
     if wait and all(ask["kind"] == "question" and (wait[1] or at < wait[0] - remote.STALE_SLACK) for _, ask, at in found) \
             and (ask := _tab_ask(conn, sid, now)):
-        found.insert(0, (f"tab:{sid}:{wait[0]}", ask, wait[0]))
+        found.insert(0, (ask.pop("ref", None) or f"tab:{sid}:{wait[0]}", ask, wait[0]))
     return found
+
+
+def _request_ref(conn, row) -> str:
+    """The page keeps a request open by this name, so it must not change while the prompt stays open: a prompt that is sent to a channel,
+    or whose channel button expires, is still the same request. A reissued button keeps the name of the first one, and so does the prompt
+    that opens when the hook of a worker stops waiting for an answer (hookdecide).
+    A non-secret row identifier also works in read-only mode. Never put a decision token in an URL."""
+    ref, = conn.execute("SELECT MIN(rowid) FROM remote_ask WHERE token=? OR session_id=? AND state='reissued' AND ? IS NOT NULL "
+                        "AND COALESCE(origin_at, created_at)=?", (row["token"], row["session_id"], row["origin_at"], row["origin_at"])).fetchone()
+    if row["wait_key"] and row["mode"] is None:
+        from stoner import hookdecide
+        asked = row["origin_at"] or row["created_at"]
+        waited, = conn.execute("SELECT MAX(rowid) FROM remote_ask WHERE session_id=? AND wait_key=? AND mode='hook' AND state='timeout' "
+                               "AND created_at BETWEEN ? AND ?", (row["session_id"], row["wait_key"],
+                                                                  asked - hookdecide.wait_seconds(conn) - 30, asked)).fetchone()
+        ref = waited or ref
+    return f"request:{ref}"
 
 
 def _first_ask(conn, row, sid, now):
@@ -423,11 +450,13 @@ def _tab_ask(conn, session_id, now):
     # 화면 확인(remote._shows)이 그 창을 가려낼 수 있을 때만 웹 답: 같은 대기에 기록된 창이 하나이고 Bash 명령·파일 이름이
     # 있는 도구. 그 밖의 도구(MCP·WebFetch 등)는 확인 창 문구만 보므로 다른 창에 y 가 들어갈 수 있음 → 탭에서
     screenable = row["tool_name"] in ("Bash", *remote.SAFE_EDIT_TOOLS, "Read") and (row["summary"] or "").strip()
-    if (note != "cut" and row["kind"] == "permission" and row["state"] == "recorded" and row["mode"] is None and not others and screenable
-            and now - row["created_at"] <= remote.ttl(conn)):
+    # 채널 버튼이 만료돼도 창은 떠 있음 → 그대로 답함 (remote.lasting). 채널로 보낸 적이 없는 보기 질문은 _answer 가 안 받음
+    open_states = ("recorded", "expired", "sent", "forwarded", "done") if row["kind"] == "permission" else ("expired", "sent")
+    if note != "cut" and remote.lasting(row) and row["state"] in open_states and not others and (screenable or row["kind"] == "choice"):
         ask["token"] = row["token"]
     else:
         ask["note"] = note
+    ask["ref"] = _request_ref(conn, row)
     return ask
 
 
@@ -459,6 +488,46 @@ def _answered(conn, now) -> list[dict]:
     return found
 
 
+def _decided(conn, now) -> list[dict]:
+    """방금 허용·거부한 권한이 어떻게 됐는지 (내 응답). 글로 한 답(_answered)처럼 이어서 보임. 명령은 top_history.with_said 가 연결된 브라우저에만."""
+    from stoner import answers
+    found, seen = [], set()
+    for ts, event, token, work, codex, decision, wait in conn.execute(
+            "SELECT ts, id, json_extract(payload, '$.token'), json_extract(payload, '$.work'), json_extract(payload, '$.session'), "
+            "json_extract(payload, '$.decision'), json_extract(payload, '$.wait') FROM event_log WHERE ts > ? AND source = 'web' "
+            "AND ((kind = 'web_approval' AND json_extract(payload, '$.answered')) OR (kind = 'web_screen_key' AND json_extract(payload, '$.decision') IN ('y','n'))) "
+            "ORDER BY ts DESC LIMIT 20", (now - answers.SHOWN - answers.FOLLOW,)):
+        if decision:  # Codex 확인창은 화면 키로 답해 remote_ask 가 없음. 그 대기가 풀렸으면 끝난 것
+            row = conn.execute(
+                "SELECT ?, s.session_id, ?, CASE WHEN EXISTS (SELECT 1 FROM session_wait w WHERE w.session_id = s.session_id AND w.cleared_at IS NULL "
+                "AND w.reason = 'permission' AND w.since = ?) THEN NULL ELSE ? END, s.title, s.last_seen_at, s.ended_at FROM agent_session s "
+                "WHERE s.session_id = ?", (f"key-{event}", decision, wait, ts, codex)).fetchone()
+            held = conn.execute("SELECT id FROM task WHERE owner = ? AND done_at IS NULL", (codex,)).fetchall()
+            work = held[0][0] if len(held) == 1 else None
+        else:
+            row = conn.execute("SELECT a.rowid, a.session_id, a.answer, a.closed_at, s.title, s.last_seen_at, s.ended_at FROM remote_ask a "
+                               "JOIN agent_session s USING (session_id) WHERE a.token = ? AND a.state = 'done' AND a.answered_at IS NOT NULL", (token,)).fetchone()
+        if not row or row[1] in seen:  # 같은 세션은 마지막 결정만
+            continue
+        ref, sid, answer, closed, name, active, ended = row
+        seen.add(sid)
+        if now - max(ts, closed or 0) > answers.SHOWN:
+            continue
+        going = lanes.view_state(conn, sid, now) == lanes.RUNNING
+        # 거부는 Esc 라 작업자가 그 자리에서 멈춤. 그 뒤 활동이 있으면 다른 길로 이어 간 것
+        moved = closed is not None and going if answer == "y" else going and (active or 0) > ts + 2
+        task = work and tasks.get(conn, work)
+        found.append({"id": f"request:{ref}", "title": _text(" ".join(task.title.split()) if task else name or sid[:8]), "task": str(work) if task else None,
+                      "session": sid, "sentAt": ts, "stage": "ended" if ended else "working" if moved else "done" if closed else "sent" if decision else "read", "decision": answer})
+        if len(found) == 3:
+            break
+    return found
+
+
+def _just_answered(conn, now) -> list[dict]:
+    return sorted(_answered(conn, now) + _decided(conn, now), key=lambda item: -item["sentAt"])[:4]
+
+
 def _task_row(conn, r, now, jira_base, writable):
     task = r.task
     status = tasks.t(tasks.LABELS[r.shown_state])
@@ -472,11 +541,12 @@ def _task_row(conn, r, now, jira_base, writable):
         reasons.append(r.choices.get("question") or reply_choices.heading())
     if answered := tasks.answer_label(r, now):
         reasons.append(answered)
-    if r.quiet_since is not None:
-        reasons.append(tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since)))
+    mine = _own_action(r) and r.wait_since  # 사용자가 할 일은 소식이 없는 것이 아니라 사용자를 기다린 것
+    if not mine and (why := tasks.quiet_label(r, now)) and not (answered and r.quiet_since is None):
+        reasons.append(why)
     active_at = r.active_at or task.updated_at
-    if _own_action(r) and r.quiet_since is None and r.wait_since:  # 맡은 세션이 바빠도 얼마나 미뤄졌는지 보이게
-        reasons.append(tasks.t("{reason} 대기 {when}", reason=t("내 액션"), when=tasks._dur(now - r.wait_since)))
+    if mine:  # 맡은 세션이 바빠도 얼마나 미뤄졌는지 보이게
+        reasons.append(("⚠ " if r.quiet_since is not None else "") + tasks.t("{reason} 대기 {when}", reason=t("내 액션"), when=tasks._dur(now - r.wait_since)))
     if r.owner_ended and task.state == "waiting-user" and task.next_step:  # 탭이 닫혀도 사용자가 할 일은 남음
         reasons.append(_text(task.next_step))
     facts = [(t("시각"), _when(task.created_at)), (t("마지막 활동"), _when(active_at)), (t("태그"), tasks._tag_label(r))]
@@ -1095,7 +1165,7 @@ _EVENT_KINDS = {
 }
 
 
-def _event_text(kind, summary, request, ref, answer, memo_id):
+def _event_text(kind, summary, request, ref, answer, memo_id, entered=None):
     """One line of what happened, without free text the browser may not see."""
     if summary:
         return i18n.tr(summary)
@@ -1105,7 +1175,8 @@ def _event_text(kind, summary, request, ref, answer, memo_id):
         state = found[2]
         return f"{label} #{found[1]} · {t(_REQUEST_STATES[state]) if state in _REQUEST_STATES else state}"
     if kind == "web_approval" and answer in ("y", "n"):
-        return t("웹에서 권한 허용") if answer == "y" else t("웹에서 권한 거부")
+        said = t("웹에서 권한 허용") if answer == "y" else t("웹에서 권한 거부")
+        return said if entered in (1, None) else f"⚠ {said} · {t('전하지 못함')}"  # 옛 기록에는 결과가 없음
     ref = memo_id if kind in ("memo_done", "memo_reopen") else ref
     if isinstance(ref, (int, str)) and re.fullmatch(r"[\w-]{1,40}", str(ref)):
         return f"{label} #{ref}"
@@ -1116,8 +1187,8 @@ def _events(conn, now, root):
     rows = []
     cases = " ".join(f"WHEN {top.event_audience_sql(a)} THEN '{a}'" for a in ("user", "agent", "change"))
     keys = ", ".join(top.lineage._json_key(key) for key in ("id", "task_id", "session_id", "message_id", "work_unit_id", "url",
-                                                             "answer", "memo"))
-    for eid, ts, uid, kind, source, summary, request_line, audience, rid, tid, sid, mid, related_work, pr_url, answer, memo_id in conn.execute(
+                                                             "answer", "memo", "answered"))
+    for eid, ts, uid, kind, source, summary, request_line, audience, rid, tid, sid, mid, related_work, pr_url, answer, memo_id, entered in conn.execute(
         "SELECT id, ts, work_unit_id, kind, source, "
         f"CASE WHEN source IN {top._in(_SAFE_SUMMARY_SOURCES)} THEN summary END, "
         f"CASE WHEN kind IN {top._in(top.REQUEST_EVENTS)} THEN substr(summary, 1, 80) END, "
@@ -1165,7 +1236,7 @@ def _events(conn, now, root):
             if session:
                 links.append(("sessions", session_id, session[0] or session_id[:8]))
         related = next((link[2] for view in ("tasks", "sessions") for link in links if link[0] == view), "")
-        text = _event_text(kind, summary, request_line, rid, answer, memo_id)
+        text = _event_text(kind, summary, request_line, rid, answer, memo_id, entered)
         rows.append(_row(eid, [top.t(label), text, work, related, report.ago(ts, now)], tone=tone, filters=(top.t(label),),
                          facts=[(t("정확한 시각"), _when(ts)), (t("출처"), source), (t("원래 종류"), kind)], links=links))
     return [t("분류"), t("무엇이 바뀌었나"), t("작업"), t("관련"), t("시각")], rows
@@ -1302,6 +1373,9 @@ def _stage(kind, state):
     return t(HANDOFF_STAGES.get(state, state)) if kind == "handoff" else ""
 
 
+_FOCUS_SUBJECT = re.compile(r"^Top · task #(\d+) · \S+ · epoch \S+$")  # top_dispatch 가 붙인 제목. 세션 ID 는 사용자에게 뜻이 없음
+
+
 def _messages(conn, now, _root, *, writable=False):
     names = top.party_names(conn)
     rows, threads = [], {}
@@ -1317,7 +1391,8 @@ def _messages(conn, now, _root, *, writable=False):
         audience = top.message_audience(sender, to_type)
         route = f"{top.party(sender, names)} → {top.party(target, names, to_type)}"
         label = _message_label(kind, sender, audience)
-        title = (subject or "").strip() or " · ".join(filter(None, (t(label), (topic or "").strip() or key)))
+        subject, topic = (_FOCUS_SUBJECT.sub(lambda m: t("디스패처 문답 · #{n}", n=m[1]), (text or "").strip()) for text in (subject, topic))
+        title = subject or " · ".join(filter(None, (t(label), topic or key)))
         path = _thread_path(conn, mid)
         if path[-1] not in threads:
             threads[path[-1]] = _thread(conn, path[-1])
@@ -1500,7 +1575,7 @@ def views(conn, view, now, root, processes, *, writable=False):
             shared = {"lang": lang, "palette": palette, "responseCount": len(rows)}
             return {view: {**shared, **board},
                     "responses": {**shared, "columns": columns, "rows": rows, "ownActions": board["ownActions"],
-                                  "answered": _answered(conn, now)}}
+                                  "answered": _just_answered(conn, now)}}
         if view in ("sessions", "work"):
             session_columns, sessions, work_columns, work, groups = _session_and_work(conn, now, root, processes, writable=writable)
             results = {"sessions": (session_columns, sessions), "work": (work_columns, work)}
@@ -1512,7 +1587,7 @@ def views(conn, view, now, root, processes, *, writable=False):
             results[view] = LISTS[view](conn, now, root)
         if view in ("tasks", "sessions", "work"):
             results["responses"] = _responses(conn, now, root, writable=writable)
-        answered = _answered(conn, now) if "responses" in results else []  # 걸린 시간의 말도 이 언어로
+        answered = _just_answered(conn, now) if "responses" in results else []  # 걸린 시간의 말도 이 언어로
     badges = {"responseCount": len(results["responses"][1])} if "responses" in results else {}
     extras = {}
     if "responses" in results:  # 다른 화면을 읽을 때도 내 응답이 함께 저장됨

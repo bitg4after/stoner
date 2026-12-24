@@ -107,21 +107,26 @@
           <div id="empty" hidden></div>
           <p id="empty-news" role="status"></p>
           <button id="own-actions" type="button" hidden></button>
+          <button id="list-reach" type="button" hidden></button>
         </section>
         <aside id="detail" aria-labelledby="detail-title" hidden>
           <header>
             <h2 id="detail-title"></h2>
-            <button type="button" id="response-chat" hidden></button>
-            <button type="button" id="desk-pin" aria-pressed="false" hidden></button>
-            <button type="button" id="session-info" hidden aria-expanded="false"></button>
-            <button type="button" id="task-direct" aria-controls="conversation" hidden></button>
-            <button type="button" id="desk-quick" aria-keyshortcuts="Meta+j Control+j" hidden></button>
-            <select id="task-source" aria-controls="reply-history" hidden></select>
-            <details id="task-more" hidden>
-              <summary>•••</summary>
-              <div><button id="task-screen" type="button" hidden></button></div>
-            </details>
-            <button id="close" type="button" aria-label="상세 닫기">×</button>
+            <p id="detail-line" class="line" hidden></p>
+            <p id="detail-owner" class="foot" hidden></p>
+            <div class="row">
+              <button type="button" id="response-chat" hidden></button>
+              <button type="button" id="desk-pin" aria-pressed="false" hidden></button>
+              <button type="button" id="session-info" hidden aria-expanded="false"></button>
+              <button type="button" id="task-direct" aria-controls="conversation" hidden></button>
+              <button type="button" id="desk-quick" aria-keyshortcuts="Meta+j Control+j" hidden></button>
+              <select id="task-source" aria-controls="reply-history" hidden></select>
+              <details id="task-more" hidden>
+                <summary>•••</summary>
+                <div><button id="task-screen" type="button" hidden></button></div>
+              </details>
+            </div>
+            <button id="close" class="x" type="button" aria-label="상세 닫기">×</button>
           </header>
           <section id="conversation" hidden>
             <div id="reply-requests"></div>
@@ -146,19 +151,23 @@
             <div id="reply-status" role="status"></div>
             <button id="reply-move" type="button" hidden></button>
           </section>
-          <div id="session-tags" hidden></div>
-          <nav id="references" aria-label="관련 링크" hidden></nav>
-          <button id="edit-task-state" type="button" hidden></button>
-          <button id="task-quick-done" type="button" hidden></button>
-          <span id="task-quick-status" role="status" hidden></span>
-          <button id="edit-item" type="button" hidden></button>
-          <dl id="facts"></dl>
-          <div id="session-worktrees" hidden></div>
-          <section id="thread" aria-labelledby="thread-title" hidden>
-            <h3 id="thread-title"></h3>
-            <ol id="thread-steps"></ol>
-          </section>
-          <div id="links"></div>
+          <div id="detail-body" class="content">
+            <section id="message-text" hidden></section>
+            <div id="session-tags" hidden></div>
+            <nav id="references" aria-label="관련 링크" hidden></nav>
+            <button id="edit-task-state" type="button" hidden></button>
+            <button id="task-quick-done" type="button" hidden></button>
+            <span id="task-quick-status" role="status" hidden></span>
+            <button id="edit-item" type="button" hidden></button>
+            <dl id="facts"></dl>
+            <details id="more-facts" hidden><summary></summary></details>
+            <div id="session-worktrees" hidden></div>
+            <section id="thread" aria-labelledby="thread-title" hidden>
+              <h3 id="thread-title"></h3>
+              <ol id="thread-steps"></ol>
+            </section>
+            <div id="links"></div>
+          </div>
         </aside>
       </div>
       <div id="board-stage" hidden>

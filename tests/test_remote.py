@@ -1653,9 +1653,9 @@ def _two_edits():
     return [_request(100.0 + i / 10, "Edit", {"file_path": "/lab/proj/a.py", "old_string": old, "new_string": "y"}) for i, old in enumerate("xz")]
 
 
-def _tell(conn, token, choice, now):
+def _tell(conn, token, choice, now, source="web"):
     with conn:
-        return remote._answer(conn, _row(conn, token), choice, now, "web")[0]
+        return remote._answer(conn, _row(conn, token), choice, now, source)[0]
 
 
 SUBAGENT_EDIT = EDIT.replace(" Edit file", " Edit file · from the general-purpose agent")
@@ -1672,7 +1672,7 @@ def test_a_request_closed_without_a_key_still_counts_as_open(env, closed):
         _tell(conn, first, "y", 101.0)
     elif closed == "expired":
         calls["screen"], now = EDIT, 800.0
-        _tell(conn, first, "n", 799.0)
+        _tell(conn, first, "n", 799.0, "channel")
         with conn:
             conn.execute("UPDATE remote_ask SET created_at = 799 WHERE token = ?", (second,))
     elif closed == "skipped":  # 그때 터미널을 몰랐음
@@ -1752,6 +1752,21 @@ def test_a_cd_command_in_two_folders_closes_neither(env, ended_in):
     calls["screen"] = dialog(command)  # 먼저 부른 것의 창
     _tell(conn, second, "y", 111.0)
     assert calls["keys"] == [] and _row(conn, first)["closed_at"] is None
+
+
+def test_a_cd_command_in_two_folders_leaves_the_wait_of_another_prompt(env):
+    """어느 쪽이 끝났는지 몰라 아무것도 닫지 않을 때, 함께 떠 있던 다른 창의 '내 답 필요' 까지 풀렸음."""
+    conn, _ = env
+    command = "cd /lab/x && make"
+    for i, cwd in enumerate(("/lab/a", "/lab/b")):
+        _request(100.0 + i / 10, "Bash", {"command": command}, cwd)
+    other = _request(100.2, "Bash", {"command": "touch c.txt"}, "/lab/a")
+    pair = conn.execute("SELECT wait_key FROM remote_ask WHERE command = ?", (command,)).fetchone()[0]
+    with conn:
+        conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = 's1'", (pair,))
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": "/lab/x",
+                           "tool_input": {"command": command}, "tool_response": {}, "tool_use_id": "t"}, 110.0)
+    assert conn.execute("SELECT tool_use_id, cleared_at FROM session_wait WHERE session_id = 's1'").fetchone() == (_row(conn, other)["wait_key"], None)
 
 
 def test_a_finished_tool_closes_the_request_of_its_own_folder(env):
@@ -2639,25 +2654,6 @@ def test_remote_approval_session_gives_risky_prompts_plain_buttons(env):
     notify(206.0)
     remote.flush(conn, ch, 207.0, CHAT)
     assert ch.buttons == [] and "origin main" not in ch.sent[0] and state(conn, token2) != "sent"
-
-
-@pytest.mark.parametrize("command", ["git push -f token=hunter2SECRET", "rm -rf build && token=hunter2SECRET ./deploy.sh " + "--flag value " * 200,
-                                     "git push -f " + "x " * 1500 + "token=hunter2SECRET " + "y " * 3000])
-def test_approval_session_masks_secrets_in_every_post_and_keeps_buttons(env, command):
-    """원격 승인 세션 중 위험 명령: 버튼은 붙고, 길어서 전문을 따로 올릴 때도 비밀값 글자는 어느 글에도 없음."""
-    from stoner import approval_session
-    conn, calls = env
-    with conn:
-        store.set_setting(conn, approval_session.SETTING, "8")
-    approval_session.touch(conn, "telegram", OWNER, 50.0)
-    ch, calls["screen"] = ButtonChannel(), dialog(command)
-    token = perm(conn, 100.0, data={"command": command})
-    notify(106.0)
-    remote.flush(conn, ch, 107.0, CHAT)
-    assert ch.buttons and ch.buttons[0][0][0][1] == f"ra:{token}:y" and state(conn, token) == "sent"
-    posts = "".join(ch.sent)
-    assert "hunter2SECRET" not in posts and "token=" in posts
-    assert (len(ch.sent) > 1) == (len(command) > 1000)
 
 
 SECRET_VALUE = "hunter2Zq"

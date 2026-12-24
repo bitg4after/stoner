@@ -145,7 +145,8 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     open_danger = row["state"] == "done" and row["danger"] and row["answered_at"] is None \
         and not row.get("mode") and row["kind"] == "permission"
     hook_wait = row["state"] in ("queued", "posting") and row.get("mode") == "hook"  # PreToolUse hook 이 답을 기다림 (#276)
-    if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger and not hook_wait:
+    late = row["state"] == "expired" and remote.lasting(row) and row["answered_at"] is None and row["closed_at"] is None  # 창은 아직 떠 있음
+    if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger and not hook_wait and not late:
         raise Rejected(409, "conflict")
     # The page of a session names no task. The record says which work it was for (top_history.given).
     work = ref if isinstance(ref, int) else tasks.current(conn, owner)
@@ -328,7 +329,7 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     기록(event_log)·알림만 짧은 트랜잭션으로 남김.
     쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
     dispatcher·보호 중인 세션 탭에는 넣지 않음."""
-    from stoner import answered, guard, tabscreen
+    from stoner import answered, guard, remote, tabscreen
     if payload.keys() - {"waitSince"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in ("hash", "key")):
         raise ValueError
     if "waitSince" in payload and type(payload["waitSince"]) not in (float, int):
@@ -360,9 +361,12 @@ def _screen_keys(sid: str, payload: dict) -> dict:
             conn.execute(
                 "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "
                 "VALUES (?, NULL, 'web_screen_key', ?, ?, 'web')",
-                (now, f"웹 탭 화면에서 키: {label}", json.dumps({"session": sid, "key": label}, ensure_ascii=False)))
+                (now, f"웹 탭 화면에서 키: {label}", json.dumps({
+                    "session": sid, "key": label, **({"decision": result["decision"], "wait": payload.get("waitSince")} if "decision" in result else {}),
+                }, ensure_ascii=False)))
             if key not in ("up", "down"):  # Keep an audit row for navigation without waking anyone.
-                answered.announce(conn, sid, "screen", label, result["result"], now)
+                said = remote._answer_label({"kind": "permission"}, result["decision"]) if "decision" in result else label
+                answered.announce(conn, sid, "screen", said, result["result"], now)
     return result
 
 

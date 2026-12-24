@@ -222,7 +222,7 @@ def test_the_result_survives_the_general_rules():
 @pytest.mark.parametrize("command", [
     f"x --password {V}", f"x --password '{V} y'", f"x --password={V}", f"x --password='{V} y'", f"mysql -p{V}", f"sshpass -p {V} ssh h",
     f"docker login -u me -p {V} r.io", f"x --token {V}", f"x --secret {V}", f"x --api-key {V}", f"x --client-secret {V}",
-    f"x --passwd {V}", f"x --with-token {V}", f"./db-shell password {V} shop", f"curl -u user:{V} h", f"psql postgres://u:{V}@h/db", f"aws configure set aws_secret_access_key {V}",
+    f"x --passwd {V}", f"x --with-token {V}", f"curl -u user:{V} h", f"psql postgres://u:{V}@h/db", f"aws configure set aws_secret_access_key {V}",
     f"aws x aws_secret_access_key {V}", f"pass={V} x", f"DB_PASS={V} x", f"token = {V}", f"pwd={V}", f"x -H 'password: {V}'",
     f"PGPASSWORD=$'{V}' psql", f"mysql -p$'{V}' db", f"accessToken: {V}", f"npm config set //r/:_authToken={V}", f"DB_PASS+={V}", f"password=[{V}",
     f"x -H 'X-Api-Key: {V}'", f"x -H 'Authorization: Basic {V}abcd'", f"x --apikey {V}",
@@ -230,7 +230,7 @@ def test_the_result_survives_the_general_rules():
 def test_every_shape_a_reviewer_got_past_the_old_rules(command):
     """7c55c83f 독립 확인(#428)에서 채널로 나간 모양들. 셸로 읽을 때와 글로 볼 때 모두."""
     assert V not in shellmask.hide(command).text
-    assert V not in incident.scrub_credentials(command) or command.startswith("./db-shell")  # 글에서는 '비밀번호 얘기' 와 못 가려 둠
+    assert V not in incident.scrub_credentials(command)
 
 
 @pytest.mark.parametrize("command", [

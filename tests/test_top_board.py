@@ -518,7 +518,7 @@ def test_a_prompt_that_is_over_does_not_count_as_another_open_one(browser_api, s
             _closed_prompt(conn, now, token=key, command=f"echo {key}", summary=f"echo {key}", danger=None, state="recorded",
                            created_at=now - 50, wait_key=key)
         conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = 'tab-sid'", (now - 50,))
-    note = lambda: next(row["ask"].get("note") for row in _rows(browser_api, "responses") if "tab-sid" in row["id"])  # noqa: E731
+    note = lambda: next(row["ask"].get("note") for row in _rows(browser_api, "responses") if row["ask"].get("path", "").startswith("/api/sessions/tab-sid"))  # noqa: E731
     assert note() == "tabMany"
     with conn:
         conn.execute("UPDATE remote_ask SET closed_at = ? WHERE token = 'A'", (now,))

@@ -100,7 +100,8 @@ def _authorizer(action, table, column, _db, source):
     if action == sqlite3.SQLITE_READ:
         if (table, column) == ("inbound", "text"):
             return sqlite3.SQLITE_DENY
-        if (table, column) == ("message", "body") and source in (top_web_data.TOP_REPLIES_VIEW, top_web_data.TOP_OPERATOR_VIEW, top_web_data.WORKER_VIEW):
+        if (table, column) == ("message", "body") and source in (top_web_data.TOP_REPLIES_VIEW, top_web_data.TOP_OPERATOR_VIEW, top_web_data.WORKER_VIEW,
+                                                                  top_web_data.NOTICE_VIEW):
             return sqlite3.SQLITE_OK
         if (table, column) in {("message", "body"), ("terminal_prompt", "text")} and source != top_web_data.PROMPT_LINKS_VIEW:
             return sqlite3.SQLITE_DENY
@@ -190,7 +191,8 @@ class Dashboard:
 def _assets(interval: int, lang: str, writable: bool):
     css = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
     for name, _, dark, colors in palettes.PALETTES:
-        variables = ";".join(f"--{key}:{color}" for key, color in zip(palettes.KEYS, colors.split()))
+        named = {**dict(zip(palettes.KEYS, colors.split())), **palettes.inks(colors, dark)}
+        variables = ";".join(f"--{key}:{color}" for key, color in named.items())
         css += f'\nhtml[data-palette="{palettes.slug(name)}"]{{{variables};color-scheme:{"dark" if dark else "light"}}}'
     html = (ASSETS / "dashboard.html").read_text(encoding="utf-8")
     html = html.replace("@WRITE@", str(writable).lower()).replace("@FAVICON@", digest.FAVICON)
@@ -534,20 +536,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         timeline = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/timeline", url.path)
         history = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/conversation", url.path)
+        message = re.fullmatch(r"/api/messages/([A-Za-z0-9_-]{1,64})", url.path)
         linked = re.fullmatch(r"/api/linked/(tasks|sessions|work|memos)/([^/]{1,1500})", url.path)
         reports = REPORT_LISTS.get(url.path)
         clean = url.path == "/api/clean"
         finished = url.path == TABS_DONE
         document = (re.fullmatch(rf"/api/report/(weekly)/({top_web_report.REPORT_ID})\.html", url.path)
                     or re.fullmatch(rf"/api/report/(receipt)/({top_web_report.RECEIPT_ID})\.html", url.path))
-        if not (history or timeline or url.path == "/api/dispatcher" or linked or reports or clean or finished or document or url.path == "/api/recipients"
+        if not (history or timeline or message or url.path == "/api/dispatcher" or linked or reports or clean or finished or document or url.path == "/api/recipients"
                 or (url.path.startswith("/api/") and view in top_web_data.VIEWS)):
             self._send(404)
             return
         if not self._has_token():
             self._send(401)
             return
-        if (url.path == "/api/dispatcher" or timeline or finished or (linked and linked[1] == "memos")) and not self._operator():
+        if (url.path == "/api/dispatcher" or timeline or message or finished or (linked and linked[1] == "memos")) and not self._operator():
             return
         if finished:
             try:
@@ -555,7 +558,7 @@ class Handler(BaseHTTPRequestHandler):
             except (sqlite3.Error, OSError):
                 self._json(503, {"error": "unavailable"})
             return
-        if history or timeline:
+        if history or timeline or message:
             if not server.dashboard.writable:
                 self._send(405)
                 return
@@ -563,7 +566,10 @@ class Handler(BaseHTTPRequestHandler):
                 conn = server.dashboard._connection()
                 if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
                     raise Unavailable("schema")
-                if timeline:
+                if message:
+                    from stoner import top_history
+                    self._json(200, top_history.message_text(conn, message[1]))
+                elif timeline:
                     from stoner import top_history
                     if url.query and not re.fullmatch(r"task=[1-9][0-9]{0,17}", url.query):
                         self._json(400, {"error": "invalid"})
@@ -628,11 +634,16 @@ class Handler(BaseHTTPRequestHandler):
                 from stoner import top_history
                 conn = server.dashboard._connection()
                 snapshot = {**snapshot, "cards": top_history.with_board_questions(conn, snapshot["cards"]), "given": top_history.given(conn, time.time())}
+            elif view == "messages" and snapshot is not None and self._operator_key():
+                from stoner import top_history
+                snapshot = {**snapshot, "rows": top_history.with_message_previews(server.dashboard._connection(), snapshot["rows"])}
             elif view in ("tasks", "responses") and snapshot is not None and self._operator_key():
                 # Never mutate the cached rows shared with token-only clients.
                 from stoner import top_history
                 conn, rows = server.dashboard._connection(), snapshot["rows"]
-                snapshot = {**snapshot, "rows": top_history.with_questions(conn, view, rows)}
+                snapshot = {**snapshot, "rows": top_history.with_reasons(conn, top_history.with_questions(conn, view, rows))}
+                if snapshot.get("answered"):
+                    snapshot["answered"] = top_history.with_said(conn, snapshot["answered"])
                 if view == "tasks":
                     snapshot["previews"] = top_history.task_previews(conn, rows)
         except Unavailable as e:
