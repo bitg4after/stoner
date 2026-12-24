@@ -13,7 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Changed
 
 - Tasks, sessions and the board load much faster with a long message history: checking the state of a session no longer reads every message.
-- The web no longer allows a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `<U+202E>`.
+- The web has no Allow button for a command that is too long to show to its end. Check it and answer in the terminal tab. Characters that turn the text around are shown as `<U+202E>`.
 
 ### Fixed
 

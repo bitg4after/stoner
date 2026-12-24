@@ -102,6 +102,8 @@ const boardAnswers = (() => {
     const field = make("textarea", {rows: "1", maxlength: row.ask.token ? "2000" : "4000", placeholder: t.hint,
       "aria-label": t.to(card.title), "data-key": "text:" + id, oninput: () => {
         state.body = field.value;
+        // The question closed while the page waited to draw: these words stay as well.
+        if (!entries.has(id)) entries.set(id, Object.assign(state, {closed: Date.now(), why: ""}));
         submit.disabled = !field.value.trim();
       }, onkeydown: event => {
         if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -128,7 +130,7 @@ const boardAnswers = (() => {
       state.body = field.value;
       if (send) send.disabled = !field.value.trim();
     }, onkeydown: event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) event.preventDefault(); }});  // it was meant to send
-    const send = toChat && button("carry:" + state.key, t.inChat, () => toChat(state, t.about(state.asked, state.body.trim())), {disabled: !state.body.trim()});
+    const send = toChat && button("carry:" + state.key, t.inChat, () => toChat(state, () => t.about(state.asked, state.body.trim())), {disabled: !state.body.trim()});
     field.value = state.body;
     return make("div", {class: "answer left", role: "group", "aria-label": t.to(state.card.title)}, make("p", {class: "refused", role: "alert"}, state.why || t.unsent(state.asked)),
       make("div", {class: "write"}, field), make("div", {class: "row"}, send, button("drop:" + state.key, t.discard, () => {
@@ -262,9 +264,8 @@ const boardAnswers = (() => {
         Object.assign(state, {seen: Date.now(), closed: 0, why: ""});
         continue;
       }
-      if (state.closed && state.body.trim() && Date.now() - state.closed < 864e5) continue;
       if (!state.done && !state.closed && (state.error || state.body.trim())) lost(state);
-      if (state.closed && state.body.trim()) continue;
+      if (state.closed && state.body.trim() && Date.now() - state.closed < 864e5) continue;
       entries.delete(id);
     }
   }

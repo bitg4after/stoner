@@ -2653,3 +2653,114 @@ def test_text_beside_an_answer_from_another_window_says_so(dispatcher_page, seed
     left = _card(page, "session:a").locator(".left")
     expect(left).to_contain_text('You answered this question in another window: "Which name?" You answered: Forest')
     expect(left.locator("textarea")).to_have_value("Oak")
+
+
+def test_words_carried_to_the_chat_are_never_replaced(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", kind="question", summary="Which name?")
+    _open(page)
+    card = _card(page, "session:a")
+    card.locator("textarea").fill("first words")
+    _close(conn, "a-1")
+    _ask(conn, "a", "a-2", kind="question", summary="How many?")
+    _refresh(page)
+    card.locator(".answer:not(.left) textarea").fill("second words")
+    _close(conn, "a-2")
+    with conn:
+        _turn(conn, "a", time.time() - 900, time.time() - 800)
+    _refresh(page)
+    expect(card.locator(".left")).to_have_count(2)
+    page.wait_for_timeout(QUIET)
+    _button(card.locator(".left").first, "Send in the chat").click()
+    field, pane = page.locator("#reply-body"), page.locator("#board-pane")
+    expect(field).to_have_value('My answer to "Which name?": first words')
+    page.wait_for_timeout(QUIET)
+    _button(pane.locator(".left"), "Send in the chat").click()
+    both = 'My answer to "Which name?": first words\nMy answer to "How many?": second words'
+    expect(field).to_have_value(both)
+    expect(page.locator(".left")).to_have_count(0)
+    pane.get_by_role("button", name="Ask it to continue").click()
+    expect(field).to_have_value(re.compile("^" + re.escape(both) + "\n."))
+
+
+def test_keys_typed_while_the_page_waits_to_draw_are_kept(dispatcher_page, seeded, delivered):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", kind="question", summary="Which name?")
+    _open(page)
+    card = _card(page, "session:a")
+    card.locator("textarea").click()
+    page.evaluate("document.getElementById('board-stage').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}))")  # held: it does not draw
+    _close(conn, "a-1")
+    _refresh(page)
+    page.keyboard.type("yes, the first")
+    page.evaluate("document.dispatchEvent(new PointerEvent('pointerup', {bubbles: true}))")
+    expect(card.locator(".left textarea")).to_have_value("yes, the first")
+    page.evaluate("() => { const now = Date.now; Date.now = () => now() + 25 * 3600000; }")
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at=last_seen_at+1")
+    _refresh(page)
+    expect(page.locator(".left")).to_have_count(0)  # after a day
+
+
+def test_a_reply_to_a_message_names_it(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    now = time.time() - 300
+    with conn:
+        conn.execute("UPDATE task SET state='done', done_at=? WHERE id=?", (now, tid))
+        root = mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid", subject="Job", body="Do it", sender_verified=True, now=now)
+        mailbox.mark_delivered(conn, [root], "web-sid", "hook-inject", now)
+        mailbox.ack(conn, root, "web-sid", now, "accepted")  # makes the task
+        _, second = [mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="desk", reply_to=root, body=f"Report number {n}",
+                                  sender_verified=True, now=now + n) for n in (1, 2)]
+        _turn(conn, "web-sid", now, now + 60)
+    _open(page)
+    page.locator('#board [data-card="session:web-sid"] .open').click()
+    page.locator("#board-pane #reply-history article", has_text="Report number 2").get_by_role("button", name="Reply").click()
+    page.locator("#reply-body").fill("No, not this one")
+    page.locator("#reply-send").click()
+    expect(page.locator("#reply-body")).to_have_value("")
+    assert conn.execute("SELECT reply_to, refs FROM message WHERE sender='user'").fetchone() == (root, json.dumps(["#" + second]))
+
+
+def test_the_conversation_stays_at_its_end_when_its_room_shrinks(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1", 90)
+    _transcript("a", [("assistant", f"Step {n} of the work, with a few words about what was done and why") for n in range(30)])
+    _open(page)
+    _card(page, "session:a").locator(".open").click()
+    last = page.locator("#board-pane #reply-history article").last
+    expect(last).to_be_in_viewport()
+    page.evaluate("""() => {  // a line comes above it while it scrolls by itself
+      const list = document.getElementById("reply-history");
+      list.scrollTop -= 2;
+      list.style.flex = "0 0 90px";
+    }""")
+    page.wait_for_timeout(400)
+    left = page.evaluate("() => { const list = document.getElementById('reply-history'); return list.scrollHeight - list.clientHeight - list.scrollTop; }")
+    assert left < 3
+    page.locator("#reply-history").hover()
+    page.mouse.wheel(0, -400)  # but the user may read what was before
+    page.wait_for_timeout(400)
+    assert page.evaluate("() => { const list = document.getElementById('reply-history'); return list.scrollHeight - list.clientHeight - list.scrollTop; }") > 200
+
+
+def test_a_long_answer_is_stored_whole(browser_api, seeded, monkeypatch):
+    conn, _ = seeded
+    typed, long = [], "a rather long answer " * 40
+    _ask(conn, "a", "q-1", 30, "question", "Which name?")
+    monkeypatch.setattr(remote, "_surface", lambda *_: type("Surface", (), {"kind": "cmux"})())
+    monkeypatch.setattr(remote, "type_in", lambda surface, text: typed.append(text) or True)
+    row, = remote._rows(conn, "token = 'q-1'")
+    remote._type_answer(conn, row, long, time.time())
+    assert typed == [long] and conn.execute("SELECT answer FROM remote_ask").fetchone()[0] == long
+
+
+def test_the_terminal_shows_a_question_that_only_a_channel_holds(browser_api, seeded):
+    from stoner import top
+    conn, _ = seeded
+    _ask(conn, "a", "q-1", 30, "question", "Which name?")
+    assert top.waiting_for(conn, "a", time.time()) == "Which name?"

@@ -377,8 +377,9 @@ def given(conn, now, sid=None):
             said = row[0]
         name = conn.execute("SELECT COALESCE((SELECT title FROM task WHERE id = ?), (SELECT title FROM agent_session WHERE session_id = ?))",
                             (task, sid)).fetchone()[0]
-        found.append({"card": "session:" + store.resolve_session(conn, sid), "task": task, "at": at, "title": top_board.title(name), "kind": kind,
-                      "asked": web._text(asked)[:300], "said": web._text(said)[:4000 if whole else 200]})
+        said = web._text(said)
+        found.append({"card": "session:" + store.resolve_session(conn, sid), "task": task, "at": at, "title": top_board.title(name or sid[:8]), "kind": kind,
+                      "asked": web._text(asked)[:300], "said": said if whole or len(said) <= 200 else said[:200] + "…"})
     return found
 
 

@@ -780,6 +780,9 @@ def waiting_for(conn, sid: str, now: float) -> str:
                         (sid,)).fetchone()
     if wait and wait[1] == lanes.REPLY_REASON:
         return _asking_reply(conn, sid)[1]
+    if not wait and (asked := tasks.question_since(conn, sid, now)) is not None:  # 채널에 올린 질문
+        row = conn.execute("SELECT summary FROM remote_ask WHERE session_id = ? AND kind = 'question' AND created_at = ?", (sid, asked)).fetchone()
+        return " ".join(top_web_data._text(row[0]).split())
     if not wait or wait[1] not in ("permission", "question"):
         return ""
     since, reason, key = wait

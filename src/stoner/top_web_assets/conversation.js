@@ -185,11 +185,12 @@ const conversation = (() => {
     mode.value = value;
     change();
   }
-  function suggest(label) {
+  // own: words of the user. Another suggestion may take the place of a prepared text, never of these.
+  function suggest(label, own = false) {
     if (!current || field.readOnly || form.hidden) return false;
     const value = field.value;
     field.value = (value && value !== current.draft.suggestion ? value + "\n" : "") + label;
-    current.draft.suggestion = label;
+    current.draft.suggestion = own ? null : label;
     change();
     field.focus({preventScroll:true});
     form.scrollIntoView({block:"nearest"});

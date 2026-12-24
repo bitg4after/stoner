@@ -2240,12 +2240,12 @@ def _type_answer(conn, row: dict, text: str, now: float) -> str:
     if surface.kind == "orca" and not _on_screen(row, _screen(surface)):
         return t("입력 못 함 (그 세션 화면을 못 찾음)")
     # 사용자 본인 말이라 그대로 입력. 채널로 온 글이라 터미널 입력처럼 relay 표시를 풀지 않게 기록
-    from stoner import guard
+    from stoner import guard, mailbox
     guard.typed(conn, row["session_id"], now)
     if not type_in(surface, text):
         return t("입력 못 함 (쓰던 글이나 확인 창이 있음)")
     conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = ? WHERE token = ?",
-                 (now, text[:200], row["token"]))
+                 (now, text[:mailbox.BODY_LIMIT], row["token"]))  # 웹의 대화·기록이 보낸 글을 그대로 보임
     return t("입력함 → {name}", name=_name(conn, row["session_id"]))
 
 

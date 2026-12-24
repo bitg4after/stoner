@@ -295,6 +295,7 @@ const board = (() => {
     if (column !== "mine") return cards;
     for (const {id, since} of cards) if (!rank.has(id)) rank.set(id, since || 0);
     const here = new Set(cards.map(card => card.id));
+    for (const {card} of answers.left()) if (!rank.has(card.id)) rank.set(card.id, card.since || 0);
     const others = new Map([...answers.left().map(({card}) => [card.id, card]), ...[...flying].map(([id, {card}]) => [id, card]), ...[...said].map(([id, {card}]) => [id, card])]);
     return [...cards, ...[...others.values()].filter(card => !here.has(card.id))]
       .sort((a, b) => rank.get(a.id) - rank.get(b.id) || (a.id < b.id ? -1 : 1));
@@ -546,7 +547,7 @@ const board = (() => {
     handOver();
   });
   function handOver() {
-    if (!carried || !talking || carried[0] !== open || !conversation.suggest(carried[1])) return;
+    if (!carried || !talking || carried[0] !== open || !conversation.suggest(carried[1](), true)) return;
     answers.drop(carried[2]);
     carried = null;
     paint(true);
