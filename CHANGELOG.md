@@ -170,6 +170,7 @@ Permission buttons sent before the upgrade no longer allow anything once `stoner
 ### Fixed
 
 - Receiving could keep failing with `400 bad_cursor` after switching from your own Slack app to the relay.
+- The end of a long message was cut off in the [Send] preview, and up to a few hundred characters of an approved request did not reach the dispatcher.
 
 ## [0.2.25] - 2026-12-24
 

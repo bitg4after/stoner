@@ -1275,7 +1275,19 @@ def _send_direct_buttons(conn, ch: Channel, thread_ref: str, sender: str, reply_
         log(t("보내기 실패: #{id} {err}", id="-", err=e))
 
 
-CONFIRM_MAX = 2500  # [보내기] 버튼 글 하나에 담을 글자 (Slack section 3000자, 서식으로 늘어나는 몫을 남김)
+CONFIRM_MAX = 2500  # 버튼 글 하나에 담을 글자. 채널이 button_fits 로 직접 잴 수 있으면 그것을 씀
+
+
+def post_confirm(ch: Channel, thread_ref: str, head: str, body: str, note: str, buttons: list) -> str | None:
+    """확인받을 본문과 버튼. 채널이 버튼 글을 잘라 낼 길이면 본문 전체를 먼저 올리고 그 글의 스레드에 버튼을 올림
+    (못 본 뒷부분까지 승인하지 않게). 스레드가 없는 채널(Telegram)은 바로 아래에."""
+    text = head + "\n\n" + body
+    if getattr(ch, "button_fits", lambda s: len(s) <= CONFIRM_MAX)(text):
+        return ch.send_buttons(thread_ref, text, buttons)
+    whole = ch.reply(thread_ref, body, None)
+    if whole and ":" not in thread_ref and hasattr(ch, "button_fits"):  # Slack: '채널:ts' = 그 글의 스레드
+        thread_ref = whole
+    return ch.send_buttons(thread_ref, head + "\n\n" + note, buttons)
 
 
 def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane: Channel | None = None) -> int:
@@ -1331,11 +1343,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
                     resolved = target.get("user_id") if target else None
                     name = target.get("name") if target else None
                     text, buttons = peer.confirm_notice(to, _sender_label(conn, sender), body, msg_id, target)
-                    if lane and len(text) > CONFIRM_MAX:  # 버튼 글은 채널이 잘라 냄 → 못 본 뒷부분까지 승인하지 않게
-                        head = text.removesuffix("\n\n" + body)
-                        ch.reply(thread_ref, body, None)
-                        text = head + "\n\n" + t("(위 글이 보낼 메시지 전체)")
-                    ext = send_buttons(thread_ref, text, buttons)
+                    ext = post_confirm(ch, thread_ref, text.removesuffix("\n\n" + body), body, t("(위 글이 보낼 메시지 전체)"), buttons)
                     status = peer.CONFIRM
                 except ChannelError as e:
                     err = str(e)

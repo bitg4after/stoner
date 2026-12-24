@@ -10,6 +10,7 @@ from dataclasses import fields
 from pathlib import Path
 
 from stoner.channels import ChannelError, Inbound, keychain
+from stoner.channels.slack.app import button_fits
 
 NAME = "slack"
 KEYCHAIN_RELAY = "stoner.slack.relay"
@@ -80,6 +81,8 @@ def link(base: str, code: str, device_name: str) -> dict:
 
 
 class SlackRelay:
+    button_fits = staticmethod(button_fits)
+
     def __init__(self, base: str, token: str | None, load=None, name: str = NAME):
         self.base, self.name = base, name  # name: 주 채널이면 slack, 에이전트 선로면 relay (커서·받은 기록이 섞이지 않게)
         self._token, self._load, self._stale = token, load, False

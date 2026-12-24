@@ -60,9 +60,19 @@ def is_button(data: str) -> bool:
     return data.partition(":")[0] in (APPROVE, DECLINE, BLOCK, SEND, CANCEL)
 
 
+NAME_MAX = 60
+
+
+def one_line(name: str) -> str:
+    """다른 사람이 정한 이름을 안내·머리줄에 넣기 전에: 보이는 글자 한 줄로, 대괄호는 소괄호로 (머리줄을 닫거나 줄을 더하지 못하게)."""
+    flat = "".join(c if c.isprintable() else " " for c in name).replace("[", "(").replace("]", ")")
+    flat = " ".join(flat.split())
+    return flat if len(flat) <= NAME_MAX else flat[:NAME_MAX - 1] + "…"
+
+
 def hold_notice(name: str, ext: str) -> tuple[str, list]:
     """보관한 받은 메시지에 달 안내와 버튼."""
-    return (t("📨 {name} 의 요청 — 승인 전에는 어느 에이전트 세션에도 전달하지 않음", name=name),
+    return (t("📨 {name} 의 요청 — 승인 전에는 어느 에이전트 세션에도 전달하지 않음", name=one_line(name)),
             [[(t("✅ 승인 → dispatcher"), f"{APPROVE}:{ext}"), (t("✖ 거절"), f"{DECLINE}:{ext}"),
               (t("⛔ 차단"), f"{BLOCK}:{ext}")]])
 
@@ -95,9 +105,10 @@ def legacy_approved_body(name: str, uid: str, text: str, body: str) -> bool:
 
 def deliver_approved(conn, channel: str, name: str, uid: str, text: str, now: float, dispatcher: str) -> str:
     """사용자가 승인한 다른 사람의 요청을 dispatcher 우편함으로. 원문 작성자가 사용자가 아님을 머리에 붙임."""
-    body = t(APPROVED_HEADER, name=name, uid=uid) + "\n" + text
+    body = t(APPROVED_HEADER, name=one_line(name), uid=uid) + "\n" + text
     msg_id = mailbox.send(conn, kind="handoff", sender=mailbox.EXTERNAL_PREFIX + channel, to_type="role",
-                          to_value=dispatcher, body=body, now=now, priority="wake", external_ok=True)
+                          to_value=dispatcher, body=body, now=now, priority="wake", external_ok=True,
+                          body_limit=len(body))  # 승인 화면에서 본 본문이 머리줄 길이만큼 잘리지 않게
     guard.mark_message(conn, msg_id, uid)
     return msg_id
 
@@ -124,7 +135,7 @@ def answer_button(conn, channel: str, data: str, now: float, dispatcher: str
     if not row:
         return t("이미 처리됨"), None, None
     uid, name, text = row
-    name = name or uid
+    name = one_line(name or uid)
     if kind == APPROVE:
         msg_id = deliver_approved(conn, channel, name, uid, text, now, dispatcher)
         conn.execute("UPDATE inbound SET status = 'routed', peer = 1, message_id = ? WHERE channel = ? AND external_id = ?",
