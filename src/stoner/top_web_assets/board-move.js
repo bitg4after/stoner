@@ -465,7 +465,7 @@ const boardMoves = (() => {
       }
     }, true);
     root.addEventListener("keydown", event => {
-      const key = event.altKey && !event.ctrlKey && !event.metaKey && {ArrowUp: "up", ArrowDown: "down"}[event.key], at = key && hooks.find(event.target.closest("[data-card]")?.dataset.card);
+      const key = event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.isComposing && {ArrowUp: "up", ArrowDown: "down"}[event.key], at = key && hooks.find(event.target.closest("[data-card]")?.dataset.card);
       if (at && orders(at)) {
         event.preventDefault();
         return step(at.id, key);

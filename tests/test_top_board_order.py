@@ -81,6 +81,7 @@ def test_the_keyboard_and_the_menu_put_a_card_in_order(backlog):
     page, expect, conn, ids = backlog
     card = _card(page, f"task:{ids['A']}")
     card.locator(".open").focus()
+    page.keyboard.press("Alt+Shift+ArrowUp")  # it belongs to the browser or to the keyboard layout
     for _ in range(5):  # faster than the server answers, and further than it goes
         page.keyboard.press("Alt+ArrowUp")
     _until(page, expect, conn, ids, "ADCB")
@@ -141,13 +142,27 @@ def test_only_a_connected_browser_puts_the_backlog_in_order(browser_api, seeded)
     conn, _ = seeded
     post = lambda order, key=browser_api.server.operator: _post(browser_api, "/api/board/order", {"order": order}, operator=key)[0]
     assert post(["task:1"], key=None) == 403
-    for wrong in ([], ["task:0"], ["task:1", "task:1"], ["session:a"], [1], "task:1", ["goal:a b"], [f"task:{n}" for n in range(1, 502)], [["task:1"]]):
+    for wrong in ([], ["task:0"], ["task:1", "task:1"], ["session:a"], [1], "task:1", ["goal:a b"], [f"task:{n}" for n in range(1, 2002)], [["task:1"]]):
         assert post(wrong) == 400, wrong
     assert post(["task:2", "goal:ship"]) == 200 and post(["task:3", "task:2"]) == 200
     assert tasks.backlog_order(conn) == ["task:3", "task:2", "goal:ship"]
     with conn:
         store.set_setting(conn, tasks.BACKLOG_ORDER, "{broken")
     assert tasks.backlog_order(conn) == [] and _board(browser_api)
+
+
+def test_work_that_is_done_does_not_push_open_work_out_of_the_order(browser_api, seeded, monkeypatch):  # noqa: F811
+    from stoner import top_web_write
+    conn, now = seeded[0], time.time()
+    with conn:
+        ids = [tasks.add(conn, f"Task {n}", now + n) for n in range(4)]
+    post = lambda order: _post(browser_api, "/api/board/order", {"order": [f"task:{key}" for key in order]}, operator=browser_api.server.operator)[0]
+    monkeypatch.setattr(top_web_write, "ORDER_MAX", 3)
+    assert post(ids[:3]) == 200
+    with conn:
+        conn.execute("UPDATE task SET state='done' WHERE id=?", (ids[1],))
+    assert post([ids[3]]) == 200
+    assert tasks.backlog_order(conn) == [f"task:{key}" for key in (ids[3], ids[0], ids[2])]
 
 
 def test_the_task_list_and_the_summary_say_the_order_of_the_board(browser_api, seeded, monkeypatch):  # noqa: F811

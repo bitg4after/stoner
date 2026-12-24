@@ -20,6 +20,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - A `yes` written in the **Board** chat beside a question that is no permission prompt is sent as a message. A permission prompt that had closed earlier held it back once.
+- In Safari, a **Board** page that is reloaded while an answer is on its way still says that it is unknown whether the answer arrived. Before, the question looked as if nobody had answered.
 
 ## [0.2.25] - 2026-12-24
 

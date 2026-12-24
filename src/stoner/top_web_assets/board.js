@@ -444,7 +444,8 @@ const board = (() => {
       if (Math.abs(by) >= 1) (getComputedStyle(body).overflowY === "visible" ? document.scrollingElement : body).scrollTop += by;
     }
   }
-  // force: the user has just clicked something here. wanted: the element that takes the focus afterwards, if the focus was on the board.
+  // force: the user has just clicked something here. wanted: the element that takes the focus afterwards, if the focus was on the board
+  // or nowhere: Safari gives none to a button that is clicked.
   function paint(force = false, wanted = null) {
     if (!data || root.hidden) return;
     late = !force && busy();
@@ -468,7 +469,7 @@ const board = (() => {
     for (const el of root.querySelectorAll("[data-scroll]")) ours.set(el, el.scrollTop);
     paintPane();
     seen();
-    if (!inside || (!wanted && root.contains(document.activeElement))) return;
+    if (!(inside || wanted && at === document.body) || (!wanted && root.contains(document.activeElement))) return;
     const home = column && root.querySelector(`[data-column="${column}"]`), others = home ? [...home.querySelectorAll(".open")] : [];
     const same = key && root.querySelector(`[data-key="${CSS.escape(key)}"]`);
     // A card that left takes its button along. Stay in the column instead of following the card.
