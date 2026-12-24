@@ -26,7 +26,7 @@ Approval buttons sent before the upgrade no longer allow anything once `stoner l
 
 - A subagent's permission prompt can be answered from the phone after the main conversation goes on. Its buttons were closed as "handled on the computer" and `/pending` and `--ask` could not make new ones, while the prompt was still on the screen.
 - That prompt also stays in **Needs you** and in the task list while it is on the screen. It used to disappear there when the main conversation went on.
-- The notice shows run requests that a session withdrew, and who did. If the file changes while a request is being posted again, it is not posted under the earlier request's name.
+- The notice shows run requests that a session withdrew. The name that session gave is not verified, so it reads `unknown (self-reported: …)`. If the file changes while a request is being posted again, it is not posted under the earlier request's name.
 - A permission that you answered from the web or a channel no longer stays in "Needs you" until its command ends. Tasks, sessions, the terminal `stoner top` and `stoner status` agree.
 - A question that an agent asked in plain text takes one answer. A second window could answer it again.
 - A message that you are writing stays whole when the agent's task ends or it gets another one. The page kept only the words typed after that. It also survives a reload in the same tab, and closing the page asks first.
