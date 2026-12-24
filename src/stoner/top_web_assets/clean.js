@@ -1,6 +1,6 @@
 "use strict";
 // 정리(AI): stoner clean --ai 미리보기(백그라운드) → 판정 목록 → 고른 것만 적용 (확인 단계 필수).
-// 버튼(작업·세션 화면 도구, 보이기는 dashboard.js)은 판정을 뒤에서 시작만 하고 화면을 막지 않음.
+// 버튼(작업·세션 화면 도구, 보이기는 dashboard.js)은 창만 열고, 창의 시작 버튼이 판정을 뒤에서 돌림 (창을 닫아도 계속).
 // 진행은 머리줄 오른쪽 작은 표시(clean-chip), 끝나면 '정리 후보 n건' → 눌러서 결과 창. token·postWrite 는 dashboard.js 것.
 (() => {
   const en = document.documentElement.lang === "en";
@@ -17,7 +17,6 @@
   const seen = () => { try { return sessionStorage.getItem(seenKey); } catch { return null; } };
   const markSeen = () => { try { sessionStorage.setItem(seenKey, String(state.finished_at || "")); } catch { /* disabled */ } };
   ui.open.textContent = $("clean-title").textContent = L("정리(AI)", "Cleanup (AI)");
-  ui.rerun.textContent = L("다시 판정", "Re-judge");
   ui.all.textContent = L("추천 전부", "All suggested");
   ui.close.textContent = L("닫기", "Close");
   $("clean-only-label").textContent = L("고를 수 있는 것만", "Selectable only");
@@ -39,7 +38,8 @@
 
   function statusText() {
     const secs = (at) => Math.max(0, Math.round(Date.now() / 1000 - (at || 0)));
-    if (!state.state) return L("아직 판정 안 함 — '다시 판정' 으로 시작", "Not judged yet — press Re-judge");
+    if (!state.state) return L("AI가 세션과 작업 폴더를 살펴보고 정리해도 되는 것을 골라 줍니다. 몇 분 걸리고 AI 사용량이 듭니다. 고른 것을 적용하기 전에는 아무것도 지우지 않습니다.",
+      "AI looks at your sessions and worktrees and suggests what can be cleaned up. It takes a few minutes and uses your AI quota. Nothing is removed until you apply what you pick.");
     if (state.state === "running") {
       const earlier = (state.previous_items || []).length ? L(" · 아래는 이전 판정 결과", " · earlier results below") : "";
       return L(`판정 중… ${secs(state.started_at)}초`, `Judging… ${secs(state.started_at)}s`) + earlier;
@@ -103,6 +103,8 @@
   function render() {
     renderChip();
     ui.status.textContent = statusText();
+    const first = !state.state;  // 한 번도 안 돌림: 설명과 시작 버튼만
+    for (const part of [ui.items, ui.all, ui.apply, ui.only.closest("label")]) part.hidden = first;
     ui.items.replaceChildren();
     const onlyPick = ui.only.checked;
     // 다시 판정 중엔 이전 결과를 흐리게 둠 (고를 수 없음), 끝나면 새 결과로 바꾸고 잠깐 강조
@@ -162,7 +164,7 @@
     const spinner = el("span", undefined, "clean-spin");
     spinner.setAttribute("aria-hidden", "true");
     ui.rerun.replaceChildren(...(state.state === "running" ? [spinner, document.createTextNode(L("판정 중…", "Judging…"))]
-      : [document.createTextNode(L("다시 판정", "Re-judge"))]));
+      : [document.createTextNode(state.state ? L("다시 판정", "Re-judge") : L("살펴보기 시작", "Start looking"))]));
     ui.failed.hidden = busy() || !state.retry_ids?.length;
     ui.failed.textContent = L("실패만 선택", "Select failed");
     ui.all.disabled = busy() || !selectable().length;
@@ -208,14 +210,9 @@
     render();
   }
 
-  ui.open.addEventListener("click", async () => {
+  ui.open.addEventListener("click", async () => {  // 창만 엶: AI 는 사용자가 무엇을 하는지 읽고 시작을 눌러야 돎
     await load();
-    if (busy()) return;
-    if (state.state === "done" && String(state.finished_at || "") !== seen()) {
-      openDialog();  // 아직 안 본 결과가 있으면 그것부터
-      return;
-    }
-    await post("/api/clean/start", {});  // 뒤에서 판정 시작, 진행은 머리줄 표시로
+    openDialog();
   });
   ui.chip.addEventListener("click", openDialog);
   function closeDialog() {

@@ -3,6 +3,7 @@
 import curses
 import json
 import os
+import select
 import sqlite3
 import subprocess
 import sys
@@ -77,7 +78,7 @@ _EN = {
     "⚠ 위험 확인 ({name})": "⚠ Risky ({name})", "그 세션 탭에서 확인": "check that session's tab",
     "그림 파일을 만들지 못함: {err}": "Could not write the diagram file: {err}",
     "번호": "No.", "맡은 세션": "Owner", "표시": "Flags", "다음·회신": "Next / reply",
-    "할 일 진행 {open} · 내 답 필요 {wait} · 유휴 {idle}": "tasks open {open} · needs you {wait} · idle {idle}",
+    "할 일 진행 {open} · 내 답 필요 {wait} · 멈춤 {idle}": "tasks open {open} · needs you {wait} · stopped {idle}",
     "할 일": "Tasks", "내 답 필요": "needs you",
     "할 일 #{ref}": "Task #{ref}",
     "#{id}  {state}  ·  채널 {channel}": "#{id}  {state}  ·  channel {channel}",
@@ -877,10 +878,8 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 flag = tasks.t("⚠ 세션 끝남")
             elif said := tasks.answer_label(r, now):
                 flag = said
-            elif r.quiet_since is not None:
-                flag = tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since))
             else:
-                flag = ""
+                flag = tasks.quiet_label(r, now)
             nxt = tasks.t("다음: {text}", text=task.next_step) if task.next_step else \
                 tasks.t("회신: {text}", text=task.note) if task.note else ""
             done = state == "done"
@@ -1069,7 +1068,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
     ] + ([("🎁 " + update, "warn")] if (update := updates.notice(conn)) else []))
     board = task_section(conn, now, task_filter, task_tag)
-    summary.cells.insert(1, (t("할 일 진행 {open} · 내 답 필요 {wait} · 유휴 {idle}", open=board.meta["open"],
+    summary.cells.insert(1, (t("할 일 진행 {open} · 내 답 필요 {wait} · 멈춤 {idle}", open=board.meta["open"],
                                wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),
                              "warn" if board.meta["waiting"] else ""))
     grants, grants_expired = live_grants(conn, now)
@@ -3826,7 +3825,7 @@ class App:
         hints = self.keys_hint()
         if not self.detail and not self.compose and not self.editing and self.typing is None:
             hints.insert(1, t("R 리포트"))
-        if self.message and not self.notice and not self.compose and self.typing is None and x + sum(width(h) + 2 for h in hints) + width(self.message) + 12 > cols:
+        if self.message and not self.notice and self.typing is None and x + sum(width(h) + 2 for h in hints) + width(self.message) + 12 > cols:
             # 같이 안 들어가면 방금 누른 결과가 먼저 (다음 키를 누르면 키 안내가 돌아옴)
             put(stdscr, y, x, self.message, role_attr("warn"), cols - 1 - x)
             return
@@ -3884,10 +3883,15 @@ class App:
         self.reload()
         self.draw(stdscr)
         drawn_face = None
+        # 터미널이 사라지면 get_wch 가 기다리지 않고 바로 실패함. 보통은 SIGHUP 으로 끝나지만 nohup 처럼 무시하는 부모 아래에서는
+        # 쉬지 않고 돌며 CPU 하나를 다 씀
+        terminal = os.isatty(0)
         while True:
             try:
                 raw = stdscr.get_wch()
             except curses.error:  # timeout 동안 입력 없음
+                if terminal and hung_up():
+                    return
                 raw = None
             key = normalize_key(raw) if raw is not None else -1
             if raw is not None:
@@ -3928,6 +3932,13 @@ class App:
                 drawn_face = face
 
 
+def hung_up() -> bool:
+    """표준 입력의 터미널이 닫혔는지. macOS 의 isatty 는 닫힌 뒤에도 참이라 poll 로 봄. POLLIN 없이 물으면 macOS 는 POLLHUP 을 안 알려 줌."""
+    poll = select.poll()
+    poll.register(0, select.POLLIN)
+    return any(event & (select.POLLHUP | select.POLLERR | select.POLLNVAL) for _, event in poll.poll(0))
+
+
 def key_probe(stdscr) -> None:
     """stoner top --keys: 터미널이 보내는 키를 그대로 보여줌. 단축키가 안 먹을 때 원인 확인용. q 로 종료."""
     curses.curs_set(0)
@@ -3936,6 +3947,7 @@ def key_probe(stdscr) -> None:
     names = {v: k for k, v in vars(curses).items() if k.startswith("KEY_") and isinstance(v, int)}
     seen: list[str] = []
     probe = App("", 5)
+    terminal = os.isatty(0)
     while True:
         stdscr.erase()
         rows, cols = stdscr.getmaxyx()
@@ -3946,6 +3958,8 @@ def key_probe(stdscr) -> None:
         try:
             raw = stdscr.get_wch()
         except curses.error:
+            if terminal and hung_up():
+                return
             continue
         if raw == "q":
             return

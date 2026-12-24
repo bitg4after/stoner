@@ -42,13 +42,13 @@ const dispatcher = (() => {
   const clock = ts => new Date(ts * 1000).toLocaleTimeString(language, {hour:"2-digit", minute:"2-digit"});
   const statesKo = {
     pending:"전달 대기", delivered:"전달됨", acknowledged:"수신 확인", answered:"회신 도착", expired:"기한 만료",
-    submitted:"배정 · 수락 대기", accepted:"수락", working:"작업 중", review:"검토 중", idle:"유휴",
+    submitted:"배정 · 수락 대기", accepted:"수락", working:"작업 중", review:"검토 중", idle:"멈춤",
     "waiting-user":"내 답 필요", "waiting-session":"세션 대기", "owner-ended":"세션 종료",
     completed:"완료", done:"완료", failed:"실패", declined:"거절", permission:"승인 필요", question:"질문 도착"
   };
   const statesEn = {
     pending:"Queued", delivered:"Delivery recorded", acknowledged:"Acknowledged", answered:"Answered", expired:"Expired",
-    submitted:"Awaiting acceptance", accepted:"Accepted", working:"Working", review:"Review", idle:"Idle",
+    submitted:"Awaiting acceptance", accepted:"Accepted", working:"Working", review:"Review", idle:"Stopped",
     "waiting-user":"Needs you", "waiting-session":"Waiting", "owner-ended":"Session ended",
     completed:"Completed", done:"Done", failed:"Failed", declined:"Declined", permission:"Approval needed", question:"Question"
   };
@@ -191,6 +191,7 @@ const dispatcher = (() => {
   }
   function show() {
     if (inline()) setDetailInfo(false);
+    else if (paneList() && listPane.covers()) closeDetail();  // it would open behind the pane
     toggle(true, true);
     topNav.save();
   }
@@ -481,10 +482,10 @@ const dispatcher = (() => {
     quickButton.hidden = !source;
     refreshRecipientMarks();
     if (!direct.hidden) {
-      const name = row.recipient || row.cells[3] || shortSessionId(sid);
-      direct.replaceChildren(node("span", name), node("span", tr("에게 직접", " · Direct")));
+      const name = row.recipient || row.cells[3] || shortSessionId(sid);  // the head of the pane shows it
+      direct.textContent = tr("맡은 세션", "Session");
       direct.title = tr(name + "에게 직접 보내기", "Message " + name + " directly");
-      quickButton.replaceChildren(stone(), node("b", label()), node("span", tr("에게 질문", "")));
+      quickButton.replaceChildren(stone(), node("b", label()));
     } else quickButton.textContent = label();
     syncRecipient();
     quickButton.title = tr("이 일에 관해 디스패처에게 묻기", "Ask the dispatcher about this work") + " · ⌘ J / Ctrl J";

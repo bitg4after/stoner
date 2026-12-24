@@ -24,6 +24,7 @@ _EN = {
     "중단 키 보냄": "Stop sent",
     "Codex 승인 대기 — Codex 창에서 응답": "Codex is waiting for approval. Respond in the Codex prompt.",
     "→ {name} (직접 연결)": "→ {name} (direct)",
+    "연결된 세션 {name} 이 끝나서 연결을 풂": "Linked session {name} ended; unlinked",
     "연결된 세션 {name} 이 끝나서 연결을 풀고 dispatcher 로 보냄": "Linked session {name} ended; unlinked and sent to the dispatcher",
     "이 대화 버튼": "Buttons for this conversation",
     "stoner 가 올린 버튼이 아님": "Not a button stoner posted",

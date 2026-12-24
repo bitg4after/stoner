@@ -545,6 +545,48 @@ def test_an_agent_whose_work_was_finished_stays_on_the_board(board):
     expect(page.locator("#board .moving")).to_have_count(0)
 
 
+def test_a_card_moves_beside_an_open_pane_and_after_the_pane_of_the_list(board):
+    """The pane of the board, the pane of the lists and the moves share the page: none of them takes the presses or the text of another."""
+    page, expect, conn, ids = board
+    _transcript("a", [("assistant", "All of it is ready")])
+    pane, detail, message = page.locator("#board-pane"), page.locator("#detail"), page.locator("#reply-body")
+    _card(page, "session:a").locator(".open").click()
+    expect(pane).to_contain_text("All of it is ready")
+    message.fill("Half a sentence")
+    _drag(page, "session:a", "done", drop=False)
+    rail = page.locator("#board [data-key='rail:done']").bounding_box()  # beside the pane this column is folded, and takes a card too
+    page.mouse.move(rail["x"] + 20, rail["y"] + 60, steps=4)
+    page.mouse.up()
+    expect(page.locator("#board [data-column=done] [data-card='session:a']").get_by_role("button", name="Undo")).to_be_visible()
+    expect(pane.get_by_role("button", name="Undo")).to_be_visible()
+    expect(message).to_have_value("Half a sentence")
+    page.wait_for_timeout(WAIT + 300)
+    _refresh(page)
+    assert _state(conn, ids["a"]) == "done"
+    expect(pane).to_be_visible()  # the agent is still open, and so is its chat
+    expect(message).to_have_value("Half a sentence")
+    message.fill("")
+    page.keyboard.press("Escape")
+    expect(pane).to_be_hidden()
+    # The list opens the same work in its own pane, and the board does not.
+    page.locator('#task-layout [data-layout="tasks"]').click()
+    page.locator("#rows .row-title", has_text="Work of c").click()
+    expect(detail).to_be_visible()
+    expect(detail.locator("#detail-title")).to_contain_text("Work of c")
+    expect(pane).to_be_hidden()
+    # Back on the board the pane of the list is gone, and a card can be moved and taken back again.
+    _open(page)
+    expect(detail).to_be_hidden()
+    over = f"task:{ids['over']}"
+    _drag(page, over, "backlog")
+    moved = page.locator(f"#board [data-column=backlog] [data-card='{over}']")
+    moved.get_by_role("button", name="Undo").click()
+    expect(page.locator(f"#board [data-column=done] [data-card='{over}']")).to_be_visible()
+    page.wait_for_timeout(WAIT + 300)
+    assert _state(conn, ids["over"]) == "done"
+    expect(page.locator("#board .moving")).to_have_count(0)
+
+
 def test_the_agent_whose_work_was_just_finished_is_the_first_of_the_open_ones(board):
     page, expect, conn, ids = board
     now = time.time()

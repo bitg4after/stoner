@@ -143,3 +143,22 @@ def contrast(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
         return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
     la, lb = sorted((lum(a), lum(b)), reverse=True)
     return (la + 0.05) / (lb + 0.05)
+
+
+READABLE = 4.5  # WCAG AA, 본문 글자
+
+
+def inks(colors: str, dark: bool) -> dict[str, str]:
+    """글자에 쓰는 색: 테마 색을 바탕마다 READABLE 이 될 때까지만 검정(어두운 테마는 흰색) 쪽으로 옮김.
+    밝은 테마의 주황·초록은 띠와 점으로는 좋지만 12px 글자로는 2:1 안팎이라 안 읽혔음. 테마 색 자체는 그대로 둠."""
+    rgb = {key: tuple(int(color[i:i + 2], 16) for i in (1, 3, 5)) for key, color in zip(KEYS, colors.split())}
+    end = (255,) * 3 if dark else (0,) * 3
+    mix = lambda a, b, share: tuple(round(x + (y - x) * share) for x, y in zip(a, b))  # noqa: E731
+
+    def ink(key):
+        backs = [rgb[back] for back in ("bg", "surface", "sunken")]
+        backs += [mix(back, rgb[tint], .15) for back in backs for tint in {"accent", key} - {"fg", "muted"}]  # 고른 줄, 같은 색을 옅게 깐 칸
+        color = next(color for step in range(101) if min(contrast(color := mix(rgb[key], end, step / 100), back) for back in backs) >= READABLE)
+        return "#" + "".join(f"{part:02x}" for part in color)
+
+    return {"fg": ink("fg"), "muted": ink("muted"), **{f"{key}-ink": ink(key) for key in ("accent", "done", "wait")}}

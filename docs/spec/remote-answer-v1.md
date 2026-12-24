@@ -55,7 +55,7 @@ cmux 가 비밀번호 모드(`socketControlMode: "password"`)이면 위 명령�
 
 - 누른 사람: 허용 user_id, 1:1 대화 (`ingress.route` 의 기존 판정)
 - 같은 대화·같은 메시지의 버튼, 1회용 토큰(16자 hex), 상태가 `sent`
-- 만료 전: 기본 10분 (`remote_answer_ttl_sec`), 답장은 1시간
+- 만료 전: 기본 10분 (`remote_answer_ttl_sec`), 답장은 1시간. 웹은 예외: 지금 떠 있는 창을 보고 누르고 아래 화면 확인을 똑같이 거치므로 창이 떠 있는 동안 답함 (`remote.lasting`; hook 이 기다리는 요청·dispatcher 가 올린 Codex 창은 제 기한대로)
 - 기록 뒤 그 세션에 hook 활동이 없음 → 있으면 컴퓨터에서 이미 답한 것(`stale`). 답장은 다음 프롬프트가 없었는지로 판정
 - 화면에 확인 창이 보임 (`Do you want`·`Would you like`·`proceed?`, 보기는 보기 글자)
 - 세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 알아야 함 (모르면 채널로 알리지 않음. 자리 비움(hook 이 답함)·위험 작업 경고는 예외). hook 이 기록한 `cmux_surface` 는 쓰지 않음 — herdr 안 세션 등에서 바깥 탭 값을 물려받을 수 있음
@@ -278,7 +278,7 @@ Claude 대화형은 PermissionRequest 결정을 따르지 않지만 PreToolUse �
 
 ## 답 결과 알림 (`answered.py`)
 
-확인창에 답한 결과를 그 창을 띄운 세션과 살아 있는 dispatcher 에 `event` 메시지(발신 `stoner`, 6시간)로 남긴다: 누가(웹·채널·dispatcher·웹 탭 화면), 무엇을(허용·거부·보기), 결과(허용함·만료·화면에 창 없음·명령 다름·터미널 모름·키 입력 실패), 도구·명령 앞부분(비밀값 가림). `remote._answer` 가 창을 닫는 모든 결과와 닫지 못한 실패, 웹 탭 화면 키. dispatcher 가 답한 것(`answer_forwarded`)은 dispatcher 에게 되돌려 보내지 않음. 알림 실패는 답 처리에 영향 없음 (사건으로만 남김).
+확인창에 답한 결과를 그 창을 띄운 세션과 살아 있는 dispatcher 에 `event` 메시지(발신 `stoner`, 6시간)로 남긴다: 누가(웹·채널·dispatcher·웹 탭 화면), 무엇을(허용·거부·보기), 결과(허용함·만료·화면에 창 없음·명령 다름·터미널 모름·키 입력 실패), 도구·명령 앞부분(비밀값 가림). `remote._answer` 가 창을 닫는 모든 결과와 닫지 못한 실패, 웹 탭 화면 키. 답이 창에 들어가지 않은 결과(만료·터미널 모름·명령 다름·키 입력 실패 등)는 그 세션에 보내지 않고 dispatcher 에만, 허락이나 거부가 아니라고 적어 보낸다. dispatcher 가 답한 것(`answer_forwarded`)은 dispatcher 에게 되돌려 보내지 않음. 알림 실패는 답 처리에 영향 없음 (사건으로만 남김).
 
 ## Codex 작업 세션
 
