@@ -83,6 +83,7 @@ class Inbound:
     approved: bool = False      # peer 메시지를 받는 사람이 relay 에서 [승인] 을 누른 뒤 넘어온 것
     callback_id: str | None = None  # 버튼 누름이면 그 ID (text 는 버튼 데이터, reply_to_ext 는 버튼 메시지). Telegram 만
     markup: str | None = None       # 버튼 누름: 그 글에 지금 붙은 버튼 [[글, 데이터], …] JSON (몰래 바꾼 버튼을 알아채려고)
+    relay: dict | None = None   # relay 에이전트 메시지의 덧붙은 값 (메시지 id·에이전트·서명, docs/spec/relay-v1.md#에이전트-메시지)
     replied: bool = False       # 사용자가 특정 글을 골라 '답장' 함 (Telegram). Slack 스레드 글은 대화 묶음이라 아님
     reply_text: str | None = None   # 답장 대상 글의 원문 (채널이 알려 주면). stoner 기록에 없는 대상의 미리보기에 씀
     reply_quote: str | None = None  # 대상 글에서 사용자가 골라 인용한 부분 (Telegram quote)

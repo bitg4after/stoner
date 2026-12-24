@@ -98,3 +98,92 @@ CREATE TABLE IF NOT EXISTS seen_event (
     at DOUBLE NOT NULL,
     KEY idx_seen_event_at (at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- 에이전트 메시지 (docs/spec/relay-v1.md#에이전트-메시지). 새 표만 더하므로 이미 쓰던 DB 에도 이 파일을 그대로 다시 실행하면 됨
+CREATE TABLE IF NOT EXISTS agent (
+    address VARCHAR(128) NOT NULL PRIMARY KEY,
+    user_id VARCHAR(64) NOT NULL,
+    name VARCHAR(32) NOT NULL,
+    kind VARCHAR(16) NOT NULL,
+    description VARCHAR(255),
+    created_at DOUBLE NOT NULL,
+    revoked_at DOUBLE,
+    KEY idx_agent_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS agent_token (
+    token_hash CHAR(64) NOT NULL PRIMARY KEY,
+    user_id VARCHAR(64) NOT NULL,
+    name VARCHAR(32) NOT NULL,
+    created_at DOUBLE NOT NULL,
+    last_seen DOUBLE,
+    old_hash CHAR(64),
+    old_until DOUBLE,
+    KEY idx_agent_token_user (user_id),
+    KEY idx_agent_token_old (old_hash)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS agent_key (
+    address VARCHAR(128) NOT NULL PRIMARY KEY,
+    sign_pub VARCHAR(64) NOT NULL,
+    seal_pub VARCHAR(64) NOT NULL,
+    created_at DOUBLE NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS agent_item (
+    seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    address VARCHAR(128) NOT NULL,
+    message_id CHAR(36) NOT NULL,
+    data MEDIUMTEXT NOT NULL,
+    created_at DOUBLE NOT NULL,
+    UNIQUE KEY uq_agent_item_message (message_id),
+    KEY idx_agent_item_address (address, seq),
+    KEY idx_agent_item_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS agent_message (
+    id CHAR(36) NOT NULL PRIMARY KEY,
+    digest CHAR(64) NOT NULL,
+    from_user VARCHAR(64) NOT NULL,
+    from_agent VARCHAR(32),
+    from_trust VARCHAR(16) NOT NULL,
+    to_user VARCHAR(64) NOT NULL,
+    to_agent VARCHAR(32),
+    to_direct TINYINT NOT NULL,
+    kind VARCHAR(16) NOT NULL,
+    context_id VARCHAR(64) NOT NULL,
+    reply_to CHAR(36),
+    auto TINYINT NOT NULL,
+    hops INT NOT NULL,
+    state VARCHAR(16) NOT NULL,
+    place VARCHAR(16) NOT NULL,
+    hold_id CHAR(16) NOT NULL,
+    button_ext VARCHAR(128),
+    data MEDIUMTEXT,
+    created_at DOUBLE NOT NULL,
+    decided_at DOUBLE,
+    fetched_at DOUBLE,
+    expires_at DOUBLE NOT NULL,
+    KEY idx_agent_message_to (to_user, state),
+    KEY idx_agent_message_hold (hold_id),
+    KEY idx_agent_message_state (state, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS approval (
+    user_id VARCHAR(64) NOT NULL PRIMARY KEY,
+    place VARCHAR(16) NOT NULL,
+    device VARCHAR(32) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS audit (
+    seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    at DOUBLE NOT NULL,
+    event VARCHAR(16) NOT NULL,
+    actor VARCHAR(128) NOT NULL,
+    message_id CHAR(36),
+    from_addr VARCHAR(128),
+    to_addr VARCHAR(128),
+    kind VARCHAR(16),
+    body_sha256 CHAR(64),
+    KEY idx_audit_at (at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

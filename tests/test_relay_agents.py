@@ -1,0 +1,372 @@
+"""relay 에이전트 메시지 서버 (docs/spec/relay-v1.md#에이전트-메시지): 주소·토큰·상태·공개키·승인 위치.
+서버를 이 프로세스 안에 띄우고 Slack 은 기록만 하는 가짜로, 시계는 손으로 움직임."""
+import base64
+import json
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+import pytest
+
+from stoner.relay import messages, server as relay_server
+from stoner.relay.db import SQLiteDatabase
+
+UA, UB, UC = "UALICE", "UBOB", "UCAROL"
+
+
+class Slack:
+    """relay 가 부르는 Slack 만 흉내 냄: 올린 글을 posts 에 (채널, 글, 버튼값들)."""
+
+    def __init__(self):
+        self.posts, self.edits, self.accounts, self.fail = [], [], {}, False
+
+    def call(self, method, params=None):
+        if method == "auth.test":
+            return {"user_id": "UBOT", "team_id": "T1"}
+        user = (params or {}).get("user") or (params or {}).get("users")
+        if method == "conversations.open":
+            return {"channel": {"id": f"D{user}"}}
+        return {"user": {"id": user, "team_id": "T1", "name": user.lower(), **self.accounts.get(user, {})}}
+
+    def user_name(self, uid):
+        return uid[1:].lower()
+
+    def _post(self, channel, text, buttons=()):
+        if self.fail:
+            from stoner.channels import ChannelError
+            raise ChannelError("down")
+        self.posts.append((channel, text, [v for row in buttons for _, v in row]))
+        return f"{channel}:{len(self.posts)}.0"
+
+    def post(self, ref, text, reply_to, footer=None):
+        ext = self._post(ref, text)
+        return ext, ext.partition(":")[2]
+
+    def post_buttons(self, channel, text, buttons, ts):
+        return self._post(channel, text, buttons)
+
+    def update(self, ext, text):
+        self.edits.append((ext, text))
+
+
+class Net:
+    def __init__(self):
+        self.now, self.slack = time.time(), Slack()
+        self.relay = relay_server.Relay(SQLiteDatabase(":memory:"), self.slack, clock=lambda: self.now,
+                                        rates={k: () for k in relay_server.RATE_DEFAULTS})
+        self.httpd = relay_server.make_server(self.relay, ("127.0.0.1", 0))
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}"
+
+    def http(self, method, path, token=None, body=None, **params):
+        url = self.url + path + (f"?{urllib.parse.urlencode(params)}" if params else "")
+        req = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Authorization": f"Bearer {token}"} if token else {})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def ok(self, *a, **kw):
+        status, r = self.http(*a, **kw)
+        assert status == 200, r
+        return r
+
+    def link(self, user):
+        return self.ok("POST", "/v1/link", body={"code": self.relay.new_code(user), "device": "pc"})["token"]
+
+    def press(self, user, choice):
+        """마지막에 올라간 승인 버튼."""
+        value = next(p for p in reversed(self.slack.posts) if p[2])[2]["arb".index(choice)]
+        _, hold, c = value.split(":")
+        self.relay.messages.answer(user, hold, c)
+
+    def inbox(self, token, path="/v1/inbox", cursor=0):
+        return self.ok("GET", path, token, cursor=cursor)["items"]
+
+
+@pytest.fixture
+def net():
+    n = Net()
+    yield n
+    n.httpd.shutdown()
+    n.httpd.server_close()
+
+
+def msg(to=UB, text="리뷰 부탁", **kw):
+    return {"id": str(uuid.uuid4()), "to": to, "kind": "task", "text": text, **kw}
+
+
+def b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def direct(net, token, name="reviewer"):
+    return net.ok("POST", "/v1/agents", token, {"name": name, "kind": "direct"})["token"]
+
+
+# ---------- 주소와 토큰 ----------
+
+def test_agent_names_are_registered_listed_and_not_reused(net):
+    ta, tb = net.link(UA), net.link(UB)
+    assert net.ok("POST", "/v1/agents", tb, {"name": "reviewer", "description": "코드 리뷰"}) == {"name": "reviewer", "kind": "stoner"}
+    assert net.http("POST", "/v1/agents", tb, {"name": "reviewer"})[1]["error"] == "name_taken"
+    assert net.http("POST", "/v1/agents", tb, {"name": "No Good"})[0] == 400
+    assert net.ok("GET", "/v1/agents", ta, user=UB) == {"agents": [{"name": "reviewer", "description": "코드 리뷰"}]}
+    # 받는 사람이 막은 상대에게는 없는 것처럼
+    net.ok("POST", "/v1/peer", tb, {"deny_add": [UA]})
+    assert net.ok("GET", "/v1/agents", ta, user=UB) == {"agents": []}
+    net.ok("POST", "/v1/agents/revoke", tb, {"name": "reviewer"})
+    assert net.http("POST", "/v1/agents", tb, {"name": "reviewer"})[1]["error"] == "name_reserved"
+    net.now += messages.NAME_COOLDOWN + 1
+    tb = net.link(UB)  # 기기 토큰도 그사이 만료
+    assert net.ok("POST", "/v1/agents", tb, {"name": "reviewer"})["name"] == "reviewer"
+    for i in range(messages.AGENTS_MAX - 1):
+        net.ok("POST", "/v1/agents", tb, {"name": f"a{i}"})
+    assert net.http("POST", "/v1/agents", tb, {"name": "one-more"})[1]["error"] == "too_many_agents"
+
+
+def test_agent_token_only_reaches_its_own_messages(net):
+    ta, tb = net.link(UA), net.link(UB)
+    agent = direct(net, tb)
+    assert "새 에이전트 등록: reviewer" in net.slack.posts[-1][1]  # 주인에게 알림
+    forbidden = [("GET", p) for p in ("/v1/me", "/v1/devices", "/v1/inbox", "/v1/peer", "/v1/allow", "/v1/resolve")] + [
+        ("POST", p) for p in ("/v1/devices/revoke", "/v1/reply", "/v1/react", "/v1/buttons", "/v1/edit", "/v1/ephemeral",
+                              "/v1/file", "/v1/send", "/v1/peer", "/v1/allow", "/v1/agents", "/v1/agents/revoke", "/v1/approval")]
+    for method, path in forbidden:
+        status, r = net.http(method, path, agent, {} if method == "POST" else None)
+        assert (status, r["error"]) == (403, "forbidden_agent"), path
+    assert net.http("GET", "/v1/agent/inbox", ta)[1]["error"] == "forbidden_device"
+    assert net.inbox(agent, "/v1/agent/inbox") == []
+    new = net.ok("POST", "/v1/rotate", agent, {})["token"]
+    net.ok("GET", "/v1/agent/inbox", agent)  # 유예 시간
+    net.now += relay_server.ROTATE_GRACE + 1
+    assert net.http("GET", "/v1/agent/inbox", agent)[0] == 401
+    net.ok("POST", "/v1/agents/revoke", tb, {"name": "reviewer"})
+    assert net.http("GET", "/v1/agent/inbox", new)[0] == 401
+
+
+def test_deactivated_account_loses_its_agents(net):
+    tb = net.link(UB)
+    agent = direct(net, tb)
+    net.relay.account_changed({"id": UB, "deleted": True})
+    assert net.http("GET", "/v1/agent/inbox", agent)[0] == 401
+    assert net.relay.db.execute("SELECT COUNT(*) FROM agent WHERE revoked_at IS NULL").fetchone()[0] == 0
+
+
+# ---------- 보내기·승인·상태 ----------
+
+def test_message_waits_for_the_owner_then_goes_to_stoner(net):
+    ta, tb = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/agents", tb, {"name": "reviewer"})
+    m = msg(to_agent="reviewer", from_agent="planner")
+    assert net.ok("POST", "/v1/messages", ta, m) == {"id": m["id"], "state": "held"}
+    channel, text, _ = net.slack.posts[-2]
+    assert channel == f"D{UB}" and "alice (UALICE) (에이전트 'planner', 본인 표기)" in text and text.endswith("리뷰 부탁")
+    assert net.inbox(tb) == []
+    net.press(UA, "a")  # 보낸 사람이 눌러도 무시
+    assert net.inbox(tb) == []
+    net.press(UB, "a")
+    item, = net.inbox(tb)
+    assert (item["peer"], item["approved"], item["author_id"], item["text"]) == (True, True, UA, "리뷰 부탁")
+    assert {k: item["relay"][k] for k in ("id", "from_agent", "from_trust", "to_agent", "kind", "local")} == {
+        "id": m["id"], "from_agent": "planner", "from_trust": "claimed", "to_agent": "reviewer", "kind": "task", "local": False}
+    # 결과 알림에는 본문 대신 메시지 번호만
+    assert net.slack.posts[-1][0] == f"D{UA}" and m["id"][:8] in net.slack.posts[-1][1] and "리뷰" not in net.slack.posts[-1][1]
+    for state in ("working", "completed"):
+        net.ok("POST", f"/v1/messages/{m['id']}/state", tb, {"state": state})
+    assert net.ok("GET", f"/v1/messages/{m['id']}", ta)["state"] == "completed"
+    assert net.http("POST", f"/v1/messages/{m['id']}/state", tb, {"state": "failed"})[1]["error"] == "final"
+
+
+def test_direct_agent_reads_only_approved_messages_and_replies(net):
+    ta, tb = net.link(UA), net.link(UB)
+    agent = direct(net, tb)
+    q = msg(to_agent="reviewer", kind="question")
+    net.ok("POST", "/v1/messages", ta, q)
+    # 에이전트가 자기 보류를 스스로 승인하지 못함
+    assert net.http("POST", f"/v1/messages/{q['id']}/state", agent, {"state": "accepted"})[1]["error"] == "approval_required"
+    assert net.http("POST", f"/v1/messages/{q['id']}/state", tb, {"state": "accepted"})[0] == 404
+    assert net.inbox(agent, "/v1/agent/inbox") == []
+    net.press(UB, "a")
+    got, = net.inbox(agent, "/v1/agent/inbox")
+    assert (got["from"], got["text"], got["from_trust"], got["auto"]) == (UA, "리뷰 부탁", "person", False)
+    assert net.inbox(tb) == []  # 에이전트 앞 메시지는 기기 대기열로 안 감
+    r = msg(to=UA, kind="reply", text="좋음", reply_to=q["id"])
+    net.ok("POST", "/v1/messages", agent, r)
+    assert "bob (UBOB) 의 에이전트 'reviewer'" in net.slack.posts[-2][1]
+    net.press(UA, "a")
+    back = net.inbox(ta)[0]["relay"]
+    assert (back["from_agent"], back["from_trust"], back["auto"], back["hops"], back["context_id"]) == (
+        "reviewer", "agent", True, 1, q["id"])
+
+
+def test_only_the_parties_see_a_message(net):
+    ta, tb, tc = net.link(UA), net.link(UB), net.link(UC)
+    agent, other = direct(net, tb), direct(net, tb, "other")
+    m = msg(to_agent="reviewer")
+    net.ok("POST", "/v1/messages", ta, m)
+    for token in (tc, tb, other):
+        assert net.http("GET", f"/v1/messages/{m['id']}", token)[0] == 404
+        assert net.http("POST", f"/v1/messages/{m['id']}/state", token, {"state": "declined"})[0] == 404
+        assert net.http("POST", "/v1/messages", token, msg(to=UA if token != ta else UB, reply_to=m["id"]))[1]["error"] == "message_unknown"
+    assert net.ok("GET", f"/v1/messages/{m['id']}", agent)["state"] == "held"
+    assert net.http("GET", f"/v1/messages/{uuid.uuid4()}", ta)[0] == 404
+
+
+def test_same_id_is_sent_once(net):
+    ta, _, tc = net.link(UA), net.link(UB), net.link(UC)
+    m = msg()
+    for _ in range(3):
+        assert net.ok("POST", "/v1/messages", ta, m)["state"] == "held"
+    assert len([p for p in net.slack.posts if p[2] and p[2][0].startswith("pm:")]) == 1
+    assert net.http("POST", "/v1/messages", ta, {**m, "text": "다른 글"})[1]["error"] == "id_conflict"
+    assert net.http("POST", "/v1/messages", tc, m)[1]["error"] == "id_conflict"
+    # Slack 에 못 올렸으면 남지 않아서 같은 id 로 다시 보낼 수 있음
+    m = msg()
+    net.slack.fail = True
+    assert net.http("POST", "/v1/messages", ta, m)[0] == 502
+    net.slack.fail = False
+    assert net.ok("POST", "/v1/messages", ta, m)["state"] == "held"
+
+
+def test_bad_addresses_and_policies(net):
+    ta, tb = net.link(UA), net.link(UB)
+    for body, error in ((msg(to="bob"), "bad_request"), (msg(to=UC), "user_unknown"), (msg(to=UA), "bad_request"),
+                        (msg(to_agent="nobody"), "agent_unknown"), (msg(text="x" * 4001), "bad_request"),
+                        (msg(kind="order"), "bad_request"), ({**msg(), "id": "1"}, "bad_request")):
+        assert net.http("POST", "/v1/messages", ta, body)[1]["error"] == error
+    net.ok("POST", "/v1/peer", tb, {"deny_add": [UA]})
+    assert net.http("POST", "/v1/messages", ta, msg())[1]["error"] == "not_allowed"
+
+
+def test_long_reply_chains_stop(net):
+    ta, tb = net.link(UA), net.link(UB)
+    parent, tokens = None, [(ta, UB), (tb, UA)]
+    for i in range(messages.HOPS_MAX + 1):
+        token, to = tokens[i % 2]
+        m = msg(to=to, reply_to=parent)
+        net.ok("POST", "/v1/messages", token, m)
+        parent = m["id"]
+    token, to = tokens[(messages.HOPS_MAX + 1) % 2]
+    assert net.http("POST", "/v1/messages", token, msg(to=to, reply_to=parent))[1]["error"] == "loop_limit"
+
+
+def test_waiting_messages_are_capped_across_both_paths(net):
+    ta, _ = net.link(UA), net.link(UB)
+    net.relay.hold_max = 2
+    net.ok("POST", "/v1/messages", ta, msg())
+    net.ok("POST", "/v1/send", ta, {"to": UB, "text": "하나"})
+    assert net.http("POST", "/v1/messages", ta, msg())[0] == net.http("POST", "/v1/send", ta, {"to": UB, "text": "둘"})[0] == 429
+
+
+def test_no_answer_becomes_declined_and_unread_becomes_failed(net):
+    ta, tb = net.link(UA), net.link(UB)
+    unanswered, unread = msg(), msg()
+    net.ok("POST", "/v1/messages", ta, unread)
+    net.press(UB, "a")
+    net.ok("POST", "/v1/messages", ta, unanswered)
+    net.now += relay_server.ITEM_TTL + 1
+    assert net.ok("GET", f"/v1/messages/{unanswered['id']}", ta)["state"] == "declined"
+    assert net.ok("GET", f"/v1/messages/{unread['id']}", ta)["state"] == "failed"
+    net.press(UB, "a")  # 만료된 버튼
+    assert net.inbox(tb) == []
+
+
+def test_sender_can_take_a_message_back(net):
+    ta, tb = net.link(UA), net.link(UB)
+    m = msg()
+    net.ok("POST", "/v1/messages", ta, m)
+    assert net.http("POST", f"/v1/messages/{m['id']}/state", ta, {"state": "completed"})[1]["error"] == "forbidden_state"
+    net.ok("POST", f"/v1/messages/{m['id']}/state", ta, {"state": "canceled"})
+    net.press(UB, "a")
+    assert net.inbox(tb) == [] and "거둠" in net.slack.edits[-1][1]
+
+
+def test_block_button_and_audit_without_the_body(net):
+    ta, tb = net.link(UA), net.link(UB)
+    m = msg(text="비밀 이야기")
+    net.ok("POST", "/v1/messages", ta, m)
+    net.press(UB, "b")
+    assert [u["user_id"] for u in net.ok("GET", "/v1/peer", tb)["deny"]] == [UA]
+    assert net.ok("GET", f"/v1/messages/{m['id']}", ta)["state"] == "declined"  # 차단인지 드러내지 않음
+    rows = net.relay.db.execute("SELECT event, actor, message_id FROM audit ORDER BY seq").fetchall()
+    assert rows == [("held", UA, m["id"]), ("blocked", UB, m["id"])]
+    dump = json.dumps([net.relay.db.execute(f"SELECT * FROM {t}").fetchall() for t in ("audit", "agent_message")], ensure_ascii=False)
+    assert "비밀" not in dump
+
+
+# ---------- 내 PC 에서 승인 ----------
+
+def test_local_approval_goes_to_one_device_without_slack(net):
+    ta, tb, tb2 = net.link(UA), net.link(UB), net.link(UB)
+    assert net.ok("POST", "/v1/approval", tb, {}) == {"place": "relay", "device": None, "current": False}
+    assert net.ok("POST", "/v1/approval", tb, {"place": "local"})["current"]
+    before = len(net.slack.posts)
+    m = msg()
+    net.ok("POST", "/v1/messages", ta, m)
+    old = net.ok("POST", "/v1/send", ta, {"to": UB, "text": "옛 경로"})  # 옛 클라이언트가 보낸 것도 같음
+    assert len(net.slack.posts) == before and old["user_id"] == UB
+    items = net.inbox(tb)
+    assert [(i["text"], i["approved"], i["relay"]["local"]) for i in items] == [("리뷰 부탁", False, True), ("옛 경로", False, True)]
+    other = net.ok("GET", "/v1/inbox", tb2, cursor=0)
+    assert other["items"] == [] and int(other["cursor"]) == items[-1]["seq"]
+    path = f"/v1/messages/{m['id']}/state"
+    assert net.http("POST", path, tb2, {"state": "accepted"})[1]["error"] == "approval_required"
+    assert net.http("POST", path, tb, {"state": "completed"})[1]["error"] == "approval_required"
+    net.ok("POST", path, tb, {"state": "accepted"})
+    assert net.ok("GET", f"/v1/messages/{m['id']}", ta)["state"] == "accepted"
+    assert "승인함" in net.slack.posts[-1][1] and "리뷰" not in net.slack.posts[-1][1]
+
+
+def test_direct_agents_are_always_approved_on_the_relay(net):
+    ta, tb = net.link(UA), net.link(UB)
+    agent = direct(net, tb)
+    net.ok("POST", "/v1/approval", tb, {"place": "local"})
+    net.ok("POST", "/v1/messages", ta, msg(to_agent="reviewer"))
+    assert net.inbox(tb) == [] and net.slack.posts[-1][2]
+    net.press(UB, "a")
+    assert len(net.inbox(agent, "/v1/agent/inbox")) == 1
+
+
+# ---------- 공개키와 서명한 글 ----------
+
+def test_keys_are_visible_only_to_people_who_can_talk(net):
+    ta, tb, tc = net.link(UA), net.link(UB), net.link(UC)
+    key = {"sign": b64(b"s" * 32), "seal": b64(b"e" * 32)}
+    assert net.http("POST", "/v1/keys", ta, {**key, "sign": "short"})[0] == 400
+    net.ok("POST", "/v1/keys", ta, key)
+    got = net.ok("GET", "/v1/keys", tb, user=UA)
+    assert (got["sign"], got["seal"], got["agent"]) == (key["sign"], key["seal"], None)
+    net.ok("POST", "/v1/messages", ta, msg())
+    net.ok("POST", "/v1/peer", ta, {"mode": "whitelist"})
+    assert net.http("GET", "/v1/keys", tc, user=UA)[1]["error"] == "key_unknown"
+    assert net.ok("GET", "/v1/keys", tb, user=UA)["sign"] == key["sign"]  # 나에게 보낸 사람의 키는 봐야 확인할 수 있음
+    agent = direct(net, ta, "planner")
+    net.ok("POST", "/v1/keys", agent, {**key, "sign": b64(b"p" * 32)})
+    assert net.ok("GET", "/v1/keys", ta, user=UA, agent="planner")["sign"] == b64(b"p" * 32)
+    assert net.ok("GET", "/v1/keys", ta, user=UA)["sign"] == key["sign"]  # 사람 키는 그대로
+
+
+def test_signed_payload_is_carried_as_is_and_must_match(net):
+    ta, tb = net.link(UA), net.link(UB)
+    m = msg()
+    inner = {"id": m["id"], "from": UA, "from_agent": None, "to": UB, "to_agent": None, "kind": "task", "text": "서명한 글",
+             "context_id": None, "reply_to": None, "auto": False}
+
+    def outer(**change):
+        return {"id": m["id"], "to": UB, "payload": b64(json.dumps({**inner, **change}, ensure_ascii=False).encode()),
+                "key": "a" * 26, "sig": b64(b"x" * 64)}
+    for change in ({"from": UC}, {"to": UC}, {"id": str(uuid.uuid4())}, {"reply_to": str(uuid.uuid4())}, {"to_agent": "x"}):
+        assert net.http("POST", "/v1/messages", ta, outer(**change))[1]["error"] == "payload_mismatch"
+    assert net.http("POST", "/v1/messages", ta, {**outer(), "sig": "x"})[0] == 400
+    sent = outer()
+    net.ok("POST", "/v1/messages", ta, sent)
+    net.press(UB, "a")
+    item, = net.inbox(tb)
+    assert item["text"] == "서명한 글" and {k: item["relay"][k] for k in ("payload", "key", "sig")} == {
+        k: sent[k] for k in ("payload", "key", "sig")}

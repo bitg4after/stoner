@@ -36,11 +36,40 @@ CREATE TABLE IF NOT EXISTS hold (
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS seen_event (event_id TEXT PRIMARY KEY, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS agent (
+    address TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, description TEXT,
+    created_at REAL NOT NULL, revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS agent_token (
+    token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, created_at REAL NOT NULL, last_seen REAL,
+    old_hash TEXT, old_until REAL
+);
+CREATE TABLE IF NOT EXISTS agent_key (
+    address TEXT PRIMARY KEY, sign_pub TEXT NOT NULL, seal_pub TEXT NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_item (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE, data TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_message (
+    id TEXT PRIMARY KEY, digest TEXT NOT NULL, from_user TEXT NOT NULL, from_agent TEXT, from_trust TEXT NOT NULL,
+    to_user TEXT NOT NULL, to_agent TEXT, to_direct INTEGER NOT NULL, kind TEXT NOT NULL, context_id TEXT NOT NULL,
+    reply_to TEXT, auto INTEGER NOT NULL, hops INTEGER NOT NULL, state TEXT NOT NULL, place TEXT NOT NULL,
+    hold_id TEXT NOT NULL, button_ext TEXT, data TEXT, created_at REAL NOT NULL, decided_at REAL, fetched_at REAL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_message_to ON agent_message (to_user, state);
+CREATE INDEX IF NOT EXISTS idx_agent_message_hold ON agent_message (hold_id);
+CREATE TABLE IF NOT EXISTS approval (user_id TEXT PRIMARY KEY, place TEXT NOT NULL, device TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL, message_id TEXT,
+    from_addr TEXT, to_addr TEXT, kind TEXT, body_sha256 TEXT
+);
 """
 
 MYSQL_SCHEMA_FILE = Path(__file__).with_name("mysql_schema.sql")
 TABLES = ("member", "device", "link_code", "item", "conversation", "conversation_thread", "posted", "allow", "deny",
-          "peer_mode", "hold", "seen_event")
+          "peer_mode", "hold", "seen_event", "agent", "agent_token", "agent_key", "agent_item", "agent_message", "approval", "audit")
 # 옛 DB 에 나중에 더한 열. SQLite 는 시작할 때 ALTER 로 더하고, MySQL 은 없으면 멈춤 (앱 계정은 DDL 권한 없음)
 ADDED_COLUMNS = {"device": ("id TEXT", "last_ip TEXT", "old_hash TEXT", "old_until REAL")}
 
@@ -49,8 +78,8 @@ class Database:
     def execute(self, sql: str, params: tuple = ()):
         raise NotImplementedError
 
-    def top_seq(self) -> int:
-        """item 에 지금까지 매긴 가장 큰 seq (지워진 것 포함). 커서가 이보다 크면 DB 를 새로 만든 것."""
+    def top_seq(self, table: str = "item") -> int:
+        """대기열 표(item·agent_item)에 지금까지 매긴 가장 큰 seq (지워진 것 포함). 커서가 이보다 크면 DB 를 새로 만든 것."""
         raise NotImplementedError
 
 
@@ -70,8 +99,8 @@ class SQLiteDatabase(Database):
     def execute(self, sql: str, params: tuple = ()):
         return self.conn.execute(sql, params)
 
-    def top_seq(self) -> int:
-        row = self.conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'item'").fetchone()
+    def top_seq(self, table: str = "item") -> int:
+        row = self.conn.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)).fetchone()
         return row[0] if row else 0
 
 
@@ -108,7 +137,7 @@ class MySQLDatabase(Database):
         cur.execute(to_mysql(sql), params or None)
         return cur
 
-    def top_seq(self) -> int:
+    def top_seq(self, table: str = "item") -> int:
         row = self.execute("SELECT AUTO_INCREMENT FROM information_schema.TABLES "
-                           "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'item'").fetchone()
+                           "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", (table,)).fetchone()
         return int(row[0]) - 1 if row and row[0] else 0
