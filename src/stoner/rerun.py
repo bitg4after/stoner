@@ -95,10 +95,11 @@ _EN = {
     "listen 이 다시 시작돼 코드가 사라졌고 다시 올리지 못함: {why} → 아직 필요하면 다시 등록 (사용자가 먼저 `/run again` 으로 받으면 안 해도 됨)":
         "listen restarted, the code is gone and it could not be posted again: {why} → register it again if still needed "
         "(not needed if the user gets it with `/run again` first)",
-    "listen 이 다시 시작돼 앞 글의 코드는 무효 → 새로 올린 글의 새 코드로 입력해 주세요":
-        "listen restarted, so codes in earlier posts no longer work → type the new code from the newer post",
-    "listen 이 다시 시작돼 앞 글의 코드는 무효 → 곧 새로 올라오는 글의 새 코드로 입력해 주세요":
-        "listen restarted, so codes in earlier posts no longer work → type the new code from the post that is about to appear",
+    "앞 글의 코드라면: listen 이 다시 시작돼 무효 → 새로 올린 글의 새 코드로 입력해 주세요":
+        "If the code is from an earlier post: listen restarted, so it no longer works → type the new code from the newer post",
+    "앞 글의 코드라면: listen 이 다시 시작돼 무효 → 새 글이 올라오면 새 코드로 입력해 주세요":
+        "If the code is from an earlier post: listen restarted, so it no longer works → type the new code when the new post appears",
+    "사용자가 다시 받으려 했지만 올리지 못함": "the user tried to get it again, but it could not be posted",
     "열린 요청이 이미 {max}건": "there are already {max} open requests", "원격 실행이 꺼짐": "remote runs are off",
     "그 사이 시간이 많이 지남": "too much time had passed",
     "같은 파일로 더 나중에 등록한 요청이 있거나 다시 받을 수 있는 시간이 지남": "there is a newer request for the same file, or it can no longer be got again",
@@ -238,7 +239,17 @@ def plan(conn, run_id: str, now: float) -> None:
 
 
 def _planned(conn) -> list[str]:
-    return [r[0] for r in conn.execute("SELECT ref FROM watchdog WHERE kind = ? ORDER BY since, rowid", (AUTO_KIND,))]
+    return [r[0] for r in conn.execute("SELECT ref FROM watchdog WHERE kind = ? AND attempts = 0 ORDER BY since, rowid", (AUTO_KIND,))]
+
+
+def _take(conn, ids, now: float) -> None:
+    """계획했던 것을 사용자가 직접 받음: 보통의 다시 받기로 올리되, 못 올리면 기다리는 세션에 알리게 줄은 남김."""
+    conn.executemany("UPDATE watchdog SET attempts = 1, since = ? WHERE kind = ? AND ref = ?", [(now, AUTO_KIND, i) for i in ids])
+
+
+def _taken(conn, before: float | None = None) -> list[str]:
+    return [r[0] for r in conn.execute("SELECT ref FROM watchdog WHERE kind = ? AND attempts > 0 AND since < ?",
+                                       (AUTO_KIND, float("inf") if before is None else before))]
 
 
 def _unplan(conn, ids) -> None:
@@ -249,10 +260,12 @@ def code_hint(conn) -> str | None:
     """맞지 않는 코드를 입력했을 때 덧붙일 말: listen 이 다시 떠 새 코드로 다시 올린 (또는 곧 올릴) 요청이 있으면. 어느 코드가 옛 것인지는
     모름 (코드는 메모리에만 두므로) → 옛 글의 코드라고 단정하지 않음."""
     from stoner import userrun
-    if any(_reposts(conn, r["id"]) for r in userrun._rows(conn, "state = 'announced'")):
-        return t("listen 이 다시 시작돼 앞 글의 코드는 무효 → 새로 올린 글의 새 코드로 입력해 주세요")
-    if _planned(conn):
-        return t("listen 이 다시 시작돼 앞 글의 코드는 무효 → 곧 새로 올라오는 글의 새 코드로 입력해 주세요")
+    rows = userrun._rows(conn, "state IN ('requested', 'announced')")
+    # 아직 닫지 않은 옛 글, 다시 올릴 계획, 등록했지만 글이 아직 안 올라간 것
+    if _planned(conn) or any(r["boot"] != userrun.BOOT if r["state"] == "announced" else _reposts(conn, r["id"]) for r in rows):
+        return t("앞 글의 코드라면: listen 이 다시 시작돼 무효 → 새 글이 올라오면 새 코드로 입력해 주세요")
+    if any(_reposts(conn, r["id"]) for r in rows):
+        return t("앞 글의 코드라면: listen 이 다시 시작돼 무효 → 새로 올린 글의 새 코드로 입력해 주세요")
     return None
 
 
@@ -456,7 +469,7 @@ def again(conn, now: float, run_id: str | None = None, ext: str = ""):
                                           t("아직 필요한 요청이면 {min}분 안에 한 번 더 입력:", min=int(CONFIRM_SEC // 60)),
                                           userrun.copyable(f"/run again {row['id']}")]))
         conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (HIDE_KIND, row["id"]))
-        _unplan(conn, [row["id"]])  # 이제 사용자가 받는 것
+        _take(conn, [row["id"]], now)
         _want([row["id"]])
         return userrun.Hit(_posting(conn, 1, now))
     if not rows:
@@ -474,7 +487,7 @@ def again(conn, now: float, run_id: str | None = None, ext: str = ""):
             return userrun.Hit(later)
     # 닫아 둔 것도 다시 받겠다고 했으므로, 한도를 넘겨 남는 것이 안내 글에 다시 보이게
     conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(HIDE_KIND, i) for i in ids])
-    _unplan(conn, ids)
+    _take(conn, ids, now)
     _want(ids)
     return userrun.Hit("\n".join(filter(None, (_posting(conn, len(ids), now), later))))
 
@@ -559,7 +572,7 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
         repost()
         return tap(t("이미 처리됐거나 바뀐 버튼"), m)
     if act != "n":
-        _unplan(conn, want)
+        _take(conn, want, now)
     if act == "n":
         _mark(conn, HIDE_KIND, card.ids, now)  # DB 가 잠겨 실패하면 버튼은 살아 있어 다시 누를 수 있음
     with _lock():
@@ -602,6 +615,7 @@ def _register(conn, ch, cfg, now: float, log) -> bool:
         return False
     row = next((r for r in expired(conn, now, hidden=True) if r["id"] == wanted[0]), None)
     note, planned = None, _planned(conn)
+    waiting = [*planned, *_taken(conn)]  # 등록한 세션이 결과를 기다리는 것
     if row:
         if _open(conn, now) >= userrun.MAX_PENDING:
             with _lock():
@@ -610,14 +624,14 @@ def _register(conn, ch, cfg, now: float, log) -> bool:
                     _notes.append(t("나머지 {n}건은 대기: 한 번에 {max}건까지. 위 요청을 처리한 뒤 다시 받기", n=len(wanted),
                                     max=userrun.MAX_PENDING))
             for i in wanted:
-                if i in planned:
+                if i in waiting:
                     _give_up(conn, i, now, t("열린 요청이 이미 {max}건", max=userrun.MAX_PENDING), log)
             return True
         note = _again(conn, cfg, row, now, log, auto=wanted[0] in planned)  # DB 가 잠겼으면 예외 → 다음 회차에 같은 것부터 다시
         _next_at = now + PACE_SEC if note is None else 0.0
     else:
         note = _drop_note(conn, wanted[0])  # 누른 뒤 올리기 전에 거둠
-        if wanted[0] in planned:
+        if wanted[0] in waiting:
             _give_up(conn, wanted[0], now, t("같은 파일로 더 나중에 등록한 요청이 있거나 다시 받을 수 있는 시간이 지남"), log)
     with _lock():
         if wanted[0] in _wanted:
@@ -705,8 +719,9 @@ def _again(conn, cfg, row: dict, now: float, log, auto: bool = False) -> str | N
         return changed()
     except Exception as e:  # 지금만 안 되는 이유일 수 있음 (다른 사람 요청을 처리 중인 세션 등) → 목록에 남김
         log(f"run #{row['id']} again: {type(e).__name__}: {e}")
-        if auto:
+        if auto or row["id"] in _taken(conn):
             _give_up(conn, row["id"], now, str(e), log)
+        if auto:
             return SKIPPED
         return t("{name} — 지금은 못 올림: {why}", name=_name(row), why=e)
     log(f"run #{row['id']} again → {new}")
@@ -736,7 +751,7 @@ def flush(conn, ch, now: float, log) -> None:
     from stoner import userrun
     cfg, _ = userrun.load(conn, ch.name)
     if cfg is None:
-        for i in _planned(conn):
+        for i in (*_planned(conn), *_taken(conn)):
             _give_up(conn, i, now, t("원격 실행이 꺼짐"), log)
         with _lock():
             _card = None
@@ -757,6 +772,11 @@ def flush(conn, ch, now: float, log) -> None:
                 card.asking = None
     if ids := _planned(conn):  # 이번에 닫은 것과, 다 올리기 전에 listen 이 또 다시 떠 남은 것
         _want(ids)
+    for i in _taken(conn, now - RETRY_SEC):  # 사용자가 받은 뒤 올리기 전에 listen 이 또 다시 떠 잊은 것
+        with _lock():
+            lost = i not in _wanted
+        if lost:
+            _give_up(conn, i, now, t("사용자가 다시 받으려 했지만 올리지 못함"), log)
     if _register(conn, ch, cfg, now, log):
         return  # 다 올린 뒤에 안내 글을 맞춤
     rows = expired(conn, now)

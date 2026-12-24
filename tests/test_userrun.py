@@ -3632,14 +3632,22 @@ def test_restart_does_not_make_an_old_request_look_new(benv, env):
     assert rerun.made(env.conn, new) == T0
 
 
-@pytest.mark.parametrize("when", ["before the repost", "after the repost"])
+@pytest.mark.parametrize("when", ["before the first round", "before the repost", "send fails", "after the repost"])
 def test_code_from_before_the_restart_asks_for_the_new_code(benv, env, when):
     register(env, script(env))
     rerun_round(env, T0)
     old = re.findall(r"/run (\d{6})", "\n".join(t for _, t, _ in env.ch.sent))[-1]
     userrun.reset()
-    userrun.flush(env.conn, env.ch, T0 + 60, log=quiet)
+    if when != "before the first round":
+        userrun.flush(env.conn, env.ch, T0 + 60, log=quiet)
     now = T0 + 61
+    if when == "send fails":
+        env.ch.fail = True
+        rerun_round(env, T0 + 63)
+        rerun_round(env, T0 + 66)
+        env.ch.fail = False
+        assert [x["state"] for x in opened_runs(env)] == ["requested"]
+        now = T0 + 67
     if when == "after the repost":
         now = post_all(env, T0 + 63)
     (_, r), = ingest(env, group(1, f"/run {old}"), now=now)
@@ -3747,3 +3755,42 @@ def test_changed_run_profile_is_not_posted_as_the_same_request(benv, env, monkey
     monkeypatch.setattr(userrun, "request", request)
     post_all(env, T0 + 63)
     assert opened_runs(env) == [] and "실행 프로필이 바뀌거나" in told(env)[-1]
+
+
+def test_old_codes_do_not_cancel_what_was_posted_again(benv, env):
+    for n in range(4):
+        register(env, script(env, f"{n}.sh"))
+    rerun_round(env, T0)
+    old = [p.code for p in userrun._pins.values()]
+    end = restart(env, T0 + 60)
+    assert len(opened_runs(env)) == 4
+    for n, code in enumerate(old):
+        ingest(env, group(500 + n, f"/run {code}"), now=end + n)
+    assert len(opened_runs(env)) == 4 and len(userrun._fails) == 4 - userrun.OLD_CODE_TRIES
+    for n in range(userrun.MAX_FAILS):                             # 마구 넣어 보는 것은 여전히 막음
+        ingest(env, group(600 + n, f"/run {old[0]}"), now=end + 10 + n)
+    assert opened_runs(env) == []
+
+
+@pytest.mark.parametrize("why", ["restart", "limit", "error", "posted"])
+def test_session_hears_the_outcome_when_the_user_takes_over(benv, env, monkeypatch, why):
+    """'올렸는지 알려 줄 때까지 다시 등록하지 말 것' 이라고 들은 세션은, 사용자가 먼저 눌렀어도 결과를 들어야 함."""
+    closed_by_restart(env, script(env, "a.sh"))
+    if why == "limit":
+        for n in range(userrun.MAX_PENDING - 1):
+            register(env, script(env, f"x{n}.sh"), now=T0 + 61)
+    ingest(env, group(1, "/run again"), now=T0 + 62)
+    if why == "restart":
+        userrun.reset()
+    if why == "limit":
+        register(env, script(env, "last.sh"), now=T0 + 62)
+    with monkeypatch.context() as m:
+        if why == "error":
+            m.setattr(userrun, "request", lambda *a, **k: (_ for _ in ()).throw(ValueError("지금은 안 됨")))
+        post_all(env, T0 + 63)
+        rerun_round(env, T0 + 200)
+    if why == "posted":
+        assert gave_up(env) == [] and "새 요청 #" in "".join(told(env))
+    else:
+        assert len(gave_up(env)) == 1
+    assert env.conn.execute("SELECT COUNT(*) FROM watchdog WHERE kind = ?", (rerun.AUTO_KIND,)).fetchone()[0] == 0

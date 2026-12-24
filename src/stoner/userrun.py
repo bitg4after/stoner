@@ -489,6 +489,8 @@ class _Slot:
     late_at: float | None = None       # 이어받은 실행이 제한 시간을 넘겨 처음 멈추게 한 때 (time.monotonic())
 
 
+OLD_CODE_TRIES = 3                      # listen 이 다시 뜬 뒤 옛 코드일 수 있는 입력을 실패로 세지 않는 횟수 (runask.RESTART_GRACE_TRIES 와 같음)
+_old_code_left = OLD_CODE_TRIES
 BOOT = uuid.uuid4().hex                 # 이 프로세스 (listen 이 다시 뜨면 바뀜 → 옛 코드는 무효)
 _lock = threading.RLock()
 _pins: dict[str, Pin] = {}
@@ -508,9 +510,10 @@ _shown: str | None = None               # 마지막으로 승인 요청 글에 �
 
 def reset() -> None:
     """메모리 상태를 비움 (listen 을 새로 띄운 것과 같음). 테스트용."""
-    global BOOT, _slot, _swept, _shown, _recalled
+    global BOOT, _old_code_left, _slot, _swept, _shown, _recalled
     with _lock:
         BOOT = uuid.uuid4().hex
+        _old_code_left = OLD_CODE_TRIES
         _pins.clear()
         _notes.clear()
         _warned.clear()
@@ -1796,7 +1799,12 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
 
 def _failed(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
     """맞는 코드 없음: 실패로 셈. FAIL_WINDOW 안에 MAX_FAILS 번이면 열린 요청을 모두 취소. _lock 을 잡고 부름."""
-    from stoner import oprequest, runask
+    global _old_code_left
+    from stoner import oprequest, rerun, runask
+    hint = rerun.code_hint(conn)
+    if hint and _old_code_left > 0:  # 재시작 앞의 코드일 수 있음: 몇 번까지는 실패로 세지 않음 (새로 올린 요청이 취소되지 않게)
+        _old_code_left -= 1
+        return _refuse("\n".join((t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), hint)), m)
     _fails[:] = [f for f in _fails if now - f < FAIL_WINDOW] + [now]
     if len(_fails) >= MAX_FAILS:
         n = len(_fails)
@@ -1808,8 +1816,7 @@ def _failed(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
         runask.cancel_all(t("코드 {n}번 틀림", n=n))
         oprequest.revoke_all(conn, t("코드 {n}번 틀림", n=n), now)
         return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 받기 `/run again`", n=n), m)
-    from stoner import rerun
-    return _refuse("\n".join(filter(None, (t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), rerun.code_hint(conn)))), m)
+    return _refuse("\n".join(filter(None, (t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), hint))), m)
 
 
 def _start(conn: sqlite3.Connection, m: Inbound, cfg: Config, pin: Pin, now: float) -> Hit:
