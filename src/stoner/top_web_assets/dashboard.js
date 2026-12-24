@@ -1434,7 +1434,6 @@ function renderDetail() {
   editItem.title = task ? words().editTags : editItem.textContent;
   editItem.setAttribute("aria-label", editItem.title);
   editItem.classList.toggle("task-edit-icon", task);
-  if (!task) ui.facts.before(editItem);
   if (focusedReference >= 0) (ui.references.children[focusedReference] || ui.close).focus({preventScroll: true});
   // The text and the flow of a message, and the text of a memo, are what a person opened the row for.
   const message = active === "messages" && personal, memo = active === "memos";
@@ -1455,6 +1454,7 @@ function renderDetail() {
   moreFacts.querySelector("summary").textContent = inLanguage("전달 정보", "Delivery");
   if (message && !moreFacts.contains(ui.facts)) moreFacts.append(ui.facts);
   if (!message && moreFacts.contains(ui.facts)) moreFacts.before(ui.facts);
+  if (!task) ui.facts.before(editItem);
   if (message) element("conversation").before(ui.thread);
   else moreFacts.after(ui.thread);
   if (task) fields.splice(1, 0, [tagLabel, row.facts.find(([label]) => label === tagLabel)?.[1] || words().noTags]);

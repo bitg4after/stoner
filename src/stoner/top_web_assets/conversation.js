@@ -545,7 +545,7 @@ const conversation = (() => {
   // A phone keyboard can cover Send or separate a confirmation from its choices.
   const editors = [field, get("desk-input")];
   function keepReplyVisible() {
-    if (!taskList()) return;
+    if (!current || !taskList()) return;  // a phone can send resize before dashboard.js has run
     const active = document.activeElement;
     if (editors.includes(active)) active.form.scrollIntoView({block:"nearest"});
     else if (requests.contains(active)) active.closest(".task-ask-actions")?.scrollIntoView({block:"nearest"});

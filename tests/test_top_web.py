@@ -5066,6 +5066,56 @@ def test_task_mobile_keeps_both_permission_actions_in_view(browser_api, seeded, 
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("dispatcher_page", [{"has_touch": True, "is_mobile": True}], indirect=True)
+def test_phone_shows_a_dangerous_request_to_its_buttons(browser_api, seeded, dispatcher_page):
+    """The words before the request pushed the buttons below the edge of a box that scrolls by itself."""
+    page, expect = dispatcher_page
+    page.set_viewport_size({"width": 390, "height": 844})
+    conn, tid = seeded
+    with conn:
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,danger,state,created_at,cwd) "
+                     "VALUES ('phone', 'web-sid', 'permission', 'Bash', 'rm -rf build dist " + "&& python -m build --outdir dist " * 6 + "', "
+                     "'rm -rf', 'sent', ?, '/tmp/shop-api')", (time.time() - 5,))
+    page.reload()
+    page.locator(f'#rows [data-id="{tid}"] .row-title').tap()
+    requests = page.locator("#reply-requests")
+    expect(requests.locator(".task-ask-allow")).to_be_visible()
+    assert requests.evaluate("el => el.scrollHeight <= el.clientHeight + 1")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("dispatcher_page", [{"has_touch": True, "is_mobile": True}], indirect=True)
+def test_a_resize_before_the_page_is_ready_is_not_an_error(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page  # the fixture fails on any page error
+    page.set_viewport_size({"width": 390, "height": 844})
+
+    def late(route):
+        time.sleep(.4)
+        route.continue_()
+    page.route("**/dashboard.js*", late)
+    page.add_init_script("setInterval(() => visualViewport.dispatchEvent(new Event('resize')), 20)")
+    page.reload()
+    expect(page.locator("#rows .row-title").first).to_be_visible()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_memo_can_be_edited_after_a_message(browser_api, seeded, dispatcher_page):
+    """The button went into the closed details of the message and stayed there."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    with conn:
+        memo.add(conn, "Note\nText of the note", time.time(), notify=False)
+        mailbox.send(conn, kind="event", sender="web-sid", to_type="session", to_value="desk", subject="Subject", body="B", now=time.time())
+    page.evaluate("openView('messages')")
+    page.locator("#rows .row-title").first.click()
+    expect(page.locator("#more-facts")).to_be_visible()
+    page.evaluate("openView('memos')")
+    page.locator("#rows .row-title").first.click()
+    expect(page.locator("#message-text")).to_contain_text("Text of the note")
+    expect(page.locator("#edit-item")).to_be_visible()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_history_filters_restore_without_pushing_each_keystroke(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
     find = page.locator
