@@ -1439,9 +1439,9 @@ function renderNews(rows) {
   const box = element("watch-news");
   box.hidden = !rows;
   if (!rows) return box.replaceChildren();
-  const labels = language === "ko" ? ["소식함", "긴급", "업무", "요약 전", "무시"] :
-    ["News", "Urgent", "Work", "Pending", "Ignored"];
-  const groups = ["urgent", "work", "pending", "ignore"].map(category => rows.filter(r => r.category === category));
+  const labels = language === "ko" ? ["소식함", "긴급", "업무", "요약 전", "무시", "요약 못 함"] :
+    ["News", "Urgent", "Work", "Pending", "Ignored", "Could not summarize"];
+  const groups = ["urgent", "work", "pending", "ignore", "failed"].map(category => rows.filter(r => r.category === category));
   box.replaceChildren(node("summary", labels[0] + " · " + groups.map((g, i) => labels[i + 1] + " " + g.length).join(" · ")));
   groups.forEach((group, i) => {
     for (const row of group) {

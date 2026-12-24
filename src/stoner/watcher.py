@@ -1,5 +1,6 @@
 """Usage-based, read-only polling for the dispatcher. Never route observations through ingress."""
 from contextlib import closing
+import hashlib
 import json
 import os
 import re
@@ -93,10 +94,7 @@ def jira(old):
 
 def collect(conn, source, old, now):
     if source == "slack":
-        if news.enabled(conn):
-            allow = set(filter(None, map(str.strip, store.get_setting(conn, "news_dm_allow", "").split(","))))
-            return slack(old, now, allow)
-        return slack(old, now)
+        return slack(old, now, digest=news.enabled(conn))
     removed = {}
     if source == "local":
         items = local(conn, now)
@@ -114,7 +112,7 @@ def collect(conn, source, old, now):
             change = f"{before} → {value}" if before else value
             if digest_pr and not re.search(r"\b(APPROVED|CHANGES_REQUESTED|MERGED|CI failed)\b", value):
                 url = f"https://github.com/{source[3:]}/pull/{key}"
-                lines.append((f"{url}:{now}", url, f"PR #{key} · {change}"[:500]))
+                lines.append((f"{url}:{now}", url, f"PR #{key} · {change}"[:500], False))
             else:
                 lines.append(f"{key} · {change}"[:180])
     return items, lines
@@ -135,7 +133,7 @@ def poll(conn, source, now, batch, *, automatic=False):
             return  # Another listener already advanced the snapshot.
         queued = [(*item, now) for item in lines if isinstance(item, tuple)]
         if queued:
-            conn.executemany("INSERT OR IGNORE INTO watch_news(event_key,url,content,received) VALUES (?,?,?,?)", queued)
+            conn.executemany("INSERT OR IGNORE INTO watch_news(event_key,url,content,is_dm,received) VALUES (?,?,?,?,?)", queued)
             lines = [item for item in lines if isinstance(item, str)]
         for i in range(0, len(lines), batch):
             mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
@@ -262,7 +260,7 @@ def _search(web, query):
         page += 1
 
 
-def slack(old, now, allow=None):
+def slack(old, now, *, digest=False):
     from datetime import date
     from urllib.parse import parse_qs, urlsplit
 
@@ -289,23 +287,28 @@ def slack(old, now, allow=None):
         if msg.get("user") == uid or key in seen or not cutoff < float(ts) <= now:
             return
         url = f"{auth['url'].rstrip('/')}/archives/{channel}/p{ts.replace('.', '')}"
-        if allow is not None:
+        dm = kind == "DM" or channel.startswith("D") or msg.get("channel", {}).get("is_im", False)
+        if dm:
+            marker = hashlib.sha256(key.encode()).hexdigest()
+            if marker in seen:
+                return
+        if digest:
             text = msg.get("text") or ""
-            if kind == "DM" or channel.startswith("D") or msg.get("channel", {}).get("is_im"):
+            if dm:
+                key = marker
+                kind = "DM"
                 if msg.get("bot_id") or msg.get("subtype") == "bot_message":
-                    return
-                if channel not in allow and msg.get("user") not in allow:
                     return
                 if bot is None:
                     token = bot_token()
                     bot = SlackWeb(token).call("auth.test")["user_id"] if token else ""
                 if bot and msg.get("user") == bot:
                     return
-            if re.search(rf"<@{re.escape(uid)}(?:[|][^>]*)?>", text):
+            elif re.search(rf"<@{re.escape(uid)}(?:[|][^>]*)?>", text):
                 kind = "mention"
         seen[key] = float(ts)
-        if allow is not None and kind != "mention":
-            lines.append((url, url, f"{kind} · {text[:2000]}"))
+        if digest and kind != "mention":
+            lines.append((key if dm else url, url, f"{kind} · {text[:2000]}", dm))
         else:
             lines.append(f"{kind} · {url}")
 

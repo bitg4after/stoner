@@ -11,6 +11,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_news (
     id INTEGER PRIMARY KEY,
     event_key TEXT NOT NULL UNIQUE,
+    is_dm INTEGER NOT NULL DEFAULT 0,
     url TEXT NOT NULL,
     content TEXT NOT NULL,
     received REAL NOT NULL,

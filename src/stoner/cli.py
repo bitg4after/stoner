@@ -20,7 +20,6 @@ from stoner import sync as sync_mod
 
 _EN = {
     "소식함 켜기 (on | off, 기본 off)": "Enable news digest (on | off, default off)",
-    "소식함에 넣을 Slack DM 사용자·채널 ID (쉼표 구분, 기본 없음)": "Slack DM user or channel IDs (comma-separated, default none)",
     "소식함 요약 명령 (기본 claude -p --model sonnet)": "News command (default claude -p --model sonnet)",
     "권한 생략 모드: auto(기본, 승인된 폴더에서 자동) | explicit(--bypass 를 쓸 때만)":
         "worker permission mode: auto (default, automatic in approved directories) | explicit (requires --bypass)",
@@ -1300,7 +1299,6 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in engine_capabilities.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in engine_contract.SETTINGS.items()},
                "news_digest": "소식함 켜기 (on | off, 기본 off)",
-               "news_dm_allow": "소식함에 넣을 Slack DM 사용자·채널 ID (쉼표 구분, 기본 없음)",
                "news_summarizer": "소식함 요약 명령 (기본 claude -p --model sonnet)",
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
