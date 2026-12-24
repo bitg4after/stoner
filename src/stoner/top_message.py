@@ -46,6 +46,7 @@ def decides(text):
 
 def brief(text):
     """Short enough to be a yes or a no in words that no list has ("좋습니다", "sounds good"). A question is not."""
+    text = unicodedata.normalize("NFC", text)
     return len(text) <= 20 and len(text.split()) <= 3 and not re.search(r"[?\uff1f\n]", text)
 
 
@@ -262,7 +263,9 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
     if dispatch is None:
         check_decision(conn, sid, body, prompted, sure)
         if at_prompt(conn, sid):  # read after a denial, it must not pass for a permission
-            subject = not_the_answer()
+            said = not_the_answer()
+            own = subject and subject != said and not body.strip().startswith(subject)  # `stoner top` gives the first words
+            subject = f"{said} · {subject}" if own else said
     question = (quote or bound.get("question")) if bound else None
     # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
     # aside: the board shows the question in its own box, and says that this text is not the answer.

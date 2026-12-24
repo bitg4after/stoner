@@ -2880,6 +2880,11 @@ ui["edit-form"].addEventListener("submit", async event => {
     if (!editContext.recipient) return editError("invalid");
     payload = {to: editContext.recipient, subject: values.subject, body: values.body};
     if (editContext.replyTo) payload.replyTo = editContext.replyTo;
+    const {asked} = editContext;  // whether these words are meant for the prompt
+    if (asked && asked.body === payload.body && asked.to === payload.to) {
+      if (Date.now() - asked.at < 1500) return;  // a double press is not a second thought
+      payload.sure = true;
+    }
   }
   saving = true;
   ui["save-edit"].disabled = true;
@@ -2890,6 +2895,7 @@ ui["edit-form"].addEventListener("submit", async event => {
     const path = savingNote ? "/api/dispatcher/memo" : `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}${editingState ? "/state" : ""}`;
     const {ok, result} = await postWrite(path, payload, editContext.requestId);
     if (!ok) {
+      if (result.error === "maybeDecision") Object.assign(editContext, {asked: {body: payload.body, to: payload.to, at: Date.now()}, requestId: crypto.randomUUID()});
       return editError(result.error, view === "settings" && result.detail
         ? `${words()[result.error] || words().saveFailed} · ${result.detail}` : result.detail);
     }

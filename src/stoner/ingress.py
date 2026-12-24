@@ -804,7 +804,9 @@ def _to_session(conn, m: Inbound, to_type: str, to_value: str, text: str, now: f
     """작업 세션 주소로 보냄 → (메시지 ID, 사용자에게 붙일 안내). 확인창 앞이면 답이 아니라고 적어 보냄: 거부한 뒤에 읽어도 허락이 되지 않게."""
     from stoner import top_message
     asks = _asks_permission(conn, m, to_type, to_value)
-    msg_id = _send(conn, m, to_type, to_value, text, now, subject=top_message.not_the_answer() if asks else None)
+    # 여럿이 읽는 주소(agent·ticket·worktree)에는 제목을 안 붙임: 묻고 있지 않은 세션이 먼저 읽을 수 있음
+    subject = top_message.not_the_answer() if asks and to_type in ("session", "role") else None
+    msg_id = _send(conn, m, to_type, to_value, text, now, subject=subject)
     still = _still_open(conn, m, text)
     if asks and not still and not m.forwarded and top_message.brief(text):
         still = "\n" + t("보낸 글로는 허용·거부되지 않음 — 떠 있는 확인창은 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")

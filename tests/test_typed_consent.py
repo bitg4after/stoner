@@ -500,3 +500,62 @@ def test_telegram_says_that_a_short_text_is_no_answer(telegram, linked):
     close(conn)
     (_, routed), = ingest(conn, channel, msg(3, say("좋습니다"), author="42"), now=time.time())
     assert "허용" not in routed.reply and conn.execute(subject).fetchone()[0] is None
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_message_window_asks_too_and_keeps_the_subject(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    prompt(conn)
+    page.reload()
+    page.evaluate("openEditor('messages', {id: 'web-sid'})")
+    body, send = page.locator('#edit-form [name="body"]'), page.locator("#save-edit")
+    page.locator('#edit-form [name="subject"]').fill("Order of the release")
+    body.fill("lgtm")
+    send.click()
+    expect(page.locator("#edit-error")).to_contain_text("press Send again")
+    send.click()  # a double press is not a second thought
+    page.wait_for_timeout(1600)
+    assert mail(conn) == []
+    body.fill("looks fine")  # other words are asked about again
+    send.click()
+    page.wait_for_timeout(1700)
+    assert mail(conn) == []
+    send.click()
+    expect(page.locator("#edit-form")).to_be_hidden()
+    assert mail(conn) == ["looks fine"]
+    assert conn.execute("SELECT subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone()[0] \
+        == "Not the answer to what you are asking · Order of the release"
+
+
+def test_the_terminal_dashboard_asks_again_when_another_prompt_came(terminal):
+    conn, app, _ = terminal
+    prompt(conn)
+    app.message_session("web-sid")
+    for key in "lgtm\n":
+        app.compose_key(key)
+    close(conn)
+    app.told_closed = ("lgtm", time.time() - 2)
+    prompt(conn, token="p2", now=time.time() - 1)
+    app.compose_key("\n")
+    assert not mail(conn) and "send again" in app.message
+
+
+def test_a_message_that_waits_for_codex_says_that_it_is_no_answer(owner):
+    m, sent = start(owner)
+    m.read(command(m))
+    item = m.post({**m.target(), "mode": "queue", "body": "sounds good", "sure": True})
+    assert m.queued[1].splitlines() == [f"[{top_message.not_the_answer()}]", "sounds good"]
+    assert m.queued[0]["id"] == item["id"] and m.queued[0]["body"] == "sounds good"  # the page shows what was written
+
+
+def test_an_address_that_many_read_has_no_such_title(telegram):
+    conn, channel = telegram
+    prompt(conn)
+    ingest(conn, channel, msg(1, "/to agent:codex dist 는 남겨 두고 build 만 지워 줘", author="42"), now=time.time())
+    assert conn.execute("SELECT to_type, subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone() == ("agent", None)
+
+
+def test_a_short_text_in_decomposed_hangul():
+    import unicodedata
+    assert top_message.brief(unicodedata.normalize("NFD", "그대로 진행하시면 됩니다"))

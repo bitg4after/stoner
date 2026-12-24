@@ -150,7 +150,8 @@ class Thread:
         can_steer = mode == "steer" and self.turn and not self.pending
         if mode == "queue" and self.turn and not self.queued:
             item = self._record(body, "queued", True)
-            self.queued = (item, body)
+            asked = any(card["kind"] == "permission" for card in self.pending.values())  # it is read after the answer, also after a denial
+            self.queued = (item, f"[{top_message.not_the_answer()}]\n{body}" if asked else body)
         elif can_start or can_steer:
             item = self._record(body, "pending", True)
             self._turn(item, body, steer=mode == "steer", plan=mode == "plan")

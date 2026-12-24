@@ -2846,6 +2846,11 @@ class App:
         return (text != told or conn.execute("SELECT 1 FROM remote_ask WHERE session_id=? AND kind='permission' AND created_at>?", (sid, at)).fetchone()
                 is not None) and top_message.prompted_since(conn, sid, self.writing_since)
 
+    def sure(self, conn, sid: str, text: str) -> bool:
+        """Whether the user was asked about these words, and no other prompt came since."""
+        told, at = self.told_closed
+        return text == told and not conn.execute("SELECT 1 FROM remote_ask WHERE session_id=? AND kind='permission' AND created_at>?", (sid, at)).fetchone()
+
     def send_compose(self) -> None:
         c = self.compose
         text = c["text"].strip()
@@ -2882,7 +2887,7 @@ class App:
                     with conn:
                         mid, wake = top_message.send(conn, c["sid"], text, time.time(), subject=text[:40],
                                                      reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"),
-                                                     prompted=self.prompted(conn, c["sid"], text), sure=text == self.told_closed[0])
+                                                     prompted=self.prompted(conn, c["sid"], text), sure=self.sure(conn, c["sid"], text))
                     answered = conn.execute("SELECT json_extract(payload, '$.answered.task') FROM event_log WHERE kind = 'top_message' "
                                             "AND summary = ? ORDER BY rowid DESC LIMIT 1", (mid,)).fetchone()[0]
                 else:
@@ -2895,7 +2900,7 @@ class App:
                     ).fetchone():
                         self.message = t("확인 대기·보호 세션에는 직접 입력할 수 없음")
                         return
-                    top_message.check_decision(conn, sid, text, self.prompted(conn, sid, text), text == self.told_closed[0])
+                    top_message.check_decision(conn, sid, text, self.prompted(conn, sid, text), self.sure(conn, sid, text))
             except top_message.PromptClosed:
                 self.told_closed = (text, time.time())  # the same words again are a message
                 self.message = t("확인창이 닫혀 보내지 않음 · 다시 보내면 메시지로 감 · 초안 유지")
