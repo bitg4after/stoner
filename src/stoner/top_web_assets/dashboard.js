@@ -69,6 +69,7 @@ const labels = {
     availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
     recommendedSessions: "추천 세션", recentActivity: "최근 활동 순", searchResults: "검색 결과",
     invalid: "입력값을 확인해 주세요.", decideInPrompt: "보내지 않았습니다. 허용과 거부는 메시지가 아니라 확인창에서 답하세요.",
+    maybeDecision: "아직 보내지 않았습니다. 허용이나 거부라면 확인창에서 답하세요. 작업자에게 할 말이면 한 번 더 보내세요.",
     promptClosed: "확인창이 닫혀 보내지 않았습니다. 다시 보내면 메시지로 갑니다.", conflict: "다른 곳에서 수정된 항목. 닫은 뒤 다시 열어 주세요.",
     missingRow: "해당 항목을 찾을 수 없음.", protected: "보호된 항목은 웹에서 편집할 수 없음.",
     writeDenied: "서버에 DB 쓰기 권한이 없어 저장하지 못함.",
@@ -170,6 +171,7 @@ const labels = {
     availableTags: "Available tags", noTagMatch: "No matching tags",
     recommendedSessions: "Suggested sessions", recentActivity: "By recent activity", searchResults: "Search results",
     invalid: "Check the entered values.", decideInPrompt: "Not sent. Allow or deny in the prompt, not in a message.",
+    maybeDecision: "Not sent yet. To allow or deny, use the prompt. To send this as a message, press Send again.",
     promptClosed: "Not sent: the prompt has closed. Send again to send it as a message.", conflict: "This item changed elsewhere. Close and reopen the editor.",
     missingRow: "This item is unavailable.", protected: "This item is protected from web edits.",
     writeDenied: "The server does not have permission to write to the database.",
@@ -3030,6 +3032,11 @@ ui["edit-form"].addEventListener("submit", async event => {
     if (!editContext.recipient) return editError("invalid");
     payload = {to: editContext.recipient, subject: values.subject, body: values.body};
     if (editContext.replyTo) payload.replyTo = editContext.replyTo;
+    const {asked} = editContext;  // whether these words are meant for the prompt
+    if (asked && asked.body === payload.body && asked.to === payload.to) {
+      if (Date.now() - asked.at < 1500) return;  // a double press is not a second thought
+      payload.sure = true;
+    }
   }
   saving = true;
   ui["save-edit"].disabled = true;
@@ -3040,6 +3047,7 @@ ui["edit-form"].addEventListener("submit", async event => {
     const path = savingNote ? "/api/dispatcher/memo" : `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}${editingState ? "/state" : ""}`;
     const {ok, result} = await postWrite(path, payload, editContext.requestId);
     if (!ok) {
+      if (result.error === "maybeDecision") Object.assign(editContext, {asked: {body: payload.body, to: payload.to, at: Date.now()}, requestId: crypto.randomUUID()});
       return editError(result.error, view === "settings" && result.detail
         ? `${words()[result.error] || words().saveFailed} · ${result.detail}` : result.detail);
     }

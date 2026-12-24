@@ -5,8 +5,11 @@ import re
 import time
 import unicodedata
 
-from stoner import assignment, lanes, mailbox, shared, tasks, waittab
+from stoner import assignment, i18n, lanes, mailbox, shared, tasks, waittab
 
+_NOTICES = {"지금 묻고 있는 것의 답이 아님": "Not the answer to what you are asking",
+            "방금 닫힌 확인창의 답이 아님": "Not the answer to the prompt that just closed"}
+t = i18n.translator(_NOTICES)
 DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
 
 
@@ -20,8 +23,17 @@ _DECISION = re.compile(
 _REPEATED = re.compile(r"\b(네|예|응|넵|ㅇㅋ)\1+\b")
 
 
+# What a request says of its writer, not of the message (check_decision). A retry may differ in it.
+WRITER = ("prompted", "sure")
+JUST_CLOSED = 600  # seconds in which a message that was written at a prompt is told apart from its answer
+
+
 class DecideInPrompt(Exception):
     """The session waits at a permission prompt and the text is only a yes or a no: it belongs in the prompt."""
+
+
+class MaybeDecision(DecideInPrompt):
+    """The session waits at a permission prompt and the text is so short that it may be meant as the answer. Ask once."""
 
 
 class PromptClosed(DecideInPrompt):
@@ -33,6 +45,31 @@ def decides(text):
         return False
     words = re.sub(r"[^\w\s👍👌✅❌]", " ", unicodedata.normalize("NFC", text)).strip()  # "네!", "허용。", "「ok」"
     return _DECISION.fullmatch(_REPEATED.sub(r"\1", words)) is not None
+
+
+def brief(text):
+    """Short enough to be a yes or a no in words that no list has ("좋습니다", "sounds good"). A question is not."""
+    text = unicodedata.normalize("NFC", text)
+    return len(text) <= 20 and len(text.split()) <= 3 and not re.search(r"[?\uff1f\n]", text)
+
+
+def not_the_answer():
+    """The subject of a message that arrives while the agent asks something else. It would take "yes, looks good" for the answer."""
+    return t("지금 묻고 있는 것의 답이 아님")
+
+
+def own_subject(subject):
+    """A subject without that notice: it is for the agent that reads the message, and no name for the work."""
+    for notice in (text for pair in _NOTICES.items() for text in pair):
+        if subject and (subject + " · ").startswith(notice + " · "):
+            return subject[len(notice) + 3:] or None
+    return subject
+
+
+def prompt_after(conn, sid, at):
+    """Whether a permission prompt opened after that. A prompt that no channel was told of has only its wait."""
+    return conn.execute("SELECT 1 FROM remote_ask WHERE session_id=?1 AND kind='permission' AND created_at>?2 UNION ALL "
+                        "SELECT 1 FROM session_wait WHERE session_id=?1 AND reason='permission' AND since>?2", (sid, at)).fetchone() is not None
 
 
 def at_prompt(conn, sid):
@@ -55,9 +92,13 @@ def prompted_since(conn, sid, since):
                         "AND MAX(created_at, COALESCE(answered_at, 0), COALESCE(closed_at, 0))>=?2", (sid, since)).fetchone() is not None
 
 
-def check_decision(conn, sid, text, prompted=False):
-    """Refuse a bare yes or no while the session waits for a permission. prompted: the writer had a prompt in view."""
+def check_decision(conn, sid, text, prompted=False, sure=False):
+    """Refuse a bare yes or no while the session waits for a permission. prompted: the writer had a prompt in view.
+    sure: the writer was asked about this short text and said that it is a message."""
+    text = text.strip()
     if not decides(text):
+        if not sure and brief(text) and at_prompt(conn, sid):
+            raise MaybeDecision
         return
     if at_prompt(conn, sid):
         raise DecideInPrompt
@@ -224,7 +265,7 @@ def check(conn, sid, reply_to=None, bound=None, quote=None, aside=False):
 
 
 def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None,
-         dispatch=None, wait_since=None, aside=False, prompted=False):
+         dispatch=None, wait_since=None, aside=False, prompted=False, sure=False):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
     assignment.begin(conn)
     # Beside a question (the board), a quote only names a message: it is no thread, so it may be from work that has ended.
@@ -237,7 +278,13 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         raise StaleTarget
     # The dispatcher asks its own yes/no questions in chat, so what is sent through its panel stays a message.
     if dispatch is None:
-        check_decision(conn, sid, body, prompted)
+        check_decision(conn, sid, body, prompted, sure)
+        # Read after a denial, it must not pass for a permission. The prompt may have closed while it was written.
+        said = not_the_answer() if at_prompt(conn, sid) else \
+            t("방금 닫힌 확인창의 답이 아님") if (prompted or sure) and prompted_since(conn, sid, now - JUST_CLOSED) else None
+        if said:
+            own = own_subject(subject)
+            subject = f"{said} · {own}" if own else said
     question = (quote or bound.get("question")) if bound else None
     # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
     # aside: the board shows the question in its own box, and says that this text is not the answer.

@@ -27,6 +27,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A task that you have just answered is shown as "Answered", not as "Stopped".
 - A message between two sessions of this computer can be read where you open it, in a paired browser. Messages from a channel, from another computer, from an unverified sender or of a protected session stay hidden.
 - An open memo shows the exact time it was written, also on a phone.
+- A short text that you send while a permission prompt waits, such as "sounds good", is asked about once: answer in the prompt, or send it again as a message. This applies to the web and `stoner top`. In a channel it is sent, and the reply says that nothing was allowed.
+- A message that arrives while the worker waits at a permission prompt is titled "Not the answer to what you are asking", so that it does not pass for a permission after you deny. If the prompt closed while you were writing, the title is "Not the answer to the prompt that just closed".
 
 ## [0.2.26] - 2026-12-24
 

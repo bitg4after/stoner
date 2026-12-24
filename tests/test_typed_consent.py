@@ -428,6 +428,9 @@ def test_a_decision_is_not_sent_or_queued_for_codex(owner):
     with pytest.raises(top_web_write.Rejected) as refused:
         m.post({**m.target(), "mode": "queue", "body": "허용"})
     assert refused.value.args[1] == "decideInPrompt" and not m.queued
+    with pytest.raises(top_web_write.Rejected) as refused:
+        m.post({**m.target(), "mode": "queue", "body": "sounds good"})
+    assert refused.value.args[1] == "maybeDecision" and not m.queued
     m.post({**m.target(), "mode": "queue", "body": "Then write the notes"})
     assert m.queued
     token, = m.pending
@@ -436,3 +439,227 @@ def test_a_decision_is_not_sent_or_queued_for_codex(owner):
         m.post({**m.target(), "mode": "steer", "body": "허용", "prompted": True})
     assert refused.value.args[1] == "promptClosed"
     m.post({**m.target(), "mode": "steer", "body": "허용"})
+
+
+SHORT = ["좋습니다", "그렇게 해 주세요", "sounds good", "lgtm", "멈춰", "옵션 1", "confirmed"]
+LONGER = ["지우지 말고 build 폴더만 옮겨 줘", "왜?", "테스트 먼저 돌려 보고 결과 알려 줘"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_a_short_text_in_front_of_a_prompt_is_asked_about_once(browser_api, seeded):
+    conn, _ = seeded
+    prompt(conn)
+    for text in SHORT:
+        assert post(browser_api, "web-sid", text)[:2] == (409, {"error": "maybeDecision"}), text
+    assert mail(conn) == []
+    for text in LONGER:
+        assert post(browser_api, "web-sid", text)[0] == 200, text
+    assert post(browser_api, "web-sid", "좋습니다", sure=True)[0] == 200
+    assert post(browser_api, "web-sid", "허용", sure=True)[:2] == (409, {"error": "decideInPrompt"})
+    assert post(browser_api, "web-sid", "좋습니다", sure="yes")[0] == 400
+    assert mail(conn) == [*LONGER, "좋습니다"]
+    assert {row[0] for row in conn.execute("SELECT subject FROM message WHERE sender = 'user' AND to_value = 'web-sid'")} \
+        == {"Not the answer to what you are asking"}
+    close(conn)
+    assert post(browser_api, "web-sid", "좋습니다")[0] == 200
+    assert conn.execute("SELECT subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_page_asks_what_a_short_text_is(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    prompt(conn)
+    page.reload()
+    page.locator(f'#rows [data-id="{tid}"] .row-title').click()
+    field = page.locator("#reply-body")
+    field.fill("좋습니다")
+    field.press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text("press Send again")
+    field.press("Enter")  # a double press is not a second thought
+    page.wait_for_timeout(300)
+    assert field.input_value() == "좋습니다" and mail(conn) == []
+    page.wait_for_timeout(1500)
+    field.fill("그렇게 해")  # other words are asked about again
+    field.press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text("press Send again")
+    page.wait_for_timeout(1600)
+    field.press("Enter")
+    expect(field).to_have_value("")
+    assert mail(conn) == ["그렇게 해"]
+
+
+def test_the_terminal_dashboard_asks_what_a_short_text_is(terminal):
+    conn, app, _ = terminal
+    prompt(conn)
+    app.message_session("web-sid")
+    for key in "lgtm\n":
+        app.compose_key(key)
+    assert app.compose["text"] == "lgtm" and "send again" in app.message and not mail(conn)
+    app.compose_key("\n")
+    assert not mail(conn)
+    app.told_closed = (app.told_closed[0], time.time() - 2)
+    app.compose_key("\n")
+    assert mail(conn) == ["lgtm"]
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_telegram_says_that_a_short_text_is_no_answer(telegram, linked):
+    from stoner import direct
+    conn, channel = telegram
+    if linked:
+        with conn:
+            direct.link(conn, "telegram", "55", "web-sid", time.time())
+    say = (lambda text: text) if linked else (lambda text: "/to session:web-sid " + text)
+    subject = "SELECT subject FROM message WHERE to_value = 'web-sid' ORDER BY rowid DESC LIMIT 1"
+    prompt(conn)
+    (_, routed), = ingest(conn, channel, msg(1, say("좋습니다"), author="42"), now=time.time())
+    assert routed.status == "routed" and "허용·거부되지 않음" in channel.sent[-1][1]
+    assert conn.execute(subject).fetchone()[0] == "지금 묻고 있는 것의 답이 아님"
+    (_, routed), = ingest(conn, channel, msg(2, say("dist 는 남겨 두고 build 만 지워 줘"), author="42"), now=time.time())
+    assert "허용" not in routed.reply and conn.execute(subject).fetchone()[0] == "지금 묻고 있는 것의 답이 아님"
+    close(conn)
+    (_, routed), = ingest(conn, channel, msg(3, say("좋습니다"), author="42"), now=time.time())
+    assert "허용" not in routed.reply and conn.execute(subject).fetchone()[0] is None
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_the_message_window_asks_too_and_keeps_the_subject(browser_api, seeded, dispatcher_page):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    prompt(conn)
+    page.reload()
+    page.evaluate("openEditor('messages', {id: 'web-sid'})")
+    body, send = page.locator('#edit-form [name="body"]'), page.locator("#save-edit")
+    page.locator('#edit-form [name="subject"]').fill("Order of the release")
+    body.fill("lgtm")
+    send.click()
+    expect(page.locator("#edit-error")).to_contain_text("press Send again")
+    send.click()  # a double press is not a second thought
+    page.wait_for_timeout(1600)
+    assert mail(conn) == []
+    body.fill("looks fine")  # other words are asked about again
+    send.click()
+    page.wait_for_timeout(1700)
+    assert mail(conn) == []
+    send.click()
+    expect(page.locator("#edit-form")).to_be_hidden()
+    assert mail(conn) == ["looks fine"]
+    assert conn.execute("SELECT subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone()[0] \
+        == "Not the answer to what you are asking · Order of the release"
+
+
+def test_the_terminal_dashboard_asks_again_when_another_prompt_came(terminal):
+    conn, app, _ = terminal
+    prompt(conn)
+    app.message_session("web-sid")
+    for key in "lgtm\n":
+        app.compose_key(key)
+    close(conn)
+    app.told_closed = ("lgtm", time.time() - 2)
+    prompt(conn, token="p2", now=time.time() - 1)
+    app.compose_key("\n")
+    assert not mail(conn) and "send again" in app.message
+
+
+def test_a_message_that_waits_for_codex_says_that_it_is_no_answer(owner):
+    m, _ = start(owner)
+    m.read(command(m))
+    m.post({**m.target(), "mode": "queue", "body": "sounds good", "sure": True})
+    assert m.queued[1].splitlines() == [f"[{top_message.not_the_answer()}]", "sounds good"]
+    assert m.queued[0]["subject"] == "sounds good"  # the page shows what was written
+
+
+def test_an_address_that_many_read_has_no_such_title(telegram):
+    conn, channel = telegram
+    prompt(conn)
+    ingest(conn, channel, msg(1, "/to agent:codex dist 는 남겨 두고 build 만 지워 줘", author="42"), now=time.time())
+    assert conn.execute("SELECT to_type, subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone() == ("agent", None)
+
+
+def test_a_short_text_in_decomposed_hangul():
+    import unicodedata
+    assert top_message.brief(unicodedata.normalize("NFD", "그대로 진행하시면 됩니다"))
+
+
+CLOSED = "Not the answer to the prompt that just closed"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("asked", ["좋습니다", "허용", None])
+def test_what_was_written_at_a_prompt_does_not_pass_for_consent_after_it_was_denied(browser_api, seeded, dispatcher_page, asked):
+    """asked: the text was held back once before the prompt closed. None: the prompt closes while the text is written."""
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    prompt(conn)
+    page.reload()
+    page.locator(f'#rows [data-id="{tid}"] .row-title').click()
+    field = page.locator("#reply-body")
+    text = asked or "좋습니다"
+    field.fill(text)
+    if asked:
+        field.press("Enter")
+        expect(page.locator("#reply-status")).to_contain_text("Not sent")
+        page.wait_for_timeout(1600)
+    close(conn)
+    field.press("Enter")
+    if asked == "허용":
+        expect(page.locator("#reply-status")).to_contain_text("the prompt has closed")
+        page.wait_for_timeout(1600)
+        field.press("Enter")
+    expect(field).to_have_value("")
+    assert conn.execute("SELECT body, subject FROM message WHERE sender='user'").fetchall() == [(text, CLOSED)]
+
+
+def test_only_a_text_that_was_written_at_the_prompt_says_so(seeded):
+    conn, _ = seeded
+    prompt(conn)
+    close(conn)
+    now, subject = time.time(), "SELECT subject FROM message ORDER BY rowid DESC LIMIT 1"
+    top_message.send(conn, "web-sid", "The next one", now)
+    assert conn.execute(subject).fetchone()[0] is None
+    top_message.send(conn, "web-sid", "Written long ago", now + 700, prompted=True)
+    assert conn.execute(subject).fetchone()[0] is None
+    top_message.send(conn, "web-sid", "Written at the prompt", now, prompted=True)
+    assert conn.execute(subject).fetchone()[0] == CLOSED
+
+
+def test_the_terminal_dashboard_sees_a_prompt_that_no_channel_was_told_of(terminal):
+    conn, app, _ = terminal
+
+    def opened(at):
+        with conn:
+            conn.execute("INSERT INTO session_wait(session_id, reason, since, tool_use_id) VALUES('web-sid', 'permission', ?1, 'k' || ?1) "
+                         "ON CONFLICT(session_id) DO UPDATE SET since=excluded.since, tool_use_id=excluded.tool_use_id, cleared_at=NULL", (at,))
+    opened(time.time() - 5)
+    app.message_session("web-sid")
+    for key in "lgtm\n":
+        app.compose_key(key)
+    app.told_closed = ("lgtm", time.time() - 2)
+    opened(time.time() - 1)
+    app.compose_key("\n")
+    assert not mail(conn) and "send again" in app.message
+
+
+def test_the_notice_names_no_work(telegram):
+    from stoner import direct, lanes, mailbox
+    conn, channel = telegram
+    with conn:
+        direct.link(conn, "telegram", "55", "web-sid", time.time())
+        mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid", subject="Fix the login page", body="b",
+                     sender_verified=True, now=time.time() - 60)
+    prompt(conn)
+    ingest(conn, channel, msg(1, "dist 는 남겨 두고 build 만 지워 줘", author="42"), now=time.time())
+    assert lanes.summary(conn, "web-sid") == "dist 는 남겨 두고 build 만 지워 줘"  # as without the notice
+    assert top_message.own_subject("지금 묻고 있는 것의 답이 아님 · Order") == "Order" and top_message.own_subject(CLOSED) is None
+    assert top_message.own_subject("Order") == "Order" and top_message.own_subject(None) is None
+
+
+def test_a_message_of_the_terminal_dashboard_keeps_its_first_words_in_the_list(terminal):
+    conn, app, _ = terminal
+    prompt(conn)
+    app.message_session("web-sid")
+    for key in "Please keep the dist folder\n":
+        app.compose_key(key)
+    assert conn.execute("SELECT subject FROM message ORDER BY rowid DESC LIMIT 1").fetchone()[0] \
+        == "Not the answer to what you are asking · Please keep the dist folder"
