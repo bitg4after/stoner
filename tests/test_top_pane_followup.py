@@ -132,22 +132,62 @@ def _pick(page, name):
     return recipient.input_value()
 
 
-def test_kept_text_belongs_to_whom_it_was_written_for(filled):
+def test_kept_text_comes_back_with_the_recipient_it_was_written_for(filled):
     page, expect, _, _ = filled("messages")
-    body, recipient = page.locator('#edit-fields [name="body"]'), page.locator('#edit-fields [name="recipient_query"]')
-    page.evaluate("openEditor('messages', {id: 'web-sid'})")
+    body, recipient, send = page.locator('#edit-fields [name="body"]'), page.locator('#edit-fields [name="recipient_query"]'), page.locator("#save-edit")
+    start = "openEditor('messages', {id: 'web-sid'})"
+    page.evaluate(start)
     expect(recipient).to_have_value("Web task")
-    other = _pick(page, "Disp")
-    assert other != "Web task"
+    recipient.fill("Disp")  # no one is picked yet
     body.fill("For the other one")
     page.keyboard.press("Escape")
-    page.evaluate("openEditor('messages', {id: 'web-sid'})")
-    expect(recipient).to_have_value("Web task")
-    expect(body).to_have_value("")
-    page.keyboard.press("Escape")
-    page.evaluate("openEditor('messages', {id: 'desk'})")
+    page.evaluate(start)
+    expect(body).to_have_value("For the other one")
+    page.wait_for_timeout(300)  # the list of recipients has come
+    expect(recipient).to_have_value("")
+    expect(send).to_be_disabled()
+    other = _pick(page, "Disp")
+    assert other != "Web task"
+    body.press("Escape")
+    page.evaluate(start)
     expect(recipient).to_have_value(other)
     expect(body).to_have_value("For the other one")
+    page.locator(".unsaved-note button").click()  # and from here on it is a message to whom the window was opened for
+    expect(recipient).to_have_value("Web task")
+    expect(body).to_have_value("")
+
+
+@pytest.mark.parametrize("end", ["Escape", "save"])
+def test_a_draft_that_was_not_used_waits_on(filled, seeded, end):
+    conn, _ = seeded
+    page, expect, pane, titles = filled("memos")
+    titles.filter(has_text="Note 3").first.click()
+    edit, body, note = pane.locator("#edit-item"), page.locator('#edit-fields [name="body"]'), page.locator(".unsaved-note")
+    edit.click()
+    body.fill("My old draft")
+    page.keyboard.press("Escape")
+    with conn:
+        mid, = conn.execute("SELECT id FROM memo WHERE body LIKE 'Note 3\n%'").fetchone()
+        memo.edit(conn, mid, "Note 3\nNewer text", now=time.time() + 1, notify=False)
+    page.evaluate("stopPolling(); poll()")
+    expect(pane.locator("#message-text")).to_contain_text("Newer text")
+    edit.click()
+    body.fill("Newer text and more")
+    if end == "save":
+        page.locator("#save-edit").click()
+        expect(pane.locator("#message-text")).to_contain_text("and more")
+    else:
+        page.keyboard.press("Escape")
+        edit.click()
+        expect(body).to_have_value("Newer text and more")
+        note.get_by_role("button", name="Discard").click()
+        page.keyboard.press("Escape")
+    edit.click()
+    note.get_by_role("button", name="Replace with my text").click()
+    expect(body).to_have_value("My old draft")
+    page.locator("#cancel-edit").click()
+    edit.click()
+    expect(note).to_have_count(0)
 
 
 def test_a_new_message_comes_back_with_its_recipient(filled):

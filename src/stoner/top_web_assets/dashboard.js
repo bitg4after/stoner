@@ -256,7 +256,8 @@ function apiHeaders(privateView = false) {
 const pageId = crypto.randomUUID();
 let replaced = false, leaving = false, told = "";
 const stranded = () => personal ? dispatchInbox.stranded() : [];
-const unsent = () => conversation.unsent() || board.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open ||
+const unsavedText = new Map();  // of the editor (keepTyping)
+const unsent = () => conversation.unsent() || board.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open || unsavedText.size > 0 ||
   [...document.querySelectorAll("input.setting-input")].some(input => input.value !== input.defaultValue);
 // sendable: the server can still save what this page sends.
 function serverNotice(sendable) {
@@ -280,7 +281,6 @@ function tellServer(state = pageState()) {
 // Answers and messages that were being written stay in this tab, also when a phone drops the page or it is reloaded. They are gone when
 // the tab closes. The dispatcher keeps its own draft.
 const draftKey = "stoner-top-unsent";
-const unsavedText = new Map();  // of the editor (keepTyping)
 function keepDrafts() {
   if (!personal) return;
   try {
@@ -2796,11 +2796,17 @@ function taskMessageButton({to, replyTo, reason}) {
 // Escape closes the editor, also by accident. The text of a memo or a message waits for the next time that it is opened (unsavedText).
 const typedFields = () => [...ui["edit-fields"].querySelectorAll('[name="title"], [name="subject"], [name="body"]')];
 const typedText = () => Object.fromEntries(typedFields().map(field => [field.name, field.value]));
-const textKey = ({view, data}, id, replyTo) => JSON.stringify([view, id ?? null, replyTo ?? null, data?.dispatch ?? null]);
+// The window comes back as it was left, with the recipient and also without one. An entry may hold an older one that was not used yet.
+function settle(context) {  // the text that came back was used, or is not wanted
+  if (!context.shown || unsavedText.get(context.textKey) !== context.shown) return;
+  if (context.shown.older) unsavedText.set(context.textKey, context.shown.older);
+  else unsavedText.delete(context.textKey);
+}
 function keepTyping(context, id) {
   if (!["memos", "messages"].includes(context.view)) return;
-  context.textKey = textKey(context, id, context.replyTo);
+  context.textKey = JSON.stringify([context.view, id ?? null, context.replyTo ?? null, context.data?.dispatch ?? null]);
   context.written = typedText();
+  context.startTo = id ?? null;
   const kept = unsavedText.get(context.textKey);
   if (!kept) return;
   const fill = values => typedFields().forEach(field => {
@@ -2809,7 +2815,8 @@ function keepTyping(context, id) {
   });
   const note = node("p"), said = node("span"), actions = node("span"), drop = node("button", inLanguage("버리기", "Discard"));
   const back = () => {
-    context.withheld = false;
+    context.shown = kept;
+    context.startTo = kept.to ?? null;
     said.textContent = inLanguage("저장하지 않은 글을 되살렸습니다.", "Your unsaved text is back.");
     fill(kept.values);
   };
@@ -2817,9 +2824,12 @@ function keepTyping(context, id) {
   note.setAttribute("role", "status");
   drop.type = "button";
   drop.onclick = () => {
-    unsavedText.delete(context.textKey);
-    if (!context.withheld) fill(context.written);
-    context.withheld = false;
+    if (context.shown) fill(context.written);
+    context.shown = kept;
+    settle(context);
+    context.shown = null;
+    context.startTo = id ?? null;
+    context.restart?.();
     note.remove();
     typedFields().at(-1).focus();
   };
@@ -2828,7 +2838,6 @@ function keepTyping(context, id) {
   ui["edit-fields"].prepend(note);
   // Someone else changed the memo since. The old text must not go over the new one unseen.
   if (kept.version !== context.data?.version) {
-    context.withheld = true;
     said.textContent = inLanguage("그사이 메모가 바뀌었습니다. 아래는 바뀐 글입니다.", "This memo has changed since. Below is the new text.");
     const use = node("button", inLanguage("쓰던 글로 바꾸기", "Replace with my text"));
     use.type = "button";
@@ -2839,7 +2848,6 @@ function keepTyping(context, id) {
     };
     actions.prepend(use);
   } else back();
-  context.keptTo = kept.to;
   return typedFields().at(-1);
 }
 
@@ -2916,7 +2924,8 @@ async function openEditor(view, row, editingState = false, replyTo = null) {
     if (!response.ok) return editError(response.status === 401 ? "auth" : "unavailable");
     const {rows} = await response.json();
     if (editContext !== context || !ui.editor.open) return;
-    setRecipients(rows, row?.id ?? context.recipient ?? context.keptTo);
+    context.restart = () => { if (context.startTo) setRecipients(rows, context.startTo); };
+    setRecipients(rows, context.startTo);
     if (!rows.length) editError("noSessions");
   } catch {
     if (editContext === context && ui.editor.open) editError("offline");
@@ -2962,20 +2971,17 @@ ui["task-quick-done"].addEventListener("click", async () => {
   }
 });
 ui["cancel-edit"].addEventListener("click", () => {
-  if (!editContext.withheld) unsavedText.delete(editContext.textKey);
+  settle(editContext);
   ui.editor.close();
 });
 ui.editor.addEventListener("cancel", event => {
   if (saving) return event.preventDefault();
   const context = editContext;
   if (!context.textKey) return;
-  const values = typedText(), same = JSON.stringify(values) === JSON.stringify(context.written);
-  if (same && context.withheld) return;
-  unsavedText.delete(context.textKey);
-  if (same) return;
-  // The text belongs to whom it was written for, not to whom the window was opened for.
-  const opened = JSON.parse(context.textKey)[1], to = context.recipient;
-  unsavedText.set(opened && to && to !== opened ? textKey(context, to) : context.textKey, {values, version: context.data?.version, to});
+  const values = typedText(), to = context.recipient === undefined ? context.startTo : context.recipient;  // undefined: the list is still loading
+  settle(context);
+  if (JSON.stringify(values) === JSON.stringify(context.written)) return;
+  unsavedText.set(context.textKey, {values, version: context.data?.version, to, older: unsavedText.get(context.textKey)});
 });
 ui["edit-form"].addEventListener("submit", async event => {
   event.preventDefault();
@@ -3001,7 +3007,7 @@ ui["edit-form"].addEventListener("submit", async event => {
     payload = {...data.dispatch, title: values.title, body: values.body};
   } else if (view === "memos" && id) {
     if (values.title === data.title && values.body === data.body) {
-      if (!editContext.withheld) unsavedText.delete(editContext.textKey);
+      settle(editContext);
       return ui.editor.close();
     }
     payload = {title: values.title, body: values.body, version: data.version};
@@ -3037,7 +3043,7 @@ ui["edit-form"].addEventListener("submit", async event => {
       return editError(result.error, view === "settings" && result.detail
         ? `${words()[result.error] || words().saveFailed} · ${result.detail}` : result.detail);
     }
-    unsavedText.delete(editContext.textKey);
+    settle(editContext);
     ui.editor.close();
     status(view === "messages" ? "sent" : "stored");
     if (savingNote) {
