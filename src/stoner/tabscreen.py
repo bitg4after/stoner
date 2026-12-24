@@ -7,6 +7,9 @@
 """
 import hashlib
 import re
+import sqlite3
+import time
+from contextlib import closing
 
 from stoner import adapters, i18n, incident, top_risk
 
@@ -155,14 +158,53 @@ def _answers(conn, held: list[dict], screen: str, key: str) -> tuple[dict | None
     return (rows[0], said) if len(rows) == 1 else (None, None)
 
 
-def _asked(conn, sid: str, screen: str, approval: dict | None) -> str:
-    """What a prompt without a record asks to run, for the record of the answer. Without it nobody can look up later what they allowed."""
+def _asked(conn, sid: str, screen: str, approval: dict | None) -> tuple[str, str | None]:
+    """What a prompt without a record asks to run, for the record of the answer, and the key under which its hook left the same command.
+    Without a key the text is what the terminal shows, broken into lines anywhere."""
     from stoner import claude_dialog, remote
     if approval:
         exact = remote._hook_pending(conn, sid, approval["command"])
-        return exact[1] if exact else approval["command"]
+        return (exact[1], exact[0]) if exact else (approval["command"], None)
     dialog = claude_dialog.read(screen)
-    return "\n".join(dialog.body or dialog.head).strip() if dialog else ""
+    return "\n".join(dialog.body or dialog.head).strip() if dialog else "", None
+
+
+_FOOT = re.compile(r"\b(?:esc|enter|return)\b.{0,12}\bto (?:cancel|confirm|submit|select|continue)\b", re.I)
+CLEAR_FOR = 15.0  # for how long a screen without a prompt is believed
+FOLLOW_EVERY, FOLLOW_MAX = 5.0, 7200.0
+
+
+def clear(screen: str) -> bool:
+    """A screen that was read and shows no prompt of any kind. What cannot be told apart is not clear."""
+    from stoner import promptwatch, remote
+    return promptwatch.screen_state(screen) in ("busy", "other") and not remote.question_shown(screen) and not any(
+        _FOOT.search(line) or ((option := _OPTION.match(line)) and option[1]) for line in screen.splitlines())
+
+
+def follow(db, event: int, sid: str) -> None:
+    """After an answer to Codex, look at its screen for as long as the command runs. The answer keeps the request out of "Needs you" only while no
+    prompt is there (waittab._answered_by_key): a prompt that no hook reports would stay unseen behind it. When this stops, for whatever
+    reason, the request comes back by itself."""
+    end, wait = time.time() + FOLLOW_MAX, 1.0
+    while time.time() < end:
+        time.sleep(wait)
+        wait = FOLLOW_EVERY
+        try:
+            with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=0.4)) as conn:
+                if not conn.execute("SELECT 1 FROM session_wait w JOIN event_log e ON e.id = ? WHERE w.session_id = ? AND w.cleared_at IS NULL "
+                                    "AND w.since = json_extract(e.payload, '$.wait') AND w.tool_use_id = json_extract(e.payload, '$.prompt')",
+                                    (event, sid)).fetchone():
+                    return
+                screen = _capture(conn, sid)[1]
+                if not screen.strip():
+                    continue
+                seen = clear(screen)
+                with conn:
+                    conn.execute("UPDATE event_log SET payload = json_set(payload, '$.until', ?) WHERE id = ?", (time.time() + CLEAR_FOR if seen else 0, event))
+                if not seen:
+                    return
+        except sqlite3.OperationalError:  # the ledger is busy: the next look tells
+            continue
 
 
 def _deliver(term: adapters.Term, key: str) -> bool:
@@ -211,20 +253,23 @@ def _press(conn, sid: str, expected: str, key: str, held: list[dict], confirmed:
     approval = codex_approval(screen)
     refusing = key == "n" and top_risk.asks_permission(conn, sid, screen)
     row, decision = _answers(conn, held, screen, key)
-    asked = _asked(conn, sid, screen, approval)  # before the key: it closes the prompt
+    asked, prompt = _asked(conn, sid, screen, approval)  # before the key: it closes the prompt
+    told = {"asked": asked, "recorded": prompt is not None}
     if not all(remote._still_mine(conn, r) for r in held) or not (refusing or _deliver(term, key)):
         return {"sent": False, "error": "keyFailed", "result": t("키 입력 실패")}
     if refusing and (went := remote.refuse(term, screen, LINES)) != "closed":  # never "denied" while the prompt still waits
-        return {"sent": False, "error": "stillOpen", "result": remote.t(remote.REFUSED[went]), "tried": "n", "asked": asked, **view(conn, sid)}
+        return {"sent": False, "error": "stillOpen", "result": remote.t(remote.REFUSED[went]), "tried": "n", **told, **view(conn, sid)}
     # 이어지는 진행 표시용. 뜻이 분명한 키만 (enter 는 고른 줄에 따라 다름)
     if refusing:
         decision = "n"
     elif approval:
         decision = {"y": "y", "1": "y", "2": "y", approval["deny"]: "n"}.get(key)
     if approval and decision and not refusing and remote.after_key(term, screen, LINES)[0] != "closed":  # it would leave "Needs you" while it waits
-        return {"sent": False, "error": "stillOpen", "result": t("답을 보냈지만 확인창이 아직 열려 있거나 화면을 읽지 못함 — 탭에서 확인하세요"), "tried": decision, "asked": asked, **view(conn, sid)}
+        return {"sent": False, "error": "stillOpen", "result": t("답을 보냈지만 확인창이 아직 열려 있거나 화면을 읽지 못함 — 탭에서 확인하세요"), "tried": decision, **told, **view(conn, sid)}
     if row and remote.keyed(conn, row, decision):
         return {"sent": True, "result": remote.t("✅ 허용함") if decision == "y" else remote.t("🚫 거부함"), "decision": decision, "row": row}
     if not decision or not (approval or refusing):
         return {"sent": True, "result": t("보냄: {key}", key=key)}
-    return {"sent": True, "result": t("허용을 보냄") if decision == "y" else t("거부를 보냄"), "decision": decision, "asked": asked}
+    if prompt and clear(_capture(conn, sid)[1]):  # another prompt may have taken its place
+        told["prompt"] = prompt
+    return {"sent": True, "result": t("허용을 보냄") if decision == "y" else t("거부를 보냄"), "decision": decision, **told}

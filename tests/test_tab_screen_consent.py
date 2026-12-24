@@ -450,7 +450,8 @@ def test_a_codex_prompt_says_its_risk(phone, monkeypatch, command, note):
     monkeypatch.setattr(remote, "_screen", lambda *a, **k: "› " if keys else codex_prompt(command))
     with conn:
         conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
-        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (time.time() - 60,))
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,tool_use_id) VALUES('web-sid',?,'permission','key-a')", (time.time() - 60,))
+        conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','key-a',?,?)", (command, time.time() - 59))
     page, expect, titles = start()
     titles.first.click()
     panel = page.locator(".codex-request")
@@ -469,6 +470,129 @@ def test_a_codex_prompt_says_its_risk(phone, monkeypatch, command, note):
     expect(page.locator("#answered q")).to_contain_text(command)
     expect(titles).to_have_count(0)
     assert keys == ["1"]
+
+
+PATCH = """
+  Would you like to make the following edits?
+
+  app.py (+1 -1)
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+"""
+TOOL = """
+  Field 1/1
+  Allow the notes MCP server to run tool "add_note"?
+  › 1. Allow
+    2. Cancel
+  enter to submit | esc to cancel
+"""
+
+
+@pytest.fixture
+def codex(browser_api, seeded, monkeypatch, _no_screen_follower):
+    """A prompt of Codex, a key from the web, and the screen after it."""
+    conn, _ = seeded
+    since, state = time.time() - 60, {"screen": "", "after": "› "}
+    monkeypatch.setattr(remote, "_surface", lambda *_: adapters.Term("cmux", "sandbox"))
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: state["screen"])
+    monkeypatch.setattr(remote, "REFUSE_WAITS", (0, 0))
+    monkeypatch.setattr(tabscreen.time, "sleep", lambda _: None)
+
+    def deliver(*_):
+        state["screen"] = state["after"]
+        return True
+    monkeypatch.setattr(tabscreen, "_deliver", deliver)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,tool_use_id) VALUES('web-sid',?,'permission','key-a')", (since,))
+
+    def answer(command, after="› ", record=True, shown=None):
+        state.update(screen=codex_prompt(shown or command), after=after)
+        if record:
+            with conn:
+                conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','key-a',?,?)", (command, since + 1))
+        status, _, raw = browser_api("/api/sessions/web-sid/keys", method="POST", same_origin=True,
+                                     payload={"hash": tabscreen.fingerprint(state["screen"]), "key": "1", "waitSince": since, "confirm": "allow"})
+        assert status == 200
+        return json.loads(raw)
+    answer.state, answer.conn, answer.since, answer.followed = state, conn, since, _no_screen_follower
+    answer.waits = lambda: len(json.loads(browser_api("/api/responses")[2])["rows"])
+    return answer
+
+
+@phones
+def test_an_answered_codex_prompt_leaves_the_list_only_for_itself(codex):
+    codex("git status")
+    assert codex.waits() == 0 and len(codex.followed) == 1
+    waittab.mark(codex.conn, "web-sid", "permission", time.time(), tool_use_id="key-b")  # a patch or a tool: its hook leaves no command
+    assert codex.waits() == 1
+
+
+@phones
+def test_a_codex_prompt_without_a_record_stays_in_the_list(codex):
+    codex("git status", record=False)
+    assert codex.waits() == 1 and codex.followed == []
+
+
+@phones
+@pytest.mark.parametrize("after", [PATCH, TOOL, codex_prompt("make b"), ""], ids=["patch", "tool", "command", "unreadable"])
+def test_another_prompt_behind_the_answered_one_stays_in_the_list(codex, after):
+    codex("git status", after=after)
+    assert codex.waits() == 1
+
+
+@phones
+def test_the_request_comes_back_when_nobody_looks_at_the_screen(codex):
+    codex("git status")
+    assert codex.waits() == 0
+    with codex.conn:
+        codex.conn.execute("UPDATE event_log SET payload = json_set(payload, '$.until', ?) WHERE kind = 'web_screen_key'", (time.time() - 1,))
+    assert codex.waits() == 1
+
+
+@phones
+@pytest.mark.parametrize("later", [PATCH, TOOL])
+def test_a_later_prompt_that_no_hook_reports_is_seen_on_the_screen(codex, later, monkeypatch):
+    codex("git status")
+    looks = []
+
+    def sleep(_):
+        looks.append(codex.waits())
+        codex.state["screen"] = ["• Working (2s • esc to interrupt)", "", "› "][len(looks) - 1] if len(looks) < 4 else later
+        assert len(looks) < 9
+    monkeypatch.setattr(tabscreen.time, "sleep", sleep)
+    tabscreen.follow(*codex.followed[0])
+    assert looks == [0, 0, 0, 0] and codex.waits() == 1
+
+
+@phones
+def test_the_look_at_the_screen_ends_with_the_command(codex, monkeypatch):
+    codex("git status")
+    monkeypatch.setattr(tabscreen.time, "sleep", lambda _: waittab.clear(codex.conn, "web-sid", time.time(), event="Stop"))
+    monkeypatch.setattr(tabscreen, "_capture", lambda *_: pytest.fail("nothing is left to look at"))
+    tabscreen.follow(*codex.followed[0])
+
+
+def _kept(conn) -> str:
+    return " ".join(str(value) for table in ("event_log", "message") for row in conn.execute(f"SELECT * FROM {table}") for value in row)
+
+
+@phones
+@pytest.mark.parametrize("before,after", [
+    ("curl 'https://x.test/a?api_", "key=s3cr3tvalue99'"), ("curl -H 'Authorization: Bea", "rer s3cr3tvalue99' https://x.test"),
+    ("env API_KEY=abcdef", "s3cr3tvalue99 make"), ("deploy --pass", "word s3cr3tvalue99"), ("curl https://bot:abc", "s3cr3tvalue99@x.test/")])
+def test_a_secret_that_the_terminal_broke_in_two_is_not_kept(codex, before, after):
+    codex(before + after, record=False, shown=before + "\n    " + after)
+    assert "s3cr3tvalue99" not in _kept(codex.conn) and "it may contain a secret" in _kept(codex.conn)
+
+
+@phones
+def test_a_long_command_without_a_secret_is_kept(codex):
+    codex("", record=False, shown="git log --oneline --decorate --graph\n    origin/main..HEAD")
+    assert "origin/main..HEAD" in _kept(codex.conn)
 
 
 @phones
@@ -608,7 +732,7 @@ def test_an_answered_prompt_of_codex_leaves_the_list_at_once(browser_api, seeded
     monkeypatch.setattr(remote, "_cmux", lambda *a: keys.append(a[-1]) or True)
     with conn:
         conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
-        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (since,))
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,tool_use_id) VALUES('web-sid',?,'permission','k')", (since,))
         conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','k','make all',?)", (since + 1,))
 
     def asks():

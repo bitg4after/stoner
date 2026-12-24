@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
 from contextlib import closing
 
@@ -377,7 +378,8 @@ def _screen_keys(sid: str, payload: dict) -> dict:
         ).fetchone():
             raise Rejected(409, "targetChanged")
         result = tabscreen.press(conn, sid, payload["hash"], key, top_risk.given(payload))
-        row, asked = result.pop("row", None), top_web_data.command_text(result.pop("asked", ""))
+        row, prompt = result.pop("row", None), result.pop("prompt", None)
+        asked = (top_web_data.command_text if result.pop("recorded", False) else top_web_data.screen_text)(result.pop("asked", ""))
         now = time.time()
         if tried := result.pop("tried", None):  # on record as an answer that did not go in, and the dispatcher hears of it
             with conn:
@@ -389,7 +391,7 @@ def _screen_keys(sid: str, payload: dict) -> dict:
             return result
         label = key
         with conn:
-            conn.execute(
+            event = conn.execute(
                 "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "
                 "VALUES (?, NULL, 'web_screen_key', ?, ?, 'web')",
                 (now, f"웹 탭 화면에서 키: {label}", json.dumps({
@@ -397,14 +399,22 @@ def _screen_keys(sid: str, payload: dict) -> dict:
                     # The answer to a prompt that has no record of its own (top_history.given).
                     **({"decision": result["decision"], "answer": result["decision"], "wait": payload.get("waitSince"), "asked": asked[:500],
                         "work": tasks.current(conn, sid)} if "decision" in result and not row else {}),
-                }, ensure_ascii=False)))
+                    **({"prompt": prompt, "until": now + tabscreen.CLEAR_FOR} if prompt else {}),
+                }, ensure_ascii=False))).lastrowid
             if key not in ("up", "down"):  # Keep an audit row for navigation without waking anyone.
                 said = remote._answer_label({"kind": "permission"}, result["decision"]) if "decision" in result else label
                 answered.announce(conn, sid, "screen", said, result["result"], now,
                                   what=" ".join(filter(None, (row["tool_name"], remote.shown(row)))) if row else asked)
             if row:
                 _log_permission(conn, row, result["decision"], {**result, "answered": True}, now, None, tasks.current(conn, sid))
+    if prompt:
+        _follow(db, event, sid)
     return result
+
+
+def _follow(db, event: int, sid: str) -> None:
+    from stoner import tabscreen
+    threading.Thread(target=tabscreen.follow, args=(db, event, sid), daemon=True).start()
 
 
 def _focus(sid: str, payload: dict) -> dict:

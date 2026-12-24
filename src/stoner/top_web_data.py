@@ -353,6 +353,22 @@ def command_text(text: str) -> str:
     return _hide("permission", "Bash", text, text, text, 0)[0] if text else ""
 
 
+def screen_text(text: str) -> str:
+    """A command as a terminal shows it, for the record. A line may break in the middle of a name or a value, where no rule sees a secret. So it is
+    also read with its lines joined, and when any reading has something to hide, only the kind of the command is kept."""
+    lines = text.split("\n")
+    if len(lines) == 1:
+        return command_text(text)
+    joins = [[""] * (len(lines) - 1), *([("" if i == at else " ") for i in range(len(lines) - 1)] for at in range(len(lines) - 1))]
+    if len(lines) <= 12:
+        readings = [text, *("".join(part.strip() + mark for part, mark in zip(lines, [*marks, ""])) for marks in joins)]
+        from stoner import remote
+        if not any(_hide("permission", "Bash", one, one, one, 0)[2] or remote.SECRET in remote.dangers(one) for one in readings):
+            return command_text(text)
+    from stoner import top_risk
+    return " · ".join(filter(None, (t("비밀값이 있을 수 있어 명령을 가림"), top_risk._wrapped(lines, None).get("danger"))))
+
+
 def unread(row) -> bool:
     """A permission whose end the page cannot show (_text). Nobody can allow it here, because nobody has read it."""
     from stoner import remote
