@@ -3606,3 +3606,184 @@ def test_a_look_at_many_expired_subagent_requests_reads_the_screen_once(env, rea
     reads.clear()
     remote.flush(conn, ch, end + 100, CHAT)
     assert len(reads) <= 2
+
+
+def _waiting(conn):
+    return conn.execute("SELECT since, tool_use_id FROM session_wait WHERE session_id = 's1' AND cleared_at IS NULL").fetchone()
+
+
+@pytest.mark.parametrize("how", ["prompt", "stop", "dialog"])
+def test_a_subagent_prompt_stays_in_needs_you_after_the_main_conversation_goes_on(env, how):
+    """본 대화가 넘어가면 웹 '내 답 필요'·할 일표에서 사라져 답을 놓쳤음. 모두 session_wait 하나를 봄."""
+    from stoner import lanes, top_web_data
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    token = _request(100.0, "Bash", ONE, agent="a1")
+    _main_goes_on(conn, how)
+    assert _waiting(conn) is None
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    assert _waiting(conn)[0] == 100.0  # 기다린 시간은 창이 뜬 때부터
+    (_, ask, _), = top_web_data._open_asks(conn, "s1", 143.0)
+    assert ask["summary"].startswith("touch one.txt") and ask["token"] == token
+    assert lanes._last(conn, "s1") is None and "허용" in _tell(conn, token, "y", 144.0) and len(calls["keys"]) == 1
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": "/lab/proj", "tool_use_id": "t",
+                           "tool_input": ONE, "tool_response": {}, "agent_id": "a1"}, 146.0)
+    remote.flush(conn, ButtonChannel(), 160.0, CHAT)
+    assert _waiting(conn) is None
+
+
+def test_the_wait_ends_when_the_subagent_prompt_is_gone(env, reads):
+    """거부·중단에는 풀어 줄 hook 이 없음."""
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    _request(100.0, "Bash", ONE, agent="a1")
+    _main_goes_on(conn, "stop")
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    calls["screen"] = ""  # 못 읽음 → 모름
+    remote.flush(conn, ButtonChannel(), 153.0, CHAT)
+    assert _waiting(conn)
+    calls["screen"] = "❯ "
+    remote.flush(conn, ButtonChannel(), 164.0, CHAT)
+    assert _waiting(conn) is None
+    reads.clear()
+    for i in range(20):
+        remote.flush(conn, ButtonChannel(), 900.0 + 3 * i, CHAT)
+    assert len(reads) <= 2  # 끝난 요청이 하루 남아도 1분에 한 번
+
+
+def test_the_wait_follows_the_prompt_in_front(env):
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    first, second = _request(100.0, "Bash", ONE, agent="a1"), _request(110.0, "Bash", {"command": "touch two.txt"}, agent="a2")
+    _main_goes_on(conn, "stop")
+    for at, command, token in ((142.0, "one", first), (153.0, "two", second)):
+        calls["screen"] = REAL_SUBAGENT.replace("one.txt", f"{command}.txt")
+        remote.flush(conn, ButtonChannel(), at, CHAT)
+        assert _waiting(conn)[1] == _row(conn, token)["wait_key"]
+
+
+@pytest.mark.parametrize("case", ["main asks", "dispatcher", "main dialog on screen"])
+def test_the_wait_of_the_main_conversation_is_left_alone(env, case):
+    from stoner import ingress
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    _request(100.0, "Bash", ONE, agent="a1")
+    _main_goes_on(conn, "stop")
+    if case == "main asks":
+        main = _row(conn, _request(141.0, "Bash", {"command": "touch main.txt"}))
+    elif case == "dispatcher":
+        ingress.assign(conn, "s1", 141.0)
+    else:
+        calls["screen"] = MAIN_QUESTION
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    assert _waiting(conn) == ((141.0, main["wait_key"]) if case == "main asks" else None)
+
+
+def test_a_denial_does_not_reach_a_question_of_the_main_conversation_while_the_wait_is_open(env):
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    token = _request(100.0, "Skill", {"skill": "x"}, agent="a1")
+    _main_goes_on(conn, "stop")
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    calls["screen"] = MAIN_QUESTION
+    _tell(conn, token, "n", 143.0)
+    assert calls["keys"] == []
+
+
+def test_the_answer_notice_hides_a_secret_in_the_session_title(env):
+    from stoner import answered
+    conn, _ = env
+    with conn:
+        conn.execute("UPDATE agent_session SET title = ? WHERE session_id = 's1'", (f"배포 token={SECRET_VALUE}",))
+        answered.announce(conn, "s1", "channel", "허용", "✅ 허용함", 100.0, what="Bash ls")
+    body, = conn.execute("SELECT body FROM message ORDER BY rowid DESC LIMIT 1").fetchone()
+    assert "배포" in body and SECRET_VALUE not in body
+
+
+@pytest.mark.parametrize("how", ["prompt", "stop"])
+def test_a_denial_from_the_channel_ends_the_reopened_wait(env, how):
+    """거부에는 PostToolUse 가 없음 → 답한 요청의 대기도 화면을 보고 풂. 안 풀면 '확인 창 대기' 가 계속 남음."""
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    token = _request(100.0, "Bash", ONE, agent="a1")
+    _main_goes_on(conn, how)
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    assert _waiting(conn)
+    _tell(conn, token, "n", 144.0)
+    calls["screen"] = "❯ "
+    remote.flush(conn, ButtonChannel(), 160.0, CHAT)
+    assert _waiting(conn) is None
+
+
+@pytest.mark.parametrize("answer", ["y", "n"])
+@pytest.mark.parametrize("how", ["prompt", "stop"])
+def test_an_old_button_does_not_answer_the_same_request_while_the_wait_is_open(env, how, answer):
+    """대기의 키가 같아 대기로는 앞의 요청이 끝난 것을 모름."""
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    old = _request(100.0, "Bash", ONE, agent="a1")
+    _main_goes_on(conn, how)
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    _request(147.0, "Bash", ONE, agent="a1")
+    _tell(conn, old, answer, 221.0)
+    assert calls["keys"] == []
+
+
+def test_a_wait_opened_after_the_main_conversation_stopped_ends_with_its_prompt(env):
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    _main_goes_on(conn, "stop")
+    _request(150.0, "Bash", ONE, agent="a1")
+    calls["screen"] = "❯ "
+    remote.flush(conn, ButtonChannel(), 155.0, CHAT)
+    assert _waiting(conn)  # 창이 아직 안 떴을 수 있음
+    remote.flush(conn, ButtonChannel(), 190.0, CHAT)
+    assert _waiting(conn) is None
+
+
+def test_a_session_that_became_the_dispatcher_loses_the_reopened_wait(env):
+    from stoner import ingress
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = REAL_SUBAGENT
+    _request(100.0, "Bash", ONE, agent="a1")
+    _main_goes_on(conn, "stop")
+    remote.flush(conn, ButtonChannel(), 142.0, CHAT)
+    ingress.assign(conn, "s1", 143.0)
+    remote.flush(conn, ButtonChannel(), 160.0, CHAT)
+    assert _waiting(conn) is None
+
+
+def test_a_main_prompt_keeps_its_button_when_a_subagent_asks_behind_it(env):
+    """대기는 세션에 하나라 뒤에 온 요청의 키로 바뀜 → 그 키가 하위 에이전트의 것이어도 앞의 창이 닫힌 것은 아님."""
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = dialog("touch main.txt")
+    main = _request(100.0, "Bash", {"command": "touch main.txt"})
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'sent', sent_at = 101 WHERE token = ?", (main,))
+    _request(105.0, "Bash", ONE, agent="a1")
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Read", "cwd": "/lab/proj", "tool_use_id": "r",
+                           "tool_input": {"file_path": "/lab/proj/b"}, "tool_response": {}, "agent_id": "a2"}, 110.0)
+    remote.flush(conn, ButtonChannel(), 112.0, CHAT)
+    assert _row(conn, main)["state"] == "sent"
+    assert "허용" in _tell(conn, main, "y", 120.0) and len(calls["keys"]) == 1
+
+
+def test_the_wait_stays_while_the_hook_waits_for_a_remote_answer(env):
+    """그동안에는 창이 없는 것이 정상."""
+    conn, calls = env
+    remote._WAIT_LOOKED.clear()
+    calls["screen"] = "❯ "
+    token = _request(100.0, "Bash", ONE, agent="a1")
+    with conn:
+        conn.execute("UPDATE remote_ask SET mode = 'hook', state = 'sent', sent_at = 101 WHERE token = ?", (token,))
+    for at in (134.0, 160.0):
+        remote.flush(conn, ButtonChannel(), at, CHAT)
+    assert _waiting(conn) and _row(conn, token)["state"] == "sent"

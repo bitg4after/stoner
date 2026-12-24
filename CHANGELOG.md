@@ -32,6 +32,8 @@ Approval buttons sent before the upgrade no longer allow anything once `stoner l
 - A task whose agent waits for a run approval, or for the answer to a question in a channel, is shown as "needs you" in the task list, `stoner task` and the terminal `stoner top`. It was shown as idle or working.
 - When the web answers a terminal prompt with a key, a second click no longer answers the prompt that comes next. The keys take no press for half a second after the screen changes.
 - The web hides only the characters of a secret in a command, as the channels do. It used to hide what runs behind the secret as well. A command with a hidden part takes a typed "allow" on every page.
+- That prompt also stays in **Needs you** and in the task list while it is on the screen. It used to disappear there when the main conversation went on.
+- A secret in a session title is hidden in the notice that a prompt was answered.
 
 ## [0.2.24] - 2026-12-24
 
