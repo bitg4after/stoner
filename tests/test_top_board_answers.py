@@ -1916,6 +1916,30 @@ def test_the_next_question_of_the_same_agent_waits_to_be_asked_for(dispatcher_pa
     assert len(delivered) == 1
 
 
+@pytest.mark.parametrize("width", [1440, 390])
+def test_the_card_counts_the_questions_and_its_buttons_stay(dispatcher_page, seeded, delivered, width):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    page.set_viewport_size({"width": width, "height": 900})
+    _ask(conn, "a", "a-1", 90, summary="first command")
+    _open(page)
+    card, count = _card(page, "session:a"), _card(page, "session:a").locator(".count")
+    expect(card).to_be_visible()
+    expect(count).to_have_count(0)
+    buttons = lambda: [_button(card, name).bounding_box() for name in ("Allow", "Deny")]
+    before = buttons()
+    _ask(conn, "a", "a-2", 5, summary="second command")
+    _refresh(page)
+    expect(count).to_have_text("Question 1 of 2")
+    assert buttons() == before
+    low = max(box["y"] + box["height"] for box in before)
+    assert 0 <= count.bounding_box()["y"] - low < 40  # right below them: it is seen before the first answer
+    page.wait_for_timeout(QUIET)
+    _button(card, "Allow").click()
+    expect(_button(card, "Show its next question (1)")).to_be_visible()
+    expect(count).to_have_count(0)
+
+
 def test_next_goes_on_past_a_question_that_cannot_be_answered(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded

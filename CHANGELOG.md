@@ -6,6 +6,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- When an agent has several questions, its **Board** card says so right below the buttons: `Question 1 of 2`. It was small and at the end of the card, easy to miss before the first answer.
+
+### Fixed
+
+- A `yes` written in the **Board** chat beside a question that is no permission prompt is sent as a message. A permission prompt that had closed earlier held it back once.
+
 ## [0.2.26] - 2026-12-24
 
 Permission buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones with `/pending`. Run requests that still have 10 minutes are posted again on their own; for the others use `/run again` in the approval chat.

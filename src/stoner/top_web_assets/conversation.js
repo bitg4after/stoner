@@ -178,7 +178,7 @@ const conversation = (() => {
     draft.body = field.value;
     draft.closedAt = null;
     // A bare "yes" written in front of a permission prompt must not be sent as a message, even when the prompt closes first.
-    draft.prompted = Boolean(draft.body.trim()) && (draft.prompted || current.row.ask?.kind === "permission" || Boolean(current.row.aside));
+    draft.prompted = Boolean(draft.body.trim()) && (draft.prompted || current.row.ask?.kind === "permission" || Boolean(current.row.permission));
     if (draft.agent && !draft.body.trim()) draft.payload = draft.signature = null;  // thrown away: the same words written later are another message
     draft.mode = mode.value;
     draft.feedback = "";
