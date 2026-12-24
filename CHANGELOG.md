@@ -6,11 +6,19 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.24] - 2026-12-24
+
+**After upgrading, run `stoner install-listen --channel <your channel>` once** (for example `telegram`). Replies and approvals get the higher priority below only after that. Run approvals sent before the upgrade stop working when `stoner listen` restarts: type `/run again` in the approval chat to get them again.
+
+### Changed
+
+- `stoner listen` runs at the same CPU priority as apps, so Telegram replies and approval buttons should be held up less when the Mac is busy. macOS ran it at a lower priority before. In a test program doing similar work on a very busy Mac, one round took 0.8 s instead of 7.3 s (median). If you skip the command above, the next Homebrew `stoner update` after this one applies it.
+
 ### Fixed
 
-- In sessions with permission prompts skipped, a command that the guard could not check (busy Mac, locked database, an error during the check, Python not starting) ran anyway. It is now refused with the reason, and `stoner doctor` lists it under recent incidents. Other sessions are unchanged: Claude Code decides.
-- A word such as `~nosuchuser/…` in a command ended the whole guard check with an error. Writes outside the work folder spelled with `~+` or `~-` are now recognized too.
-- In sessions with permission prompts skipped, a push to the default branch passed when `git` took more than 2 seconds to answer.
+- In sessions that skip permission prompts, a command that stoner could not check no longer runs. This happened when the Mac was busy, the database was locked, the check failed or Python did not start. The command is now refused with the reason and what to do next, and `stoner doctor` lists it under recent incidents. Other sessions still leave the decision to Claude Code.
+- A word such as `~nosuchuser/…` in a command no longer makes the whole check fail, and writes outside the work folder spelled with `~+` or `~-` are now recognized.
+- In sessions that skip permission prompts, a push to the default branch is refused when `git` does not answer within 2 seconds. It used to go through.
 
 ## [0.2.23] - 2026-12-24
 
