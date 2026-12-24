@@ -141,15 +141,15 @@ const board = (() => {
   const holds = card => card.status !== "free";  // an open agent without work is on the board, but nothing that is finished
   // A card answered here still stands in "needs you", but it counts where its agent is now: the numbers move with each answer.
   const back = (column, all = true) => data.cards.filter(card => card.column === column && holds(card) && kept(card.id) && (all || find.has(card.id))).length;
-  const tally = (column, cards, all) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.filter(holds).length + back(column, all);
-  // [as it is written, as it is read out, the number]. While something is looked for: how many of all. What only the user can do counts then as
-  // well, though it has a number of its own beside it: "1/6" over two cards looks wrong.
+  const tally = (column, cards, all) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.filter(holds).length - haltedIn(column, cards) + back(column, all);
+  // [as it is written, as it is read out, the number]. While something is looked for: how many of all. What only the user can do, and
+  // who stands still, count then as well, though it has a number of its own beside it: "1/6" over two cards looks wrong.
   function counts(column) {
     if (!find.on()) {
       const all = tally(column, cardsOf(column));
       return [String(all), String(all), all];
     }
-    const [n, all] = [[inView(column), false], [cardsOf(column), true]].map(([cards, whole]) => tally(column, cards, whole) + choresIn(column, cards));
+    const [n, all] = [[inView(column), false], [cardsOf(column), true]].map(([cards, whole]) => tally(column, cards, whole) + choresIn(column, cards) + haltedIn(column, cards));
     return [`${n}/${all}`, text().part(n, all), n];
   }
   const name = card => card.dispatcher ? text().dispatcher : card.title;
@@ -367,7 +367,7 @@ const board = (() => {
   const inView = column => cardsOf(column).filter(card => find.has(card.id) || kept(card.id) || moves.pending(card.id));
 
   function section(column, cards) {
-    const words = text(), chores = choresIn(column, cards), risky = riskyIn(column, cards), all = cardsOf(column);
+    const words = text(), chores = choresIn(column, cards), halted = haltedIn(column, cards), risky = riskyIn(column, cards), all = cardsOf(column);
     // A count alone does not say where: this may be the ninth card, out of sight.
     const lead = (key, label, wanted) => button("find:" + key, label, () => {
       const card = inView("mine").find(card => isNow(card) && wanted(card));
@@ -379,6 +379,7 @@ const board = (() => {
       "aria-labelledby": "board-name-" + column},
       make("div", {class: "name"}, make("h2", {id: "board-name-" + column, tabindex: "-1"}, words.columns[column]),
         make("span", {}, counts(column)[0]),
+        halted > 0 && make("small", {}, words.halted(halted)),
         risky > 0 && lead("risky", words.risky(risky), card => waiting(card).some(row => row.ask.danger)),
         chores > 0 && lead("chores", words.chores(chores), card => card.chores?.length)),
       column === "mine" && all.some(card => waiting(card).some(answers.unconnected)) && make("p", {class: "connect"}, howToConnect()),
@@ -826,7 +827,8 @@ const board = (() => {
       const sign = JSON.stringify([language, answers.look(row), row.ask, row.question, row.message, row.binding]);
       const old = was.find(el => el.dataset.sign === sign);
       if (old) return old;
-      const [says, command, detail] = question(row, shown.via, true);
+      const [says, given, detail] = question(row, shown.via, true);
+      const command = row.ask.note === "codex" && answers.kind(row) === "screen" ? "" : given;  // its own panel below shows it, as the screen has it
       const full = row.question || says, box = answers.controls(row, shown, {pane: true, asked: says}), about = "board-asked-" + ++serial;
       box.setAttribute("aria-describedby", command ? `${about} ${about}-code` : about);
       return make("section", {class: "request", "data-sign": sign}, make("p", {class: "ask", id: about, tabindex: "-1", "data-key": "ask:" + answers.key(row)}, full),

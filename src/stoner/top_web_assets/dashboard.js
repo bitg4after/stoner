@@ -6,7 +6,7 @@ const labels = {
     navigation: "현황 화면", search: "현재 목록 검색", filter: "필터", all: "전체",
     taskStates: "할 일 상태", taskTag: "태그", allTags: "모든 태그",
     stateLabels: {"": "전체", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 소식 없음", idle: "멈춤", review: "리뷰",
-      "waiting-session": "세션 대기", "owner-ended": "세션 종료", done: "완료", failed: "실패", declined: "거절"},
+      "waiting-session": "세션 대기", "to-review": "검토·머지 대기", backlog: "백로그", "owner-ended": "세션 종료", done: "완료", failed: "실패", declined: "거절"},
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
     count: (visible, total) => `${visible} / ${total}개 표시`,
@@ -40,7 +40,7 @@ const labels = {
     outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", askKinds: {permission: "권한 확인 기다림", choice: "보기 선택 기다림", question: "글 답 기다림", reply: "회신 기다림", action: "내 액션 필요 — 해야 할 일", run: "실행 승인 기다림"},
     reviewScope: "반복 허용 범위 보기", grantScope: "같은 조회만 허용",
     scopeHint: "이 작업에서 위 폴더와 명령이 같을 때만 이번을 포함해 최대 3회, 15분 동안 허용합니다. 언제든 철회할 수 있습니다.",
-    recommend: "추천", expiresAt: "응답 기한", allowOnce: "한 번 허용", cancelTurn: "거부하고 작업 중단",
+    recommend: "추천", expiresAt: "응답 기한", permissionTitle: "권한 요청", commandToRun: "실행할 명령", cancelTurn: "거부하고 작업 중단",
     askNotes: {cut: "명령이 너무 길어 끝까지 보여 줄 수 없습니다. 그 세션의 탭에서 확인하고 답하세요.", connect: "이 브라우저는 연결되지 않아 답할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요. 그 창이 없으면 터미널에서 stoner top --web-stop 뒤 stoner top 을 실행하세요.", tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", tabMany: "이 탭에 확인창이 더 있을 수 있음 — 아래 '탭 화면 보기' 로 지금 뜬 명령을 확인하고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "답변을 기다리고 있습니다.",
       replyMissing: "원래 질문을 찾을 수 없습니다. 대화 열기에서 확인하세요.",
       action: "답할 질문은 없음 — 위 일을 하고 나면 메시지로 알려 주세요", actionMissing: "답할 질문도, 적어 둔 할 일도 없음 — 맡은 세션에 메시지로 무엇이 필요한지 물어보세요",
@@ -50,7 +50,7 @@ const labels = {
     askUnknown: "❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요", responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
     askMasked: runs => "비밀값 같은 부분을 가렸습니다. " + (runs === "runs" ? "가린 곳 안에서도 명령이 실행될 수 있습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요." : "명령을 확인하고 '허용'을 입력하세요."),
-    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 이 컴퓨터의 세션이 보낸 것으로 확인된 글만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
+    askType: "허용하려면 '허용'을 입력하세요. 거부는 바로 됩니다.", answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 이 컴퓨터의 세션이 보낸 것으로 확인된 글만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
     screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "이 작업자의 탭을 찾지 못해 여기서는 답할 수 없습니다. 컴퓨터에서 그 탭을 열어 답하세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
@@ -108,7 +108,7 @@ const labels = {
     navigation: "Dashboard views", search: "Search this list", filter: "Filter", all: "All",
     taskStates: "Task status", taskTag: "Tag", allTags: "All tags",
     stateLabels: {"": "All", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ No news", idle: "Stopped", review: "Review",
-      "waiting-session": "Waiting for session", "owner-ended": "Session ended", done: "Done", failed: "Failed", declined: "Declined"},
+      "waiting-session": "Waiting for session", "to-review": "Review or merge", backlog: "Backlog", "owner-ended": "Session ended", done: "Done", failed: "Failed", declined: "Declined"},
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
     count: (visible, total) => `Showing ${visible} of ${total}`,
@@ -142,7 +142,7 @@ const labels = {
     outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", askKinds: {permission: "Waiting for a permission", choice: "Waiting for a choice", question: "Waiting for a written answer", reply: "Waiting for a reply", action: "Needs your action — to do", run: "Waiting for run approval"},
     reviewScope: "Review repeat approval", grantScope: "Allow identical checks",
     scopeHint: "This turn, directory and command only. Up to 3 uses including this one, for 15 minutes. Revoke at any time.",
-    recommend: "Recommended", expiresAt: "Respond by", allowOnce: "Allow once", cancelTurn: "Deny and stop turn",
+    recommend: "Recommended", expiresAt: "Respond by", permissionTitle: "Permission request", commandToRun: "Command to run", cancelTurn: "Deny and stop turn",
     askNotes: {cut: "This command is too long to show in full. Check it and answer in the tab of that session.", connect: "This browser is not connected, so it cannot answer. In the browser that opened first, use More → Connect another browser. If it is gone, run stoner top --web-stop and then stoner top in a terminal.", tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", tabMany: "This tab may have more than one prompt — open 'Show tab screen' below and check the command before you answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply.",
       replyMissing: "The original question is unavailable. Open the chat to check.",
       action: "No question to answer — do the above, then tell the session with a message", actionMissing: "No question and no recorded action — message the session to ask what it needs",
@@ -152,7 +152,7 @@ const labels = {
     askUnknown: "❔ Kind not recognized: read the command before you press", responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
     askMasked: runs => "A part that looks like a secret is hidden. " + (runs === "runs" ? "A command may run inside it. Check the whole command in the tab of that session, then type 'allow'." : "Check the command, then type 'allow'."),
-    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only text that is confirmed to come from a session on this computer is.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
+    askType: "To allow it, type 'allow'. You can deny it at once.", answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only text that is confirmed to come from a session on this computer is.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
     openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", focusSession: "⇥ Go to session tab", focusFailed: "Could not focus", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
     screenChanged: "The screen changed — check the new screen and press again", noTerminal: "The tab of this worker was not found, so it cannot be answered here. Open that tab on the computer and answer there.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
@@ -209,8 +209,8 @@ const labels = {
 };
 // The board is another layout of the task page, not a page of its own in the navigation.
 const views = ["tasks", "sessions", "responses", "work", "events", "messages", "memos", "settings", "docs", "report", "board"];
-const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
-const taskStateGroups = {review: "working", "waiting-session": "working", "owner-ended": "idle"};
+const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "to-review", "backlog", "done"];
+const taskStateGroups = {review: "to-review", "waiting-session": "working", "owner-ended": "backlog"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
 const keyColumn = {tasks: 2, sessions: 2, responses: 1, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 0};
 const element = id => document.getElementById(id);
@@ -463,7 +463,9 @@ function shortSessionId(sid) {
   return sid?.slice(0, 8);
 }
 
+// The board decides what a task counts as (top_board.agree). A row that came by a link has no place yet.
 function taskState(row) {
+  if (row.place) return row.place;
   if (row.state === "waiting-session" && row.ask) return "waiting-user";  // 기다리는 동안 물은 것이 있음
   return taskStateGroups[row.state] || row.state;
 }
@@ -471,7 +473,7 @@ function taskState(row) {
 // What the user has just answered is on its way back to work. "Stopped" next to it read as if the answer had failed.
 const stateText = row => {
   const state = taskState(row);
-  return state === "idle" && row.answered === "ok" ? inLanguage("답함", "Answered") : words().stateLabels[state] || "";
+  return (state === "idle" || row.place && row.state === "idle") && row.answered === "ok" ? inLanguage("답함", "Answered") : words().stateLabels[state] || "";
 };
 
 function taskMatches(row, key) {
@@ -867,7 +869,8 @@ function renderRows(state, preserveSelect = true) {
       if (active === "tasks" && index === 0) {
         const status = taskState(row);
         td.textContent = stateText(row) || text;
-        if (status !== row.state || row.ask?.kind === "action") {
+        // What the recorded state adds. "Stopped" or "in progress" beside another word would only contradict it.
+        if (taskStateGroups[row.state] && status !== row.state && row.state !== "review" || row.ask?.kind === "action") {
           const note = node("small", text);
           note.className = "task-status-note";
           td.append(note);
@@ -2324,10 +2327,17 @@ function renderAnswered() {
 
 const askPanels = new Map();
 
-function dangerNote(text) {
+function dangerNote(text, about = []) {
   const warn = node("p", text);
   warn.className = "task-ask-danger";
+  for (const line of about) warn.append(node("span", line));
   return warn;
+}
+// The kind of risk, what the command may do, and whether that can be undone (top_risk). typed: it can be allowed here, with the word.
+function dangerOf(found, typed) {
+  const note = dangerNote(words().askDangerSeen(found.danger), [...found.about || [], ...typed ? [words().askType] : []]);
+  if (typed) note.lastChild.className = "how";
+  return note;
 }
 
 // Consent to a risky command. It is for now: it must not stay armed next to Deny, or for whoever picks up the phone later.
@@ -2354,7 +2364,7 @@ function askPanel(row) {
   if (askPanels.has(key)) {
     const panel = askPanels.get(key);
     if (!panel.isConnected) panel.withdraw?.();  // consent typed before the panel was closed
-    const age = panel.querySelector(".request-heading small");
+    const age = panel.querySelector(":scope > :is(.request-heading, .approval-head) small");
     if (age) age.textContent = row.cells[3];
     return panel;
   }
@@ -2378,7 +2388,7 @@ function askPanel(row) {
   box.tabIndex = -1;
   box.setAttribute("aria-label", words().askKinds[ask.kind] || ask.kind);
   if (writable && ask.kind === "permission" && ask.note === "codex" && ask.screen) {
-    box.classList.add("codex-request");
+    box.classList.add("permission-request");
     // The request leaves the list when its prompt has closed, and this panel with it.
     const approval = approvalPanel(ask, result => { if (active === "responses") responseNotice(rowTitle(row) + " · " + result.result); });
     box.withdraw = approval.withdraw;
@@ -2390,8 +2400,11 @@ function askPanel(row) {
   const focused = active === "responses";
   const target = focused ? rowTitle(row) : "";
   const title = node("div");
-  title.className = "request-heading";
-  title.append(node("strong", row.decisions ? words().decisions(row.decisions.length) : words().askKinds[ask.kind] || ask.kind));
+  // A permission that can be given here looks the same, whichever agent asks for it (approvalPanel).
+  const permission = writable && ask.kind === "permission" && Boolean(ask.token) && !ask.note;
+  if (permission) box.classList.add("permission-request", "ask-compact");
+  title.className = permission ? "approval-head" : "request-heading";
+  title.append(node("strong", permission ? words().permissionTitle : row.decisions ? words().decisions(row.decisions.length) : words().askKinds[ask.kind] || ask.kind));
   if (focused && row.cells[3]) title.append(node("small", row.cells[3]));
   box.append(title);
   // The tasks list shows the question in the chat below. Here it is the only place to read it.
@@ -2403,21 +2416,27 @@ function askPanel(row) {
     original.append(node("summary", words().original), node("p", question || said));
     return original;
   };
+  const says = row.says && ask.kind === "permission" && node("blockquote", row.says);
+  if (says) says.setAttribute("aria-label", words().saidBefore);
+  if (permission && says) box.append(says);  // why, then what
   if (row.decisions) {
     const list = node("ol");
     list.className = "response-questions";
     for (const question of row.decisions) list.append(node("li", question));
     box.append(list, background());
+  } else if (permission && said) {
+    const command = node("div"), text = node("pre");
+    command.className = "approval-summary";
+    text.dir = "ltr";
+    text.append(node("code", ask.summary || said));
+    command.append(node("small", !ask.tool || ask.tool === "Bash" ? words().commandToRun : ask.tool), text);
+    box.append(command);
   } else if (said) {
     const summary = node((row.managed || paned) && ask.kind === "permission" ? "code" : "p", said);
     box.append(summary);
     if (question && ask.summary) box.append(background());
   }
-  if (row.says && ask.kind === "permission") {
-    const says = node("blockquote", row.says);
-    says.setAttribute("aria-label", words().saidBefore);
-    box.append(says);
-  }
+  if (says && !permission) box.append(says);
   if (row.folder && ask.kind === "permission") box.append(node("small", words().runsIn + " " + row.folder));
   if (ask.reissued) {
     const since = new Date(ask.reissued.since * 1000).toLocaleTimeString(language);
@@ -2466,7 +2485,7 @@ function askPanel(row) {
   }
   if (ask.note) {
     // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)
-    if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
+    if (ask.danger) box.append(dangerOf(ask));
     if (ask.note === "tabMany" && !ask.screen) box.append(node("p", words().askMany));
     const elsewhere = ["tab", "tabMany"].includes(ask.note) && !ask.screen;  // read-only: there is no tab screen to open here
     const alone = ask.kind === "action" && paned && !row.message?.to;  // the button below says it all
@@ -2499,21 +2518,20 @@ function askPanel(row) {
       if (hint?.impact) box.append(node("small", hint.impact));
     });
   } else if (!writable || !ask.token) {
-    if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
+    if (ask.danger) box.append(dangerOf(ask));
     box.append(node("p", words().askElsewhere));
   } else if (ask.kind === "permission") {
     if (ask.unknown) box.append(node("p", words().askUnknown));
     // 권한: 허용·거부. 위험 확인은 명령 원문을 보여 주고 '허용' 을 입력해야 허용
-    if (ask.danger) {
-      box.append(dangerNote(words().askDanger(ask.danger)));
-    }
+    if (ask.danger) box.append(dangerOf(ask, true));
     if (ask.masked) box.append(dangerNote(words().askMasked(ask.masked)));
     const actions = node("div");
     actions.className = "task-ask-actions";
-    const allow = node("button", "✓ " + (row.managed ? words().allowOnce : words().allow));
-    const deny = node("button", "✕ " + (ask.cancelsTurn ? words().cancelTurn : words().deny));
+    const allow = node("button", words().allow);
+    const deny = node("button", (ask.cancelsTurn ? words().cancelTurn : words().deny));
     allow.type = deny.type = "button";
-    allow.className = "task-ask-allow";
+    allow.className = "task-ask-allow approval-once";
+    deny.className = "approval-deny";
     deny.addEventListener("click", () => send("n"));
     if (ask.danger || ask.masked) {
       const {typed, clear} = typedConsent(given => { allow.disabled = !given; });
@@ -2561,6 +2579,7 @@ function askPanel(row) {
     const withdraw = box.withdraw;
     box.withdraw = () => { withdraw?.(); screen.withdraw(); };
     box.append(screen);
+    if (permission) title.append(screen.opener);  // where the request of Codex has it
   }
   box.append(status);
   askPanels.clear();
@@ -2587,9 +2606,9 @@ function approvalPanel(ask, answered) {
   summary.className = "approval-summary";
   keys.className = "task-ask-actions";
   bar.className = "approval-head";
-  const title = node("strong", tr("권한 요청", "Permission request"));
+  const title = node("strong", words().permissionTitle);
   const source = node("span", "Codex");
-  const originalLabel = tr("터미널 원문", "Original screen");
+  const originalLabel = words().showScreen;
   const button = (cls, text, onclick) => {
     const b = node("button", text);
     b.className = cls;
@@ -2602,7 +2621,7 @@ function approvalPanel(ask, answered) {
   function toggleRaw(show) {
     raw.hidden = !show;
     original.setAttribute("aria-expanded", String(show));
-    original.textContent = show ? tr("원문 접기", "Hide original") : originalLabel;
+    original.textContent = show ? tr("탭 화면 접기", "Hide tab screen") : originalLabel;
   }
   bar.append(title, source, stamp, original, refresh);
   manual.append(node("summary", tr("직접 키 선택", "Choose a key manually")));
@@ -2682,8 +2701,8 @@ function approvalPanel(ask, answered) {
     const details = view.approval;
     if (!details) {
       toggleRaw(true);
-      status.textContent = tr("선택지 전체를 확인하지 못했습니다. 터미널 원문을 확인하세요.",
-        "The full prompt could not be recognized. Review the original screen.");
+      status.textContent = tr("선택지 전체를 확인하지 못했습니다. 탭 화면을 확인하세요.",
+        "The full prompt could not be recognized. Review the tab screen.");
       // Retain the manual fallback without treating wrapped or partial text as a button label.
       const choices = new Set();
       for (const line of view.screen.split("\n")) {
@@ -2705,12 +2724,12 @@ function approvalPanel(ask, answered) {
     }
     original.hidden = false;
     const reason = node("p", details.reason || tr("다음 명령을 실행할까요?", "Run this command?"));
-    const heading = node("small", tr("실행할 명령", "Command to run"));
+    const heading = node("small", words().commandToRun);
     const command = node("pre", details.command);
     command.dir = "ltr";
     summary.append(reason, heading, command, ...riskNotes(view));
     if (view.danger || view.masked) keys.append(typed);
-    keys.append(allowing(button("approval-once", words().allowOnce, () => press("1", true))),
+    keys.append(allowing(button("approval-once", words().allow, () => press("1", true))),
       button("approval-deny", words().deny, () => press("n", false)));
     box.closest(".task-ask")?.screenRead?.();
     if (details.prefix) keys.append(allowing(button("approval-scope", words().reviewScope + " ›", reviewScope)));
@@ -2784,7 +2803,7 @@ function markReviewed(ask, view) {
 }
 
 // answered: called when a key was a clear answer to the request of this panel.
-const riskNotes = found => [found.danger && dangerNote(words().askDanger(found.danger)), found.masked && dangerNote(words().askMasked(found.masked)),
+const riskNotes = found => [found.danger && dangerOf(found, true), found.masked && dangerNote(words().askMasked(found.masked)),
   found.unknown && node("p", words().askUnknown)].filter(Boolean);
 function screenPanel(ask, answered) {
   const box = node("div");
@@ -2821,7 +2840,7 @@ function screenPanel(ask, answered) {
   status.setAttribute("role", "status");
   let hash = "", waitSince, quiet = 0;
   const checked = node("small");
-  const controls = () => box.querySelectorAll("button, input");
+  const controls = () => new Set([open, ...box.querySelectorAll("button, input")]);
   function show(view) {
     hash = view.hash;
     waitSince = view.waitSince ?? waitSince;
@@ -2843,7 +2862,7 @@ function screenPanel(ask, answered) {
       if (found) options.set(found[1], found[2]);
     });
     if (manual) manual.hidden = false;
-    if (ask.kind === "permission") refusal.append(keyButton("✕ " + words().deny, "n"));
+    if (ask.kind === "permission") refusal.append(keyButton(words().deny, "n"));
     if (risky) keys.append(node("p", language === "ko" ? "번호와 Enter는 '허용'을 입력해야 눌립니다. 거부는 거부 단추로 합니다." :
       "The numbers and Enter need the word 'allow'. To refuse, press Deny."), typed);
     options.forEach((label, digit) => keys.append(keyButton(`${digit}. ${label}`, digit)));
@@ -2909,6 +2928,7 @@ function screenPanel(ask, answered) {
     free();
   }
   open.addEventListener("click", load);
+  box.opener = open;
   box.append(open, checked, pre, note, refusal, manual || keys, status);
   return box;
 }

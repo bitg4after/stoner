@@ -391,7 +391,9 @@ def test_long_columns_start_short_and_old_stops_are_folded(dispatcher_page, seed
         _agents(conn, 10, time.time(), idle=5 * 86400)
     _open(page)
     work = page.locator('[data-column="work"]')
-    expect(work.locator(".name span")).to_have_text(str(page.evaluate("states.board.data.cards.filter(card => card.column === 'work').length")))
+    stopped = page.evaluate("states.board.data.cards.filter(card => card.status === 'stopped').length")
+    expect(work.locator(".name span")).to_have_text(str(page.evaluate("states.board.data.cards.filter(card => card.column === 'work').length") - stopped))
+    expect(work.locator(".name")).to_contain_text(f"{stopped} stopped")  # beside the number of those that work, as in the list
     before = work.locator(".card").count()
     work.locator(".link").last.click()
     expect(work.locator(".card")).to_have_count(before + 10)

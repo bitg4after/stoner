@@ -1949,7 +1949,8 @@ def test_answer_panel_warns_about_a_closed_risky_prompt(closed_prompt, dispatche
     page, expect = dispatcher_page
     page.goto(page.url.split("#")[0] + "?view=responses")
     page.locator("#rows tr[data-id]", has_text="Tab task").locator(".row-title").click()
-    expect(page.locator(".task-ask-danger")).to_have_text("⚠ Risky action (delete)")
+    expect(page.locator(".task-ask-danger")).to_contain_text("⚠ Risky action (delete)")
+    expect(page.locator(".task-ask-danger")).not_to_contain_text("type 'allow'")  # it cannot be allowed here
     expect(page.locator(".task-ask")).to_contain_text("rm -rf build/ && make")
 
 
@@ -2526,7 +2527,7 @@ def test_reply_question_never_replaces_another_request(browser_api, seeded, disp
     page, expect = dispatcher_page
     page.goto(page.url.split("#")[0] + "?view=responses")
     page.locator("#rows tr[data-id]").filter(has_text="git push").locator(".row-title").click()
-    expect(page.locator(".task-ask > p").first).to_have_text("Bash · git push origin main")
+    expect(page.locator(".task-ask .approval-summary")).to_have_text("Command to rungit push origin main")
     expect(page.locator(".task-ask")).not_to_contain_text("Start with 24?")
 
 
@@ -5141,7 +5142,7 @@ def test_task_mobile_keeps_both_permission_actions_in_view(browser_api, seeded, 
     expect(deny).to_be_enabled()
     expect(allow).to_be_in_viewport(ratio=1)
     expect(deny).to_be_in_viewport(ratio=1)
-    expect(find("#reply-requests .tab-screen button").first).to_be_in_viewport(ratio=1)
+    expect(find("#reply-requests .approval-head button").first).to_be_in_viewport(ratio=1)
     expect(find("#reply-send")).to_be_in_viewport(ratio=1)
     confirmation = find(".task-ask-actions input")
     confirmation.focus()

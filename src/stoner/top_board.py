@@ -295,6 +295,29 @@ def snapshot(conn, now, responses) -> dict:
     }
 
 
+def agree(conn, now, rows, responses) -> None:
+    """Give the rows of the task list the state that their card has here, so that both pages count by one rule (place()).
+    What only the user can do for one task says nothing about another task of the same agent, so that one keeps its own state."""
+    found = {}
+    for card in snapshot(conn, now, responses)["cards"]:
+        for task_id in (card.get("task"), *(more["task"] for more in card.get("more", []))):
+            if task_id is not None:
+                found[str(task_id)] = card
+    for row in rows:
+        halted = row.pop("halted", "")
+        card = found.get(str(row["id"]))
+        if not card or row["state"] in tasks.DONE_STATES or (card["column"] == MINE and not row.get("ask")):
+            continue
+        status = card["status"]
+        row["place"] = {MINE: "waiting-user", REVIEW: "to-review", BACKLOG: "backlog"}.get(card["column"], "idle" if status == "stopped" else "working")
+        if row["state"] == tasks.IDLE and row["place"] == "working":
+            row["cells"][0], row["tone"] = web._text(tasks.t(tasks.LABELS["working"])), "ok"
+        if halted and status in ("crew", "unread"):  # its own turn is over, and that is no reason to call it stopped
+            says = web.t("맡긴 일 {n}개의 결과를 기다리는 중", n=card["crew"]["total"]) if status == "crew" else web.t("보낸 말을 읽기 전")
+            row["reason"] = row["reason"].replace(halted, says, 1)
+            row["quiet"] = row["quiet"] and status != "crew"
+
+
 def _channel(conn, request) -> str:
     """The channel that holds the approval of a registered run."""
     row = conn.execute("SELECT channel FROM user_run WHERE id = ?", (request.partition(":")[2],)).fetchone()

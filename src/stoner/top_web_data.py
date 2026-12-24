@@ -27,7 +27,8 @@ t = i18n.translator({
     "내 답 필요": "Needs you", "진행 중": "Working", "쉬는 중": "Idle", "맡은 일 끝남": "Work finished", "목표 작업자": "Goal worker",
     "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
     "작업 경로": "Worktrees", "티켓": "Ticket",
-    "Codex 화면에서 확인": "Review the Codex screen", "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
+    "여기서 답할 수 있음": "You can answer here", "맡긴 일 {n}개의 결과를 기다리는 중": "Waiting for the results of {n} agents",
+    "보낸 말을 읽기 전": "Has not read your message yet", "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
     "탭에 확인창이 더 있을 수 있음": "the tab may have another prompt",
     "비밀값이 있을 수 있어 명령을 가림": "Command hidden: it may contain a secret",
     "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
@@ -326,9 +327,9 @@ def _request(row) -> dict:
         ask["summary"] = (core if row["danger"] else core + rest)[:4000]
         if hidden:
             ask["masked"] = "runs" if unsure else True  # not all of it can be read here, so one press does not allow it
-        if not row["danger"]:
-            from stoner import top_risk
-            ask.update(top_risk.of_row(row if isinstance(row, dict) else dict(row)))
+        from stoner import top_risk
+        whole = row if isinstance(row, dict) else dict(row)
+        ask.update({"about": top_risk.about_row(whole)} if row["danger"] else top_risk.of_row(whole))
     return ask
 
 
@@ -460,6 +461,20 @@ def _open_record(conn, session_id, reason, since, key) -> tuple[dict | None, boo
     return row, others
 
 
+def _codex_asks(conn, session_id, since) -> dict:
+    """What a prompt of Codex runs, by its hook, for the list and the card. The panel reads the screen itself before it answers.
+    Nothing for a patch or a tool, or when more than one is open: which of them is on the screen is not known here."""
+    from stoner import remote, top_risk
+    rows = conn.execute("SELECT c.command, s.start_cwd, c.tool_key = w.tool_use_id FROM codex_pending_command c JOIN agent_session s USING (session_id) "
+                        "JOIN session_wait w USING (session_id) WHERE c.session_id = ? AND c.created_at >= ? LIMIT 2", (session_id, since or 0)).fetchall()
+    if len(rows) != 1 or not rows[0][2] or remote._oversize({"command": rows[0][0]}):
+        return {}
+    command, cwd, _ = rows[0]
+    shown, _, hidden, unsure = _hide("permission", "Bash", command, command, command, 0)
+    return {"summary": shown[:4000], "secret": remote.SECRET in remote.dangers(command), **top_risk.of_command("Bash", command, cwd),
+            **({"masked": "runs" if unsure else True} if hidden else {})}
+
+
 def _tab_ask(conn, session_id, now):
     """채널로 보내지 않은 확인창 (열린 권한·보기 대기). Claude 확인창은 PermissionRequest 때 remote_ask 에 recorded 로
     남고 Notification 이 채널 세션일 때만 queued→sent 로 넘어감 → 컴퓨터에서 연 탭의 창은 recorded 에 머묾.
@@ -479,7 +494,7 @@ def _tab_ask(conn, session_id, now):
     reason, since, tool_key, agent = wait
     blank = {"kind": "permission" if reason == "permission" else "choice", "tool": "", "summary": "", "options": []}
     if agent == "codex":
-        return {**blank, "tool": "Codex", "note": "codex"}
+        return {**blank, "tool": "Codex", "note": "codex", **(_codex_asks(conn, session_id, since) if reason == "permission" else {})}
     row, others = _open_record(conn, session_id, reason, since, tool_key)
     if not row:
         return {**blank, "note": "tab"}
@@ -595,6 +610,8 @@ def _task_row(conn, r, now, jira_base, writable):
                facts=facts, links=[("sessions", task.owner, owner)])
     row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base),
                reason=_text(" · ".join(reasons)), quiet=r.quiet_since is not None)
+    if r.shown_state == tasks.IDLE and not mine and why and _text(why) in row["reason"]:
+        row["halted"] = _text(why)  # for top_board.agree
     if answered:
         # An agent that read the answer and stands still has stopped again
         row["answered"] = "late" if answered.startswith("⚠") else "read" if r.answer.stage == "read" else "ok"
@@ -661,7 +678,7 @@ def _attach_ask(row, ask, writable, sid=None):
     note = ask.get("note")
     # 회신 대기는 이유 줄에 이미 대기·질문이 있으면 그대로 (없을 때만 '사용자 답 대기')
     if not said and note in ASK_NOTES and (note != "reply" or not row["reason"]):
-        said = t("Codex 화면에서 확인") if writable and note == "codex" else t(ASK_NOTES[note])
+        said = t("여기서 답할 수 있음") if writable and note == "codex" else t(ASK_NOTES[note])
     if note == "tabMany":
         said = " · ".join(filter(None, (said, t("탭에 확인창이 더 있을 수 있음"))))
     if ask.get("danger"):
@@ -1319,7 +1336,10 @@ def linked_row(conn, view, ref, now, writable):
     with i18n.using_language(language(conn)):
         if view == "tasks" and re.fullmatch(r"[1-9][0-9]{0,17}", ref):
             row = tasks.detail(conn, int(ref), now, include_reply=False)
-            return _task_row(conn, row, now, jira, writable) if row else None
+            made = _task_row(conn, row, now, jira, writable) if row else None
+            if made:
+                made.pop("halted", None)
+            return made
         if view == "memos" and writable and re.fullmatch(r"[1-9][0-9]{0,17}", ref):
             rows = _memos(conn, now, "", writable=writable, ref=int(ref))[1]
             return rows[0] if rows and rows[0].get("dispatchQuestion") else None
@@ -1646,6 +1666,9 @@ def views(conn, view, now, root, processes, *, writable=False):
             results[view] = LISTS[view](conn, now, root)
         if view in ("tasks", "sessions", "work"):
             results["responses"] = _responses(conn, now, root, writable=writable)
+        if view == "tasks":
+            from stoner import top_board
+            top_board.agree(conn, now, results["tasks"][1], results["responses"][1])
         answered = _just_answered(conn, now) if "responses" in results else []  # 걸린 시간의 말도 이 언어로
     badges = {"responseCount": len(results["responses"][1]), "ownActions": len(own_actions(conn, now))} if "responses" in results else {}
     extras = {}

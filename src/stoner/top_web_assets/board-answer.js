@@ -220,14 +220,14 @@ const boardAnswers = (() => {
         }});
       typed.value = state.confirm;
       allow.disabled = !["허용", "allow"].includes(typed.value.trim().toLowerCase());
-      return add(box, ask.danger && make("p", {class: "risk"}, words().askDanger(ask.danger)), ask.masked && make("p", {class: "risk"}, words().askMasked(ask.masked)), make("div", {class: "row"}, typed, allow, act("deny", t.deny, "n")));
+      return add(box, ask.danger && dangerOf(ask, true), ask.masked && make("p", {class: "risk"}, words().askMasked(ask.masked)), make("div", {class: "row"}, typed, allow, act("deny", t.deny, "n")));
     }
     if (what === "choice") {
       return add(box, ask.options.map((label, i) => add(act("pick" + i, label, String(i + 1), "option"),
         ask.details?.[i] && make("small", {}, ask.details[i]))));
     }
     if (what === "question") return add(box, textField(row, card, box, state, asked));
-    if (what === "screen") return add(box, pane ? askPanel(row) : button("open:" + id, t.screen, open, {class: "opens"}));
+    if (what === "screen") return add(box, pane ? askPanel(row) : button("open:" + id, ask.kind === "permission" && ask.summary ? t.openToAllow : t.screen, open, {class: "opens"}));
     if (row.managed) return add(box, button("open:" + id, t.elsewhere, () => openView("responses", row.id), {class: "opens"}));
     return add(box, make("p", {class: "why"}, ask.danger ? words().permissionAtTerminal : words().askNotes[ask.note] || words().askElsewhere));
   }

@@ -1,10 +1,11 @@
 """The tab screen is opened to read more about a request. It must not be a shorter way to allow it, and an answer there is an answer."""
 import json
+import re
 import time
 
 import pytest
 
-from stoner import adapters, remote, tabscreen, tasks, top_risk, top_web_data, top_web_write, waittab
+from stoner import actkind, adapters, remote, tabscreen, tasks, top_risk, top_web_data, top_web_write, waittab
 from tests.test_claude_dialog import SCREENS
 from tests.test_one_key import asked, env  # noqa: F401  (fixtures)
 from tests.test_promptwatch import REAL_AUTO_CARD
@@ -269,11 +270,11 @@ def test_the_screen_of_a_risky_request_asks_for_the_same_word(phone):
     page, expect, titles = start()
     titles.first.click()
     panel = page.locator(".task-ask .tab-screen")
-    panel.get_by_role("button", name="tab screen").click()
+    page.locator(".task-ask .approval-head").get_by_role("button", name="tab screen").click()
     expect(panel.locator("pre")).to_contain_text("rm -rf build")
     yes = panel.get_by_role("button", name="1. Yes", exact=True)
     expect(yes).to_be_hidden()  # Allow and Deny are above
-    expect(panel.get_by_role("button", name="✕ Deny", exact=True)).to_be_enabled()  # and Deny is here as well, without a fold
+    expect(panel.get_by_role("button", name="Deny", exact=True)).to_be_enabled()  # and Deny is here as well, without a fold
     panel.locator("summary").click()
     expect(yes).to_be_disabled()
     expect(panel.get_by_role("button", name="Enter", exact=True)).to_be_disabled()
@@ -292,8 +293,8 @@ def test_a_risky_request_is_refused_from_its_screen_in_one_press(phone):
     page, expect, titles = start()
     titles.first.click()
     panel = page.locator(".task-ask .tab-screen")
-    panel.get_by_role("button", name="tab screen").click()
-    deny = panel.get_by_role("button", name="✕ Deny", exact=True)
+    page.locator(".task-ask .approval-head").get_by_role("button", name="tab screen").click()
+    deny = panel.get_by_role("button", name="Deny", exact=True)
     expect(deny).to_be_in_viewport()  # on a phone, without scrolling
     deny.click()
     expect(page.locator("#response-notice")).to_contain_text("Denied")
@@ -454,7 +455,7 @@ def test_a_codex_prompt_says_its_risk(phone, monkeypatch, command, note):
         conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','key-a',?,?)", (command, time.time() - 59))
     page, expect, titles = start()
     titles.first.click()
-    panel = page.locator(".codex-request")
+    panel = page.locator(".permission-request")
     once, always = panel.locator(".approval-once"), panel.locator(".approval-scope")
     expect(panel).to_contain_text(note)
     expect(panel.locator(".approval-deny")).to_be_enabled()
@@ -519,6 +520,7 @@ def codex(browser_api, seeded, monkeypatch, _no_screen_follower):
         assert status == 200
         return json.loads(raw)
     answer.state, answer.conn, answer.since, answer.followed = state, conn, since, _no_screen_follower
+    answer.read = lambda path: browser_api(path)[2]
     answer.waits = lambda: len(json.loads(browser_api("/api/responses")[2])["rows"])
     return answer
 
@@ -593,6 +595,77 @@ def test_a_secret_that_the_terminal_broke_in_two_is_not_kept(codex, before, afte
 def test_a_long_command_without_a_secret_is_kept(codex):
     codex("", record=False, shown="git log --oneline --decorate --graph\n    origin/main..HEAD")
     assert "origin/main..HEAD" in _kept(codex.conn)
+
+
+@pytest.mark.parametrize("command,says", [
+    ("rm -rf build", ["It deletes or overwrites files or data. Without a copy elsewhere, this cannot be undone."]),
+    ("git push origin fix/one", ["It publishes or deploys something outside this computer. You can take it down later, but not from those who already have it."]),
+    ("git push --force origin main", ["It publishes", "It skips a safeguard or overwrites by force."]),
+    ("ssh host ls", ["Whether this can be undone is unknown."]),
+    ("rm -rf build && ./x.sh", ["It deletes", "Part of it was not recognized, so it may do other things as well."]),
+    ("gh api repos/x", ["Whether this can be undone depends on the command."])])
+def test_a_risky_command_says_what_it_does_and_whether_it_can_be_undone(monkeypatch, command, says):
+    monkeypatch.setenv("STONER_LANG", "en")
+    about = top_risk.of_command("Bash", command)["about"]
+    assert len(about) == len(says) and all(part in line for part, line in zip(says, about)), about
+
+
+def test_every_kind_of_risk_has_words_for_it_in_both_languages(monkeypatch):
+    kinds = {*actkind.KINDS, *(name for name, _ in remote.DANGER), remote.DANGER_LONG, remote.DANGER_UNSAFE}
+    assert kinds <= top_risk._ABOUT.keys()
+    monkeypatch.setenv("STONER_LANG", "en")
+    assert not [line for line in (*top_risk._ABOUT.values(), top_risk._NOT_KNOWN, top_risk._MORE) if re.search("[가-힣]", top_risk.t(line))]
+
+
+@pytest.mark.parametrize("kind", ["삭제", "push·merge", "비밀값", remote.DANGER_LONG, "?", "a kind of tomorrow"])
+def test_a_request_recorded_as_risky_is_explained_too(monkeypatch, kind):
+    """Its kind may be one that nobody wrote words for. Then it says that this is unknown, and never nothing."""
+    monkeypatch.setenv("STONER_LANG", "en")
+    row = {"tool_name": "Bash", "summary": "frobnicate", "full_summary": None, "command": "frobnicate", "danger": kind, "truncated": 0, "cwd": None}
+    about = top_risk.about_row(row)
+    assert about and ("unknown" in about[0]) is (kind in ("?", "a kind of tomorrow", remote.DANGER_LONG))
+
+
+@phones
+def test_both_agents_ask_in_the_same_way(phone, monkeypatch):
+    """The same permission had other names, another order and another look for Claude and for Codex."""
+    conn, keys, start = phone
+    command = "git push origin fix/one"
+    _ask(conn, "a", "a-1", 60, summary=command, danger="push·merge")
+    monkeypatch.setattr(remote, "_screen", lambda *a, **k: codex_prompt(command))
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,tool_use_id) VALUES('web-sid',?,'permission','key-a')", (time.time() - 60,))
+        conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','key-a',?,?)", (command, time.time() - 59))
+    page, expect, titles = start()
+    expect(page.locator("#rows")).not_to_contain_text("Codex screen")
+    reasons = [row.split("⚠", 1)[1].split("·", 1)[1] for row in page.locator("#rows tr").all_inner_texts() if "⚠" in row]
+    assert len(reasons) == 2 and all(command in reason for reason in reasons)
+    seen = []
+    for name in ("Work of a", "Visible task"):
+        titles.filter(has_text=name).click()
+        ask = page.locator(".permission-request")
+        expect(ask.locator(".approval-once")).to_be_disabled()
+        expect(ask.locator(".task-ask-danger")).to_contain_text("You can take it down later")
+        seen.append([ask.locator(part).first.inner_text() for part in (
+            ".approval-head strong", ".approval-summary small", ".approval-summary pre", ".approval-once", ".approval-deny")])
+        order = [ask.locator(part).first.bounding_box()["y"] for part in (".approval-head strong", ".approval-summary pre", ".task-ask-danger", ".approval-once")]
+        assert order == sorted(order)
+        page.locator("#close").click()
+        page.wait_for_timeout(900)
+    assert seen[0] == seen[1] == ["Permission request", "Command to run", command, "Allow", "Deny"]
+
+
+@phones
+def test_the_list_does_not_show_the_command_of_another_prompt(codex):
+    def listed():
+        ask, = [row["ask"] for row in json.loads(codex.read("/api/responses"))["rows"]]
+        return ask["summary"]
+    with codex.conn:
+        codex.conn.execute("INSERT INTO codex_pending_command(session_id,tool_key,command,created_at) VALUES('web-sid','key-a','make a',?)", (codex.since + 1,))
+    assert listed() == "make a"
+    waittab.mark(codex.conn, "web-sid", "permission", time.time(), tool_use_id="key-b")  # a patch: nothing is known of it here
+    assert listed() == ""
 
 
 @phones

@@ -6,6 +6,13 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- **Web**: a risky command says in one line what it does and whether that can be undone. When this is unknown, it says so.
+- **Web**: the permission requests of Claude and Codex look the same: heading, reason, command, risk, **Allow** and **Deny** have the same names and order, and **Show tab screen** is in the same place.
+- **Web**: a request of Codex shows its command in the list and on its card. Before, it only said "Review the Codex screen", as if it had to be answered somewhere else. When the command is not known, it says **You can answer here**.
+- **Web**: the **Tasks** list and the board count by one rule. **Working** on the board leaves out agents that have stopped and shows them beside it. The list has **Review or merge** and **Backlog**, and a goal lead that waits for its agents is in progress, not stopped.
+
 ### Fixed
 
 - **Web**: who takes longer than a second to answer the question before leaving is no longer asked again about the same kept text.

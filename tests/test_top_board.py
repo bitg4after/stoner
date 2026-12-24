@@ -187,6 +187,39 @@ def test_backlog_holds_only_work_without_an_agent(browser_api, seeded):
     assert card["column"] == MINE and card["dispatcher"] is True
 
 
+def test_the_list_counts_by_the_rule_of_the_board(browser_api, seeded):
+    """The list said "stopped" of a lead whose agents were at work, "in progress" of work that nobody had, and the numbers of the two pages differed."""
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        for sid in ("lead", "runs", "stands", "reviews", "asks"):
+            _claude_session(conn, sid, now, sid)
+            _turn(conn, sid, now - 900, None if sid == "runs" else now - 800)
+        ids = {sid: tasks.add(conn, f"Work of {sid}", now, owner=sid) for sid in ("lead", "runs", "stands", "reviews", "asks")}
+        ids["second"] = tasks.add(conn, "More work of runs", now, owner="runs")
+        ids["nobody"] = tasks.add(conn, "Work that nobody has", now)
+        ids["chore"] = tasks.add(conn, "Save the key", now, state="waiting-user", next_step="Save it")
+        tasks.update(conn, tid, now, state="done")
+        goals.add(conn, "ship", "Ship it", "2099-06-09", ["Ready"], now)
+        goals.register_orchestrator(conn, "ship", "lead", now)
+        for name in ("lead", "runs"):
+            tags.add_task(conn, ids[name], ["ship"], now, "manual")
+        _pr(conn, "reviews", 7, now - 700)
+        _open_wait(conn, "asks", now)
+    rows = {row["id"]: row for row in json.loads(browser_api("/api/tasks")[2])["rows"]}
+    _, cards = _board(browser_api)
+    place = {name: rows[str(task)].get("place") for name, task in ids.items()}
+    assert place == {"lead": "working", "runs": "working", "second": "working", "stands": "idle", "reviews": "to-review", "asks": "waiting-user",
+                     "nobody": "backlog", "chore": "waiting-user"}
+    names = {(MINE, "ask"): "waiting-user", (MINE, "chore"): "waiting-user", (WORK, "stopped"): "idle", (REVIEW, "review"): "to-review", (BACKLOG, "unassigned"): "backlog"}
+    for card in cards.values():
+        if card.get("task") and card["column"] != DONE:
+            assert rows[str(card["task"])]["place"] == names.get((card["column"], card["status"]), "working")
+    lead = rows[str(ids["lead"])]
+    assert "stopped" not in lead["reason"].lower() and "Waiting for the results of 1" in lead["reason"] and lead["cells"][0] == rows[str(ids["runs"])]["cells"][0]
+    assert not any("halted" in row for row in rows.values())
+
+
 def test_a_goal_lead_sums_up_its_agents(browser_api, seeded):
     conn, tid = seeded
     now = time.time()
