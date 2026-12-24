@@ -222,9 +222,9 @@ _EN = {
     "실행 승인은 지정한 승인 전용 대화에서만 받음": "run approvals are accepted only in the dedicated approval conversation",
     "이 대화 = {ref}\n승인 전용 대화로 쓰려면 터미널에서: stoner config set run_chat {ref}":
         "this conversation = {ref}\nto use it for run approvals, in a terminal: stoner config set run_chat {ref}",
-    "사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · /run again (만료된 요청 다시 받기) · "
+    "사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · /run again [ID] (만료된 요청 다시 받기) · "
     "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run allow (작업 단위 승인) · /run off (기능 끄기)":
-        "usage: /run <code> (run, or allow a risky prompt) · /run no <code> (deny a risky prompt) · /run (open requests) · /run again (get expired requests again) · "
+        "usage: /run <code> (run, or allow a risky prompt) · /run no <code> (deny a risky prompt) · /run (open requests) · /run again [ID] (get expired requests again) · "
         "/run cancel <ID> · /run stop (stop the run) · /run revoke <scope ID> · /run allow (work approval) · /run off (turn it off)",
     "사용법: /run revoke <범위 ID>": "usage: /run revoke <scope ID>",
     "/run always 는 작업 폴더 밖 새 작업 세션 카드의 코드에만 씀":
@@ -1627,7 +1627,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
     if word == "again":  # 만료된 요청 다시 받기: 승인이 아니라 새 요청으로 다시 올림 (rerun.py)
         from stoner import rerun
         rest = arg.split()[1:]
-        return Hit(_usage()) if len(rest) > 1 else rerun.again(conn, now, rest[0] if rest else None)
+        return Hit(_usage()) if len(rest) > 1 else rerun.again(conn, now, rest[0] if rest else None, m.external_id)
     if word == "cancel":
         ids = arg.split()[1:]
         if len(ids) != 1:
@@ -1663,7 +1663,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
 
 
 def _usage() -> str:
-    return t("사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · /run again (만료된 요청 다시 받기) · "
+    return t("사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · /run again [ID] (만료된 요청 다시 받기) · "
              "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run allow (작업 단위 승인) · /run off (기능 끄기)")
 
 
@@ -1681,7 +1681,7 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
     parts = data.split(":")
     if len(parts) != 5 or parts[1] not in ("r", "a", "b", "g", "e") or (
             parts[4] not in ("y", "Y", "n") and not (parts[1] == "b" and re.fullmatch(r"n[0-9]{1,3}", parts[4]))
-            and not (parts[1] == "e" and re.fullmatch(r"y[0-9]", parts[4]))):
+            and not (parts[1] == "e" and re.fullmatch(r"y[0-9]{1,2}", parts[4]))):
         return _tap(t("stoner 가 올린 버튼이 아님"), m)
     if cfg is None:
         return _tap(t("원격 실행이 꺼짐 ({why})", why=off), m)
