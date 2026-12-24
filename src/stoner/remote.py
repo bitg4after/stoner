@@ -69,6 +69,7 @@ _EN = {
     "허용": "Allow", "거부": "Deny",
     "✅ 허용함": "✅ Allowed", "🚫 거부함": "🚫 Denied", "✅ 보냄: {label}": "✅ Sent: {label}",
     "⌛ 만료": "⌛ Expired", "✅ 컴퓨터에서 처리됨": "✅ Handled on the computer",
+    "다른 곳에서 이미 답함": "Already answered elsewhere",
     "이미 처리됐거나 만료됨": "Already handled or expired",
     "다른 대화의 버튼": "Button from another chat",
     "그 세션이 이미 다음으로 넘어감": "That session has already moved on",
@@ -1702,7 +1703,9 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         if row.get("mode") == "away-key" and now - row["created_at"] > life and not _passed(conn, row, screens):
             denied = _deny_on_screen(conn, row)  # 자리 비움 중 답이 없음 → 기본 거부
             with conn:
-                conn.execute("UPDATE remote_ask SET state = 'expired' WHERE token = ?", (row["token"],))
+                if not conn.execute("UPDATE remote_ask SET state = 'expired' WHERE token = ? AND state = ? "
+                                    "AND (answer IS NULL OR answer NOT LIKE 'claim:%')", (row["token"], row["state"])).rowcount:
+                    continue  # 그 사이 사용자가 답했거나 답하는 중
                 _ledger(conn, now, row["token"])
             _edit(ch, row, t("⌛ 답이 없어 거부함") if denied else t("⌛ 만료"), log)
             continue
@@ -1913,6 +1916,16 @@ def _deny_on_screen(conn, row: dict, shared: bool = False) -> bool:
     """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 거부. 했으면 True.
     예전 형식은 Esc. 새 단축키 줄 창(card_shown)은 ctrl+x d 를 보내고 화면을 다시 읽어 창이 사라졌을 때만 True
     (입력창이 살아 있는 카드라 Esc 는 창을 닫지 못할 수 있음 — 안 닫혔는데 '거부함' 으로 알리지 않게)."""
+    claim = _claim(conn, row)  # 사용자가 지금 답하는 중이면 거부하지 않음
+    if not claim:
+        return False
+    try:
+        return _deny_claimed(conn, row, shared)
+    finally:
+        _release(conn, row, claim)
+
+
+def _deny_claimed(conn, row: dict, shared: bool) -> bool:
     surface = _surface(conn, row["session_id"], row)
     if not surface or _passed(conn, row):
         return False
@@ -1966,8 +1979,8 @@ def _is_open(conn, row: dict, screen: str, deny: bool = False, shared: bool = Fa
         same = claude_dialog.matches(row, dialog) if deny or not dialog.card else False
     if same is False or same is None and not deny:
         return False
-    if same is None and row.get("agent_id") and not _from_subagent(screen) and _main_went_on(conn, row):
-        return False  # 본 대화가 넘어간 뒤 떠 있는 모르는 창은 본 대화의 질문일 수 있음
+    if same is None and row.get("agent_id") and not _from_subagent(screen):
+        return False  # 하위 에이전트의 것이라는 머리글이 안 보이는 창은 본 대화의 것일 수 있음. Esc 는 본 대화를 멈춤
     return shared and same is True or not _rivals(conn, row, screen)
 
 
@@ -2367,7 +2380,45 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
 
+CLAIM_SEC = 60.0  # 키를 넣다 죽은 프로세스의 선점은 이만큼 지나면 풀린 것으로 봄 (키 입력·화면 읽기 시간 제한보다 김)
+
+
+def _claim(conn, row: dict) -> str | None:
+    """이 권한 요청에 키를 넣을 차례를 잡음. 다른 프로세스(웹·listen)가 이미 답했거나 답하는 중이면 None.
+    state 는 그대로 둠: 답하는 동안에도 창은 열려 있어 목록·대기·다른 요청 찾기(_rivals)에서 빠지면 안 됨. 키를 넣기 전에 커밋.
+    화면은 잡은 뒤에 읽을 것: 앞에서 잡았던 쪽이 키를 넣었는지 모르고 놓았어도(시간 초과 등) 창이 아직 떠 있을 때만 누르게."""
+    import uuid
+    mine, now = f"claim:{time.time():.3f}:{uuid.uuid4().hex}", time.time()
+    got = conn.execute("UPDATE remote_ask SET answer = ? WHERE token = ? AND state = ? AND answered_at IS NULL "
+                       "AND (answer IS NULL OR answer NOT LIKE 'claim:%' OR CAST(substr(answer, 7) AS REAL) < ?)",
+                       (mine, row["token"], row["state"], now - CLAIM_SEC)).rowcount
+    conn.commit()
+    if got:
+        conn.execute("PRAGMA busy_timeout = 10000")  # 키를 넣은 뒤 결과를 못 적으면 안 됨 (웹은 0.4초만 기다림)
+    return mine if got else None
+
+
+def _release(conn, row: dict, claim: str) -> None:
+    """답이 들어가지 않았으면 차례를 돌려줌 → 버튼을 다시 누를 수 있음. 답이 들어간 행은 answer 가 이미 바뀌어 그대로."""
+    conn.execute("UPDATE remote_ask SET answer = NULL WHERE token = ? AND answer = ?", (row["token"], claim))
+    conn.commit()
+
+
 def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -> tuple[str, str | None]:
+    """_press_answer 를 부름. 화면에 키를 넣는 권한 답은 먼저 차례를 잡음: 웹과 채널에서 거의 동시에 답하면 키가 두 번 나가,
+    둘째 키가 바로 뒤에 뜬 다른 확인 창을 허용할 수 있었음."""
+    if row["kind"] != "permission" or choice not in ("y", "n") or row.get("mode") in (HOOK, "away"):
+        return _press_answer(conn, row, choice, now, source)  # 키를 넣지 않거나, 보기 질문처럼 따로 잡음
+    claim = _claim(conn, row)
+    if not claim:
+        return t("다른 곳에서 이미 답함"), None
+    try:
+        return _press_answer(conn, row, choice, now, source)
+    finally:
+        _release(conn, row, claim)
+
+
+def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tuple[str, str | None]:
     """확인한 버튼·dispatcher 가 넘긴 보기 답을 화면에 넣음 (만료·다음으로 넘어감·화면 확인 포함).
     source: 누가 답했는지 (channel·web·dispatcher). 창을 닫는 결과마다 그 세션·dispatcher 에 알림 (answered.announce)."""
     token = row["token"]
