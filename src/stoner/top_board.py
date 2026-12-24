@@ -256,9 +256,10 @@ def snapshot(conn, now, responses) -> dict:
             cards[key] = card(key, BACKLOG, "goal", None, title=web._text(name), goals=[name], due=group["due"],
                               results=[group["done"], group["total"]], workers=len(group["workers"]))
 
-    shown = {made.get("task") for made in cards.values() if made["column"] != DONE}
+    shown, ready = {made.get("task") for made in cards.values() if made["column"] != DONE}, {}
     for row in finished:
         task, key = row.task, f"task:{row.task.id}"
+        ready[f"session:{task.owner}"] = max(row.latest_completion, ready.get(f"session:{task.owner}", 0))
         if task.id not in shown:
             repo = _repo(conn, task.owner) if task.owner else ""
             cards[key] = card(key, DONE, task.state, row.latest_completion, task=task.id, title=title(task.title),
@@ -272,8 +273,10 @@ def snapshot(conn, now, responses) -> dict:
     for made in cards.values():
         made["goals"] = [web._text(name) for name in made["goals"]]
     return {
+        # An agent whose work was finished just now is what the user looks for next, however long it has been silent.
         "cards": sorted(cards.values(), key=lambda made: (
-            COLUMNS.index(made["column"]), (made["since"] or 0) * (1 if made["column"] == MINE else -1), made["id"])),
+            COLUMNS.index(made["column"]), max(made["since"] or 0, ready.get(made["id"], 0) if made["status"] == "free" else 0) *
+            (1 if made["column"] == MINE else -1), made["id"])),
         "goals": [web._text(group["name"]) for group in groups],
         "ownActions": len(own),
     }

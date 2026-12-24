@@ -38,7 +38,7 @@ def board(dispatcher_page, seeded):  # noqa: F811
     body = (top_web.ASSETS / "board-move.js").read_text()
     assert "WAIT = 8000" in body
     page.route(re.compile(r"/board-move\.js"), lambda route: route.fulfill(
-        body=body.replace("WAIT = 8000", f"WAIT = {WAIT}"), content_type="application/javascript"))
+        body=body.replace("WAIT = 8000", f"WAIT = {ids.get('wait', WAIT)}"), content_type="application/javascript"))
     page.reload()
     _open(page)
     expect(_card(page, "session:a")).to_be_visible()
@@ -243,6 +243,46 @@ def test_a_tab_that_closes_moves_nothing_and_the_next_page_says_so(board):
     expect(line).to_contain_text("The page was closed first, so it was not moved.")
     assert page.evaluate("localStorage.getItem('stoner-board-moves')") is None  # said once
     line.get_by_role("button", name="Try again").click()
+    expect(page.locator(f"#board [data-column=done] [data-card='task:{ids['a']}']")).to_be_visible(timeout=8000)
+    assert _state(conn, ids["a"]) == "done"
+
+
+def _sleep(page, seconds):
+    """The time of day goes on while the timers of the page stand still."""
+    page.evaluate("ms => { const now = Date.now; Date.now = () => now() + ms; }", seconds * 1000)
+
+
+@pytest.mark.parametrize("menu", [False, True])
+def test_a_computer_that_slept_moves_nothing(board, menu):
+    """The lid was closed right after the drop: nobody had the time to take it back."""
+    page, expect, conn, ids = board
+    _drag(page, "session:a", "done")
+    landed = page.locator("#board [data-column=done] [data-card='session:a']")
+    expect(landed).to_be_visible()
+    if menu:  # open all the time, which holds the move back as well
+        landed.hover()
+        landed.locator(".handle").click()
+    _sleep(page, 15 * 60)
+    line = _card(page, "session:a", "work").locator(".moving")
+    expect(line).to_contain_text("The page was asleep meanwhile, so it was not moved.")
+    if menu:
+        page.locator(".board-move").get_by_role("button", name="Working").click()  # it still says "Undo"
+        expect(page.locator(".board-move")).to_contain_text("This card changed while you were looking at it. Nothing was done.")
+        page.locator(".board-move").get_by_role("button", name="Close").click()
+    page.wait_for_timeout(WAIT + 500)
+    assert _state(conn, ids["a"]) == "working"
+    page.reload()  # it is still said to whoever reloads first
+    expect(line).to_contain_text("The page was asleep meanwhile, so it was not moved.")
+    line.get_by_role("button", name="Try again").click()
+    expect(page.locator(f"#board [data-column=done] [data-card='task:{ids['a']}']")).to_be_visible(timeout=8000)
+    assert _state(conn, ids["a"]) == "done"
+
+
+def test_a_short_stall_does_not_stop_a_move(board):
+    page, expect, conn, ids = board
+    _drag(page, "session:a", "done")
+    expect(page.locator("#board [data-column=done] [data-card='session:a']")).to_be_visible()
+    _sleep(page, 3)
     expect(page.locator(f"#board [data-column=done] [data-card='task:{ids['a']}']")).to_be_visible(timeout=8000)
     assert _state(conn, ids["a"]) == "done"
 
@@ -487,6 +527,21 @@ def test_an_agent_whose_work_was_finished_stays_on_the_board(board):
     expect(page.locator("#board .moving")).to_have_count(0)
 
 
+def test_the_agent_whose_work_was_just_finished_is_the_first_of_the_open_ones(board):
+    page, expect, conn, ids = board
+    now = time.time()
+    with conn:
+        for i in range(6):  # all of them were busy later than a
+            _claude_session(conn, f"idle{i}", now, f"idle{i}")
+            conn.execute("UPDATE agent_session SET last_prompt_at=?, turn_ended_at=? WHERE session_id=?", (now - 60, now - 50 + i, f"idle{i}"))
+    _refresh(page)
+    done = page.locator("#board [data-column=done]")
+    expect(done.locator("[data-card='session:idle5']")).to_be_visible()
+    _drag(page, "session:a", "done")
+    expect(done.locator(f"[data-card='task:{ids['a']}']")).to_be_visible(timeout=WAIT + 5000)
+    expect(done.locator("[data-card^='session:']").first).to_have_attribute("data-card", "session:a")
+
+
 def test_the_words_of_a_column_are_not_mixed_with_its_cards(board):
     page, expect, conn, ids = board
     _drag(page, "session:a", "done", drop=False)
@@ -580,8 +635,45 @@ def test_back_closes_the_menu_with_the_board(board, form):
     assert _asked(conn) == []
 
 
+@pytest.mark.parametrize("stays", [False, True])
+def test_a_request_that_the_leaving_page_broke_off_is_asked_again(board, stays):
+    """WebKit does that itself, before "pagehide"."""
+    page, expect, conn, ids = board
+    sent = []
+
+    def lose(route):
+        if route.request.method != "POST":
+            return route.fallback()
+        sent.append(route.request.headers["x-stoner-request"])
+        if len(sent) > 1:
+            return route.fallback()
+        route.fetch()
+        return route.abort()
+
+    page.route(re.compile(r"/api/dispatcher$"), lose)
+    page.evaluate("setInterval(() => dispatchEvent(new Event('beforeunload')), 300)")
+    key = f"task:{ids['new']}"
+    _menu(page, key, "Working")
+    page.locator(".board-move").get_by_role("button", name="Ask for an agent").click()
+    until = time.time() + WAIT / 1000 + 8
+    while not sent and time.time() < until:
+        page.wait_for_timeout(50)
+    page.wait_for_timeout(500)
+    card = _card(page, key, "backlog")
+    expect(card).to_contain_text("Sending")
+    if stays:  # nobody left after all
+        expect(card).to_contain_text("It is unknown whether this arrived.", timeout=15000)
+        card.get_by_role("button", name="Try again").click()
+    else:
+        page.reload()
+    expect(card).to_contain_text("The dispatcher was asked for an agent.", timeout=8000)
+    assert len(sent) == 2 and len(set(sent)) == 1 and len(_asked(conn)) == 1
+
+
 def test_a_button_that_is_held_down_stays_when_another_move_is_sent(board):
     page, expect, conn, ids = board
+    ids["wait"] = 4000  # a busy machine needs more than a second to get from the drop to "Undo"
+    page.reload()
     _menu(page, f"task:{ids['new']}", "Finished")  # the same column
     page.wait_for_timeout(700)
     _drag(page, "session:a", "done")
@@ -590,13 +682,13 @@ def test_a_button_that_is_held_down_stays_when_another_move_is_sent(board):
     at = undo.bounding_box()
     page.mouse.move(at["x"] + 8, at["y"] + 8)
     page.mouse.down()
-    until = time.time() + 5
+    until = time.time() + 10
     while _state(conn, ids["new"]) != "done" and time.time() < until:
         page.wait_for_timeout(50)
-    page.wait_for_timeout(900)  # past the time of the second one as well
+    page.wait_for_timeout(2500)  # past the time of the second one as well
     page.mouse.up()
     expect(_card(page, "session:a", "work")).to_be_visible()
-    page.wait_for_timeout(WAIT + 300)
+    page.wait_for_timeout(ids["wait"] + 300)
     assert (_state(conn, ids["new"]), _state(conn, ids["a"])) == ("done", "working")
 
 
