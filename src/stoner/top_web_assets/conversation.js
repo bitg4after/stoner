@@ -7,7 +7,7 @@ const conversation = (() => {
       replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말", notAnswer: "위 질문의 답으로 가지 않습니다.", sentBeside: "말을 보냈습니다. 위 질문은 아직 답을 기다립니다.",
       closedQuestion: "요청이 닫히거나 교체됐습니다.", changes: n => "요청 이후 최근 활동 " + n + "건",
       checkDelivery: "전달 여부를 알 수 없습니다. 다시 보내기 전에 세션을 확인하세요.",
-      answer: "질문에 글로 답장", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
+      answer: "질문에 글로 답장", choiceApart: "여기 쓴 글은 메시지로 갑니다. 답은 위 보기에서 고르세요.", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
       denied: "거부 전송", started: "시작됨", steered: "보완 전달", held: "보류", decided: "결정 전달", resolved: "요청 해소", declined: "거부", scoped: "범위 내 허용",
       completed: "명령 완료", failed: "명령 실패", turnDone: "작업 완료", turnStopped: "작업 중단",
       unverified: "발신 세션 미검증", replyStage: "응답", waiting: "Codex 응답 대기", historyLive: "임시 대화 · 서버를 종료하면 사라집니다.",
@@ -16,7 +16,7 @@ const conversation = (() => {
       disconnected: "Codex 연결 종료 · 전송할 수 없습니다.", queueHint: "지금 작업이 성공하면 다음 턴을 시작합니다.",
       write: "바로 답장을 입력하세요", to: "받는 세션", message: "메시지", reply: "답장", send: "보내기",
       note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 닫기",
-      noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 권한을 바꾸지 않습니다. 위 확인창에서 결정하세요.",
+      noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 허락이나 거부가 되지 않습니다. 확인창에 따로 답하세요.",
       changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기", tooLong: (now, most) => `지금 ${now}자입니다. ${most}자까지 보낼 수 있습니다.`,
       taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "저장됨 · 수신 미확인",
       history: "최근 대화 · 공개 제목, 이 탭에서 보낸 글과 Top에 온 회신", me: "나", quote: "인용 답장", unquote: "인용 해제",
@@ -32,7 +32,7 @@ const conversation = (() => {
       replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it", notAnswer: "This does not answer the question above.", sentBeside: "Sent. The question above still waits for an answer.",
       closedQuestion: "The request was closed or replaced.", changes: n => "Recent activity since this request (" + n + ")",
       checkDelivery: "Delivery is uncertain. Check the session before sending again.",
-      answer: "Type an answer", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
+      answer: "Type an answer", choiceApart: "Text here goes as a message. Pick the answer above.", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
       denied: "Denial sent", started: "Started", steered: "Steer received", held: "Held", decided: "Decision sent", resolved: "Request resolved", declined: "Declined", scoped: "In scope",
       completed: "Command completed", failed: "Command failed", turnDone: "Turn completed", turnStopped: "Turn stopped",
       unverified: "Unverified sender", replyStage: "Response", waiting: "Waiting for Codex", historyLive: "Temporary conversation · cleared when the server exits",
@@ -66,6 +66,7 @@ const conversation = (() => {
   let current, loading, composing = false;
   const webQuestion = row => !row.managed && row.ask?.kind === "question" && row.ask.token && !row.ask.note && !row.ask.danger;
   const canAnswer = row => webQuestion(row) || (row.managed && row.ask?.other && (row.pending === 1 || page() === "responses"));
+  const picks = row => Boolean(row.ask?.token && !row.ask.note && ["choice", "permission"].includes(row.ask.kind));
   const answerKey = row => `answer:${page()}:${row.id}:${row.ask.token}`;
   function answeringQuestion(row) {
     if (!canAnswer(row)) return false;
@@ -163,7 +164,7 @@ const conversation = (() => {
     move.hidden = answering || !stale || live?.closed || draft.sending || !row.message?.to ||
       (draft.address === identity(row) && !(draft.rejected && draft.quote));  // the message replied to belongs to work that has ended
     hint.textContent = draft.mode === "queue" ? text().queueHint :
-      row.ask?.kind === "permission" ? text().blocked : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
+      row.ask?.kind === "permission" ? text().blocked : !live && row.ask?.kind === "choice" && picks(row) ? text().choiceApart : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
         note ? text().noteHint : text().shortcuts;
     hint.dataset.shortcuts = String(hint.textContent === text().shortcuts);
     info.textContent = enabled && field.value.length > field.maxLength ? text().tooLong(field.value.length, field.maxLength) : !answering && row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
@@ -547,7 +548,7 @@ const conversation = (() => {
   // A phone keyboard can cover Send or separate a confirmation from its choices.
   const editors = [field, get("desk-input")];
   function keepReplyVisible() {
-    if (!taskList()) return;
+    if (!current || !taskList()) return;  // a phone can send resize before dashboard.js has run
     const active = document.activeElement;
     if (editors.includes(active)) active.form.scrollIntoView({block:"nearest"});
     else if (requests.contains(active)) active.closest(".task-ask-actions")?.scrollIntoView({block:"nearest"});
@@ -560,7 +561,10 @@ const conversation = (() => {
   function focus() {
     if (!current || !writable) return false;
     if (taskList() && dispatcher.expanded()) return dispatcher.focus();
-    const target = (!move.hidden && move) || (!form.hidden && field);
+    // A choice is made with its buttons. In the reply box, the same words leave as a message and the question stays open.
+    // The cursor goes to the question and not to its first button, so a held Enter cannot answer it.
+    const asked = !canAnswer(current.row) && !current.draft.body && picks(current.row) && requests.querySelector(".task-ask");
+    const target = (!move.hidden && move) || asked || (!form.hidden && field);
     if (!target) return false;
     target.focus({preventScroll:true});
     if (current.row.ask?.note === "codex" && current.row.ask.kind !== "permission") {
@@ -652,7 +656,7 @@ const conversation = (() => {
         if (responding) {
           draft.answered = true;
           if (row.managed || payload.waitSince == null) responseNotice(draft.response.title + " · " + draft.feedback);
-          else answerSent(result.id, draft.response.title);
+          else answerSent(result.id, draft.response.title, payload.body.slice(0, 200));
         }
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {

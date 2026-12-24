@@ -500,7 +500,7 @@ def test_task_board_shows_idle_when_owner_stopped(conn):
         tid = tasks.add(conn, "멈춘 일", NOW - 500, owner=SID)
     turn(conn, NOW - 100, NOW - 60)
     assert tasks.detail(conn, tid, NOW).shown_state == tasks.IDLE
-    assert "[유휴] 1" in tasks.render(conn, NOW)
+    assert "[멈춤] 1" in tasks.render(conn, NOW)
     turn(conn, NOW - 5, NOW - 60)
     assert tasks.detail(conn, tid, NOW).shown_state == "working"
 

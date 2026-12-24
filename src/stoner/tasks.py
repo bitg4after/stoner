@@ -11,7 +11,7 @@
     `stoner task set` (MCP task) 으로 상태·다음 할 일 직접 지정
   - 선택 대기: 주인 세션에 권한 확인·질문 창이 떠 있거나 질문으로 끝난 글·회신이면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임.
     답이 들어가 주인 세션의 새 턴이 시작되면 풀려서 다시 진행 중 (lanes.ask_replies, 감시기 회차가 기록)
-  - 유휴: 진행 중(working)인데 주인 세션의 턴이 끝나고 조용하면 (lanes.view_state) 보일 때 idle 로 바꿔 보임 — 일은 안 끝났는데 멈춘 세션
+  - 멈춤: 진행 중(working)인데 주인 세션의 턴이 끝나고 조용하면 (lanes.view_state) 보일 때 idle 로 바꿔 보임 — 일은 안 끝났는데 멈춘 세션
   - 세션 끝남 · 확인 필요: 주인 세션이 끝났는데 안 닫힌 줄 (저장 상태와 따로 묶어 보임)
   - 오래 조용함: 할 일표도 주인 세션 hook 활동도 N분(task_stale_min) 없으면 표시 (권한·질문 창이 떠 있을 때만 빼고)
   - 보충: 업데이트 뒤 한 번, 줄이 안 생긴 최근 dispatcher handoff 를 채움 (backfill_handoffs)
@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from stoner import i18n, lanes, reply_choices, store, waittab
 
 _EN = {
-    "진행 중": "running", "리뷰": "review", "내 답 필요": "needs you", "유휴": "idle", "다른 세션 대기": "waiting for session",
+    "진행 중": "running", "리뷰": "review", "내 답 필요": "needs you", "멈춤": "stopped", "다른 세션 대기": "waiting for session",
     "완료": "done", "실패": "failed", "거절됨": "declined",
     "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
     "{days}일째 대기": "waiting for {days} days",
@@ -61,7 +61,10 @@ _EN = {
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
     "답 보냄 · 읽기를 기다리는 중": "answer sent · not read yet", "⚠ 답을 {when}째 안 읽음": "⚠ answer unread for {when}",
     "답 읽음": "answer read", "답 읽음 · 다시 시작함": "answer read · working again",
-    "⚠ {when} 조용": "⚠ quiet {when}", "⚠ 세션 끝남": "⚠ session ended",
+    "{when}째 소식 없음": "no news for {when}", "턴을 안 끝낸 채 {when}째 소식 없음 (오래 도는 명령일 수 있음)":
+        "no news for {when} with its turn still open (a command may take long)",
+    "거부한 뒤 {when}째 멈춤": "stopped {when} ago, after you denied it", "턴을 끝내고 {when}째 멈춤": "finished its turn {when} ago",
+    "{when} 전에 회신함 · 완료 표시 없음": "it replied {when} ago · not marked done", "회신 없음": "no reply yet", "PR #{number} 검토·머지 대기": "PR #{number} in review", "PR #{number} 머지됨 · 완료 표시 없음": "PR #{number} merged · not marked done", "⚠ 세션 끝남": "⚠ session ended",
     "세션 끝남 · 확인 필요": "session ended · check",
     "handoff {id} 없음": "handoff {id} not found",
     "이미 할 일 #{id} 가 그 handoff({handoff})를 맡고 있음": "task #{id} already tracks that handoff ({handoff})",
@@ -90,7 +93,7 @@ VIEW_STATES = ("waiting-user", OWNER_ENDED, IDLE, "working", "review", "waiting-
 DONE_STATES = ("done", "failed", "declined")
 STATES = OPEN_STATES + DONE_STATES
 # 작업 세션 상태 이름(lanes.LABELS)과 맞춤. 사용자가 답할 일은 웹과 같은 말로 (탭 레인 이름은 선택 대기)
-LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "내 답 필요", IDLE: "유휴", "waiting-session": "다른 세션 대기",
+LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "내 답 필요", IDLE: "멈춤", "waiting-session": "다른 세션 대기",
           OWNER_ENDED: "세션 끝남 · 확인 필요",
           "done": "완료", "failed": "실패", "declined": "거절됨"}
 DONE_MARK = {"done": "✓", "failed": "✗", "declined": "–"}
@@ -664,6 +667,16 @@ def backfill_handoffs(conn: sqlite3.Connection, now: float) -> int:
 # ---------- 보기 ----------
 
 @dataclass
+class Stop:
+    """왜 멈춰 보이는지. 목록에 '멈춤' 만 있으면 끝난 일인지 막힌 일인지 하나씩 열어 봐야 했음."""
+    ended: float | None = None    # 턴을 끝낸 시각 (None 이면 턴을 안 끝냄. 오래 조용하면 그래도 '멈춤' 으로 봄, lanes.judge)
+    refused: bool = False         # 사용자가 권한 확인을 거부해서 멈춤
+    asked: bool = False           # 누가 맡긴 일이라 회신이 있을 일
+    replied: float | None = None  # 그 요청에 마지막으로 회신한 시각
+    merged: int | None = None     # 이 일을 맡은 뒤 연 PR 이 모두 끝났고 머지됐으면 그 번호
+
+
+@dataclass
 class Row:
     task: Task
     shown_state: str          # 주인 세션이 사용자 응답을 기다리면 waiting-user, 끝났으면 owner-ended
@@ -677,6 +690,8 @@ class Row:
     tags: list[str] = field(default_factory=list)  # 할 일 태그 (task_tag)
     choices: dict | None = None
     answer: object | None = None  # 이 일의 질문에 사용자가 마지막으로 보낸 답 (answers.Answer)
+    stopped: "Stop | None" = None  # shown_state 가 IDLE 일 때, 또는 턴이 도는데 조용할 때
+    open_pr: int | None = None  # 끝난 일을 하는 동안 연 PR 이 아직 열려 있으면 그 번호 (보드의 '검토·머지 대기')
     active_at: float | None = None  # 열린 할 일의 마지막 활동 (할 일 변경·맡은 세션 활동 중 늦은 쪽). 조용 판정과 같은 시각
 
     @property
@@ -698,13 +713,18 @@ _VIEW_SQL = (
 )
 
 
+# 배정과 그 후속 지시에 맡은 세션이 보낸 회신. 사용자가 그 질문에 답한 글에 온 회신까지: 빼면 답한 뒤에도 옛 질문이 '마지막 회신' 이었음
+_REPLIES = ("WITH root(id) AS (SELECT ?1 UNION SELECT f.message_id FROM task_followup f JOIN task t ON t.id = f.task_id WHERE t.handoff_id = ?1), "
+            "asked(id) AS (SELECT id FROM root UNION SELECT m.id FROM message m JOIN root ON m.reply_to = root.id WHERE m.kind = 'reply' AND m.sender = ?2), "
+            "told(id) AS (SELECT id FROM root UNION SELECT m.id FROM message m JOIN asked ON m.reply_to = asked.id WHERE m.sender = 'user' AND m.to_value = ?2) "
+            "SELECT {column} FROM message m JOIN told ON m.reply_to = told.id WHERE m.kind = 'reply' AND m.sender = ?2 "
+            "ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1")
+
+
 def _reply(conn, task: Task) -> str | None:
     # A delegated request can share its source thread with unrelated dispatcher updates.
     if task.handoff_id:
-        reply = conn.execute(
-            "SELECT body FROM message WHERE kind = 'reply' AND reply_to = ? AND sender = ? "
-            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (task.handoff_id, task.owner),
-        ).fetchone()
+        reply = conn.execute(_REPLIES.format(column="m.body"), (task.handoff_id, task.owner)).fetchone()
         return reply[0] if reply else None
     if task.source_id:
         from stoner import mailbox
@@ -836,6 +856,42 @@ def approval_since(conn, sid, now: float) -> float | None:
     return min(found) if found and not mailbox.is_dispatcher(conn, sid) else None
 
 
+def quiet_label(row: "Row", now: float) -> str:
+    """멈췄거나 오래 소식이 없는 까닭, 끝난 일이면 남은 PR 한 줄. 아는 것만 적음: 끝난 일인지는 완료 표시가 없으면 모름."""
+    if row.open_pr:
+        return t("PR #{number} 검토·머지 대기", number=row.open_pr)
+    stop, mark = row.stopped, "⚠ " if row.quiet_since is not None else ""
+    if row.shown_state == IDLE and stop and stop.ended:
+        said = [t("거부한 뒤 {when}째 멈춤" if stop.refused else "턴을 끝내고 {when}째 멈춤", when=_dur(now - stop.ended))]
+        if stop.merged:
+            said.append(t("PR #{number} 머지됨 · 완료 표시 없음", number=stop.merged))
+        elif stop.replied:
+            said.append(t("{when} 전에 회신함 · 완료 표시 없음", when=_dur(now - stop.replied)))
+        elif stop.asked and not stop.refused:
+            said.append(t("회신 없음"))
+        return mark + " · ".join(said)
+    if stop and row.active_at and (mark or row.shown_state == IDLE):
+        return mark + t("턴을 안 끝낸 채 {when}째 소식 없음 (오래 도는 명령일 수 있음)", when=_dur(now - row.active_at))
+    return mark and mark + t("{when}째 소식 없음", when=_dur(now - row.quiet_since))
+
+
+def _stop(conn, task: Task, state: str, given, now: float) -> Stop | None:
+    if state not in ("working", IDLE):
+        return None
+    refused = bool(given and given["refused"])
+    began, ended, _ = lanes._turn(conn, task.owner)
+    if not refused and (not began or began > (ended or 0)):  # 턴 기록이 없는 세션은 도는지 모름
+        return Stop() if began else None
+    asked = task.handoff_id or task.source_id
+    replied = conn.execute(_REPLIES.format(column="m.created_at"), (asked, task.owner)).fetchone() if asked else None
+    # 맡은 세션이 다른 열린 일도 들고 있으면 어느 일의 PR 인지 모름
+    prs = conn.execute("SELECT p.state, p.number FROM session_pr sp JOIN pull_request p ON p.url = sp.url WHERE sp.session_id = ? AND sp.created_at >= ? "
+                       "AND 1 = (SELECT COUNT(*) FROM task WHERE owner = sp.session_id AND done_at IS NULL) ORDER BY sp.created_at DESC",
+                       (task.owner, task.created_at)).fetchall()
+    merged = next((number for pr, number in prs if pr == "MERGED"), None) if not any(pr == "OPEN" for pr, _ in prs) else None
+    return Stop(given["at"] if refused else ended, refused, bool(asked), replied and replied[0], merged)
+
+
 def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True, answer=None) -> Row:
     task, done_by = _effective_task(conn, record)
     reply = _reply(conn, task) if include_reply else None
@@ -855,7 +911,7 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     ended = ended is not None or pid_dead
     if ended:
         reason = since = None
-        shown = OWNER_ENDED
+        shown, given = OWNER_ENDED, None
     else:
         # An answered prompt keeps its wait until the tool ends. Refused with Esc: the agent stopped there.
         given = reason in ("permission", "question") and waittab.answered(conn, task.owner)
@@ -877,10 +933,11 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     # 안 읽은 답이 있으면 조용한 시간 대신 답이 어디까지 갔는지 보임 (answer_label)
     unread = answer is not None and answer.read is None
     quiet = last if not reason and not ended and not unread and now - last >= quiet_after else None
+    stopped = _stop(conn, task, shown, given, now) if shown == IDLE or quiet else None
     choices = None
     if shown == "waiting-user" and record[len(COLUMNS)] in lanes.OPEN_STATES:
         choices = _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, web=not include_reply)
-    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, answer=answer, active_at=last)
+    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, answer=answer, stopped=stopped, active_at=last)
 
 
 def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply: bool = True) -> Row | None:
@@ -919,7 +976,22 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *, inclu
     open_rows.sort(key=lambda x: (VIEW_STATES.index(x.shown_state), -(x.active_at or x.task.updated_at),
                                   -x.task.updated_at, -x.task.id))  # 같은 세션이 맡은 일은 활동 시각이 같음
     done_rows.sort(key=lambda x: (-(x.done_by if x.done_by is not None else x.task.updated_at), -x.task.id))
-    return open_rows, done_rows[:recent]
+    done_rows = done_rows[:recent]
+    for row in done_rows:
+        row.open_pr = _open_pr(conn, row.task)
+    return open_rows, done_rows
+
+
+def _open_pr(conn, task: Task) -> int | None:
+    """맡은 세션이 이 일을 하는 동안 연 PR. 같은 때 다른 일도 들고 있었으면 어느 일의 것인지 몰라 뺌."""
+    if not task.owner or task.done_at is None:
+        return None
+    found = conn.execute(
+        "SELECT p.number FROM session_pr sp JOIN pull_request p ON p.url = sp.url WHERE sp.session_id = ?1 AND p.state = 'OPEN' "
+        "AND sp.created_at BETWEEN ?2 AND ?3 + 60 AND 1 = (SELECT COUNT(*) FROM task t WHERE t.owner = ?1 AND t.created_at <= sp.created_at "
+        "AND COALESCE(t.done_at, sp.created_at) + 60 >= sp.created_at) ORDER BY sp.created_at DESC LIMIT 1",
+        (task.owner, task.created_at, task.done_at)).fetchone()
+    return found and found[0]
 
 
 def _dur(sec: float) -> str:
@@ -950,8 +1022,8 @@ def _line(row: Row, now: float) -> str:
         parts.append(report.ago(row.active_at or task.updated_at, now))
     if said := answer_label(row, now):
         parts.append(said)
-    if row.quiet_since is not None:
-        parts.append(t("⚠ {when} 조용", when=_dur(now - row.quiet_since)))
+    if (why := quiet_label(row, now)) and not (said and row.quiet_since is None):
+        parts.append(why)
     if row.choices:
         labels = " / ".join(reply_choices.option_lines(row.choices, compact=True))
         parts.append(f"{reply_choices.heading()} {labels}")

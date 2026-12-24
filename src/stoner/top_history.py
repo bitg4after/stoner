@@ -308,6 +308,65 @@ def task_previews(conn, rows):
     return previews
 
 
+def _bodies(conn, ids):
+    """Text of verified assignments and of their workers' replies, for the operator's browser only (the rules of timeline)."""
+    marks = ",".join("?" for _ in ids)
+    return dict(conn.execute(f"SELECT id,question FROM temp.{web.WORKER_VIEW} WHERE id IN ({marks}) "
+                             "AND NOT EXISTS (SELECT 1 FROM session_guard WHERE session_id=sid)", tuple(ids))) if ids else {}
+
+
+def message_text(conn, mid):
+    if conn.execute("SELECT 1 FROM message WHERE id=?", (mid,)).fetchone() is None:
+        raise top_web_write.Rejected(404, "missingRow")
+    return {"id": mid, "text": _bodies(conn, [mid]).get(mid) or _own(conn, [mid]).get(mid)}
+
+
+def _own(conn, ids):
+    """Text of what the user sent from here, the verified replies to it, and what became of the user's answers to prompts."""
+    marks = ",".join("?" for _ in ids)
+    return dict(conn.execute(
+        f"SELECT id,text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE id IN ({marks}) UNION ALL "
+        f"SELECT id,text FROM temp.{web.TOP_REPLIES_VIEW} WHERE id IN ({marks}) AND NOT unverified UNION ALL "
+        f"SELECT id,text FROM temp.{web.NOTICE_VIEW} WHERE id IN ({marks})", tuple(ids) * 3)) if ids else {}
+
+
+def with_message_previews(conn, rows):
+    """Copies of the message rows with the line that matters. Without it, four replies in the list all read "Reply"."""
+    texts = _bodies(conn, [row["id"] for row in rows if row["reply"]])
+    own = {mid: " ".join(text.split())[:160] for mid, text in _own(conn, [row["id"] for row in rows]).items()}
+    lines = {**own, **{mid: web.question_line(text) for mid, text in texts.items() if text}}
+    return [{**row, "preview": lines[row["id"]]} if lines.get(row["id"]) else row for row in rows]
+
+
+def with_said(conn, answered):
+    """Copies of the just-answered items with what the user wrote, for the operator's browser only."""
+    from stoner import remote
+    marks = ",".join("?" for _ in answered)
+    said = dict(conn.execute(f"SELECT id,text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE id IN ({marks})", [item["id"] for item in answered]))
+    for item in answered:
+        if item.get("decision") and not item["id"].startswith("request:key-"):  # Codex 명령은 화면에만 있고 기록하지 않음
+            row, = remote._rows(conn, "rowid = ?", (int(item["id"].split(":")[1]),))
+            ask = web._request(row)
+            said[item["id"]] = web.t("비밀값이 있을 수 있어 명령을 가림") if ask.get("secret") else ask["summary"]
+    return [{**item, "said": " ".join(said[item["id"]].split())[:200]} if said.get(item["id"]) else item for item in answered]
+
+
+def with_reasons(conn, rows):
+    """Copies of the permission rows with what the agent said just before it asked, and the folder where it would run.
+    A command without them ("rm -rf build/") leaves only a guess. For the operator's browser only."""
+    result = []
+    for row in rows:
+        ask, sid = row.get("ask") or {}, (row.get("message") or {}).get("to")
+        if ask.get("kind") == "permission" and ask.get("token") and sid:
+            agent, cwd = conn.execute("SELECT s.agent, a.cwd FROM remote_ask a JOIN agent_session s USING (session_id) "
+                                      "WHERE a.token = ? AND s.session_id = ?", (ask["token"], sid)).fetchone() or ("", "")
+            says = _before_asking(conn, {"session": sid, "agent": agent}, row)
+            folder = web._text(cwd).replace(str(Path.home()), "~", 1) if cwd else ""
+            row = {**row, **({"says": says} if says else {}), **({"folder": folder} if folder else {})}
+        result.append(row)
+    return result
+
+
 def with_questions(conn, view, rows):
     """Copies of rows that wait for a reply, with the worker's question. For the operator's browser only: the text
     comes from the same screened projection as timeline, so rows shared with other clients stay unchanged.

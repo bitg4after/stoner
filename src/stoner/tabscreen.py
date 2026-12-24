@@ -129,7 +129,7 @@ def _deliver(term: adapters.Term, key: str) -> bool:
 
 def press(conn, sid: str, expected: str, key: str) -> dict:
     """화면 해시가 expected 와 같을 때만 키를 넣음. 결과: {'result': 글, 'sent': bool, ...새 화면(view)}.
-    다르면 sent=False·error=screenChanged 와 새 화면. 같은 창에 채널 버튼이나 자동 거부의 키가 함께 들어가지 않게 차례를 잡음."""
+    다르면 sent=False·error=screenChanged 와 새 화면. Codex 명령 확인창에 답한 키면 decision(y·n). 같은 창에 채널 버튼이나 자동 거부의 키가 함께 들어가지 않게 차례를 잡음."""
     import os
     from stoner import remote
     tag = f"screen-{os.getpid()}"
@@ -151,6 +151,9 @@ def _press(conn, sid: str, expected: str, key: str, mine) -> dict:
     if fingerprint(screen) != expected:
         return {"sent": False, "error": "screenChanged", "result": t("화면이 바뀜 — 새 화면을 확인하고 다시 누르세요"),
                 "screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind}
+    approval = codex_approval(screen)
     if not mine() or not _deliver(term, key):
         return {"sent": False, "error": "keyFailed", "result": t("키 입력 실패")}
-    return {"sent": True, "result": t("보냄: {key}", key=key)}
+    # 이어지는 진행 표시용. 뜻이 분명한 키만 (enter 는 고른 줄에 따라 다름)
+    decision = approval and {"y": "y", "1": "y", "2": "y", approval["deny"]: "n"}.get(key)
+    return {"sent": True, "result": t("보냄: {key}", key=key), **({"decision": decision} if decision else {})}

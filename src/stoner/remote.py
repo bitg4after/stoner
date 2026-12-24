@@ -75,6 +75,7 @@ _EN = {
     "그 세션이 이미 다음으로 넘어감": "That session has already moved on",
     "화면에 확인 창이 없음": "No dialog on screen",
     "세션 터미널을 모름": "Session terminal unknown",
+    "그 세션의 터미널을 찾지 못함 — 컴퓨터의 탭에서 답해 주세요": "The terminal of that session was not found — answer in its tab on the computer",
     "키 입력 실패": "Key input failed",
     "키 입력 결과를 모름 — 컴퓨터에서 확인": "Key input result unknown — check on the computer",
     "입력함 → {name}": "Typed into {name}",
@@ -2375,6 +2376,13 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
 
+def lasting(row: dict) -> bool:
+    """웹에서는 창이 떠 있는 동안 답할 수 있는 요청인지. 채널 버튼의 만료(ttl)는 오래된 글의 버튼을 나중에 누르는 것을 막는 것이고,
+    웹은 지금 떠 있는 창을 보고 누르며 _answer 가 키를 넣기 직전에 화면의 창이 이 요청인지 다시 봄.
+    hook 이 기다리는 것(mode)·dispatcher 가 올린 Codex 창(screen_hash)은 제 기한이 있음."""
+    return row["kind"] in ("permission", "choice") and not row.get("mode") and not row.get("screen_hash")
+
+
 CLAIM_SEC = 60.0  # 키를 넣다 죽은 프로세스의 차례는 이만큼 지나면 풀림. 더 걸린 쪽은 누르기 직전에 멈춤 (_still_mine)
 LINGER_SEC = 2.0  # 결과를 따로 적지 않는 키를 넣은 뒤 차례를 더 쥐는 시간 (화면이 바뀌기 전에 다른 곳에서 또 누르지 않게)
 _FREE = "(answer IS NULL OR answer NOT LIKE 'claim:%' OR CAST(substr(answer, 7) AS REAL) < ?)"
@@ -2471,7 +2479,8 @@ def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tupl
         _ledger(conn, now, token)
         from stoner import answered
         answered.announce(conn, row["session_id"], source, _answer_label(row, choice), text, now,
-                          what=" ".join(filter(None, (row.get("tool_name"), shown(row)))))
+                          what=" ".join(filter(None, (row.get("tool_name"), shown(row)))),
+                          entered=state == "done")
         return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
     if row["kind"] == "permission" and choice not in ("y", "n"):  # 보기 번호가 허용 키가 되지 않게
@@ -2479,15 +2488,17 @@ def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tupl
     if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 만료 전후 모두 답을 남기지 않음
         return t("이미 처리됐거나 만료됨"), None
     durable_choice = _normal_choice(row) and bool(row.get("choice_author"))
+    late = source == "web" and lasting(row)
+    asked = "expired" if late and row["state"] == "expired" else "sent"  # 보기 질문을 받는 상태
     if row["kind"] == "choice" and not durable_choice:
-        claim = conn.execute("UPDATE remote_ask SET state = state WHERE token = ? AND state = 'sent'", (token,))
+        claim = conn.execute("UPDATE remote_ask SET state = state WHERE token = ? AND state = ?", (token, asked))
         if not claim.rowcount:
             return t("이미 처리됐거나 만료됨"), None
     if durable_choice and not conn.execute(
-        "SELECT 1 FROM remote_ask WHERE token = ? AND state = 'sent'", (token,),
+        "SELECT 1 FROM remote_ask WHERE token = ? AND state = ?", (token, asked),
     ).fetchone():
         return t("이미 처리됐거나 만료됨"), None
-    if now - row["created_at"] > ttl(conn):
+    if now - row["created_at"] > ttl(conn) and not late:
         return close("expired", t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"))
     options = json.loads(row["options"]) if row["options"] else []
     if row.get("mode") == HOOK:  # PreToolUse hook 이 기다리는 중 → 답을 listen 메모리로 (hookdecide). 창·키 입력 없음
@@ -2515,7 +2526,7 @@ def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tupl
     # 화면으로 못 고르면 첫 후보로 아래 화면 확인을 거쳐 이유(창 없음·명령 다름)를 알림
     surface = _surface(conn, row["session_id"], row) or _surface(conn, row["session_id"])
     if not surface:
-        return _unanswered(conn, row, choice, source, t("세션 터미널을 모름"), now), None
+        return _unanswered(conn, row, choice, source, t("그 세션의 터미널을 찾지 못함 — 컴퓨터의 탭에서 답해 주세요"), now), None
     if row.get("screen_hash"):  # dispatcher 가 올린 Codex 확인창: 같은 탭·같은 본문 해시일 때만 키 (escalate)
         return _answer_escalated(conn, row, choice, surface, close)
     if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
@@ -2543,9 +2554,9 @@ def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tupl
         if _moved_on(conn, row):
             return close("stale", t("그 세션이 이미 다음으로 넘어감"))
         # A result rollback must not make the original button usable again.
-        if not conn.execute("UPDATE remote_ask SET state = 'sending' WHERE token = ? AND state = 'sent' "
+        if not conn.execute("UPDATE remote_ask SET state = 'sending' WHERE token = ? AND state = ? "
                             f"AND NOT EXISTS ({_NEWER_CHOICE})",
-                            (token,)).rowcount:
+                            (token, asked)).rowcount:
             return t("이미 처리됐거나 만료됨"), None
         conn.commit()
     if not _still_mine(conn, row):
@@ -2554,7 +2565,7 @@ def _press_answer(conn, row: dict, choice: str, now: float, source: str) -> tupl
     if not delivered:
         if durable_choice and delivered is False:
             with conn:
-                conn.execute("UPDATE remote_ask SET state = 'sent' WHERE token = ? AND state = 'sending'", (token,))
+                conn.execute("UPDATE remote_ask SET state = ? WHERE token = ? AND state = 'sending'", (asked, token))
         return _unanswered(conn, row, choice, source, t("키 입력 실패"), now), None
     if row["kind"] == "permission":
         return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
@@ -2566,7 +2577,8 @@ def _unanswered(conn, row: dict, choice: str, source: str, text: str, now: float
     from stoner import answered
     with conn:
         answered.announce(conn, row["session_id"], source, _answer_label(row, choice), text, now,
-                          what=" ".join(filter(None, (row.get("tool_name"), shown(row)))))
+                          what=" ".join(filter(None, (row.get("tool_name"), shown(row)))),
+                          entered=False)
     return text
 
 
