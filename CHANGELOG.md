@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Arrow keys go from card to card on the **Board**: up and down in a column, left and right to the card at the same height in the next one. They only move the focus, and never to a button that answers. `Alt+↑↓` still changes the order of the backlog.
+
 ## [0.2.28] - 2026-12-25
 
 ### Added

@@ -61,7 +61,7 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 #board .rail:hover { border-color: var(--strong); color: var(--ink); }
 #board .rail b { writing-mode: vertical-rl; font-weight: 600; letter-spacing: .06em; }
 
-#board .card { box-sizing: border-box; position: relative; flex: none; padding: .6rem .75rem .65rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--surface); }
+#board .card { scroll-margin-block: .6rem; box-sizing: border-box; position: relative; flex: none; padding: .6rem .75rem .65rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--surface); }
 #board .card:hover { border-color: var(--rim); }
 #board .card.on { border-color: var(--strong); box-shadow: 0 0 0 1px var(--strong); }
 #board h3 { font-size: 1rem; line-height: 1.4; font-weight: 600; min-width: 0; }
