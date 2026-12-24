@@ -91,9 +91,13 @@ _EN = {
     "메모 #{id} 남김": "memo #{id} saved",
     "열린 메모 없음": "no open memos",
     "#{id} → {to}": "#{id} → {to}",
-    "보내지 않음 — 확인 글에는 답장이 아니라 버튼으로 답해 주세요 (버튼 다시 받기: /pending). 다른 할 말이면 새 글로 보내 주세요":
-        "Not sent: answer a prompt with its buttons, not with a reply (get them again: /pending). "
-        "To say something else, write a new message",
+    "허용·거부되지 않음 — 답장이 아니라 그 글의 버튼으로 답해 주세요 (버튼 다시 받기: /pending). 다른 할 말이면 새 글로 보내 주세요":
+        "Nothing was allowed or denied: use the buttons of that message, not a reply (get them again: /pending). "
+        "To say something else, send a new message",
+    "이 답장으로는 허용·거부되지 않음 — 그 글의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
+        "This reply allows or denies nothing: use the buttons of that message (get them again: /pending)",
+    "열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
+        "{n} open prompt(s) still wait: answer with the buttons (get them again: /pending)",
     "보내지 않음 — 허용·거부는 메시지로 답할 수 없음. 확인창의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)":
         "Not sent: a message cannot allow or deny. Use the buttons of the prompt (get them again: /pending)",
     "사용법: /to <session:ID|ticket:KEY|worktree:경로|agent:이름|role:dispatcher> 내용":
@@ -747,16 +751,44 @@ def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float) 
     return msg_id
 
 
-def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) -> str | None:
-    """권한 확인창 앞에서 쓴 '허용'·'응' 은 작업 세션에 메시지로 보내지 않음: 답이 되지 않고, 거부한 뒤에도 허락으로 읽힐 수 있음.
-    role:dispatcher 로 가는 글은 그대로 (디스패처가 묻는 것에 하는 답)."""
+def _approval_card(conn, m: Inbound) -> bool:
+    """허용·거부 버튼이 있는(있던) 글에 단 답장인지: 권한 확인, 실행·작업 승인, 묶음 승인."""
+    if not m.reply_to_ext:
+        return False
+    from stoner import batch
+    chat = m.thread_ref.partition(":")[0]
+    card = batch._card
+    return bool(card and card.external_id == m.reply_to_ext and card.channel == m.channel and card.thread_ref in (m.thread_ref, chat)) or conn.execute(
+        "SELECT 1 FROM remote_ask WHERE kind = 'permission' AND external_id = ?1 AND thread_ref IN (?2, ?3) "
+        "UNION ALL SELECT 1 FROM user_run WHERE external_id = ?1 AND thread_ref IN (?2, ?3) "
+        "UNION ALL SELECT 1 FROM operation_request WHERE external_id = ?1 AND thread_ref IN (?2, ?3)",
+        (m.reply_to_ext, m.thread_ref, chat)).fetchone() is not None
+
+
+def _still_open(conn, m: Inbound, text: str) -> str:
+    """글로는 아무것도 허용되지 않는다는 안내. 확인 글에 단 답장이거나, 확인창이 떠 있는데 '허용'·'응' 이라고만 썼을 때.
+    디스패처가 묻는 것의 답일 수 있어 글은 그대로 보내고 함께 알림."""
     from stoner import top_message
-    if m.forwarded or (to_type, to_value) == ("role", ROLE) or not top_message.decides(text):
+    if m.forwarded:
+        return ""
+    if _approval_card(conn, m):
+        return "\n" + t("이 답장으로는 허용·거부되지 않음 — 그 글의 버튼으로 답해 주세요 (버튼 다시 받기: /pending)")
+    if top_message.decides(text) and (n := sum(top_message.at_prompt(conn, sid) for sid, in conn.execute(
+            "SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL").fetchall())):
+        return "\n" + t("열려 있는 확인창 {n}개는 그대로임 — 버튼으로 답해 주세요 (버튼 다시 받기: /pending)", n=n)
+    return ""
+
+
+def _decision_refused(conn, m: Inbound, to_type: str, to_value: str, text: str) -> str | None:
+    """권한 확인창 앞에서 쓴 '허용'·'응' 은 메시지로 보내지 않음: 답이 되지 않고, 거부한 뒤에도 허락으로 읽힐 수 있음.
+    확인 글에 단 답장이면 디스패처에게도. 답장이 아닌 글은 디스패처로 그대로 감 (디스패처가 묻는 것에 하는 답)."""
+    from stoner import top_message
+    if m.forwarded or not top_message.decides(text):
         return None
-    if m.reply_to_ext and conn.execute(
-            "SELECT 1 FROM remote_ask WHERE kind = 'permission' AND external_id = ? AND thread_ref IN (?, ?)",
-            (m.reply_to_ext, m.thread_ref, m.thread_ref.partition(":")[0])).fetchone():
-        return t("보내지 않음 — 확인 글에는 답장이 아니라 버튼으로 답해 주세요 (버튼 다시 받기: /pending). 다른 할 말이면 새 글로 보내 주세요")
+    if _approval_card(conn, m):
+        return t("허용·거부되지 않음 — 답장이 아니라 그 글의 버튼으로 답해 주세요 (버튼 다시 받기: /pending). 다른 할 말이면 새 글로 보내 주세요")
+    if (to_type, to_value) == ("role", ROLE):
+        return None
     waiting = [sid for sid, in conn.execute("SELECT session_id FROM session_wait WHERE reason = 'permission' AND cleared_at IS NULL")
                if top_message.at_prompt(conn, sid)]
     if any(mailbox.addressed_to_self(conn, sid, to_type, to_value)  # 앞 8자·이어진 세션·역할도 풀어서
@@ -913,25 +945,31 @@ def _route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
             if refused := _decision_refused(conn, m, to_type, to_value, body.strip()):
                 return Routed("command", reply=refused)
             msg_id = _send(conn, m, to_type, to_value, body.strip(), now)
-            return Routed("routed", message_id=msg_id, reply=t("#{id} → {to}", id=msg_id, to=addr))
+            return Routed("routed", message_id=msg_id, reply=t("#{id} → {to}", id=msg_id, to=addr) + _still_open(conn, m, body.strip()))
     note = None
     if sid := direct.linked(conn, m.channel, m.thread_ref):
         if direct.alive(conn, sid):
             if refused := _decision_refused(conn, m, "session", sid, text):
                 return Routed("command", reply=refused)
             msg_id = _send(conn, m, "session", sid, text, now)
-            return Routed("routed", message_id=msg_id, react=REACTIONS["submitted"],
-                          reply=direct.t("→ {name} (직접 연결)", name=remote._name(conn, sid)))
+            still = _still_open(conn, m, text)
+            return Routed("routed", message_id=msg_id, react=None if still else REACTIONS["submitted"],
+                          reply=direct.t("→ {name} (직접 연결)", name=remote._name(conn, sid)) + still)
         direct.unlink(conn, m.channel, m.thread_ref)
         note = direct.t("연결된 세션 {name} 이 끝나서 연결을 풀고 dispatcher 로 보냄", name=remote._name(conn, sid))
+    if refused := _decision_refused(conn, m, "role", ROLE, text):
+        return Routed("command", reply=f"{note}\n{refused}" if note else refused)
     msg_id = _send(conn, m, "role", ROLE, text, now)
+    still = _still_open(conn, m, text)
     from stoner import account
     role = get_role(conn)
     kind = account.blocked(conn) if account.tracks_session(conn, role.session_id if role else None) else None
     if kind:  # Claude 로그인 만료·사용 한도 → 바로 답함 (메시지는 보관)
         blocked = account.notice(kind, msg_id)
-        return Routed("routed", message_id=msg_id, reply=f"{note}\n{blocked}" if note else blocked)
-    accepted = t("접수 #{id} → dispatcher", id=msg_id)
+        return Routed("routed", message_id=msg_id, reply=(f"{note}\n{blocked}" if note else blocked) + still)
+    accepted = t("접수 #{id} → dispatcher", id=msg_id) + still
+    if still and not note:
+        return Routed("routed", message_id=msg_id, reply=accepted)
     if note:  # 반응으로 대신하면 안내가 빠지므로 글로
         return Routed("routed", message_id=msg_id, reply=f"{note}\n{accepted}")
     return Routed("routed", message_id=msg_id, reply=accepted, react=REACTIONS["submitted"])
