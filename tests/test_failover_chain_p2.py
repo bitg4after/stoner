@@ -11,9 +11,9 @@ d) a one-time approved `--to new` launch is not run when the requester itself ha
 """
 import pytest
 
-from stoner import assignment, mailbox, oprequest, shared, store, tasks
+from stoner import assignment, lease_failover, mailbox, oprequest, shared, store, tasks, watchdog
 from tests.test_assignment_failover import (  # noqa: F401  (conn fixture)
-    DISP, LEASE, NOW, WORK, Clock, FakeAdapter, assigned, conn, enable, epochs)
+    DISP, LEASE, NOW, WORK, Clock, FakeAdapter, assigned, conn, enable, epochs, events_to, handoff_of, open_wait)
 from tests.test_operation_request import (  # noqa: F401  (fixtures)
     T0, _fresh_listen, code_of, cycle, env, launcher, only, type_in)
 from tests.test_userrun import OWNER, group
@@ -33,11 +33,12 @@ def set_state(conn, tid, state, at):
 
 # ---------------------------------------------------------------- b) waiting-user pauses the lease
 
-def test_waiting_user_pauses_the_lease_and_failover_leaves_the_session(conn):
+@pytest.mark.parametrize("state", ["waiting-user", "waiting-session"])
+def test_waiting_pauses_the_lease_and_failover_leaves_the_session(conn, state):
     tid, _ = assigned(conn)
     enable(conn)
     clock, fake = Clock(conn), FakeAdapter()
-    set_state(conn, tid, "waiting-user", clock.wall)
+    set_state(conn, tid, state, clock.wall)
     assert paused(conn, tid) == (None, clock.wall)
     clock.run(LEASE * 4)
     fake.check(conn, clock.wall)
@@ -47,6 +48,20 @@ def test_waiting_user_pauses_the_lease_and_failover_leaves_the_session(conn):
     # a PostToolUse while paused renews nothing and does not bring the lease back
     assignment.renew_on_tool_use(conn, WORK)
     assert paused(conn, tid)[0] is None
+
+
+def test_listener_pauses_existing_waiting_session_and_resumes(conn):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    with conn:  # already waiting when upgrading
+        conn.execute("UPDATE task SET state='waiting-session' WHERE id=?", (tid,))
+    clock.run(LEASE * 2)
+    assert not assignment.expired_assignments(conn)
+    fake.check(conn, clock.wall)
+    assert paused(conn, tid) == (None, clock.wall)
+    assert not conn.execute("SELECT 1 FROM message WHERE kind='event'").fetchone()
+    set_state(conn, tid, "working", clock.wall)
+    assert paused(conn, tid) == (assignment.active_clock(conn) + LEASE, None)
 
 
 def test_answer_resumes_the_same_epoch_with_a_fresh_lease(conn):
@@ -64,6 +79,204 @@ def test_answer_resumes_the_same_epoch_with_a_fresh_lease(conn):
     fake.check(conn, clock.wall)
     assert fake.woken == [WORK]
     assert [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
+
+
+@pytest.mark.parametrize("wait", ["waiting-user", "waiting-session", "session_wait"])
+@pytest.mark.parametrize("dead", [True, False])
+def test_long_wait_still_gets_one_wake_or_exit_notice(conn, wait, dead):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    if wait == "session_wait":
+        open_wait(conn, WORK, NOW)
+    else:
+        set_state(conn, tid, wait, NOW)
+    fake.check(conn, NOW)
+    clock.sleep(lease_failover.STALE_SEC + 1)
+    if dead:
+        fake.alive_set.discard(WORK)
+    elif wait == "session_wait":
+        with conn:
+            conn.execute("UPDATE session_wait SET cleared_at=?", (clock.wall,))
+    else:
+        set_state(conn, tid, "working", clock.wall)
+    fake.check(conn, clock.wall)
+    clock.run(LEASE + 1)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + 1)
+    assert not fake.launched
+    assert fake.woken == ([] if dead else [WORK])
+    assert len(events_to(conn, DISP)) == int(dead)
+    assert all("candidate" not in text for text in events_to(conn, DISP))
+
+
+@pytest.mark.parametrize("ack", [False, True])
+def test_manual_wait_resumes_after_direct_answer_delivery(conn, ack):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    set_state(conn, tid, "waiting-session", NOW)
+    with conn:
+        question, = conn.execute("SELECT id FROM message WHERE reply_to=?", (handoff_of(conn, tid),)).fetchone()
+        other = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                             reply_to=handoff_of(conn, tid), body="Other", now=NOW + 1)
+        mailbox.mark_delivered(conn, [other], WORK, "hook", NOW + 2)
+        answer = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                              reply_to=question, body="Yes", now=NOW + 3)
+    fake.check(conn, NOW + 4)
+    assert paused(conn, tid) == (None, NOW)
+    with conn:
+        mailbox.mark_delivered(conn, [answer], WORK, "hook", NOW + 5)
+        if ack:
+            mailbox.ack(conn, answer, WORK, NOW + 6)
+    fake.check(conn, NOW + 7)
+    assert tasks.get(conn, tid).state == "working"
+    assert paused(conn, tid) == (LEASE, None)
+    clock.run(LEASE + 10)
+    fake.check(conn, clock.wall)
+    assert fake.woken == [WORK]
+    set_state(conn, tid, "waiting-session", clock.wall)
+    fake.check(conn, clock.wall + 1)
+    assert paused(conn, tid) == (None, clock.wall)
+
+
+@pytest.mark.parametrize("adapter", ["hook", "cmux-message", "codex-queue"])
+def test_manual_wait_ignores_pre_wait_answer_and_queue_until_ack(conn, adapter):
+    tid, _ = assigned(conn)
+    hid = handoff_of(conn, tid)
+    enable(conn)
+    fake = FakeAdapter()
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id=?", (WORK,))
+        old, = conn.execute("SELECT id FROM message WHERE reply_to=?", (hid,)).fetchone()
+        current = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP,
+                               reply_to=hid, body="Which branch?", now=NOW - 1)
+    set_state(conn, tid, "waiting-session", NOW)
+    with conn:
+        answer = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                              reply_to=old if adapter == "hook" else current, body="Answer", now=NOW - 1 if adapter == "hook" else NOW + 1)
+        mailbox.mark_delivered(conn, [answer], WORK, adapter, NOW + 2)
+    fake.check(conn, NOW + 3)
+    assert paused(conn, tid) == (None, NOW)
+    with conn:
+        mailbox.ack(conn, answer, WORK, NOW + 4)
+    if adapter == "hook":
+        fake.check(conn, NOW + 5)
+        assert paused(conn, tid) == (None, NOW)
+        with conn:
+            answer = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                                  reply_to=current, body="main", now=NOW + 6)
+            mailbox.mark_delivered(conn, [answer], WORK, "hook", NOW + 7)
+    fake.check(conn, NOW + 8)
+    assert paused(conn, tid) == (LEASE, None)
+
+
+def test_manual_wait_without_question_id_resumes_despite_later_progress(conn):
+    tid, _ = assigned(conn)
+    hid = handoff_of(conn, tid)
+    set_state(conn, tid, "waiting-session", NOW)
+    with conn:
+        question, = conn.execute("SELECT id FROM message WHERE reply_to=?", (hid,)).fetchone()
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP,
+                     reply_to=hid, body="[progress] Tests ran.", now=NOW + 1)
+        answer = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                              reply_to=question, body="Yes", now=NOW + 2)
+        mailbox.mark_delivered(conn, [answer], WORK, "hook", NOW + 3)
+    FakeAdapter().check(conn, NOW + 4)
+    assert tasks.get(conn, tid).state == "working"
+    assert paused(conn, tid) == (LEASE, None)
+
+
+def test_manual_wait_uses_recorded_question_despite_later_progress(conn):
+    tid, _ = assigned(conn)
+    hid = handoff_of(conn, tid)
+    set_state(conn, tid, "waiting-session", NOW)
+    with conn:
+        question, = conn.execute("SELECT id FROM message WHERE reply_to=?", (hid,)).fetchone()
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,reply_id) VALUES (?,?,'ask-reply',?)",
+                     (WORK, NOW, question))
+        progress = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP,
+                                reply_to=hid, body="[progress] Tests ran.", now=NOW + 1)
+    for target, state in [(progress, "waiting-session"), (question, "working")]:
+        with conn:
+            answer = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                                  reply_to=target, body="OK", now=NOW + 2)
+            mailbox.mark_delivered(conn, [answer], WORK, "hook", NOW + 3)
+        FakeAdapter().check(conn, NOW + 4)
+        assert tasks.get(conn, tid).state == state
+        assert paused(conn, tid) == (None, NOW)  # The independent session prompt is still open.
+
+
+def test_native_working_ack_after_long_wait(conn, native_dir):
+    import json
+    import os
+    import subprocess
+
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    set_state(conn, tid, "waiting-session", NOW)
+    fake.check(conn, NOW)
+    clock.sleep(lease_failover.STALE_SEC + 1)
+    args = {"id": handoff_of(conn, tid), "session": WORK, "state": "working"}
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ack", "arguments": args}}
+    env = {k: os.environ[k] for k in ("HOME", "STONER_DB", "PATH")}
+    env.update(STONER_HOME=env["HOME"] + "/.stoner", STONER_PYTHON="/no-python-for-this-test")
+    result = subprocess.run([str(native_dir / "stoner-mcp")], input=json.dumps(rpc) + "\n", env=env,
+                            capture_output=True, text=True, check=True, timeout=5)
+    assert not json.loads(result.stdout)["result"]["isError"]
+    assert paused(conn, tid) == (LEASE, None)
+    clock.run(LEASE + 10)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + 1)
+    assert fake.woken == [WORK]
+
+
+def test_dead_waiter_replacement_starts_with_its_own_lease(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    set_state(conn, tid, "waiting-session", NOW)
+    fake.check(conn, NOW)
+    fake.alive_set.discard(WORK)
+    fake.check(conn, NOW + 1)
+    assert len(fake.launched) == len(events_to(conn, DISP)) == 1
+    assert paused(conn, tid)[0] is not None
+    clock.run(2 * LEASE)
+    fake.check(conn, clock.wall)
+    assert fake.woken == fake.launched
+
+
+@pytest.mark.parametrize("waiting", [True, False])
+@pytest.mark.parametrize("already_reported", [True, False])
+def test_old_confirmed_exit_is_reported_once_with_failover_off(conn, waiting, already_reported):
+    tid, _ = assigned(conn)
+    if waiting:
+        set_state(conn, tid, "waiting-session", NOW)
+    fake = FakeAdapter(alive=[DISP])
+    if already_reported:
+        fake.check(conn, NOW)
+    for offset in (1, 2):
+        assert not any(result == "candidate" for _, _, result in fake.check(conn, NOW + lease_failover.STALE_SEC + offset))
+    assert not fake.launched and not fake.woken
+    notice, = events_to(conn, DISP)
+    assert ("candidate" in notice) == already_reported
+
+
+def test_two_long_waits_each_get_a_fresh_wake(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    for count in (1, 2):
+        set_state(conn, tid, "waiting-session", clock.wall)
+        clock.sleep(lease_failover.STALE_SEC + 1)
+        fake.check(conn, clock.wall)
+        set_state(conn, tid, "working", clock.wall)
+        clock.sleep(3 * watchdog.WINDOW)
+        watchdog.prune(conn, clock.wall)
+        clock.run(LEASE + 1)
+        fake.check(conn, clock.wall)
+        assert len(fake.woken) == count
 
 
 def test_waiting_user_pauses_an_already_expired_lease(conn):

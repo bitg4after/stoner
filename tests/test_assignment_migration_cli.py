@@ -176,6 +176,21 @@ def user_version(path: Path) -> int:
         return db.execute("PRAGMA user_version").fetchone()[0]
 
 
+def test_dispatcher_warned_for_legacy_completed_reply(old_copy):
+    from stoner import mailbox
+
+    _, working = old_copy
+    with closing(sqlite3.connect(working)) as c, c:
+        c.execute("UPDATE message SET sender=? WHERE id='aaaa0004'", (OTHER,))
+    notes = []
+    with closing(store.connect()) as c, c:
+        c.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES('dispatcher',?,?)", (OTHER, NOW))
+        mailbox.send(c, sender=OTHER, kind="reply", reply_to="aaaa0004", to_type="session",
+                     to_value=OWNER, body="follow", now=NOW + 1, notes=notes)
+        assert not c.execute("SELECT 1 FROM assignment WHERE task_id=4").fetchone()
+    assert len(notes) == 1 and "#4" in notes[0]
+
+
 def test_old_board_preserves_unassigned_and_effectively_completed_tasks(old_copy, monkeypatch, capsys):
     original, working = old_copy
     result = board(monkeypatch, capsys)

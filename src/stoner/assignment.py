@@ -114,7 +114,8 @@ SETTINGS = {LEASE_SETTING: (LEASE_DEFAULT, "할 일 배정 lease 길이 (stoner 
 GAP_SETTING = "failover_sleep_gap_sec"  # failover.SETTINGS: the same sleep classification
 GAP_DEFAULT = 180.0
 INTENT_STATES = ("pending", "launched", "failed")
-WAITING_STATE = "waiting-user"  # tasks.OPEN_STATES: the assignment's lease is paused while the task is in it (sync)
+WAITING_STATES = ("waiting-user", "waiting-session")
+RELEASE_KIND = "lease-released"  # attempt_at is the first lease deadline after the wait
 
 
 class Stale(ValueError):
@@ -330,9 +331,9 @@ def sync(conn: sqlite3.Connection, task_id: int, now: float, *, handoff_id: str 
         return
     if last is None and not handoff_id:
         return
-    waiting = row[1] == WAITING_STATE
+    waiting = row[1] in WAITING_STATES
     if active and store.resolve_session(conn, active[1]) == owner and handoff_id in (None, active[2]):
-        _hold_for_user(conn, task_id, active[0], waiting, now)
+        pause_lease(conn, task_id, active[0], waiting, now)
         return
     if active:
         _end(conn, task_id, now, reason)
@@ -345,12 +346,9 @@ def sync(conn: sqlite3.Connection, task_id: int, now: float, *, handoff_id: str 
                   None if paused else lease, now if paused else None))
 
 
-def _hold_for_user(conn, task_id: int, epoch: int, waiting: bool, now: float) -> None:
-    """waiting-user stops the assignment clock: the lease is set aside (NULL: never expires, so lease_failover neither
-    wakes nor reassigns the session, and a PostToolUse renews nothing) and lease_paused_at marks it. Leaving
-    waiting-user for another open state gives the same epoch a fresh lease — the user answered, the session goes on.
-    A row that had no lease when paused (leases off, M1a backfill) is left alone both ways. An expired lease is paused
-    too: the dispatcher sets waiting-user exactly when a session sits on a question."""
+def pause_lease(conn, task_id: int, epoch: int, waiting: bool, now: float) -> None:
+    """Set aside the lease during a wait, then give this epoch a fresh lease.
+    A row without a lease (leases off, M1a backfill) stays untouched both ways."""
     row = conn.execute("SELECT lease_until_active_tick, lease_paused_at FROM assignment WHERE task_id = ? AND epoch = ?",
                        (task_id, epoch)).fetchone()
     if not row:
@@ -360,8 +358,14 @@ def _hold_for_user(conn, task_id: int, epoch: int, waiting: bool, now: float) ->
         conn.execute("UPDATE assignment SET lease_until_active_tick = NULL, lease_paused_at = ? "
                      "WHERE task_id = ? AND epoch = ?", (now, task_id, epoch))
     elif not waiting and paused_at is not None:
+        deadline = _new_lease(conn)
         conn.execute("UPDATE assignment SET lease_until_active_tick = ?, lease_paused_at = NULL "
-                     "WHERE task_id = ? AND epoch = ?", (_new_lease(conn), task_id, epoch))
+                     "WHERE task_id = ? AND epoch = ?", (deadline, task_id, epoch))
+        # A release can happen outside the listener. Remember just this lease across restarts.
+        from stoner import lease_failover
+        conn.execute("DELETE FROM watchdog WHERE kind=? AND ref=?", (lease_failover.RESUME_KIND, f"{task_id}:{epoch}"))
+        conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempt_at) VALUES (?, ?, ?, ?)",
+                     (RELEASE_KIND, f"{task_id}:{epoch}", now, deadline))
 
 
 # ---------- M1b: fencing ----------
@@ -564,8 +568,8 @@ def expired_assignments(conn: sqlite3.Connection) -> list[dict]:
             return []
         clock = active_clock(conn)
         rows = conn.execute("SELECT task_id, epoch, session_id, lease_until_active_tick FROM assignment "
-                            "WHERE ended_at IS NULL AND lease_until_active_tick IS NOT NULL "
-                            "AND lease_until_active_tick <= ? ORDER BY task_id", (clock,)).fetchall()
+                            "JOIN task t ON t.id=task_id WHERE ended_at IS NULL AND t.state NOT IN (?, ?) "
+                            "AND lease_until_active_tick <= ? ORDER BY task_id", (*WAITING_STATES, clock)).fetchall()
     except sqlite3.OperationalError:  # ledger not upgraded yet
         return []
     return [dict(zip(("task_id", "epoch", "session_id", "lease_until_active_tick"), r), active_clock=clock)
@@ -734,8 +738,10 @@ def _reassign(conn, task_id: int, expected_epoch: int, session_id: str, now: flo
     hid = mailbox.send(conn, kind="handoff", sender="stoner", to_type="session", to_value=target, body=body,
                        now=now, subject=title, body_limit=None)
     before = conn.execute("SELECT owner FROM task WHERE id = ?", (task_id,)).fetchone()[0]
-    conn.execute("UPDATE task SET owner = ?, handoff_id = ?, updated_at = ? WHERE id = ?",
-                 (target, hid, now, task_id))
+    # A new owner has not entered the previous session's wait.
+    conn.execute("UPDATE task SET owner = ?, handoff_id = ?, updated_at = ?, "
+                 "state = CASE WHEN state IN (?, ?) THEN 'working' ELSE state END WHERE id = ?",
+                 (target, hid, now, *WAITING_STATES, task_id))
     if before and store.resolve_session(conn, before) != target:
         tasks._owner_changed(conn, task_id, before, target, now)  # M6 reassignments
     sync(conn, task_id, now, handoff_id=hid, reason=why)

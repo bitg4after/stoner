@@ -968,14 +968,14 @@ def cmd_send(args: argparse.Namespace) -> None:
                     conn.execute("BEGIN IMMEDIATE")
                 plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr)
                 _refuse_if(plan, failed)
+            ask_notes: list[str] = []
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=now, subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=tag_names,
                                   tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign,
                                   supersedes=args.supersedes, lineage=lineage, choices=choices,
-                                  follow_up=args.follow_up, scope=args.scope)
+                                  follow_up=args.follow_up, scope=args.scope, notes=ask_notes)
             from stoner import remote
-            ask_notes: list[str] = []
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type, notes=ask_notes)
             if plan:
                 # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)

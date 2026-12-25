@@ -259,6 +259,16 @@ fn ack_task(tx: &Connection, id: &str, session: &str, state: &str, now: f64) -> 
         let next = (lease > 0.0).then_some(clock + lease);
         tx.execute("UPDATE assignment SET lease_until_active_tick=?,lease_paused_at=NULL WHERE task_id=? AND epoch=?",
                    params![next,task,epoch])?;
+        // Match assignment.pause_lease: the first deadline after a long wait can wake once.
+        let key = format!("{task}:{epoch}");
+        tx.execute(
+            "DELETE FROM watchdog WHERE kind='lease-resume' AND ref=?",
+            [&key],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO watchdog (kind,ref,since,attempt_at) VALUES ('lease-released',?,?,?)",
+            params![key, now, next],
+        )?;
     }
     Ok(())
 }

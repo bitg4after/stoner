@@ -250,12 +250,12 @@ def call(name: str, args: dict) -> str:
                     if not conn.in_transaction:
                         conn.execute("BEGIN IMMEDIATE")
                     plan = judge()
+                ask_notes: list[str] = []
                 msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value,
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
                                       refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=tag_names,
                                       tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign, lineage=lineage,
-                                      choices=args.get("choices"), follow_up=follow_up, scope=scope)
-                ask_notes: list[str] = []
+                                      choices=args.get("choices"), follow_up=follow_up, scope=scope, notes=ask_notes)
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type, notes=ask_notes)
                 if plan:
                     plan = judge()  # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)

@@ -5,9 +5,11 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 
-from stoner import codex_config, distribution, i18n, shared, store
+from stoner import codex_config, distribution, i18n, proc, shared, store
 
 LAUNCH_AGENTS = Path.home() / "Library/LaunchAgents"
 LABEL = "dev.stoner.sync"
@@ -19,8 +21,12 @@ TOOLS = ("git", "gh", "twg", "herdr", "claude", "codex", "gemini")  # 에이전�
 
 _EN = {
     "설치: {plist} ({n}초마다 stoner sync)": "installed: {plist} (stoner sync every {n}s)",
+    "listen 등록 또는 새 PID·버전 확인 실패 ({err}). 복구: stoner install-listen --channel {channel}":
+        "Failed to verify listen registration, new PID or version ({err}). Recover with stoner install-listen --channel {channel}",
     "등록 실패: {err}": "registration failed: {err}",
     "제거: {plist}": "removed: {plist}",
+    "listen 실행 중 (PID {pid}), 새 설치본인지 확인 못 함": "listen is running (PID {pid}), but the new install could not be verified",
+    "새 listen 이 시작되지 않음 ({err})": "the new listener did not start ({err})",
     "설치: {plist} (stoner listen {channel} 상시 실행)": "installed: {plist} (stoner listen {channel} always on)",
     "설치: {plist} ({when} report {kind})": "installed: {plist} ({kind} report {when})",
     "설치: {plist} ({n}초마다 디스패처 감시, 채널 {channel})":
@@ -212,6 +218,7 @@ def listen_plist(channel: str) -> tuple[Path, dict]:
     return listen_plist_path(), data
 
 
+LISTEN_READY_SEC = 45  # launchd 재기동 제한(30초)과 이전 listener의 잠금 해제를 기다림
 BOOTSTRAP_RETRIES = 5
 BOOTSTRAP_RETRY_SEC = 1.0
 BOOTSTRAP_EIO = 5  # "Bootstrap failed: 5: Input/output error": 앞 bootout 정리가 덜 끝났거나 이미 올라와 있음
@@ -398,6 +405,29 @@ def listen_plist_channel() -> str | None:
     return args[args.index("--channel") + 1] if "--channel" in args[:-1] else None
 
 
+def _listen_ctl(*args, launchctl="launchctl", timeout=10):
+    return subprocess.run([launchctl, *args], capture_output=True, text=True, timeout=timeout)
+
+
+def _listen_status(target: str, channel: str, *, launchctl="launchctl", timeout=10) -> tuple[bool, int | None]:
+    status = _listen_ctl("print", target, launchctl=launchctl, timeout=timeout)
+    if status.returncode:
+        if status.returncode == 113 or "Could not find service" in status.stderr:
+            return False, None
+        raise OSError(status.stderr.strip() or f"launchctl print: {status.returncode}")
+    # Both channels use the same label. Check launchd's live arguments, not a possibly stale plist.
+    lines = status.stdout.rstrip().splitlines()
+    if not lines or lines[0].strip() != target + " = {" or lines[-1].strip() != "}":
+        raise ValueError(target)
+    start = lines.index("\targuments = {") + 1
+    args = [line.strip() for line in lines[start:lines.index("\t}", start)]]
+    if args[1:] != ["listen", "--channel", channel]:
+        raise ValueError(f"{target}: --channel {channel} expected")
+    # Only the job's own pid is indented one tab. Nested jobs can have their own pid.
+    pid = re.search(r"(?m)^\tpid = ([1-9][0-9]*)[ \t]*$", status.stdout)
+    return True, int(pid[1]) if pid else None
+
+
 def install_listen(channel: str, dry_run: bool, uninstall: bool, show: bool = True) -> None:
     plist, data = listen_plist(channel)
     domain = f"gui/{os.getuid()}"
@@ -419,33 +449,114 @@ def install_listen(channel: str, dry_run: bool, uninstall: bool, show: bool = Tr
         print(plistlib.dumps(data).decode())
     if dry_run:
         return
-    plist.parent.mkdir(parents=True, exist_ok=True)
-    _private_log(data["StandardOutPath"])
-    subprocess.run(["launchctl", "bootout", f"{domain}/{LISTEN_LABEL}"], capture_output=True)  # 재설치 대비
-    plist.write_bytes(plistlib.dumps(data))
-    r = bootstrap_agent(domain, LISTEN_LABEL, plist)
-    print(t("설치: {plist} (stoner listen {channel} 상시 실행)", plist=plist, channel=channel) if r.returncode == 0
-          else t("등록 실패: {err}", err=r.stderr.strip()))
+    target = f"{domain}/{LISTEN_LABEL}"
+    try:
+        limit = time.monotonic() + 2 * LISTEN_READY_SEC
+        loaded, old_pid = _listen_status(target, channel)
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        _private_log(data["StandardOutPath"])
+        plist.write_bytes(plistlib.dumps(data))
+        if loaded:
+            _listen_ctl("bootout", target)
+        _start_listen(domain, channel, old_pid, kick=False, limit=limit)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        _listen_failure(channel, exc)
+        raise SystemExit(1)
+    print(t("설치: {plist} (stoner listen {channel} 상시 실행)", plist=plist, channel=channel))
+
+
+def _listen_failure(channel, error):
+    print(t("listen 등록 또는 새 PID·버전 확인 실패 ({err}). 복구: stoner install-listen --channel {channel}",
+            err=error, channel=channel), file=sys.stderr)
+
+
+def _start_listen(domain: str, channel: str, old_pid: int | None, *, kick: bool,
+                  expected: dict | None = None, launchctl="launchctl", limit: float) -> None:
+    """A timed-out bootstrap may already have registered the job. Only retry a confirmed absence."""
+    target = f"{domain}/{LISTEN_LABEL}"
+    if expected is None:
+        expected = code_identity()
+    bootstrap = ("bootstrap", domain, str(listen_plist_path()))
+    command = ("kickstart", "-k", target) if kick else bootstrap
+    registered_at = None
+    error = target
+    retries = BOOTSTRAP_RETRIES
+    deadline = min(limit, time.monotonic() + LISTEN_READY_SEC)
+    saw_new_pid = False
+    pid = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        if command:
+            before = time.time()
+            try:
+                result = _listen_ctl(*command, launchctl=launchctl, timeout=min(10, remaining))
+                if command == bootstrap and result.returncode not in (0, BOOTSTRAP_EIO):
+                    retries = 0  # Only EIO or an uncertain timeout warrants retrying a failed bootstrap.
+                # A retry can race the first registration. Keep the earliest possible start.
+                if result.returncode == 0 and registered_at is None:
+                    registered_at = before
+                error = result.stderr.strip() or target
+            except subprocess.TimeoutExpired as exc:
+                if registered_at is None:
+                    registered_at = before
+                error = str(exc)
+            command = None
+        time.sleep(min(BOOTSTRAP_RETRY_SEC, max(0, deadline - time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            loaded, pid = _listen_status(target, channel, launchctl=launchctl, timeout=min(10, remaining))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # Unknown status: poll again without submitting another registration.
+            error = str(exc)
+            continue
+        if not loaded and not saw_new_pid:
+            if not retries:
+                break
+            retries -= 1
+            command = bootstrap
+            continue
+        if not pid or pid == old_pid:
+            continue
+        if not saw_new_pid:
+            saw_new_pid = True
+            deadline = min(limit, time.monotonic() + LISTEN_READY_SEC)
+        if registered_at is None:
+            continue
+        started = proc.start_id(pid)  # macOS p_starttime, in Unix seconds
+        if not started or not registered_at <= float(started) <= time.time():
+            continue
+        try:
+            record = json.loads(listen_code_path().read_text())
+        except (OSError, ValueError):
+            continue  # The listener writes its identity after acquiring the lock.
+        if (isinstance(record, dict) and record.get("pid") == pid and expected["version"]
+                and record.get("version") == expected["version"] and record.get("module") == expected["module"]
+                and isinstance(record.get("started"), (int, float)) and registered_at <= record["started"] <= time.time()):
+            return
+    if pid and pid != old_pid:
+        raise OSError(t("listen 실행 중 (PID {pid}), 새 설치본인지 확인 못 함", pid=pid))
+    raise OSError(t("새 listen 이 시작되지 않음 ({err})", err=error))
 
 
 def restart_listen() -> bool:
-    """launchd 로 도는 stoner listen 을 끄고 바로 다시 띄움 (새 코드 적용). plist 가 없으면 False.
-    plist 는 있는데 launchd 에 안 올라와 있으면 다시 등록함."""
-    if not listen_plist_path().exists():
+    """Restart the registered channel or restore its missing job, then verify the new listener."""
+    from stoner import channels
+
+    channel = listen_plist_channel()
+    if channel not in channels.NAMES:
         print(t("stoner listen 상시 실행이 등록돼 있지 않음 → stoner install-listen 또는 stoner channel setup"))
         return False
     domain = f"gui/{os.getuid()}"
-    if not agent_loaded(domain, LISTEN_LABEL):
-        # plist 는 있는데 launchd 에서 내려가 있음 (bootout 뒤·update 중단, #216) → kickstart 는 'Could not find service'
-        r = bootstrap_agent(domain, LISTEN_LABEL, listen_plist_path())
-        print(t("stoner listen 이 내려가 있어 다시 등록함 (launchd)") if r.returncode == 0
-              else t("stoner listen 다시 등록 실패: {err} — stoner install-listen 으로 다시 등록", err=r.stderr.strip()))
-        return r.returncode == 0
-    r = subprocess.run(["launchctl", "kickstart", "-k", f"{domain}/{LISTEN_LABEL}"],
-                       capture_output=True, text=True)
-    print(t("stoner listen 다시 시작함 (launchd)") if r.returncode == 0
-          else t("stoner listen 다시 시작 실패: {err}", err=r.stderr.strip()))
-    return r.returncode == 0
+    try:
+        limit = time.monotonic() + 2 * LISTEN_READY_SEC
+        loaded, old_pid = _listen_status(f"{domain}/{LISTEN_LABEL}", channel)
+        _start_listen(domain, channel, old_pid, kick=loaded, limit=limit)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        _listen_failure(channel, exc)
+        return False
+    print(t("stoner listen 다시 시작함 (launchd)") if loaded else t("stoner listen 이 내려가 있어 다시 등록함 (launchd)"))
+    return True
 
 
 WATCHDOG_LABEL = "dev.stoner.watchdog"

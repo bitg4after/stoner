@@ -26,6 +26,8 @@ ATTACH_MAX = 50 * 1024 * 1024  # Telegram Bot API sendDocument 상한
 SELF_REPLY = "#{id} 는 자기가 보낸 메시지이고 받는 곳도 자기 자신 — 답장이 아무에게도 가지 않음. --to 로 받을 곳(예: role:dispatcher)을 정해 보낼 것"
 
 _EN = {"to_value 필요": "to_value required",
+       "할 일 #{id}은 이미 끝났습니다. 받는 쪽이 답장을 지시로 보지 않을 수 있습니다. 추가 작업은 새 handoff로 보내세요.":
+           "Task #{id} has already ended. The recipient may not treat this reply as an instruction. Send additional work as a new handoff.",
        "scope 는 {ok} 만: {bad}": "scope allows only {ok}: {bad}",
        "scope 는 handoff 에만": "scope is for handoffs only",
        "scope 는 확인된 dispatcher 만 붙일 수 있음": "scope can be set only by a verified dispatcher",
@@ -223,7 +225,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
          reassign: bool = False, new_session: bool = False, lineage: dict[int, str | None] | None = None,
-         supersedes=(), choices=None, follow_up: int | None = None, scope=()) -> str:
+         supersedes=(), choices=None, follow_up: int | None = None, scope=(), notes: list[str] | None = None) -> str:
     """supersedes: handoff 만, 지금 dispatcher 세션 프로세스에서 부를 때만. 이 handoff 가 대체하는 열린 할 일 번호들 — 같은 트랜잭션에서 declined 로
     닫고 배정을 'superseded' 로 끝냄 (lease failover 가 옛 일에 세션을 또 띄우지 않게, #265). tasks.check_supersedes.
     reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
@@ -341,6 +343,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         # Bind the verification only to the assignment created by this send, for the actual recipient.
         conn.execute("UPDATE assignment SET verified_dispatcher_handoff_id = ? "
                      "WHERE handoff_id = ? AND session_id = ? AND ended_at IS NULL", (msg_id, msg_id, to_value))
+    if kind == "reply" and reply_to and to_type == "session" and notes is not None and sender == _dispatcher(conn):
+        _note_closed_reply(conn, reply_to, sender, to_value, notes)
     if superseded:
         tasks.supersede(conn, superseded, msg_id, now)
     if kind == "handoff" and to_type == "session" and to_value:
@@ -349,6 +353,21 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         for (tid,) in conn.execute("SELECT id FROM task WHERE handoff_id = ?", (msg_id,)).fetchall():
             tag_mod.add_task(conn, tid, manual, now, f"msg:{msg_id}")
     return msg_id
+
+
+def _note_closed_reply(conn, parent, sender, recipient, notes):
+    from stoner import tasks
+
+    row = conn.execute(
+        "SELECT t.id, t.state, h.state "
+        "FROM message p JOIN message h ON h.id=CASE WHEN p.kind='reply' THEN p.reply_to ELSE p.id END "
+        "LEFT JOIN assignment a ON a.handoff_id=h.id "
+        "JOIN task t ON t.id=a.task_id OR (a.task_id IS NULL AND t.handoff_id=h.id) "
+        "WHERE p.id=? AND p.to_type='session' AND h.kind='handoff' AND h.to_type='session' AND h.to_value=? "
+        "AND ((p.kind='handoff' AND p.sender=?) OR (p.kind='reply' AND p.sender=? AND p.to_value=?))",
+        (parent, recipient, sender, recipient, sender)).fetchone()
+    if row and (row[1] in tasks.DONE_STATES or row[2] in ("completed", "failed", "declined")):
+        notes.append(t("할 일 #{id}은 이미 끝났습니다. 받는 쪽이 답장을 지시로 보지 않을 수 있습니다. 추가 작업은 새 handoff로 보내세요.", id=row[0]))
 
 
 def _worker_progress(conn, sender, recipient, kind, reply_to, subject, body):
