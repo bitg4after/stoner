@@ -87,7 +87,7 @@ def test_a_card_moves_to_the_column_that_the_ledger_gives_it(dispatcher_page, se
 
 
 @personal
-def test_opening_a_card_shows_its_chat_or_the_page_that_has_it(browser_api, dispatcher_page, seeded):
+def test_opening_a_card_never_leaves_the_board(browser_api, dispatcher_page, seeded):
     page, expect = dispatcher_page
     conn, tid = seeded
     now = time.time()
@@ -102,18 +102,17 @@ def test_opening_a_card_shows_its_chat_or_the_page_that_has_it(browser_api, disp
         expect(page.locator("#board-pane #reply-compose")).to_be_visible()
         assert "view=board" in page.url
     server, page = browser_api.server, page.context.browser.new_page(viewport={"width": 1440, "height": 900})
-    page.goto(f"{server.origin}/#{server.token}")  # a browser that is not paired goes to the page with the work
+    page.goto(f"{server.origin}/#{server.token}")  # a browser that is not paired cannot read a chat, and sees what is known
     _open(page)
-    _card(page, "session:asks").locator(".open").click()
-    expect(page.locator('#views [data-view="responses"]')).to_have_attribute("aria-current", "true")
-    page.go_back()
-    _card(page, "session:web-sid").locator(".open").press("Enter")
-    assert f"view=tasks&id={tid}" in page.url
-    page.go_back()
-    goal = page.locator('[data-column="backlog"] .card', has_text="no-lead")
-    assert "Private" not in page.locator("#board").inner_text()
-    goal.locator(".open").click()
-    assert "view=sessions" in page.url
+    pane = page.locator("#board-pane")
+    for key in ("session:asks", "session:web-sid", "goal:no-lead"):
+        _card(page, key).locator(".open").click()
+        expect(_card(page, key)).to_have_class(re.compile(r"\bon\b"))
+        expect(pane.locator(".about")).to_be_visible()
+        expect(pane.locator("#reply-history, #reply-compose").locator("visible=true")).to_have_count(0)
+        assert "view=board" in page.url and "Private" not in page.locator("#board-stage").inner_text()
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(700)  # the cards moved when the pane closed, and what has just moved takes no press
 
 
 @pytest.mark.parametrize("width,height,columns,rails", [
@@ -253,6 +252,7 @@ def test_coming_back_to_the_board_shows_the_present_and_the_card_that_was_opened
     page.go_forward()
     card = _card(page, f"task:{free}").locator(".open")
     card.press("Enter")
+    page.locator("#board-pane").get_by_role("button", name="Show in the task list").click()
     expect(page.locator("#board")).to_be_hidden()
     page.go_back()
     expect(card).to_be_focused()
@@ -350,7 +350,7 @@ def test_requests_the_page_cannot_answer_and_chores_come_after_the_questions(dis
 
 
 @pytest.mark.parametrize("browser_api", [False], indirect=True)
-def test_the_read_only_board_opens_the_other_pages(browser_api, seeded):
+def test_the_read_only_board_shows_what_is_asked_beside_it(browser_api, seeded):
     playwright = pytest.importorskip("playwright.sync_api")
     server = browser_api.server
     conn, _ = seeded
@@ -370,7 +370,9 @@ def test_the_read_only_board_opens_the_other_pages(browser_api, seeded):
         card = _card(page, "session:web-sid", "mine")
         playwright.expect(card.locator("time")).to_contain_text("째")
         card.locator(".open").click()
-        playwright.expect(page.locator('#views [data-view="responses"]')).to_have_attribute("aria-current", "true")
+        playwright.expect(page.locator("#board-pane .request")).to_be_visible()
+        playwright.expect(page.locator("#board-pane .request button")).to_have_count(0)
+        assert "view=board" in page.url
         browser.close()
         assert not errors
 

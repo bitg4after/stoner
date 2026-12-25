@@ -1390,7 +1390,7 @@ def test_web_task_message_goes_to_owner_as_reply(browser_api, seeded):
     assert conn.execute("SELECT reply_to FROM message WHERE body = 'hi' AND sender = 'user'").fetchone() == ("h-1",)
     with conn:
         conn.execute("UPDATE agent_session SET ended_at = 1 WHERE session_id = 'web-sid'")
-    assert task_rows()[str(task_id)]["message"] == {"reason": "ownerEnded"}
+    assert task_rows()[str(task_id)]["message"] == {"reason": "ownerEnded", "past": {"session": "web-sid", "task": task_id}}  # its chat stays to read
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -5448,7 +5448,7 @@ def test_browser_can_queue_dashboard_assets_for_two_tabs():
 
     paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-inbox.js",
              "/dispatch-history.js", "/conversation.js", "/clean.js", "/side-pane.js", "/side-pane.css", "/board-answer.js", "/board-move.js", "/board-words.js", "/board-find.js",
-             "/board-glide.js", "/board-log.js", "/board.js", "/board-keys.js", "/board.css"]
+             "/board-glide.js", "/board-log.js", "/board-about.js", "/board.js", "/board-keys.js", "/board.css"]
     with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
         clients = []
         for path in paths * 2:

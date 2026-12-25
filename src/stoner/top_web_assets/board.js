@@ -32,6 +32,7 @@ const board = (() => {
   }
   let open = null, shown = null, told = "", picked = null, answeredIn = false, coming = null, asking = 0;  // the chat next to the board; told: what became of the last answer, coming: the card that "next question" opens
   let talking = null, missed = false;  // the session whose conversation is shown
+  let reading = null, record = null, more = false;  // reading: that session or "#task". record: the task without an agent to talk with. more: its facts are shown beside a chat
 
   // A command keeps its own scroll position, like a column.
   const code = (key, command) => make("code", {"data-scroll": "code:" + key, id: "board-code-" + key}, command);
@@ -91,17 +92,21 @@ const board = (() => {
     return [ask.listed || ask.summary || row.questionLine || (ask.kind === "reply" ? say.reply : ask.note === "codex" ? say.codex : say.tab)];
   }
 
-  // The chat opens next to the board. Read-only and unpaired browsers go to the page that has the card's work.
+  // Whether there is an agent to talk with. Every card opens next to the board: without one, the pane shows the chat of work that is over,
+  // or what is known of work that nobody has (board-about.js).
   const chats = card => personal && writable && !card.managed && (["work", "mine", "review"].includes(card.column) || !holds(card)) && Boolean(card.session || asked(card));
   function visit(id) {
     const card = data.cards.find(item => item.id === id) || said.get(id)?.card;  // what it holds now, not when it was drawn
     if (!card) return paint(true);  // it left during the press
-    if (chats(card)) return show(card.id);
-    left = "card:" + id;
-    if (card.status === "goal" && !asked(card)) return element("show-goals").click();
-    from = asked(card) ? ["responses", card.requests[0].id] : card.task ? ["tasks", String(card.task)] : ["sessions", card.session || card.id];
-    openView(...from);
-    if (!card.session) arrive(from);
+    show(card.id);
+  }
+  // A page has more of it than the pane. Closing it there leads back to this card. No id: the goals, which have one page.
+  function leave(view, id) {
+    left = "card:" + open;
+    if (id == null) return element("show-goals").click();
+    from = [view, id];
+    openView(view, id);
+    arrive(from);
   }
   // Without a conversation nothing there takes the focus, and a keyboard would begin at the top of the page.
   function arrive(to, tries = 20) {
@@ -125,7 +130,7 @@ const board = (() => {
     if (card.column === "review") return ["", card.prs ? text().open(card.prs.length) : names.review, clock(ago, card.since)];
     if (card.status === "goal") return ["", names.goal, card.due && clock(day => text().left(Math.round((new Date(day + "T00:00") - new Date().setHours(0, 0, 0, 0)) / 864e5)), card.due)];
     if (!holds(card)) return card.busy ? ["live", names.busy] : ["", names.free, clock(during, card.since)];
-    if (card.column === "backlog") return ["", names[card.status], clock(ago, card.since)];
+    if (["backlog", "done"].includes(card.column)) return ["", names[card.status], clock(ago, card.since)];
     // Why it stands still is the first thing one wants to know of it. Its last words follow on the card.
     return [{running: "live", stopped: "halt", unread: "halt"}[card.status] || "", names[card.status] + (card.why ? ": " + text().why[card.why] : ""), clock(during, card.since)];
   }
@@ -189,7 +194,7 @@ const board = (() => {
       }
       // Right below the buttons, where it is seen before the first answer. It comes and goes there, so no button moves.
       foot(row && more > 1 && make("span", {class: "count"}, words.asks(more)), ...about);
-      add(el, moves.line(card.id));
+      add(el, moves.line(card.id), moves.handle(card));
       return el;
     }
     if (!holds(card)) {
@@ -313,7 +318,8 @@ const board = (() => {
   }
 
   // Columns that do not fit fold to their name and count, the less urgent ones first. Nothing scrolls sideways.
-  const unfoldedColumns = () => limit === 1 ? [tab] : [...new Set([rail, "mine", "work", "review", "backlog", "done"].filter(Boolean))].slice(0, limit);
+  // The column of the card that is open beside them stays: the eye goes back and forth between the two.
+  const unfoldedColumns = () => limit === 1 ? [tab] : [...new Set([...(open ? [data.cards.find(card => card.id === open)?.column, "mine"] : []), rail, "mine", "work", "review", "backlog", "done"].filter(Boolean))].slice(0, limit);
   function fit() {
     const style = getComputedStyle(root), width = root.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
     return innerWidth <= 700 ? 1 : width >= 1060 ? 5 : width >= 600 ? 3 : 2;
@@ -596,15 +602,16 @@ const board = (() => {
   /* The chat next to the board: the card's requests, and the conversation that the other pages use (conversation.js). */
   const side = sidePane(pane, {state: "chat", shown: () => active === "board" ? open : null, behind: () => [root, skip], close: () => hide(),
     home: id => root.querySelector(`[data-key="${CSS.escape("card:" + id)}"]`) || root.querySelector("h2, .tabs button")});
-  const head = make("header"), asks = make("div", {class: "requests"});
-  pane.append(head, asks);
+  const head = make("header"), about = make("div", {class: "content about", hidden: true}), asks = make("div", {class: "requests"});
+  pane.append(head, about, asks);
   const last = id => picked || gave.get(id);
   // What was written to the agent after that answer may have taken it back.
   const wroteAfter = id => last(id) && (data?.given || []).some(item => item.kind === "said" && item.card === id && item.at > last(id)[3]);
   function show(id, answer = null) {  // answer: an earlier one from the history, which can be corrected too
     if (open !== id || answer) {
       open = id;
-      shown = carried = null;
+      shown = carried = record = null;
+      more = false;
       picked = answer;
       told = last(id)?.slice(0, 2).filter(Boolean).join(" ") || "";
       answeredIn = false;
@@ -627,12 +634,12 @@ const board = (() => {
     if (!open) return;
     const id = open;
     passed.clear();
-    open = shown = talking = picked = carried = null;
+    open = shown = talking = picked = carried = reading = record = null;
     asking++;
     answers.forget();
     pane.hidden = true;
     conversation.render();
-    head.after(asks);
+    about.after(asks);
     talkHome.after(talk);
     if (back) paint(true);
     side.closed(back ? id : null, active === "board");
@@ -648,18 +655,20 @@ const board = (() => {
     if (lines.length) paintLog();
   }
   // The same row as on the session page, without its question: what is typed here is a message, never an answer.
+  // Without an agent to talk with: the row of the task, and the chat of its work if that was kept, only to read.
   async function load() {
-    const id = open, turn = ++asking, sid = !shown?.dispatcher && shown?.session || null;
-    if (talking !== sid || !sid) {
-      talking = null;
+    const id = open, turn = ++asking, sid = shown && chats(shown) && !shown.dispatcher && shown.session || null;
+    const task = shown && !chats(shown) && shown.task || null, at = sid || (task ? "#" + task : null), sign = task && JSON.stringify(shown);
+    if (reading !== at || !at) {
+      talking = reading = null;
       conversation.render();  // what is typed next must not reach the agent of the card before
     }
     pane.classList.toggle("loading", Boolean(sid && !talking));  // keeps the room of the chat, so that the answers stay where they are
     missed = false;
-    if (!sid) return;
+    if (!at || (task && record?.sign === sign)) return;
     let row;
     try {
-      const response = await fetch(`/api/linked/sessions/${encodeURIComponent(sid)}`, {headers: apiHeaders(true), cache: "no-store"});
+      const response = await fetch(sid ? `/api/linked/sessions/${encodeURIComponent(sid)}` : `/api/linked/tasks/${task}`, {headers: apiHeaders(true), cache: "no-store"});
       if (response.status >= 500) throw response;  // busy, which says nothing about the session
       row = response.ok && await response.json();
     } catch {
@@ -667,6 +676,15 @@ const board = (() => {
       return;
     }
     if (open !== id || turn !== asking) return;
+    reading = at;
+    if (task) {
+      const owner = row && row.links.find(([view]) => view === "sessions")?.[1], over = ["taskEnded", "ownerEnded"].includes(row?.message?.reason);
+      const past = personal && writable && shown.status !== "dispatcher" && (row?.message?.past || (over && owner && {session: owner})) || null;
+      record = {task, sign, row: row || null, past, owner};
+      if (past) conversation.render({...row, recipient: agents[shown.agent] || row.cells[3], apart: name(shown), message: {past}, ask: undefined, pending: 0});
+      else conversation.render();
+      return paintPane();
+    }
     if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: name(shown), aside: waiting(shown).length > 0,
       permission: waiting(shown).some(row => row.ask?.kind === "permission")});
     else conversation.render();
@@ -676,6 +694,32 @@ const board = (() => {
     pane.querySelector(".no-talk").hidden = Boolean(row);
     for (const el of pane.querySelectorAll(".quick")) el.hidden = !row?.message?.to;
     handOver();
+  }
+
+  // The facts of the task above a chat.
+  async function unfold() {
+    const {task} = shown;
+    more = !more;
+    paintPane();
+    if (!more || record?.task === task) return;
+    const response = await fetch("/api/linked/tasks/" + task, {headers: apiHeaders(true), cache: "no-store"}).catch(() => null);
+    const row = response?.ok && await response.json();
+    if (!row || shown?.task !== task || record?.task === task) return;
+    record = {task, row};
+    paintPane();
+  }
+  // Instead of a chat, or above it when the user asks for it.
+  function paintAbout(talks) {
+    const words = text(), row = record && record.task === shown.task && record.row;
+    const alone = talks ? "" : shown.status === "goal" ? words.about.goal : !personal ? howToConnect() : shown.managed || (shown.task && !record) ? "" : record?.owner ? words.noTalk : words.about.none;
+    about.hidden = talks && !more;
+    about.classList.toggle("beside", talks);
+    if (about.hidden) return about.replaceChildren();
+    const key = about.contains(document.activeElement) && document.activeElement.dataset.key;
+    const fresh = make("div", {}, boardAbout.view(shown, row, data.cards, {show, leave, name, alone, place: card => words.columns[card.column]}));
+    if (about.innerHTML === fresh.innerHTML) return;
+    about.replaceChildren(...fresh.childNodes);
+    if (key) about.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({preventScroll: true});
   }
 
   let serial = 0;
@@ -695,7 +739,12 @@ const board = (() => {
     if (!others.some(card => card.id === coming)) coming = (others.find(card => !passed.has(card.id)) || others[0])?.id;
     const next = (answeredIn || now?.column === "mine") && others.find(card => card.id === coming), rest = answeredIn && !(now && waiting(now).length);
     const quick = (key, label, says) => button("quick:" + key, label, () => conversation.suggest(typeof says === "string" ? says : says()), {class: "quick", hidden: true});
-    const task = shown.task && button("task", words.task(shown.task), () => openView("tasks", String(shown.task)), {class: "link"});
+    const talks = chats(shown) || Boolean(record?.past), went = !now && shown.task && data.cards.find(card => card.id !== open && [card.task, ...(card.more || []).map(item => item.task)].includes(shown.task));
+    const task = shown.task && (talks ? button("task", words.task(shown.task), unfold, {class: "link", "aria-expanded": String(more), "aria-controls": "board-about"}) : make("span", {}, "#" + shown.task));
+    // The agent that did this work is on the board with its own card, where one can write to it.
+    // It takes a press like an answer does (protect): the second press of a double click on the card is not meant for it.
+    const step = now && moves.next(now);
+    const agent = !chats(shown) && shown.session && data.cards.find(card => card.id === "session:" + shown.session && chats(card));
     const view = [make("div", {class: "top"}, make("h2", {id: "board-pane-title", tabindex: "-1"}, name(shown)),
       side.covers() && button("fresh", words.few(Math.max(unseen.size, 1)), reveal, {class: unseen.size ? "news" : "news idle"}),  // its place is kept: nothing moves when one comes
       button("close", "×", () => hide(), {class: "x", "aria-label": words.close})),
@@ -707,7 +756,9 @@ const board = (() => {
     now?.merged && make("p", {class: "now"}, words.merged(now.merged)),
     now?.answered && !shown.sent && make("p", {class: "now"}, words.result[now.answered]),
     shown.sent && make("p", {class: "now"}, now?.status === "running" && !shown.sent.read ? words.unread : words.sent[shown.sent.read]),
-    make("div", {class: "row"}, now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : now.merged ? quick("finish", words.finish, words.finishText) : quick("nudge", words.nudge, words.nudgeText)),
+    went && make("p", {class: "now"}, words.about.went(words.columns[went.column]), " ", button("went", words.about.follow, () => show(went.id), {class: "link"})),
+    record?.past && !record.past.task && make("p", {class: "now"}, words.about.whole),
+    make("div", {class: "row"}, step && make("div", {class: "answer step"}, step), agent && button("agent", words.about.agent, () => show(agent.id)), now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : now.merged ? quick("finish", words.finish, words.finishText) : quick("nudge", words.nudge, words.nudgeText)),
       shown.chores?.length && quick("did", words.did, () => words.didText(shown.chores[0].title)),
       last(open) && quick("change", words.change, () => words.changeText(...last(open))), now && moves.handle(now, "pane:")),
     moves.line(open),
@@ -717,7 +768,8 @@ const board = (() => {
     if (without) view.at(-1).hidden = false;
     const fresh = make("header", {}, view);
     if (fresh.innerHTML !== head.innerHTML) head.replaceChildren(...view);
-    Object.assign(pane.dataset, {chat: open, to: shown.session || ""});  // whose name is on the screen
+    Object.assign(pane.dataset, {chat: open, to: chats(shown) && shown.session || ""});  // whose name is on the screen
+    paintAbout(talks);
 
     // The line about the last answer stays until the chat closes; the question itself leaves with its answer.
     const rows = now ? waiting(now) : [], was = [...asks.children];
@@ -915,7 +967,7 @@ const board = (() => {
     // On a phone the chat covers the board, and Back closes it.
     const chat = window.history.state?.chat, there = back && !open && chat && data.cards.find(card => card.id === chat);
     if (side.left()) hide();
-    else if (there && chats(there)) show(chat);
+    else if (there) show(chat);
     else if (open) load();
     if (!back || !left) return;
     // Coming back from the page that a card opened: go on from that card.

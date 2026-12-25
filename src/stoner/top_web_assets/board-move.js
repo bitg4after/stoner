@@ -11,7 +11,7 @@ const boardMoves = (() => {
     ko: {
       move: "옮기기", of: title => `${title} 옮기기`, where: "어느 칸으로 옮길까요?", undo: "되돌리기", cancel: "취소", retry: "다시 하기", close: "닫기",
       can: {undo: "되돌리기", finish: "할 일 끝내기", again: "다시 맡길 일로 두기", merge: "머지 요청하기", assign: "배정 요청하기"},
-      no: {here: "지금 있는 칸입니다.", mine: "답하면 옮겨집니다.", asks: "에이전트가 물으면 들어옵니다.", pr: "에이전트가 PR을 열면 들어옵니다.",
+      no: {here: "지금 있는 칸입니다.", mine: "답하면 옮겨집니다.", own: "직접 할 일은 끝 칸으로만 옮깁니다.", asks: "에이전트가 물으면 들어옵니다.", pr: "에이전트가 PR을 열면 들어옵니다.",
         goal: "목표는 담당을 정하면 시작됩니다.", given: "맡긴 일은 되돌릴 수 없습니다. 대화에서 멈추라고 해 주세요.", first: "백로그로 먼저 옮겨 주세요.",
         nothing: "끝낼 할 일이 없습니다. 맡은 일은 이미 끝났습니다.", connect: "연결한 브라우저에서 할 수 있습니다.", dispatcher: "디스패처는 옮길 수 없습니다.", busy: "앞서 옮긴 것을 처리하는 중입니다.", free: "맡은 일이 없어 옮길 것이 없습니다. 새로 맡길 일은 대화에 써 주세요."},
       wait: {finish: "곧 할 일을 끝냅니다. 에이전트는 멈추지 않습니다.", leaves: "곧 할 일을 끝냅니다. 에이전트는 멈추지 않고 끝 칸 아래에 남습니다.", again: "곧 맡은 에이전트 없이 백로그에 둡니다.",
@@ -31,7 +31,7 @@ const boardMoves = (() => {
     en: {
       move: "Move", of: title => `Move ${title}`, where: "Where should it go?", undo: "Undo", cancel: "Cancel", retry: "Try again", close: "Close",
       can: {undo: "Undo", finish: "Finish the task", again: "Hand out again later", merge: "Ask for the merge", assign: "Ask for an agent"},
-      no: {here: "It is here now.", mine: "It moves when you answer.", asks: "A card comes here when its agent asks.", pr: "A card comes here when its agent opens a pull request.",
+      no: {here: "It is here now.", mine: "It moves when you answer.", own: "What you do yourself only goes to Finished.", asks: "A card comes here when its agent asks.", pr: "A card comes here when its agent opens a pull request.",
         goal: "A goal starts when it has a lead.", given: "Work that was handed out cannot be taken back. Tell the agent to stop in the chat.", first: "Move it to the backlog first.",
         nothing: "It has no task to finish. Its work is done.", connect: "Only in a connected browser.", dispatcher: "The dispatcher cannot be moved.", busy: "Its last move is still on the way.", free: "It has no work to move. Write new work in its chat."},
       wait: {finish: "Finishing the task. The agent is not stopped.", leaves: "Finishing the task. The agent is not stopped and stays under Finished.", again: "Going back to the backlog without an agent.",
@@ -62,14 +62,16 @@ const boardMoves = (() => {
   // Of what was sent already, a part may have arrived: then the rest counts.
   const has = ({kind, tasks, prs, tried}, card) => kind === "merge" ? prs.every(([, href]) => links(card).includes(href)) : tasks[tried ? "some" : "every"](task => held(card).includes(task));
   const still = (move, card) => card?.column === move.from && has(move, card);
-  // What a move means, or why it cannot be. "mine" has only questions, and nothing here answers one.
+  // Something that only the user can do, for an agent that is gone: nobody is there to be told, so the user finishes it here.
+  const own = card => card.column === "mine" && !card.session && !card.requests?.length && Boolean(card.task);
+  // What a move means, or why it cannot be. "mine" has questions, and nothing here answers one.
   function rule(card, to) {
     const {no} = text(), move = moves.get(card.id), can = kind => personal ? {kind} : {why: no.connect};
     if (card.column === to) return {why: no.here};
     if (move?.state === "wait" && move.lands && to === move.from) return {kind: "undo"};
     if (card.dispatcher) return {why: no.dispatcher};
     if (card.status === "free") return {why: no.free};
-    if (card.column === "mine") return {why: no.mine};
+    if (own(card) ? to !== "done" : card.column === "mine") return {why: own(card) ? no.own : no.mine};
     if (to === "mine") return {why: no.asks};
     if (to === "review") return {why: no.pr};
     if (move && ["wait", "sending", "sent"].includes(move.state)) return {why: no.busy};
@@ -78,7 +80,7 @@ const boardMoves = (() => {
     if (to === "backlog") return card.column === "done" ? can("again") : {why: no.given};
     return card.column === "backlog" ? can("assign") : {why: card.column === "done" ? no.first : no.given};
   }
-  const movable = card => writable && !card.managed && !card.dispatcher && card.column !== "mine" && card.status !== "free";
+  const movable = card => writable && !card.managed && !card.dispatcher && (card.column !== "mine" || own(card)) && card.status !== "free";
 
   /* Sending. */
   const read = async path => {
@@ -294,6 +296,13 @@ const boardMoves = (() => {
   const handle = (card, where = "") => movable(card) && button(`move:${where}${card.id}`, where ? text().move : "⋯", () => menu(card.id),
     {class: where ? "" : "handle", "aria-haspopup": "dialog", "aria-label": text().of(card.title)});
 
+  // What usually comes next for a card, as a button in its pane. It does the same as a drop there.
+  const NEXT = {backlog: "work", mine: "done", review: "done", done: "backlog"};
+  function next(card) {
+    const to = NEXT[card.column], {kind} = to && movable(card) ? rule(card, to) : {};
+    return kind && kind !== "undo" && button("next:" + card.id, text().can[kind], () => go(card, to));
+  }
+
   /* The menu, for a finger, for the keyboard, and for whoever cannot drag. It says why a column is closed, too. */
   function dialog(id, ...content) {
     box?.remove();
@@ -356,7 +365,8 @@ const boardMoves = (() => {
     dialog(card.id, title(say.of(card.title)), form);
   }
 
-  /* The hand. Only a mouse or a pen drags: a finger scrolls, and has the menu. */
+  /* The hand. Only a mouse or a pen drags: a finger scrolls, and has the menu. A card that has nowhere to go does not come along:
+     one that asks moves by its answer, and every column would only refuse it. */
   let grip = null;
   function begin(root) {
     const {card, el} = grip, rect = el.getBoundingClientRect(), copy = el.cloneNode(true);
@@ -423,7 +433,7 @@ const boardMoves = (() => {
     stage = root.parentElement;
     root.addEventListener("pointerdown", event => {
       const el = event.target.closest("[data-card]"), card = el && hooks.find(el.dataset.card);
-      if (event.button || event.pointerType === "touch" || !card || !writable || card.managed || el.classList.contains("ghost")) return;
+      if (event.button || event.pointerType === "touch" || !card || !movable(card) || el.classList.contains("ghost")) return;
       if (event.target.closest("a, input, textarea, .answer, .row, .moving, .handle")) return;
       if (card.column === "mine" && !event.target.closest(".open")) return;  // its text can be selected
       grip = {card, el, x: event.clientX, y: event.clientY, id: event.pointerId};
@@ -501,5 +511,5 @@ const boardMoves = (() => {
       else if (!move.posts) ready(move);
     }
   }
-  return {start, follow, shown, lined, line, handle, store, restore, pending: id => moves.has(id) || wish?.id === id, dragging: () => Boolean(grip?.copy)};
+  return {start, follow, shown, lined, line, handle, next, store, restore, pending: id => moves.has(id) || wish?.id === id, dragging: () => Boolean(grip?.copy)};
 })();

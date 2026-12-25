@@ -226,6 +226,20 @@ body[data-page="board"] #controls { margin-inline-start: 0; }
 #board-pane .idle { visibility: hidden; }
 #board-pane .next .link { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #board-pane .chore { font-weight: 600; }
+#board-pane .step { display: contents; }
+/* What is known of a card (board-about.js): alone where there is no chat, and above the chat when the user asks for it. */
+#board-pane .about { display: grid; align-content: start; justify-items: start; gap: .3rem; }
+#board-pane .about.beside { flex: none; max-height: 40%; border-bottom: 1px solid var(--line); background: var(--sunken); }
+#board-pane .about[hidden] { display: none; }
+#board-pane .about .none { margin-bottom: .6rem; color: var(--soft); }
+#board-pane .about dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: .25rem 1rem; margin: 0 0 .5rem; }
+#board-pane .about dt { color: var(--soft); }
+#board-pane .about dd { margin: 0; }
+#board-pane .about h3 { margin-top: .5rem; font-size: 1rem; font-weight: 600; }
+#board-pane .about ul { display: grid; gap: .2rem; margin: 0 0 .5rem; padding: 0; list-style: none; }
+#board-pane .about li small { margin-inline-start: .6rem; color: var(--soft); font-size: var(--small); }
+#board-pane .about .link { font-size: 1rem; }
+#board-pane .about a { color: var(--strong); text-underline-offset: .2em; }
 #board-pane .request ~ .next { margin-top: .9rem; }
 
 @media (prefers-reduced-motion: no-preference) {

@@ -13,6 +13,7 @@ from stoner import guard, mailbox, store, top_message, top_web_data as web, top_
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ROWS = 120
+LAST_WORDS = 300  # after it marked its work as finished, an agent still says what came of it
 WORDS_BYTES, WORDS = 64 * 1024, 140  # what an agent said just before it asked: read at most, show at most
 
 
@@ -515,12 +516,14 @@ def timeline(conn, sid, now, *, task=None):
         raise top_web_write.Rejected(404, "missingRow")
     if guard.guarded(conn, sid) or mailbox.is_dispatcher(conn, sid):
         raise top_web_write.Rejected(403, "protectedSession")
-    roots = []
+    roots, during = [], None
     if task is not None:
-        row = conn.execute("SELECT handoff_id FROM task WHERE id=? AND owner=?", (task, sid)).fetchone()
+        row = conn.execute("SELECT t.handoff_id, m.created_at, t.done_at FROM task t LEFT JOIN message m ON m.id=t.handoff_id "
+                           "WHERE t.id=? AND t.owner=?", (task, sid)).fetchone()
         if not row or not row[0]:
             raise top_web_write.Rejected(404, "missingRow")
         roots.append(row[0])
+        during = row[1:] if row[2] else None
         roots.extend(mid for mid, in conn.execute(
             "SELECT f.message_id FROM task_followup f JOIN message h ON h.id=f.message_id "
             "WHERE f.task_id=? AND h.to_type='session' AND h.to_value=?", (task, sid)
@@ -544,6 +547,8 @@ def timeline(conn, sid, now, *, task=None):
             # Follow-ups belong in the history. Only the current assignment is a reply target.
             item.update(root=roots[0], canQuote=False)
     terminal = _terminal(session[0], sid)
+    if during:  # its agent may have gone on with other work since: what it said then belongs to that work
+        terminal = [item for item in terminal if (during[0] or 0) - 60 <= item["time"] <= during[1] + LAST_WORDS]
     # The answers to its questions. One that was typed into the terminal stands there as the user's own words.
     for item in given(conn, now, sid):
         if item["kind"] not in ("", "said") and not any(

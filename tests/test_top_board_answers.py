@@ -400,7 +400,9 @@ def test_choices_and_the_way_back_to_other_pages(dispatcher_page, seeded, delive
     page.wait_for_timeout(QUIET)
     card.locator(".open").click()
     expect(page.locator("#board-pane #conversation")).to_be_visible()
-    _button(page.locator("#board-pane"), f"Show task #{tid}").click()
+    _button(page.locator("#board-pane"), f"About task #{tid}").click()
+    expect(page.locator("#board-pane #conversation")).to_be_visible()  # it unfolds above the chat, and only its link leaves the board
+    _button(page.locator("#board-pane"), "Show in the task list").click()
     expect(page.locator("#detail #conversation")).to_be_visible()  # the same chat, back on its own page
     expect(page.locator("#board-pane")).to_be_hidden()
 
@@ -1152,9 +1154,9 @@ def test_the_keyboard_comes_back_from_a_card_without_an_agent(dispatcher_page, s
     title = _button(page.locator('[data-column="backlog"]'), "Nobody has this")
     title.focus()
     page.keyboard.press("Enter")
-    expect(page.locator("#close")).to_be_focused()
+    expect(page.locator("#board-pane-title")).to_be_focused()
     page.keyboard.press("Escape")
-    expect(page.locator("#board")).to_be_visible()
+    expect(page.locator("#board-pane")).to_be_hidden()
     expect(title).to_be_focused()
 
 
@@ -1304,7 +1306,7 @@ def test_uncovering_the_board_gives_no_press_to_a_card(dispatcher_page, seeded, 
         page.mouse.dblclick(*where)
     else:
         if how == "close":
-            _button(page.locator("#board-pane"), "Close chat").click()
+            _button(page.locator("#board-pane"), "Close").click()
         else:
             page.go_back() if how == "back" else page.keyboard.press("Escape")
         expect(page.locator("#board-pane")).to_be_hidden()
@@ -1326,7 +1328,7 @@ def test_a_chat_that_opens_again_takes_no_press_at_once(dispatcher_page, seeded,
     card.click()
     page.wait_for_timeout(QUIET)
     where = _centre(_button(pane, "Allow"))
-    _button(pane, "Close chat").click()
+    _button(pane, "Close").click()
     page.wait_for_timeout(QUIET)
     card.click()
     page.mouse.click(*where)

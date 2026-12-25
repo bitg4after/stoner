@@ -228,8 +228,9 @@ const conversation = (() => {
     }
   };
   const worker = row => personal && !row?.managed && (
+    Boolean(row?.message?.past) ||  // work that is over, only to read: in the task list and on the board
     (page() === "sessions" && row?.session && row.session.role !== "dispatcher") ||
-    (page() === "tasks" && (row?.message?.past || row?.message?.to && row.canNote))  // past: a finished task, only to read
+    (page() === "tasks" && row?.message?.to && row.canNote)
   );
   let atEnd = true, room = "";
   function jumpToEnd() {
@@ -285,6 +286,7 @@ const conversation = (() => {
       originals.get(m.id)?.key === current.key;
     const recent = rows.filter(m => {
       if (!timeline) return related(m);
+      if (row.message?.past && m.kind === "tool") return false;  // what came of it counts, not each step
       if (page() === "tasks" && m.source !== "terminal" && !related(m)) return false;
       if (source !== "all") return source === m.source;
       return page() !== "tasks" || !["tool","handoff"].includes(m.kind);
@@ -372,7 +374,7 @@ const conversation = (() => {
     if (!current || !writable || document.hidden) return;
     if (page() === "responses" && !requests.querySelector(".response-updates")) return;
     const timeline = worker(current.row);
-    const past = timeline && current.view === "tasks" && current.row.message.past;
+    const past = timeline && current.row.message?.past;
     if (!timeline && !current.row.message?.to) return;
     if (current.row.managed) return viewHistory(current.row.managed.history);
     const selected = current;
@@ -380,7 +382,7 @@ const conversation = (() => {
     const request = new AbortController();
     loading = request;
     try {
-      const sid = timeline && selected.view === "sessions" ? selected.row.id : past ? past.session : selected.row.message.to;
+      const sid = past ? past.session : timeline && selected.view === "sessions" ? selected.row.id : selected.row.message.to;
       const scoped = past ? past.task : timeline && selected.view === "tasks" && selected.row.message.replyTo && selected.row.binding?.task;
       const path = timeline ? "timeline" + (scoped ? "?task=" + scoped : "") : "conversation";
       const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/${path}`, {

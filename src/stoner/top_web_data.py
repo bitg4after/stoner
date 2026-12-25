@@ -641,18 +641,19 @@ def _task_row(conn, r, now, jira_base, writable):
         row["stateEdit"] = {"version": task.updated_at, "state": task.state}
         if task.state == "waiting-session":
             row["stateEdit"]["waitingNote"] = _text(task.next_step)
+        # What was done stands in its conversation, which stays there to read: of a finished task, and of one whose agent ended.
+        from stoner import guard
+        readable = task.owner and task.handoff_id and not guard.guarded(conn, task.owner) and not mailbox.is_dispatcher(conn, task.owner)
+        past = {"past": {"session": task.owner, "task": task.id}} if readable else {}
         # 맡은 세션에 메시지 (원 handoff 에 이어서). 세션이 없거나 끝났으면 버튼을 끄고 이유를 보임
         if task.state in tasks.DONE_STATES:
-            from stoner import guard
-            # What was done stands in its conversation, which stays there to read.
-            readable = task.owner and task.handoff_id and not guard.guarded(conn, task.owner) and not mailbox.is_dispatcher(conn, task.owner)
-            row["message"] = {"reason": "taskEnded", **({"past": {"session": task.owner, "task": task.id}} if readable else {})}
+            row["message"] = {"reason": "taskEnded", **past}
         elif task.owner and top_message.live(conn, task.owner):
             row["message"] = {"to": task.owner, "replyTo": task.handoff_id}
             row["binding"] = top_message.binding(conn, task)
             row["canNote"] = not mailbox.is_dispatcher(conn, task.owner)
         else:
-            row["message"] = {"reason": "ownerEnded" if task.owner else "noOwner"}
+            row["message"] = {"reason": "ownerEnded" if task.owner else "noOwner", **past}
     return row
 
 
