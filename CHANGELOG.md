@@ -6,18 +6,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
-### Changed
-
-- **Web**: every card of the board opens at the right, beside the board. Before, finished work, work that nobody has and goals led to the task list or to the page of sessions.
-- **Web**: finished work shows the chat from when it was handed out until the next work came to its agent. Work whose agent ended shows it from when it was handed out. Before, both showed the latest words of the agent, whatever they were about. When the agent had other work at the same time, the pane says that words about it may be in the chat.
-- **Web**: an open card has a button for its usual next step: ask for an agent, ask for the merge, finish, or hand out again later. The facts of its task unfold above the chat.
-- **Web**: a card that asks something can no longer be dragged. It moves when you answer, and every column refused it.
-
-### Fixed
-
-- **Web**: the column of the card that is open no longer folds. Before, a press on a finished card or a card of the backlog made that card disappear.
-- **Web**: work of your own that no agent has can be finished on the board.
-
 ## [0.2.30] - 2026-12-25
 
 ### Changed
@@ -34,10 +22,16 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - **Web**: the card of work whose pull request is merged says that it is not marked done. A goal without a lead shows how many of its agents have stopped.
 - **Web**: the **Report** counts the sessions that were seen and those that worked in a worktree. Before, it called the second number **Active sessions**.
 - **Web**: when the tab of a worker is not found, the page says that you can still send it a message. Before, it only said that you cannot answer.
+- **Web**: every card of the board opens at the right, beside the board. Before, finished work, work that nobody has and goals led to the task list or to the page of sessions.
+- **Web**: finished work shows the chat from when it was handed out until the next work came to its agent. Work whose agent ended shows it from when it was handed out. Before, both showed the latest words of the agent, whatever they were about. When the agent had other work at the same time, the pane says that words about it may be in the chat.
+- **Web**: an open card has a button for its usual next step: ask for an agent, ask for the merge, finish, or hand out again later. The facts of its task unfold above the chat.
+- **Web**: a card that asks something can no longer be dragged. It moves when you answer, and every column refused it.
 
 ### Fixed
 
 - When a launch approved in the run chat could not open its tab, the chat and the dispatcher are told so, with the reason and how to hand the work off again. Before, both read that a worker session was launched.
+- **Web**: the column of the card that is open no longer folds. Before, a press on a finished card or a card of the backlog made that card disappear.
+- **Web**: work of your own that no agent has can be finished on the board.
 
 ## [0.2.29] - 2026-12-25
 
