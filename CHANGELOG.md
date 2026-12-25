@@ -9,7 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Changed
 
 - **Web**: every card of the board opens at the right, beside the board. Before, finished work, work that nobody has and goals led to the task list or to the page of sessions.
-- **Web**: finished work, and work whose agent ended, shows the chat from the time of that work. Before, it showed the latest words of its agent, which may be about other work.
+- **Web**: finished work shows the chat from when it was handed out until the next work came to its agent. Work whose agent ended shows it from when it was handed out. Before, both showed the latest words of the agent, whatever they were about. When the agent had other work at the same time, the pane says that words about it may be in the chat.
 - **Web**: an open card has a button for its usual next step: ask for an agent, ask for the merge, finish, or hand out again later. The facts of its task unfold above the chat.
 - **Web**: a card that asks something can no longer be dragged. It moves when you answer, and every column refused it.
 

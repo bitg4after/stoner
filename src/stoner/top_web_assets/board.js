@@ -757,7 +757,7 @@ const board = (() => {
     now?.answered && !shown.sent && make("p", {class: "now"}, words.result[now.answered]),
     shown.sent && make("p", {class: "now"}, now?.status === "running" && !shown.sent.read ? words.unread : words.sent[shown.sent.read]),
     went && make("p", {class: "now"}, words.about.went(words.columns[went.column]), " ", button("went", words.about.follow, () => show(went.id), {class: "link"})),
-    record?.past && !record.past.task && make("p", {class: "now"}, words.about.whole),
+    record?.past && (record.past.mixed || !record.past.task) && make("p", {class: "now"}, record.past.task ? words.about.mixed : words.about.whole),
     make("div", {class: "row"}, step && make("div", {class: "answer step"}, step), agent && button("agent", words.about.agent, () => show(agent.id)), now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : now.merged ? quick("finish", words.finish, words.finishText) : quick("nudge", words.nudge, words.nudgeText)),
       shown.chores?.length && quick("did", words.did, () => words.didText(shown.chores[0].title)),
       last(open) && quick("change", words.change, () => words.changeText(...last(open))), now && moves.handle(now, "pane:")),

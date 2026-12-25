@@ -644,7 +644,11 @@ def _task_row(conn, r, now, jira_base, writable):
         # What was done stands in its conversation, which stays there to read: of a finished task, and of one whose agent ended.
         from stoner import guard
         readable = task.owner and task.handoff_id and not guard.guarded(conn, task.owner) and not mailbox.is_dispatcher(conn, task.owner)
-        past = {"past": {"session": task.owner, "task": task.id}} if readable else {}
+        past = {}
+        if readable and (task.state in tasks.DONE_STATES or not top_message.live(conn, task.owner)):
+            from stoner import top_history
+            span = top_history.work_span(conn, task.owner, task.id)
+            past = {"past": {"session": task.owner, "task": task.id, **({"mixed": True} if span and span[2] else {})}}
         # 맡은 세션에 메시지 (원 handoff 에 이어서). 세션이 없거나 끝났으면 버튼을 끄고 이유를 보임
         if task.state in tasks.DONE_STATES:
             row["message"] = {"reason": "taskEnded", **past}

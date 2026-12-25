@@ -3,10 +3,11 @@ and a goal to the page of sessions. "보드의 오른쪽 창" in docs/spec/agent
 import json
 import re
 import time
+from contextlib import closing
 
 import pytest
 
-from stoner import goals, mailbox, tags, tasks, top_history
+from stoner import goals, mailbox, store, tags, tasks, top_history, top_web_data
 from tests.test_top_board_answers import QUIET, _ask, _button, _transcript
 from tests.test_top_board_move import WAIT, _asked, _drag, _state, board  # noqa: F401  (fixture)
 from tests.test_top_board_page import _card, _open, _refresh
@@ -18,6 +19,7 @@ pytestmark = pytest.mark.parametrize("browser_api", [True], indirect=True)
 
 def _handoff(conn, task, sid, body, at):
     mid = mailbox.send(conn, kind="handoff", sender="desk", sender_verified=True, to_type="session", to_value=sid, subject=body, body=body, now=at)
+    conn.execute("DELETE FROM task WHERE handoff_id=?", (mid,))  # the one that comes with every handoff: the test has its own
     conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (mid, task))
     return mid
 
@@ -30,6 +32,24 @@ def _said(sid, *lines):
     for row, (_, at) in zip(rows, lines, strict=True):
         row["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(at))
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _spoken(sid, task):
+    with closing(store.connect()) as conn:
+        top_web_data.install_reply_projection(conn)
+        return [row["text"] for row in top_history.timeline(conn, sid, time.time(), task=task)["rows"] if row["source"] == "terminal"]
+
+
+def _over(conn, name, sid, began, done=None):
+    """Work that was handed out and, unless done is None, finished. Times are seconds ago."""
+    now = time.time()
+    with conn:
+        task = tasks.add(conn, name, now - began, owner=sid)
+        _handoff(conn, task, sid, name, now - began)
+        if done is not None:
+            tasks.update(conn, task, now - done, state="done")
+            conn.execute("UPDATE task SET done_at=? WHERE id=?", (now - done, task))
+    return task
 
 
 def _here(page):
@@ -68,8 +88,10 @@ def test_finished_work_shows_the_chat_of_that_work_and_takes_no_message(board):
     with conn:
         mid = _handoff(conn, ids["over"], "old", "Tidy the logs", now - 900)
         mailbox.send(conn, kind="reply", sender="old", to_type="session", to_value="desk", reply_to=mid, body="12 GB are free.", sender_verified=True, now=now - 520)
+    _over(conn, "The next work", "old", 120, 30)
     _said("old", ("Work before it", now - 5000), ("Packed the old logs", now - 700), ("That was all", now - 480), ("Work after it", now - 60))
     _refresh(page)
+    page.wait_for_timeout(QUIET)  # another finished card came, and what has just moved takes no press
     _card(page, f"task:{ids['over']}").locator(".open").click()
     chat = pane.locator("#reply-history")
     for text in ("Tidy the logs", "Packed the old logs", "That was all", "12 GB are free."):
@@ -91,6 +113,53 @@ def test_finished_work_shows_the_chat_of_that_work_and_takes_no_message(board):
     expect(page.locator(f"#board [data-column=backlog] [data-card='task:{ids['over']}']")).to_be_visible()
     page.wait_for_timeout(WAIT + 300)
     assert _state(conn, ids["over"]) == "working"
+
+
+def test_the_last_report_of_finished_work_is_shown_and_the_next_work_is_not(board):
+    """The user finishes a task on the board while its agent is still at it. What it says until the next work comes is about this task."""
+    page, expect, conn, ids = board
+    now = time.time()
+    first, second = _over(conn, "First", "old", 5000, 4000), _over(conn, "Second", "old", 2000, 1000)
+    _said("old", ("Before", now - 6000), ("First begins", now - 4900), ("First goes on", now - 3000), ("First is ready", now - 2100),
+          ("Second begins", now - 1950), ("Second is ready", now - 100))
+    assert _spoken("old", first) == ["First begins", "First goes on", "First is ready"]
+    assert _spoken("old", second) == ["Second begins", "Second is ready"]
+    assert top_history.work_span(conn, "old", first)[2] is False
+
+
+def test_work_that_waited_already_ends_the_chat_soon_after(board, browser_api):
+    page, expect, conn, ids = board
+    pane, now = page.locator("#board-pane"), time.time()
+    first, second = _over(conn, "First", "old", 5000, 3000), _over(conn, "Second", "old", 4000, 500)
+    _said("old", ("First begins", now - 4900), ("First is ready", now - 3050), ("That was all", now - 2900), ("Second begins", now - 2500), ("Second is ready", now - 520))
+    assert _spoken("old", first) == ["First begins", "First is ready", "That was all"]
+    assert _spoken("old", second)[-2:] == ["Second begins", "Second is ready"]
+    _refresh(page)
+    page.wait_for_timeout(QUIET)
+    _card(page, f"task:{first}").locator(".open").click()
+    expect(pane.locator("#reply-history")).to_contain_text("That was all")
+    expect(pane).to_contain_text("This agent had other work at the same time")
+
+
+def test_work_whose_agent_ended_begins_where_it_was_handed_out(board, browser_api):
+    page, expect, conn, ids = board
+    now = time.time()
+    _over(conn, "First", "old", 5000, 4000)
+    left = _over(conn, "Left behind", "old", 3000)
+    _said("old", ("First is ready", now - 4100), ("Half of it is done", now - 2500))
+    assert _spoken("old", left) == ["Half of it is done"]
+
+    def past():
+        return json.loads(browser_api(f"/api/linked/tasks/{left}")[2])["message"]["past"]
+    assert past() == {"session": "old", "task": left}
+    _over(conn, "Beside it", "old", 2000)
+    assert past() == {"session": "old", "task": left, "mixed": True}
+    # Work that goes on is not cut, whatever came to its agent before.
+    with conn:
+        _claude_session(conn, "busy", now, "busy")
+    live = _over(conn, "Goes on", "busy", 1000)
+    _said("busy", ("Long before", now - 9000), ("Just now", now - 5))
+    assert _spoken("busy", live) == ["Long before", "Just now"]
 
 
 def test_the_agent_of_finished_work_can_be_written_to_on_its_own_card(board):
