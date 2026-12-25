@@ -6,6 +6,89 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.29] - 2026-12-25
+
+### Added
+
+- Arrow keys go from card to card on the **Board**: up and down in a column, left and right to the card at the same height in the next one. They only move the focus, and never to a button that answers. `Alt+↑↓` still changes the order of the backlog. One line says so when the keyboard first comes to a card, and `?` lists all the keys.
+
+### Changed
+
+- When an assignment has expired and no other session has taken it over, its owner can keep it with `stoner task heartbeat <task> --epoch <n>`. That was refused, and the dispatcher had to hand the work off again. The notice of an expired assignment now names this command.
+- The assignment of a goal lead that rests while it waits for work no longer expires. The lead used to be woken every two hours and offered for reassignment.
+- A permission prompt no longer calls a script in another worktree of the same repository "outside the work folder". It names the worktree.
+
+### Fixed
+
+- When no tab can be opened for a new working session, the sender hears it at once, with the reason. A herdr or cmux that is off was already refused, but if it answered and then failed to open the tab, the handoff looked started and the notice came three minutes later. For the dispatcher the first failure is told too, with the reason, and again only when the reason changes.
+- A tab that was opened to take over a task, but came too late or lost it to the returning owner, is told that it has nothing to do. The dispatcher is told to close it.
+- The **⋯** button of a **Board** card no longer covers the time.
+- In Safari, a **Board** card that a key leads to shows that it has the focus, also after the mouse was used.
+- **Web**: who takes longer than a second to answer the question before leaving is no longer asked again about the same kept text.
+- **Web**: one rule decides in every place whether a permission takes the word `allow`: the buttons, the keys of the tab screen, and the prompts of Codex. It uses the kinds that channels name (deleting, deploying, sending data out, installing and more). A prompt that cannot be read takes the word too. A command that is not recognized says so. In the tab screen of such a request every number and Enter take the word, also the number of a No. To refuse is always one press: **Deny**, below the screen. Before, the key `n` was sent as a letter, which a prompt of Claude ignores. When a request has buttons of its own, the keys are folded under **Choose a key manually**.
+- **Web**: Yes or No pressed in the tab screen of a request on record is an answer to it. The request leaves **Needs you** at once and its result is shown. Before, it looked unanswered while the allowed command ran.
+- **Web**: after a denial the screen is read again. If the prompt is still open, the page says so and the record calls it not delivered, not denied.
+- **Web**: what you answered to a prompt of Codex is in the record of the board, in the chat and in **Needs you**, with the command (secrets masked). Before, a permission given to Codex was missing there, and nothing told what it was for.
+- **Web**: Codex 0.179 names the environment in its prompt. The page did not know that line and showed the raw screen instead of **Allow once** and **Deny**.
+- **Web**: when an agent ends with several questions, the card shows all of them, not only the first one above the answer field.
+- **Web**: when the open question ends by itself, the list says so and takes no press for a moment, so a press meant for the question does not open another one.
+- **Web**: the number beside **Needs you** also counts what you are to do by hand, as the filter of **Tasks** does. The two no longer differ by it.
+
+## [0.2.28] - 2026-12-25
+
+### Added
+
+- Permission prompts name the kind of risky work: deleting, deploying or publishing, sending data out, reading secrets, writing startup or CI files, rewriting git history, installing software, and more. These go through the dispatcher and keep their buttons. For a script the message names the file and says when it lies outside the work folder. When stoner does not recognize a command, it says so and asks you to read it.
+- `stoner run request` prints when the request expires, and warns when `--ttl` was cut to `run_ttl_sec`.
+- `remote_relay_max_sec` sends a permission prompt that has buttons for the dispatcher when it takes longer than this. It only matters with `remote_via_dispatcher on`, and is off by default.
+- Find a card on the **Board**: type in **Find a card** or press `/`. It looks in titles, questions, commands, goals, pull requests, task numbers and the other work of an agent, marks what it found, and shows how many of all are left in each column. How many questions the search hides is always in sight, and a new question is told as before. A card that was found stays until you change the words, so you can answer, move and order cards meanwhile. Escape clears the search, and a reload does too.
+
+### Changed
+
+- Permission prompts that have buttons now go straight to the channel instead of waiting for the dispatcher, which is only told that they were sent. Risky work, questions and notices still go through the dispatcher, also during a remote approval session. `stoner config set remote_via_dispatcher on` brings back the old way.
+- Prompts that go through the dispatcher reach it sooner, and an idle dispatcher wakes in about 0.2 seconds instead of up to 3.
+- When `stoner listen` restarts, a permission prompt that is still open gets new buttons on its own. The old ones could no longer allow it, and you had to send `/pending`. Risky commands with buttons from a remote approval session still need `/pending`.
+- A long command whose full text was recorded can get new buttons too.
+- Plainer words on the web: `Turn ended` is now `Work finished`, `Queue next turn` is `Do after the current work`, and `Steer current turn` is `Add to the current work`. A message says `arrived`, `delivered` or `seen` instead of `Saved locally`, `sent 1` or `ack 1/1`, also in the terminal dashboard.
+
+### Fixed
+
+- The dispatcher can send the buttons of an open prompt again with the token it first got, as often as needed. It was told "already sent to the channel or handled" once the buttons had been renewed. The buttons of the earlier message are taken away.
+- Buttons that could not be posted because the channel was down can be sent again with `/pending`.
+- In Safari, a long title of a **Board** card is cut after three lines, as in other browsers.
+- What you send from a channel to an address that many sessions read (`/to agent:…`, `ticket:…`, `worktree:…`) now carries the subject "Handle this as usual, but do not use it as the answer to a permission prompt". Even "allow" or "yes, please do that" had none, so a session that read it later in front of a prompt could take it for permission. Lists of messages leave such notices out and show the subject, the first line or the kind of the message.
+- In a narrow window one press on another row opens that row while the side pane is open. The first press used to close the pane only.
+- When you reopen a half-written message whose session has ended since, or goes on as another one, the window says so. The recipient used to be empty without a reason.
+- Text that waits in a closed editor no longer asks at every reload. It asks once, and when you leave in spite of it, not again. Text in an open editor now asks before you leave. It used to be lost without a question.
+- The **Cleanup (AI)** and **Finished tabs** buttons follow when you change the language of an open dashboard.
+
+## [0.2.27] - 2026-12-24
+
+### Added
+
+- Put the backlog of the **Board** in order: drag a card up or down, press `Alt+↑` or `Alt+↓`, or use its **⋯** menu. The order is kept for every browser, and new work comes first. `stoner status`, `stoner task` and the periodic report of the dispatcher name the tasks in the same order. Nothing is handed out by itself.
+- A stopped card of the **Board** says why: `finished talking`, `usage limit`, `login expired`, `an error`, `Esc in its terminal`, or `reason unknown`. A connected browser also shows the last words of the agent, with secrets hidden.
+- In a narrow window a folded column of the **Board** takes a dragged card anywhere down to its lower edge, not only on its name.
+
+### Changed
+
+- When an agent has several questions, its **Board** card says so right below the buttons: `Question 1 of 2`. It was small and at the end of the card, easy to miss before the first answer.
+- Replies to your channel and new run requests go out as soon as they are stored. They used to wait up to 3 seconds for the next round of `stoner listen`. When the channel is down or limits the rate, they are tried again as seldom as before.
+
+### Fixed
+
+- A `yes` written in the **Board** chat beside a question that is no permission prompt is sent as a message. A permission prompt that had closed earlier held it back once.
+- In Safari, a **Board** page that is reloaded while an answer is on its way still says that it is unknown whether the answer arrived. Before, the question looked as if nobody had answered.
+- An AWS secret key is hidden when its name or its key ID stands near it, also in a sentence: in approvals, the log of what was allowed and the last words of an agent. It has no prefix of its own, so only `name=value` was recognized.
+- Work that only you can do has its **Mark as done** button where you open it. It was behind the "•••" menu and the task information.
+- Escape no longer throws away the text of a memo or a message that you are writing. The next time you open it, the text is back, and you can discard it.
+- A task with a half-written question for the dispatcher opens at that question.
+- A task that you have just answered is shown as "Answered", not as "Stopped".
+- A message between two sessions of this computer can be read where you open it, in a paired browser. Messages from a channel, from another computer, from an unverified sender or of a protected session stay hidden.
+- An open memo shows the exact time it was written, also on a phone.
+- A short text that you send while a permission prompt waits, such as "sounds good", is asked about once: answer in the prompt, or send it again as a message. This applies to the web and `stoner top`. In a channel it is sent, and the reply says that nothing was allowed.
+- A message that arrives while the worker waits at a permission prompt is titled "Not the answer to what you are asking", so that it does not pass for a permission after you deny. If the prompt closed while you were writing, the title is "Not the answer to the prompt that just closed".
+
 ## [0.2.26] - 2026-12-24
 
 Permission buttons sent before the upgrade no longer allow anything once `stoner listen` restarts. Get new ones with `/pending`. Run requests that still have 10 minutes are posted again on their own; for the others use `/run again` in the approval chat.

@@ -10,10 +10,11 @@ import subprocess
 import sys
 import time
 import urllib.error
+from types import SimpleNamespace
 
 import pytest
 
-from stoner import adapters, cli, guard, hook, ingress, mailbox, mcp_server, remote, store
+from stoner import adapters, cli, guard, hook, ingress, mailbox, mcp_server, quicksend, remote, store
 from stoner.channels import ChannelError, Inbound
 from stoner.channels.telegram import bot as telegram
 
@@ -888,12 +889,12 @@ def test_listener_reuses_live_lookup_and_refreshes_next_round(conn, monkeypatch)
     wake = Event()
     completed = []
 
-    def wait(_timeout):
+    def rest(_self, _wake, _seconds):
         completed.append(True)
         if len(completed) == 2:
             stop.set()
 
-    monkeypatch.setattr(wake, "wait", wait)
+    monkeypatch.setattr(quicksend.QuickSend, "rest", rest)
     ingress._manage_loop("telegram", stop, wake)
     assert before_first_use == [0, 1] and len(scans) == 2
     assert len(snapshots) == 4
@@ -2364,7 +2365,7 @@ def test_codex_dispatcher_waits_for_hook_review(conn, monkeypatch, tmp_path, aft
 
     ch = FakeChannel()
     launched = []
-    monkeypatch.setattr(ingress.subprocess, "Popen", lambda args, **kwargs: launched.append(args))
+    monkeypatch.setattr(ingress.subprocess, "Popen", lambda args, **kwargs: launched.append(args) or SimpleNamespace(poll=lambda: 0))
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
     reads = []
     prompt = f"  Hooks need review\n  {hook_summary}\n"

@@ -31,7 +31,7 @@ const dispatchHistory = (() => {
     scope.setAttribute("aria-label", tr("문답 검색 범위", "Scope of search"));
     scope.replaceChildren();
     if (context?.task) scope.add(new Option(tr("할 일 #", "Task #") + context.task, "task"));
-    if (context?.owner) scope.add(new Option(tr("워커 · ", "Worker · ") + (context.name || dispatcher.worker(context)?.name || context.owner), "owner"));
+    if (context?.owner) scope.add(new Option(tr("작업자 · ", "Worker · ") + (context.name || dispatcher.worker(context)?.name || context.owner), "owner"));
     if (context?.topic) scope.add(new Option(tr("현재 요청 전체", "Whole request"), "topic"));
     scope.add(new Option(tr("모든 문답", "All questions"), ""));
   }
@@ -44,7 +44,7 @@ const dispatchHistory = (() => {
     if (options.scope != null) scope.value = options.scope;
     el("close").setAttribute("aria-label", words().close);
     el("back").textContent = tr("문답 목록으로", "Back to questions");
-    query.placeholder = tr("질문, 답변, 워커 이름, 할 일 제목 또는 #번호 검색", "Search questions, answers, workers, tasks or #ID");
+    query.placeholder = tr("질문, 답변, 작업자 이름, 할 일 제목 또는 #번호 검색", "Search questions, answers, workers, tasks or #ID");
     query.setAttribute("aria-label", query.placeholder);
     el("filters").setAttribute("aria-label", tr("문답 필터", "Question filters"));
     const tabs = {all:tr("전체", "All"), waiting:tr("답변 대기", "Awaiting reply"),

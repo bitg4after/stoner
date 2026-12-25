@@ -1,7 +1,7 @@
 # ruff: noqa: F811
 import pytest
 
-from stoner import autonomy, mailbox, store
+from stoner import autonomy, mailbox, store, tasks
 from tests.test_goals import add
 from tests.test_tags import conn, dispatcher  # noqa: F401
 
@@ -25,6 +25,20 @@ def test_goal_policy_and_inheritance(conn):
         for action in autonomy.PROTECTED:
             assert autonomy.rule(level, action) == "ask"
         assert autonomy.rule(level, "unknown") == "ask"
+
+
+def test_the_report_of_the_dispatcher_follows_the_order_of_the_board(conn, monkeypatch):
+    monkeypatch.setattr(autonomy.guard_exception, "person_at_terminal", lambda: True)
+    dispatcher(conn)
+    store.set_setting(conn, "autonomy.dispatcher", "high")
+    keys = [getattr(task, "id", task) for task in (tasks.add(conn, f"Task {n}", 5 + n) for n in range(3))]
+    autonomy.remind(conn, 10)
+    autonomy.remind(conn, 10810)
+    assert "보드에서 정함" not in mailbox.pending_for(conn, "disp", 10810)[0].body  # nobody has put anything in order
+    store.set_setting(conn, tasks.BACKLOG_ORDER, f'["task:{keys[1]}", "task:{keys[0]}"]')
+    autonomy.remind(conn, 21611)
+    body = mailbox.pending_for(conn, "disp", 21611)[-1].body
+    assert f"맡길 순서 (보드에서 정함): #{keys[2]} → #{keys[1]} → #{keys[0]}\n" in body and "자동 배정이 아니라" in body
 
 
 def test_report_once_and_decision_count(conn, monkeypatch):

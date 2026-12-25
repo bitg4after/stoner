@@ -24,9 +24,10 @@ Names fixed by these tests for the implementation:
 - `assignment.active_clock(conn) -> float`: the last persisted value, without sampling.
 - A new assignment row gets `lease_until_active_tick = active_clock + lease`. It is expired once
   `lease_until_active_tick <= active_clock` (the exact boundary is expired), before and after any reassignment.
-- An expired session is read-only: ACK, `task set` and heartbeat exit non-zero naming "expired" and "epoch <n>"
-  (the current epoch); a task-linked reply is held (M1b `held_replies`) and exits non-zero. Nothing revives an
-  expired lease: not a PostToolUse hook (Python or native), not a held reply, not a heartbeat.
+- An expired session is read-only: ACK and `task set` exit non-zero naming "expired" and "epoch <n>" (the current epoch)
+  and the heartbeat that keeps the task; a task-linked reply is held (M1b `held_replies`) and exits non-zero. Nothing revives an
+  expired lease by itself: not a PostToolUse hook (Python or native), not a held reply. An explicit heartbeat of the
+  newest epoch's owner does, as long as nobody took the task over.
 - `assignment.Stale.epoch` is the task's current (latest) epoch, as in M1b.
 - `assignment.heartbeat(conn, task_id, epoch, session_id) -> float`: renews the named current, unexpired assignment
   to `active_clock + lease` and returns the new `lease_until_active_tick`; otherwise raises `assignment.Stale`.
@@ -323,10 +324,9 @@ def test_exact_expiry_makes_the_old_session_read_only(conn, monkeypatch, capsys)
     clock = Listener(conn)
     tid, hid = accepted(conn, monkeypatch, capsys)
     clock.run(LEASE)  # lease_until == active clock: expired, and nobody has reassigned yet
-    for argv in (("ack", hid, "--state", "accepted"),
-                 ("task", "set", str(tid), "--next", "retry"), ("task", "heartbeat", str(tid), "--epoch", "1")):
+    for argv in (("ack", hid, "--state", "accepted"), ("task", "set", str(tid), "--next", "retry")):
         code, out = run(monkeypatch, capsys, WORK, *argv)
-        assert code != 0 and "expired" in out and "epoch 1" in out, (argv, out)
+        assert code != 0 and "expired" in out and f"stoner task heartbeat {tid} --epoch 1" in out, (argv, out)
     task = tasks.get(conn, tid)
     assert (task.state, task.next_step) == ("working", None)
     assert lease_until(conn, tid, 1) == LEASE  # a refused renewal leaves the lease as it was
@@ -339,6 +339,38 @@ def test_exact_expiry_makes_the_old_session_read_only(conn, monkeypatch, capsys)
     assert code == 0, out
     assert tasks.get(conn, tid).state == "done"
     assert lease_until(conn, tid, 1) == LEASE  # closing renews nothing
+
+
+def test_owner_keeps_an_expired_task_with_a_heartbeat(conn, monkeypatch, capsys):
+    """It was refused although nobody else had the task, so a session that had only rested needed a new handoff."""
+    lease(conn)
+    clock = Listener(conn)
+    tid, hid = accepted(conn, monkeypatch, capsys)
+    clock.run(LEASE + 60)
+    assert run(monkeypatch, capsys, WORK, "send", "--reply", hid, "PR is up")[0] != 0  # held
+    for who, epoch in ((OTHER, "1"), (WORK, "2")):
+        code, out = run(monkeypatch, capsys, who, "task", "heartbeat", str(tid), "--epoch", epoch)
+        assert code != 0 and "epoch 1" in out, out
+    assert lease_until(conn, tid, 1) == LEASE
+    code, out = run(monkeypatch, capsys, WORK, "task", "heartbeat", str(tid), "--epoch", "1")
+    assert code == 0, out
+    assert lease_until(conn, tid, 1) == assignment.active_clock(conn) + LEASE
+    assert board(monkeypatch, capsys)["expired_assignments"] == []
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", hid, "PR is up")  # the same text now arrives
+    assert code == 0 and [r[0] for r in replies_from(conn, WORK)], out
+
+
+def test_heartbeat_does_not_reopen_a_finished_or_reassigned_task(conn, monkeypatch, capsys):
+    lease(conn)
+    clock = Listener(conn)
+    done, hid = accepted(conn, monkeypatch, capsys)
+    moved, _ = accepted(conn, monkeypatch, capsys, text="job 2")
+    clock.run(LEASE)
+    assert run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")[0] == 0
+    assignment.reassign(conn, moved, 1, OTHER, NOW)
+    for tid in (done, moved):
+        assert run(monkeypatch, capsys, WORK, "task", "heartbeat", str(tid), "--epoch", "1")[0] != 0
+    assert active(conn, done) == [] and [(e, s) for e, s, _ in active(conn, moved)] == [(2, OTHER)]
 
 
 def test_expired_assignment_shows_on_the_board_until_handed_off_again(conn, monkeypatch, capsys):

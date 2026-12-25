@@ -874,8 +874,8 @@ def test_activity_does_not_revive_every_task_of_a_session_with_several(conn):
                      reply_to=handoff_of(conn, first), body="still on it", now=clock.wall + 20)
     fake.check(conn, clock.wall + 30)
     assert assignment.heartbeat(conn, first, 1, WORK) is not None
-    with pytest.raises(assignment.Expired):
-        assignment.heartbeat(conn, second, 1, WORK)
+    with pytest.raises(assignment.Expired), conn:
+        assignment.fence_task_write(conn, second, WORK)
     clock.run(RESUME + 10)
     fake.check(conn, clock.wall)
     # the second task stays watched; with a live, busy holder it is a candidate, not an automatic relaunch
@@ -1832,3 +1832,96 @@ def test_goal_role_stays_with_owner_when_another_task_moves(conn):
         goals.inherit_orchestrator(conn, WORK, "new", other, NOW)
     assert ingress.get_role(conn, "goal:demo").session_id == WORK
     assert conn.execute("SELECT expires_at > ? FROM message WHERE id = ?", (NOW, report)).fetchone()[0]
+
+
+# ---------------------------------------------------------------- a heartbeat after expiry, and resting goal leads
+
+def test_heartbeat_after_expiry_stops_the_replacement(conn):
+    """The replacement is already starting when the owner says it is still there: the owner keeps the task."""
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    clock.run(RESUME + 10)
+    started = []
+    lease_failover.check(conn, clock.wall, alive=fake.alive, wake=fake.wake, launch=lambda c, sid, cwd, title: started.append((sid, cwd)))
+    (new, cwd), = started
+    assert assignment.heartbeat(conn, tid, 1, WORK) == assignment.active_clock(conn) + LEASE
+    with conn:
+        store.insert_session(conn, new, "claude", None, [], cwd, None, clock.wall)
+        assert lease_failover.claim_replacement(conn, new, new, cwd, "claude", clock.wall) is False
+        assert lease_failover.claim_replacement(conn, new, new, cwd, "claude", clock.wall) is None
+    assert ["does not get task" in b for b in events_to(conn, new)] == [True]  # the idle tab is told once, and so is the dispatcher
+    assert len([b for b in events_to(conn, DISP) if f"stoner close {new[:8]}" in b]) == 1
+    assert [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
+
+
+def test_next_expiry_after_a_heartbeat_is_told_again(conn):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    told = lambda: len([b for b in events_to(conn, DISP) if f"#{tid}" in b])  # noqa: E731
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall)
+    assert told() == 1
+    assignment.heartbeat(conn, tid, 1, WORK)
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    assert told() == 2
+
+
+def lead(conn, tid, *, prompt=NOW, ended=NOW + 5, state="open"):
+    with conn:
+        conn.execute("INSERT INTO goal (name, desired_state, due_at, state, created_at, updated_at) VALUES ('ship', 'x', ?, ?, ?, ?)",
+                     (NOW + 1e6, state, NOW, NOW))
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) SELECT 'goal:ship', ?, created_at FROM message WHERE id = ?",
+                     (WORK, handoff_of(conn, tid)))
+        conn.execute("UPDATE agent_session SET last_prompt_at = ?, turn_ended_at = ? WHERE session_id = ?", (prompt, ended, WORK))
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_resting_goal_lead_keeps_its_task_without_being_woken(conn, on):
+    """A lead waits for the next work. It was woken every two hours and then offered for reassignment."""
+    tid, _ = assigned(conn)
+    lead(conn, tid)
+    if on:
+        enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    for _ in range(3):
+        clock.run(LEASE + 60)
+        assert fake.check(conn, clock.wall) == [(tid, 1, "goal-lead")]
+    assert fake.woken == [] and fake.launched == [] and events_to(conn, DISP) == [] and events_to(conn, WORK) == []
+    assert assignment.expired_assignments(conn) == []
+
+
+@pytest.mark.parametrize("why", ["stuck in a turn", "goal closed", "another task", "gone", "unknown"])
+def test_only_a_resting_live_lead_is_kept(conn, why):
+    tid, _ = assigned(conn)
+    lead(conn, tid, ended=NOW - 5 if why == "stuck in a turn" else NOW + 5, state="done" if why == "goal closed" else "open")
+    other = assigned(conn, "update the changelog")[0] if why == "another task" else None
+    if other:
+        with conn:
+            conn.execute("UPDATE message SET created_at = created_at + 1 WHERE id = ?", (handoff_of(conn, other),))
+    clock = Clock(conn)
+    fake = FakeAdapter(alive=(DISP,) if why in ("gone", "unknown") else (WORK, DISP), unknown=(WORK,) if why == "unknown" else ())
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    said = "\n".join(events_to(conn, DISP))
+    assert f"#{other or tid}" in said and (not other or f"#{tid} " not in said)
+
+
+def test_failed_tab_ends_the_launch_window_early(conn, monkeypatch):
+    from stoner import ingress
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(60)
+    seen_alive_when_turned_on(conn, fake, clock.wall)
+    started = []
+    launch = lambda c, sid, cwd, title: started.append(sid)  # noqa: E731
+    fake.alive_set.discard(WORK)
+    lease_failover.check(conn, clock.wall + 5, alive=fake.alive, wake=fake.wake, launch=launch)
+    monkeypatch.setattr(ingress, "launch_error", lambda sid, wait=0: "no server" if sid == started[0] else None)
+    done = lease_failover.check(conn, clock.wall + 8, alive=fake.alive, wake=fake.wake, launch=launch)
+    assert (tid, 1, "launch-failed") in done and len(started) == 1

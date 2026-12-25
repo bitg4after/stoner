@@ -169,17 +169,19 @@ listen 이 3초마다 확인해서 만료되거나(⌛ 만료) 컴퓨터에서 �
 
 버튼은 `remote_answer_ttl_sec`(10분) 뒤 만료되지만 화면의 창은 그대로 열려 있을 수 있음. 그 창이 아직 열려 있으면 같은 질문을 새 token 으로 다시 발급한다 (`reissue`).
 
-- 조건: 권한 확인·보기 질문만, 자리 비움(hook 결정) 아님, 위험 작업·잘린 명령 아님, 상태가 `recorded`·`forwarded`·`sent`·`expired` (답함·컴퓨터에서 처리됨·이미 다시 발급함은 거절), 그 뒤 세션 hook 활동 없음, 세션 터미널을 알고 화면에 기록한 그 창이 떠 있음 (버튼 누를 때와 같은 확인)
+- 조건: 권한 확인·보기 질문만, 자리 비움(hook 결정) 아님, 위험 작업 아님, 잘린 명령은 전체 내용이 기록된 것만, 상태가 `recorded`·`forwarded`·`sent`·`expired`·`stale`·`failed`(채널이 끊겨 못 보냄) (답한 것은 거절. 이미 다시 발급한 token 이면 그 창의 마지막 token 으로 이어짐), 그 뒤 세션 hook 활동 없음, 세션 터미널을 알고 화면에 기록한 그 창이 떠 있음 (버튼 누를 때와 같은 확인)
 - 새 행은 버튼 시간이 새로 시작되고 `origin_at` 에 처음 창이 뜬 시각을 남김 ('다음으로 넘어감' 판정과 디스패처 감시의 창 열린 시간은 처음 시각 기준). 옛 token 은 `reissued` 로 닫혀 옛 버튼은 계속 안 됨. 승인은 여전히 사용자 버튼으로만
 - 하위 에이전트의 요청(hook 입력의 `agent_id` 를 `remote_ask.agent_id` 에 기록)의 창은 본 대화가 넘어가도 떠 있음. 대기 기록(`session_wait`)은 세션에 하나라 본 대화의 프롬프트·Stop·다른 창에 풀리거나 덮임 → 이 요청은 활동이 아니라 화면으로 판단. 버튼은 어떤 확인 창이든 떠 있거나 화면을 못 읽는 동안 닫지 않고, 키(허용·거부)는 머리글이 ` · from the … agent` 인 창이 떠 있을 때만. 그 창이 이 요청의 것인지는 버튼을 다시 줄 때와 키를 넣기 직전에 대조. 도구가 끝났거나(`closed_at`) 같은 요청이 다시 왔거나 세션이 끝났으면 닫힌 것. 만료된 요청의 화면은 1분에 한 번만 봄
 - 하위 에이전트의 창이 떠 있는 동안 그 세션의 대기(`session_wait`)도 열어 둠 (`remote.keep_subagent_waits`, listen 회차): 웹·할 일표·감시가 모두 이 기록을 봄. 본 대화가 풀었으면 창을 화면에서 확인한 뒤 처음 뜬 시각으로 다시 열고, 창이 사라지면 풂. 본 대화의 대기가 열려 있으면 건드리지 않고, 디스패처 세션은 뺌 (일하는 중에 막힌 것으로 보고 교체하지 않게)
 - 받는 법: 채널 `/pending` (listen 이 직접 처리, LLM 안 거침) — 세션마다 마지막 창 하나씩 목록을 보여 주고 다시 발급한 것은 다음 flush 가 dispatcher 를 거치지 않고 채널로 바로 보냄. 위험 작업은 "원격으로 답할 수 없음 · 컴퓨터에서만", 터미널을 모르면 그 이유를 보여 줌. dispatcher 는 같은 `stoner send --ask <옛 token>` 으로 다시 붙이면 됨 (새 token 은 stderr 에 알림)
+- 새 버튼 글을 올리면 앞 글의 버튼은 내림 ("새 확인 버튼을 보냄") → 한 창에 쓸 수 있는 버튼 글은 하나
+- listen 재시작: 앞 listen 이 보낸 버튼으로는 허용할 수 없으므로, 만료 전이고 그 창이 아직 화면에 떠 있으면 새 버튼을 한 번 보냄 (`remote.restore`). 화면을 못 읽었으면 1분 뒤 다시 봄. 원격 승인 세션으로 버튼을 붙인 위험 작업은 그 세션이 끝났으므로 `/pending` 으로 받음
 - 만료 알림: 채널로 보낸 버튼이 만료될 때 그 창이 아직 화면에 열려 있으면 버튼 글을 "⌛ 만료 — 창은 아직 열려 있음. /pending 으로 새 버튼" 으로 고치고 새 글을 한 번 보냄 (고치기만으로는 휴대폰 알림이 없음. 만료는 한 행에 한 번만 일어나서 중복 없음). dispatcher 자신의 창은 `stoner watchdog` 이 `failover_deny_sec` 에 자동 거부하므로 이 알림을 보내지 않음
 - 만료된 옛 버튼을 누르면 "⌛ 만료 — /pending 을 보내면 …" 으로 답함
 
 ## dispatcher 중계
 
-사용자가 dispatcher 하고만 대화하게, 살아 있는 dispatcher 가 있으면 질문을 채널에 바로 올리지 않고 dispatcher 에 먼저 넘김. 승인은 여전히 사용자가 stoner 버튼을 눌러야만 됨.
+사용자가 dispatcher 하고만 대화하게, 살아 있는 dispatcher 가 있으면 질문·위험 작업을 채널에 바로 올리지 않고 dispatcher 에 먼저 넘김. 버튼으로 답하는 권한 확인만은 채널로 바로 보냄 (2026-12-24 사용자 결정: 거치면 폰까지 중간 15초, 최대 2분). 권한 확인도 모두 거치게 되돌리려면 `stoner config set remote_via_dispatcher on`. 승인은 여전히 사용자가 stoner 버튼을 눌러야만 됨.
 
 ```
 queued ──flush──▶ dispatcher 에 stoner 메시지 (event·wake, "[원격 질문 · 종류] 세션 · token <token>")   (forwarded)
@@ -189,9 +191,19 @@ dispatcher ── stoner send --to channel:<채널> "요약" ──▶ 요약 �
 사용자 글 답 ──▶ dispatcher ── stoner remote answer <token> <답> --ref <답 메시지 id> ──▶ 질문·입력 대기에만 입력
 ```
 
-- 넘기는 조건: 설정 `remote_via_dispatcher` on(기본) + `session_role` 의 dispatcher 가 살아 있음 + 계정이 막히지 않음 (`account.blocked`). 아니면 지금처럼 채널로 바로
+- 넘기는 조건: 설정 `remote_via_dispatcher` 가 `off` 아님 (`buttons` 면 버튼으로 답하는 권한 확인은 빼고) + `session_role` 의 dispatcher 가 살아 있음 + 계정이 막히지 않음 (`account.blocked`). 아니면 지금처럼 채널로 바로
 - 넘긴 메시지: token·세션 이름·종류·도구·내용·보기. 잘린 명령은 "버튼 없음" 표시. 위험 작업은 채널 글에서는 지금처럼 내용을 가리지만, dispatcher 에 넘기는 글에는 판단·추천용으로 비밀값을 가린 전문과 구조화 요약(종류·대상 원격/브랜치/PR/저장소·force 여부·작업 폴더)을 붙임 (`dangerbrief.py`, 끄기 `remote_dispatcher_danger_detail off`). 전문은 Bash 명령(긴 명령은 기록이 없어 "전문 없음")이나 다른 도구의 입력 요약이고, 이어쓰기를 합친 전체에 `runask.mask` + 넓은 가림(변수 할당값 전부·비밀값 이름 뒤 낱말·긴 값·base64·Cookie 류 헤더 등)을 한 best-effort 가림. 탐지(`suspects`)는 가림보다 넓게 해서 걸리면 "⚠ 비밀값 포함 의심 (이유)" 와 "사용자에게 노출 사실과 대응(키 교체·env 파일로 옮기기)을 알릴 것, 값은 옮기지 말 것" 을 붙임: 워커가 확인창에 비밀값을 올렸다면 이미 노출된 것이라 숨기기보다 알아채고 대응하게 함. force 는 예·아니오·모름: 셸 -c·변수·치환·별칭·xargs 처럼 규칙이 분석 못 하는 꼴과 긴 명령은 모름(확인 불가), --mirror·--delete·:브랜치·--prune·gh api DELETE 는 예. 넘긴 글 머리에 "전문·대상·폴더를 채널 글·--ask 본문·턴 요약에 옮기지 말 것" 경고를 넣고 dispatcher 원칙에도 같은 줄이 있음. 승인 경로는 바뀌지 않음: 위험 작업은 여전히 버튼이 없고 사용자가 승인 전용 대화의 /run 코드나 컴퓨터에서만 답함
 - 되돌림: dispatcher 가 `FORWARD_WAIT`(120초) 안에 안 가져가거나(전달 기록 없음) 넘긴 뒤 dispatcher 가 사라지면 채널로 바로 보냄 (붙이기 전만). 넘긴 메시지는 만료시켜서 늦게 전달되지 않게 함
+- 바로 보낼지는 일의 종류로 정함 (`actkind.py`). 명령을 낱말로 나눠(`bash -c` 안·`$(…)`·`xargs`·`find -exec`·같은 글에서 정한 변수까지) 표에서 찾음:
+  - **위험한 종류** → dispatcher 를 거침. 삭제·덮어쓰기, 배포·게시, 밖으로 보내기, 비밀값 읽기, 설정·자동 실행 파일, git 기록 바꾸기, 프로그램 설치, 권한·시스템 설정, 원격 서버 실행, 받은 코드 실행, 결제·거래. 글의 첫 줄에 "⚠️ 종류: …" 를 적음 (긴 명령은 먼저 가는 전문 글의 첫 줄에도). 작업 세션 hook 이 답을 기다리는 확인(`mode=hook`, 기본 90초)은 기다림이 짧아 위험한 종류도 바로 보내고, 같은 첫 줄로 알림
+  - **스크립트·코드 실행** → 바로 보내되 무엇을 실행하는지 적음: "스크립트 실행: run.sh", "작업 폴더 밖 스크립트 실행: ~/x/run.sh", "명령에 적힌 코드 실행: python3". 작업 폴더는 그 세션 cwd 의 저장소 전체이고, `cd` 로 옮기거나 링크를 거쳐도 실제 위치로 봄. 같은 저장소의 다른 worktree 에 있으면 밖이라고 하지 않고 worktree 이름을 붙임("스크립트 실행: other/run.sh"). 저장소와 그 폴더가 서로를 가리킬 때만. 파일 안의 동작은 보지 않음. 같은 명령에서 내려받은 것을 실행하면 "받은 코드 실행"(위험). 앞선 다른 명령에서 받은 것은 알 수 없음
+  - `make <대상>`·`npm run <이름>` 도 "스크립트 실행: make clean-all" 처럼 이름을 적음 (이름이 deploy·release 등이면 배포·게시)
+  - **알아보지 못함**(표에 없는 명령) → 바로 보내되 "종류를 알아보지 못함: 명령을 읽고 눌러 주세요" 를 적음
+  - **보통 일**(시험·빌드·읽기·작업 폴더 안 편집) → 바로 보냄. 안전하다고 적지는 않음
+  - 일의 양에 상한이 있음: 명령 속의 명령 5겹, 단계 20,000(낱말 하나·읽은 글 50자마다 하나), 변수를 채운 낱말 4,000자. 넘으면 "종류를 알아보지 못함" 으로 dispatcher 를 거침. 판정은 listen 관리 스레드에서 돌고 명령은 작업 세션이 쓰므로, 어떤 글이 와도 원격 응답이 멈추지 않게
+  - 한계: 명령 글자만 봄. 별칭(`alias ls='rm -rf'`)·`PATH` 로 바꿔치기한 이름, 스크립트 파일 안의 동작, `sed` 의 `w` 로 쓰는 파일, 폴더째 뒤지는 `grep -r KEY ~` 는 알아내지 못함
+  - 위의 위험 분류(`DANGER`: 내용 가림·버튼 없음)와는 다른 판정. 여기서만 걸린 것은 dispatcher 를 거칠 뿐 내용과 버튼은 그대로임. `DANGER` 에 걸린 것은 원격 승인 세션 중이어도 dispatcher 를 거침
+- 바로 보내기(`buttons`, 기본)·대신 보내기(`remote_relay_max_sec`): 위험한 종류·버튼 없는 것·질문은 대상이 아님. 보내기 직전에 그 요청이 이미 처리됐는지 다시 보고, 처리됐으면 보내지 않음. 보낸 뒤 dispatcher 에는 "이미 보냄" 을 깨우지 않고(`priority: low`) 알림. 보내다 실패하면(갔는지 모름) 다시 보내지 않고 dispatcher 를 한 번 깨워 알림 → `--ask` 로 새 버튼을 보냄. 대신 보낸 지 2분 안에 dispatcher 의 첫 `--ask` 가 오면 엇갈린 것으로 보고 글만 보냄 (버튼 글은 한 창에 하나)
 - `--ask` (MCP `send` 는 `asks`): channel 주소 글에만, `forwarded` 상태 token 만 (이미 처리된 것은 거절, 이미 보냈거나 만료된 것은 창이 아직 열려 있으면 [다시 발급](#만료된-버튼-다시-받기)). 여러 개면 token 마다 버튼 글 하나. 버튼 글은 dispatcher 요약이 아니라 기록에서 만들므로 dispatcher 가 내용을 바꿔 써도 사용자는 실제 명령을 보고 누름. 입력 대기도 붙이면 "답장하면 입력" 글이 올라가서 그 글에 단 답장은 바로 세션으로 가지만, 버튼이 없어 dispatcher 요약과 같은 내용이 두 번 보이므로 dispatcher 안내(프롬프트·넘김 메시지)는 입력 대기에 붙이지 말라고 함 → 요약 글만 보내고 사용자 글 답은 `stoner remote answer` 로 넘김
 - `stoner remote answer` 는 선택지 질문과 입력 대기에서 쓴다. `--ref` 는 질문을 넘긴 뒤 허용 목록 사용자가 채널로 직접 보낸 메시지여야 한다. 입력 대기에는 그 메시지에 적힌 말을 그대로 넘긴다.
 - 선택지 질문을 원 요청에 돌려보낼 때는 dispatcher 가 원 요청 ID로 `--reply <id>` 하고 `--ask <token>` 을 붙인다. 사용자가 글로 선택하려면 같은 대화에서 선택 버튼이 달린 질문 글에 보기 번호나 이름 하나만 답장한다. 키를 보내기 전에 만료 여부와 세션 진행 상태를 검사하고, 질문 문구와 보기가 작업 세션 화면에 있는지 확인한다.
@@ -246,17 +258,22 @@ Claude 대화형은 PermissionRequest 결정을 따르지 않지만 PreToolUse �
 - 근거는 **listen 메모리에만** (DB 에 두지 않음 — 작업 세션이 DB 행으로 꾸미지 못하게). listen 이 다시 뜨면 사라지고 다음 말에서 새로 시작
 - 말할 때마다 늘리지 않음. 끝나면 다음 말이 새로 시작하고 "🔓 원격 승인 세션 시작 — … 까지" 를 따로 한 글로 알림
 - `/approval` 남은 시간, `/revoke` 바로 끝냄 (두 명령은 세션을 새로 시작하지 않음). 승인 전용 대화(그룹)에 쓴 말과 1:1 대화의 `/run` 으로는 시작하지 않고, `/revoke` 는 그 대화에서도 받음
-- DB 의 `danger` 는 그대로 두고 게시할 때만 일반 확인으로 바꿈 (`remote._waived`). 글에 "⚠️ 위험 패턴(종류) — 원격 승인 세션 중이라 버튼으로 답함" 한 줄
+- DB 의 `danger` 는 그대로 두고 게시할 때만 일반 확인으로 바꿈 (`remote._waived`). 글에 "⚠️ 위험 패턴(종류) — 원격 승인 세션 중이라 버튼으로 답함" 한 줄 (글의 첫 줄)
 - 그대로인 것: 자리 비움(`mode` 있는 행), 잘린 명령(버튼 없음), 작업 세션 자체의 위험 명령 차단(guard·bypass 가드)
 
 ## 웹 탭 화면 (`tabscreen.py`)
 
-웹 '내 답 필요' 의 각 확인에 **탭 화면 보기**: `GET /api/sessions/<id>/screen` 이 그 세션 터미널(cmux·herdr·Orca) 화면 40줄을 그대로(비밀값 모양만 가림) 돌려주고, `POST /api/sessions/<id>/keys` `{hash, key}` 로 키를 넣는다. 키: `1`–`9`·`y`·`n`·`enter`·`up`·`down` 만 (자유 글·Esc·Tab 없음 — 쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있어 확인창 답 범위로 좁힘). dispatcher·보호 중인 세션 탭은 403 `protectedSession`.
+웹 '내 답 필요' 의 각 확인에 **탭 화면 보기**: `GET /api/sessions/<id>/screen` 이 그 세션 터미널(cmux·herdr·Orca) 화면 40줄을 그대로(비밀값 모양만 가림) 돌려주고, `POST /api/sessions/<id>/keys` `{hash, key}` 로 키를 넣는다. 키: `1`–`9`·`y`·`n`·`enter`·`up`·`down` 만 (자유 글·Tab 없음 — 쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있어 확인창 답 범위로 좁힘). dispatcher·보호 중인 세션 탭은 403 `protectedSession`.
 
+- `n` 은 **거부**: 권한 확인창이 떠 있으면(`top_risk.asks_permission`) 거부 단추와 같은 키(Esc, 새 단축키 줄 창은 `ctrl+x d`)를 넣고 `decision: n` 을 남김. 늘 한 번에 됨. 보낸 뒤 화면을 다시 읽어(`remote.refuse`, 최대 1.5초) 창이 닫혔을 때만 거부로 적음. 그대로면 `sent: false`, `error: stillOpen` 이고 `web_screen_key` 에 `answered: false`. 웹의 거부 단추(`/answer`)도 같음. 12-25 실측: Claude 2.1.358 창은 Esc 에 닫히고 글자 `n`·`y` 에는 반응 없음, Codex 0.179.0 은 Esc·`n` 둘 다 닫힘. 작업 중인 화면이나 질문 창에서는 글자 `n` 그대로 (Esc 는 도는 턴을 멈추므로)
 - 넣기 직전 화면을 다시 읽어 **보여 준 화면과 해시가 정확히 같을 때만** 넣음 (sha256, 줄 끝 공백·끝 빈 줄만 무시). 다르면 넣지 않고 새 화면·해시를 돌려줌 → 비슷한 창 오입력·'창 없음' 거짓 실패 대신 사용자가 지금 화면을 보고 다시 누름
+- 화면의 창이 위험하거나 가린 곳이 있거나 읽을 수 없으면(`top_risk.of_screen`: 기록과 같은 창이면 그 기록, Codex 는 hook 이 남긴 원문, 없으면 화면의 명령을 `actkind`·`DANGER` 로), `n`·위·아래를 뺀 모든 키(`tabscreen.allows`. 보기 글이 'No' 여도 같음: 작업 세션이 자기 터미널에 가짜 보기나 가짜 창을 쓸 수 있어 글을 믿지 않음)는 `confirm`('허용'·`allow`)이 있어야 넣음. 없으면 `sent: false`, `error: confirmDanger`
+- 화면의 창이 기록한 요청 하나와 확실히 같고(`remote._is_open`) 고른 번호의 보기 줄이 화면에 하나뿐이며 Yes·No 로 시작하면 `remote.keyed` 가 `_answer` 와 같게 `done`·`answer` 를 적고 `web_approval` 도 남김. `y` 처럼 뜻이 확실하지 않은 키나 다른 창이면 키만 넣고 답으로 적지 않음
+- Codex 창의 허용도 닫힌 것을 확인한 뒤에만 답으로 적음. 그 대기에 다른 명령이 없으면 명령이 도는 동안 '내 답 필요'에서 빠짐(`waittab._answered_by_key`)
+- 기록이 없는 창(Codex)에 한 답은 `web_screen_key` 에 `decision` 과 `asked`(비밀값을 가린 명령)로 남고, 연결된 브라우저의 기록·대화·내 응답에 나옴
 - remote_ask 기록이 없거나 여러 개인 창(Codex·MCP·여러 보기 질문 등)도 답할 수 있음
 - 쓰기 모드에서만 (보기 전용 모드는 405). 화면 읽기·키 입력은 DB 쓰기 잠금 밖에서, 기록(`event_log` `web_screen_key`)·알림만 짧은 트랜잭션
-- 웹 권한 답(`/answer`)은 위험 작업 허용에 `confirm`('허용'·`allow`) 재입력이 필요하고, 위험 작업의 보기·글 답은 403 `permissionAtTerminal` (main 과 같음)
+- 웹 권한 답(`/answer`)과 웹이 띄운 Codex 대화(`/api/codex`)도 같은 `top_risk` 로 위험 작업 허용에 `confirm`('허용'·`allow`) 재입력이 필요하고, 위험 작업의 보기·글 답은 403 `permissionAtTerminal` (main 과 같음)
 
 ### 가린 곳이 있는 명령 (`shellmask.py`·`hiddenask.py`)
 
@@ -300,7 +317,8 @@ Legacy remote approval callbacks require both the posted message ID and the call
 | `remote_away` | 꺼짐 | 자리 비움. Telegram `/away on\|off` 로 바꿈 |
 | `remote_away_policy` | `safe` | 자리 비움 중 원격 허용 범위. `safe`: 위 허용 목록만 · `legacy`: 위험 패턴만 거름 |
 | `remote_safe_commands` | | `safe` 가 허용할 읽기 전용 명령 추가 (쉼표로, 앞 낱말 일치. 예: `make lint,npm test`) |
-| `remote_via_dispatcher` | on | off 면 dispatcher 를 거치지 않고 채널로 바로 (권한 확인·질문·급하지 않은 알림) |
+| `remote_via_dispatcher` | `buttons` | `buttons`: 버튼으로 답하는 권한 확인만 채널로 바로, 위험 작업·질문·급하지 않은 알림은 dispatcher 를 거침 · `on`: 모두 거침 (v0.2.27 까지의 기본) · `off`: 모두 바로 |
+| `remote_relay_max_sec` | 0 (끔) | `remote_via_dispatcher on` 일 때만 뜻이 있음. 버튼으로 답하는 권한 확인을 dispatcher 가 이만큼(초) 보내지 않으면 stoner 가 대신 보냄 |
 | `remote_dispatcher_danger_detail` | on | 위험 작업을 dispatcher 에 넘길 때 비밀값을 가린 전문·구조화 요약을 붙임. off 면 예전처럼 위험 이름만 |
 | `remote_grant` | on | off 면 '같은 종류 허용' 버튼을 달지 않고 남은 허용도 쓰지 않음 (지금은 승인 저장소 신뢰가 꺼져 있어 on 이어도 꺼짐) |
 | `remote_grant_min` | 30 | '같은 종류 허용' 시간 (분, 1~30) |

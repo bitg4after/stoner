@@ -3,87 +3,18 @@
 // The board shows /api/board: one card per agent, in the column the ledger puts it in. It never decides where a
 // card belongs and never moves one by itself. Answers are sent by board-answer.js. Spec: docs/spec/agent-board.md
 const board = (() => {
-  const {add, make, button} = boardParts, answers = boardAnswers, moves = boardMoves;
+  const {add, make, button} = boardParts, answers = boardAnswers, moves = boardMoves, find = boardFind;
+  const {movers, glide} = boardGlide, {note, lost, relog, placeLog, paintLog} = boardLog;
   const root = document.getElementById("board"), stage = document.getElementById("board-stage");
   const pane = document.getElementById("board-pane");
-  const skip = document.getElementById("board-skip"), news = document.getElementById("board-new"), heard = document.getElementById("board-heard"), history = document.getElementById("board-log");
+  const skip = document.getElementById("board-skip"), news = document.getElementById("board-new"), heard = document.getElementById("board-heard");
   const talk = document.getElementById("conversation"), talkHome = talk.previousElementSibling;
   const layout = document.getElementById("task-layout");
   const columns = ["backlog", "work", "mine", "review", "done"];
   const wide = {backlog: 1, work: 1.15, mine: 1.75, review: 1, done: .85};
   const layoutKey = "stoner-top-task-layout";
   const LIMIT = 8, STALE = 3 * 86400, COPYING = 10000, SETTLE = 4000, ROLLS = 200;
-  const labels = {
-    ko: {
-      list: "목록", board: "보드", layout: "보는 방법", loading: "불러오는 중입니다.",
-      columns: {backlog: "백로그", work: "진행 중", mine: "내 답 필요", review: "검토·머지 대기", done: "끝"},
-      empty: {backlog: "맡길 일이 없습니다.", work: "맡은 일을 하는 에이전트가 없습니다.", mine: "나를 기다리는 에이전트가 없습니다.",
-        review: "열린 PR이 없습니다.", done: "하루 안에 끝난 일이 없습니다."},
-      now: "방금", unit: ["일", "시간", "분"], during: span => span + "째", ago: span => span + " 전",
-      status: {running: "일하는 중", starting: "시작하는 중", stopped: "멈춤", unread: "보낸 말을 읽기 전", waiting: "기다리는 중", crew: "기다리는 중",
-        review: "검토 기다리는 중", ended: "맡았던 에이전트가 끝남", dispatcher: "디스패처가 맡고 있음", unassigned: "맡은 에이전트 없음",
-        goal: "담당 없음", done: "끝냄", failed: "실패", declined: "하지 않음", free: "쉬는 중", busy: "할 일 없이 일하는 중"},
-      back: "다시 일하는 중", clear: "다 답했습니다.", busy: n => `에이전트 ${n}명이 일하고 있습니다.`, skip: n => `내 답 필요 ${n}건으로 가기`,
-      groups: {elsewhere: "다른 곳에서 답할 것", chores: "직접 해 줘야 하는 일", stopped: "멈춤", going: "일하는 중", waits: "기다리는 중", stale: "3일 넘게 멈춤",
-        again: "다시 맡길 일", goals: "담당 없는 목표", free: "맡은 일 없이 열려 있는 에이전트"},
-      open: n => n > 1 ? `열린 PR ${n}개` : "열린 PR", chores: n => `직접 할 일 ${n}`, risky: n => `위험한 명령 ${n}`, halted: n => `멈춤 ${n}`, more: n => `${n}개 더 보기`, show: n => `${n}개 보기`, less: "줄이기",
-      rail: (name, n) => `${name} ${n}건, 펴기`, others: n => `다른 일 ${n}개`, asks: n => `질문 ${n}개 더`, another: n => `이 에이전트의 다음 질문 보기 (${n})`, lead: "목표 담당",
-      crew: ({total, asking}) => asking ? `맡긴 일 ${total}개 중 ${asking}개가 내 답을 기다립니다.` : `맡긴 일 ${total}개의 결과를 기다립니다.`,
-      results: ([done, total]) => `핵심 결과 ${done}/${total}`, left: n => n < 0 ? `${-n}일 지남` : n ? `${n}일 남음` : "오늘까지",
-      workers: n => `일하는 에이전트 ${n}명`, dispatcher: "디스패처",
-      ask: {permission: "명령 실행을 허용할까요?", tool: name => `${name} 사용을 허용할까요?`, danger: "위험한 명령을 허용할까요?",
-        codex: "Codex가 확인을 기다립니다.", tab: "터미널 탭에서 확인을 기다립니다.", reply: "답을 기다립니다. 질문은 대화에 있습니다.",
-        run: via => via ? `${via}에서 실행 승인을 기다립니다.` : "실행 승인을 기다립니다.", decisions: n => `정할 것이 ${n}개 있습니다.`, chore: "무엇을 해야 하는지 적혀 있지 않습니다."},
-      close: "대화 닫기", next: title => `다음 질문: ${title}`, fresh: n => `새 질문 ${n}개 보기`, few: n => `새 질문 ${n}개`, gone: "이 카드는 보드에서 내려갔습니다.",
-      noTalk: "이 세션의 대화는 여기서 열 수 없습니다.", unsaid: (title, body) => `${title}: 에이전트가 보드에서 사라져 쓰던 말을 보내지 않음. "${body}"`, unsure: (title, body) => `${title}: 에이전트가 보드에서 사라져, 마지막 말이 갔는지 알 수 없음. "${body}"`, nudge: "이어서 하라고 쓰기", nudgeText: "하던 일을 이어서 해 주세요.",
-      other: "다르게 하라고 쓰기", otherText: "그 명령은 실행하지 말고 다른 방법으로 이어서 해 주세요.",
-      after: "그 뒤에 말을 더 보냈습니다.", unread: "보낸 말을 아직 읽지 않았습니다.", sent: {true: "보낸 말을 읽었습니다.", false: "보낸 말을 아직 읽지 않았습니다. 오래 걸리면 터미널 탭을 확인해 주세요."},
-      result: {given: "답을 받은 일을 하는 중입니다.", refused: "거부해서 멈췄습니다. 이어서 할 일을 써 주세요.",
-        silent: "답한 뒤 소식이 없습니다. 오래 걸리는 명령이거나, 터미널에 확인 창이 남아 있을 수 있습니다."},
-      log: "기록", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
-      change: "답을 바꾸는 말 쓰기", changeText: (asked, line, said) => `${asked && `"${asked}"에 `}"${said}"라고 답했는데, 이 답을 바꿉니다. `,
-      did: "했다고 쓰기", didText: title => `"${title}" 일은 제가 했습니다. 이어서 해 주세요.`, task: n => `할 일 #${n} 보기`,
-      moved: (title, column) => `${title}: ${column} 칸으로 옮겨짐`, lost: (title, body) => `${title}: 질문이 닫혀 쓰던 답을 보내지 않음. "${body}"`,
-    },
-    en: {
-      list: "List", board: "Board", layout: "Layout", loading: "Loading…",
-      columns: {backlog: "Backlog", work: "Working", mine: "Needs you", review: "Review or merge", done: "Finished"},
-      empty: {backlog: "Nothing to hand out.", work: "No agent is working on a task.", mine: "No agent is waiting for you.",
-        review: "No open pull requests.", done: "Nothing finished in the last day."},
-      now: "just now", unit: ["d", "h", "m"], during: span => "for " + span, ago: span => span + " ago",
-      status: {running: "Working", starting: "Starting", stopped: "Stopped", unread: "Has not read your message", waiting: "Waiting", crew: "Waiting",
-        review: "Waiting for review", ended: "Its agent ended", dispatcher: "With the dispatcher", unassigned: "No agent",
-        goal: "No lead", done: "Done", failed: "Failed", declined: "Not done", free: "Resting", busy: "Working without a task"},
-      back: "Working again", clear: "All answered.", busy: n => `${n} agent${n > 1 ? "s are" : " is"} working.`, skip: n => `Go to the ${n} that need${n > 1 ? "" : "s"} you`,
-      groups: {elsewhere: "Answer elsewhere", chores: "For you to do", stopped: "Stopped", going: "Working", waits: "Waiting", stale: "Stopped for over 3 days",
-        again: "Hand out again", goals: "Goals without a lead", free: "Open agents without work"},
-      open: n => n > 1 ? `${n} open pull requests` : "Open pull request", chores: n => `${n} to do`, risky: n => `${n} risky`, halted: n => `${n} stopped`, more: n => `Show ${n} more`, show: n => `Show ${n}`, less: "Show fewer",
-      rail: (name, n) => `Open ${name}, ${n}`, others: n => `${n} other task${n > 1 ? "s" : ""}`, asks: n => `${n} more question${n > 1 ? "s" : ""}`, another: n => `Show its next question (${n})`,
-      lead: "goal lead",
-      crew: ({total, asking}) => asking ? `${asking} of its ${total} agents need${asking > 1 ? "" : "s"} you.` :
-        `Waiting for ${total} agent${total > 1 ? "s" : ""}.`,
-      results: ([done, total]) => `Key results ${done}/${total}`,
-      left: n => n < 0 ? `${-n} day${n < -1 ? "s" : ""} overdue` : n ? `${n} day${n > 1 ? "s" : ""} left` : "due today",
-      workers: n => `${n} agent${n > 1 ? "s" : ""} working`, dispatcher: "Dispatcher",
-      ask: {permission: "Allow this command?", tool: name => `Allow ${name}?`, danger: "Allow this risky command?",
-        codex: "Codex is waiting for a confirmation.", tab: "Waiting for a confirmation in its terminal tab.",
-        reply: "It is waiting for your answer. The question is in the chat.", run: via => `Waiting for run approval${via ? " in " + via : ""}.`,
-        decisions: n => `${n} decision${n > 1 ? "s" : ""} to make.`, chore: "It did not say what you need to do."},
-      close: "Close chat", next: title => `Next question: ${title}`, fresh: n => `Show ${n} new question${n > 1 ? "s" : ""}`, few: n => `${n} new question${n > 1 ? "s" : ""}`,
-      gone: "This card has left the board.", noTalk: "The chat of this session cannot be opened here.",
-      unsaid: (title, body) => `${title}: the agent left the board, so your message was not sent. "${body}"`, unsure: (title, body) => `${title}: the agent left the board, and it is unknown whether your last message arrived. "${body}"`, nudge: "Ask it to continue",
-      nudgeText: "Please continue with your work.", other: "Ask for another way", otherText: "Do not run that command. Please go on in another way.",
-      after: "You wrote to it after that.", unread: "It has not read your message yet.", sent: {true: "It has read your message.", false: "It has not read your message yet. If this takes long, check its terminal tab."},
-      result: {given: "It is doing what you answered.", refused: "It stopped because you denied it. Write what it should do next.",
-        silent: "Nothing has happened since your answer. The command may take long, or the prompt may still be open in the terminal."},
-      log: "History", gave: (title, asked, line) => `${title}: ${asked && `"${asked}" `}${line}`,
-      change: "Write to change the answer", changeText: (asked, line, said) => `I answered "${said}"${asked && ` to "${asked}"`}. I want to change this answer. `,
-      did: "Write that you did this", didText: title => `I have done "${title}". Please continue.`,
-      task: n => `Show task #${n}`, moved: (title, column) => `${title}: moved to ${column}`,
-      lost: (title, body) => `${title}: the question closed, so your answer was not sent. "${body}"`,
-    },
-  };
-  const text = () => labels[language], howToConnect = () => words().askNotes.connect;
+  const text = () => boardWords[language], howToConnect = () => words().askNotes.connect;
   let raw = null;  // as the server said it; data has the cards where they were just dropped
   let data = null, limit = 0, tab = "mine", rail = null, held = false, late = false, selected = 0, copied, rolled = -Infinity, rolling, left = null, from = null;
   let places = new Map(), arrived = new Set();
@@ -93,7 +24,7 @@ const board = (() => {
   let composing = null, moved = 0;
   let pointer = null, touch = matchMedia("(hover: none)").matches;  // where the mouse is; a finger is nowhere after it lifts
   let answered = false;  // something was answered here since the page opened
-  const said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set(), log = [];
+  const said = new Map(), tall = new Map(), rank = new Map(), unseen = new Set();
   const passed = new Set();  // the cards seen since the chat opened
   const gave = new Map(), RECENT = 3600;  // the last answer to each agent, which can still be corrected: [question, answer line, answer, when]
   function learn(id, asked, said, at) {  // the server may not know the newest one yet
@@ -134,8 +65,18 @@ const board = (() => {
   const isNow = card => data.cards.some(item => item === card);
   const holds = card => card.status !== "free";  // an open agent without work is on the board, but nothing that is finished
   // A card answered here still stands in "needs you", but it counts where its agent is now: the numbers move with each answer.
-  const back = column => data.cards.filter(card => card.column === column && holds(card) && kept(card.id)).length;
-  const tally = (column, cards) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.filter(holds).length + back(column);
+  const back = (column, all = true) => data.cards.filter(card => card.column === column && holds(card) && kept(card.id) && (all || find.has(card.id))).length;
+  const tally = (column, cards, all) => column === "mine" ? cards.reduce((n, card) => n + (isNow(card) ? waiting(card).length : 0), 0) : cards.filter(holds).length + back(column, all);
+  // [as it is written, as it is read out, the number]. While something is looked for: how many of all. What only the user can do counts then as
+  // well, though it has a number of its own beside it: "1/6" over two cards looks wrong.
+  function counts(column) {
+    if (!find.on()) {
+      const all = tally(column, cardsOf(column));
+      return [String(all), String(all), all];
+    }
+    const [n, all] = [[inView(column), false], [cardsOf(column), true]].map(([cards, whole]) => tally(column, cards, whole) + choresIn(column, cards));
+    return [`${n}/${all}`, text().part(n, all), n];
+  }
   const name = card => card.dispatcher ? text().dispatcher : card.title;
 
   // shown: where the answer is given. A command that may hold a secret is not on the card, which stands open for everyone to see.
@@ -185,14 +126,31 @@ const board = (() => {
     if (card.status === "goal") return ["", names.goal, card.due && clock(day => text().left(Math.round((new Date(day + "T00:00") - new Date().setHours(0, 0, 0, 0)) / 864e5)), card.due)];
     if (!holds(card)) return card.busy ? ["live", names.busy] : ["", names.free, clock(during, card.since)];
     if (card.column === "backlog") return ["", names[card.status], clock(ago, card.since)];
-    return [{running: "live", stopped: "halt"}[card.status] || "", names[card.status], clock(during, card.since)];
+    // Why it stands still is the first thing one wants to know of it. Its last words follow on the card.
+    return [{running: "live", stopped: "halt"}[card.status] || "", names[card.status] + (card.why ? ": " + text().why[card.why] : ""), clock(during, card.since)];
   }
 
   const rested = card => Boolean(said.get(card.id)?.sent) && !(isNow(card) && waiting(card).length);
   const haltedIn = (column, cards) => column === "work" ? cards.filter(card => card.status === "stopped").length : 0;
+  // What a card can be found by: the words on it, and by name what is only behind it. A command that may hold a secret counts as the card shows it.
+  function saysOf(card) {
+    const words = text(), rows = waiting(card).map(row => [...question(row, card.via), ...(row.decisions || [])].filter(Boolean));
+    return [[name(card), ...card.goals.map(goal => "#" + goal), agents[card.agent] || card.agent, card.lead && words.lead, card.column !== "mine" && status(card)[1], card.note, card.says,
+      ...rows[0] || [], waiting(card)[0]?.says, card.chores?.[0].text, ...(card.prs || []).map(([pr]) => pr)].filter(Boolean),
+    [card.task && ["task", "#" + card.task], ...(card.more || []).map(item => ["more", `#${item.task} ${item.title}`]), ...rows.slice(1).map(parts => ["next", parts.join(" ")]),
+      ...(card.chores || []).slice(1).map(item => ["more", `${item.title} ${item.text}`]), card.repo && ["repo", card.repo]].filter(Boolean)];
+  }
+  function drawn(card) {
+    const el = draw(card, 3);
+    if (!find.on()) return el;
+    if (isNow(card)) for (const [by, says] of find.because(...saysOf(card)).slice(0, 2)) el.append(make("p", {class: "now"}, `${text().by[by]}: ${says}`));
+    // What was found must not be in the lines that are cut off. Safari marks nothing in a text that is cut to a number of lines.
+    for (const part of el.querySelectorAll(".open > span, .now, .ask")) if (find.within(part.textContent)) part.classList.add("whole");
+    return el;
+  }
   function draw(card, level) {
     const id = "board-" + card.id, words = text();
-    const title = make("h" + level, {}, button("card:" + card.id, name(card), () => visit(card.id), {class: "open", "aria-describedby": id}));
+    const title = make("h" + level, {}, button("card:" + card.id, make("span", {}, name(card)), () => visit(card.id), {class: "open", "aria-describedby": id}));
     const el = make("li", {class: ["card", card.column, arrived.has(card.id) && "arrived", open === card.id && "on", said.get(card.id)?.sent && "sent"].filter(Boolean).join(" "), "data-card": card.id});
     const foot = (...parts) => {
       const shown = parts.filter(Boolean);
@@ -228,7 +186,8 @@ const board = (() => {
           paint(true, "ask:" + card.id);
         })));
       }
-      foot(...about, row && more > 1 && words.asks(more - 1));
+      // Right below the buttons, where it is seen before the first answer. It comes and goes there, so no button moves.
+      foot(row && more > 1 && make("span", {class: "count"}, words.asks(more)), ...about);
       add(el, moves.line(card.id));
       return el;
     }
@@ -245,7 +204,8 @@ const board = (() => {
     const says = card.crew ? words.crew(card.crew) : card.note || (card.results && [words.results(card.results),
       card.workers && words.workers(card.workers)].filter(Boolean).join(", "));
     add(el, make("div", {class: "line", id}, make("span", {class: mark}, label), time), title,
-      says && make("p", {class: "now"}, says), card.answered && !(card.answered === "refused" && card.sent) && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]));
+      says && make("p", {class: "now"}, says), card.answered && !(card.answered === "refused" && card.sent) && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]),
+      card.says && make("p", {class: "says"}, card.says));
     if (card.status === "goal") about[0] = "";
     foot(...about, ...(card.prs || []).map(([name, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": `pr:${card.id}:${href}`}, name + " ↗")));
     add(el, moves.line(card.id), moves.handle(card));
@@ -254,6 +214,10 @@ const board = (() => {
 
   // [name, cards, how many to show at first]. Order inside a column comes from the server.
   function groups(column, cards) {
+    const all = grouped(column, cards);  // what was looked for does not stay behind "Show 2"
+    return find.on() ? all.map(([name, items, first]) => [name, items, Math.max(first, LIMIT)]) : all;
+  }
+  function grouped(column, cards) {
     const words = text().groups, is = (...names) => cards.filter(card => names.includes(card.status));
     if (column === "backlog") return [["", is("unassigned", "dispatcher"), LIMIT], [words.again, is("ended"), 5], [words.goals, is("goal"), 4]];
     if (column === "review") return [["", [...cards].reverse(), LIMIT]];
@@ -273,11 +237,16 @@ const board = (() => {
 
   function body(column, cards) {
     const words = text(), el = make("div", {class: "body", "data-scroll": column});
+    // How many questions are out of sight is said all the time that something is looked for: a line that comes and goes would move the buttons.
+    if (column === "mine" && find.on()) {
+      const all = cardsOf(column), asks = tally(column, all) - tally(column, cards), chores = choresIn(column, all) - choresIn(column, cards);
+      el.append(make("p", {class: "veiled"}, words.veiled(asks, chores), " ", (asks > 0 || chores > 0) && button("unveil", words.unveil, find.clear, {class: "link"})));
+    }
     groups(column, cards).forEach(([name, items, first], index) => {
       if (!items.length) return;
       const key = `fold:${column}:${index}`, all = unfolded.has(key), shown = all ? items : items.slice(0, first);
       if (name) el.append(make("p", {class: "group", id: "board-" + key}, `${name} ${items.length}`));
-      if (shown.length) el.append(make("ul", {"aria-labelledby": name ? "board-" + key : "board-name-" + column}, shown.map(card => draw(card, 3))));
+      if (shown.length) el.append(make("ul", {"aria-labelledby": name ? "board-" + key : "board-name-" + column}, shown.map(drawn)));
       if (items.length > first) {
         el.append(button(key, all ? words.less : first ? words.more(items.length - first) : words.show(items.length), () => {
           if (!unfolded.delete(key)) unfolded.add(key);
@@ -285,10 +254,20 @@ const board = (() => {
         }, {class: "link", "aria-expanded": String(all)}));
       }
     });
-    if (column === "mine" && calm(cards)) {
+    if (find.on() && !cards.length) {
+      el.append(make("p", {class: "none"}, words.nothing));
+      // A phone shows one column.
+      for (const other of limit === 1 ? ["mine", "work", "review", "backlog", "done"] : []) {
+        const n = other !== column && inView(other).length;
+        if (n) el.append(button("there:" + other, words.there(words.columns[other], n), () => {
+          tab = other;
+          paint(true, "tab:" + other);
+        }, {class: "link"}));
+      }
+    } else if (column === "mine" && calm(cardsOf(column))) {
       const n = data.cards.filter(card => card.status === "running").length;
       el.append(make("p", {class: answered ? "clear" : "none"}, answered ? words.clear : words.empty.mine, n > 0 && make("span", {}, " " + words.busy(n))));
-    } else if (!cards.some(holds) && !(column !== "mine" && back(column))) el.append(make("p", {class: "none"}, words.empty[column]));
+    } else if (!find.on() && !cards.some(holds) && !(column !== "mine" && back(column))) el.append(make("p", {class: "none"}, words.empty[column]));
     return el;
   }
 
@@ -309,22 +288,25 @@ const board = (() => {
       .sort((a, b) => rank.get(a.id) - rank.get(b.id) || (a.id < b.id ? -1 : 1));
   }
 
+  // What the words that are looked for leave of a column. A card in the hand stays: one that was answered or moved here, or has text left.
+  const inView = column => cardsOf(column).filter(card => find.has(card.id) || kept(card.id) || moves.pending(card.id));
+
   function section(column, cards) {
-    const words = text(), chores = choresIn(column, cards), risky = riskyIn(column, cards);
+    const words = text(), chores = choresIn(column, cards), risky = riskyIn(column, cards), all = cardsOf(column);
     // A count alone does not say where: this may be the ninth card, out of sight.
-    const find = (key, label, wanted) => button("find:" + key, label, () => {
-      const card = cardsOf("mine").find(card => isNow(card) && wanted(card));
+    const lead = (key, label, wanted) => button("find:" + key, label, () => {
+      const card = inView("mine").find(card => isNow(card) && wanted(card));
       const el = card && root.querySelector(`[data-key="${CSS.escape("ask:" + card.id)}"]`);
       el?.closest(".card").scrollIntoView({block: "center"});
       el?.focus({preventScroll: true});
     }, {class: "find"});
-    return make("section", {class: "column " + column + (column === "mine" && cards.length ? calm(cards) ? " full calm" : " full" : ""), "data-column": column,
+    return make("section", {class: "column " + column + (column === "mine" && all.length ? calm(all) ? " full calm" : " full" : ""), "data-column": column,
       "aria-labelledby": "board-name-" + column},
       make("div", {class: "name"}, make("h2", {id: "board-name-" + column, tabindex: "-1"}, words.columns[column]),
-        make("span", {}, String(tally(column, cards))),
-        risky > 0 && find("risky", words.risky(risky), card => waiting(card).some(row => row.ask.danger)),
-        chores > 0 && find("chores", words.chores(chores), card => card.chores?.length)),
-      column === "mine" && cards.some(card => waiting(card).some(answers.unconnected)) && make("p", {class: "connect"}, howToConnect()),
+        make("span", {}, counts(column)[0]),
+        risky > 0 && lead("risky", words.risky(risky), card => waiting(card).some(row => row.ask.danger)),
+        chores > 0 && lead("chores", words.chores(chores), card => card.chores?.length)),
+      column === "mine" && all.some(card => waiting(card).some(answers.unconnected)) && make("p", {class: "connect"}, howToConnect()),
       body(column, cards));
   }
 
@@ -336,29 +318,30 @@ const board = (() => {
   }
 
   function build() {
-    const words = text(), open = unfoldedColumns(), of = cardsOf;
+    const words = text(), open = unfoldedColumns(), of = inView;
     const grid = make("div", {class: "columns"}, (limit === 1 ? open : columns).map(column => open.includes(column) ? section(column, of(column)) :
       button("rail:" + column, "", () => {
         rail = column;
         paint(true);
         root.querySelector(`[data-column="${column}"] h2`).focus();
-      }, {class: "rail", "aria-label": words.rail(words.columns[column], tally(column, of(column)))})));
+      }, {class: "rail", "aria-label": words.rail(words.columns[column], counts(column)[1])})));
     for (const el of grid.querySelectorAll(".rail")) {
-      const column = el.dataset.key.slice(5);
-      el.append(make("span", {}, String(tally(column, of(column)))), make("b", {}, words.columns[column]));
+      const column = el.dataset.key.slice(5), [count, , n] = counts(column);
+      el.classList.toggle("hit", find.on() && n > 0);
+      el.append(make("span", {}, count), make("b", {}, words.columns[column]));
     }
     grid.style.gridTemplateColumns = limit === 1 ? "minmax(0, 1fr)" : columns.map(column => open.includes(column) ? `minmax(0, ${wide[column]}fr)` : "2.7rem").join(" ");
-    const need = tally("mine", of("mine"));
+    const need = tally("mine", cardsOf("mine"));
     skip.hidden = !need;
     skip.textContent = words.skip(need);
     const tabs = limit === 1 && make("div", {class: "tabs", role: "group"}, ["mine", "work", "review", "backlog", "done"].map(column => {
-      const count = tally(column, of(column)), chores = choresIn(column, of(column));
+      const [count, aloud] = counts(column), chores = choresIn(column, of(column));
       const halted = haltedIn(column, of(column)), hint = chores ? words.chores(chores) : halted ? words.halted(halted) : "";
       return add(button("tab:" + column, words.columns[column], () => {
         tab = column;
         paint(true);
-      }, {class: column, "aria-current": tab === column && "true", "aria-label": [words.columns[column], count, hint].filter(value => value !== "").join(" ")}),
-      make("span", {}, String(count)), make("small", {}, hint));
+      }, {class: column, "aria-current": tab === column && "true", "aria-label": [words.columns[column], aloud, hint].filter(value => value !== "").join(" ")}),
+      make("span", {}, count), make("small", {}, hint));
     }));
     return [tabs, grid].filter(Boolean);
   }
@@ -373,40 +356,6 @@ const board = (() => {
       if (copying(was[i])) late = true;
       else was[i].replaceWith(el);
     });
-  }
-
-  // A card that changes its column travels there, so that the eye can follow it. Only a copy moves: nothing in the board shifts for it.
-  const plain = matchMedia("(prefers-reduced-motion: reduce)");
-  function movers() {
-    const to = new Map(data.cards.map(card => [card.id, kept(card.id) ? "mine" : card.column])), from = [];
-    if (plain.matches || document.hidden) return from;
-    for (const el of root.querySelectorAll("[data-card]")) {
-      const column = to.get(el.dataset.card);
-      if (!column || el.classList.contains(column) || from.length === 6) continue;
-      const box = el.getBoundingClientRect();
-      if (box.bottom > 0 && box.top < innerHeight) from.push([el, box, column]);
-    }
-    return from;
-  }
-  function glide(from) {
-    for (const [old, box, column] of from) {
-      const el = root.querySelector(`[data-card="${CSS.escape(old.dataset.card)}"]`), list = el?.closest(".body").getBoundingClientRect();
-      const at = el?.getBoundingClientRect(), shown = at && at.top < list.bottom - 20 && at.bottom > list.top + 20;
-      const to = shown ? at : root.querySelector(`[data-key="rail:${column}"], [data-key="tab:${column}"], [data-column="${column}"] .name`)?.getBoundingClientRect();
-      if (!to) continue;
-      const copy = old.cloneNode(true);
-      for (const part of [copy, ...copy.querySelectorAll("*")]) {
-        for (const name of ["id", "data-card", "data-key", "data-scroll", "aria-describedby"]) part.removeAttribute(name);
-      }
-      for (const part of copy.querySelectorAll(".answer, .moving, .handle")) part.remove();
-      copy.classList.add("ghost");
-      copy.inert = true;
-      root.append(copy);
-      const px = value => value + "px", timing = {duration: 520, easing: "cubic-bezier(.3, .7, .2, 1)"};
-      copy.animate([{left: px(box.left), top: px(box.top), width: px(box.width), height: px(box.height), opacity: 1}, {opacity: 1, offset: .7},
-        {left: px(to.left), top: px(to.top), width: px(to.width), height: px(to.height), opacity: 0}], timing).onfinish = () => copy.remove();
-      if (shown) el.animate([{opacity: 0}, {opacity: 0, offset: .6}, {opacity: 1}], timing);
-    }
   }
 
   // A redraw must not take the button from under a press or break up a Korean syllable. The column with text being copied waits a little as well,
@@ -439,14 +388,21 @@ const board = (() => {
       if (Math.abs(by) >= 1) (getComputedStyle(body).overflowY === "visible" ? document.scrollingElement : body).scrollTop += by;
     }
   }
-  // force: the user has just clicked something here. wanted: the element that takes the focus afterwards, if the focus was on the board.
+  // force: the user has just clicked something here. wanted: the element that takes the focus afterwards, if the focus was on the board
+  // or nowhere: Safari gives none to a button that is clicked.
+  let looked = false;  // other words were typed: what they find begins at the top of each column
   function paint(force = false, wanted = null) {
     if (!data || root.hidden) return;
     late = !force && busy();
     if (late) return;
     if (force) selected = 0;
     limit = fit();
+    find.sift(data.cards, card => {
+      const [seen, behind] = saysOf(card);
+      return [...seen, ...behind.map(([, says]) => says)];
+    });
     const at = document.activeElement, inside = root.contains(at) && at !== root, key = wanted || at?.dataset?.key;
+    const ring = inside && at.matches(":focus-visible");  // Safari forgets that a key brought it there
     const caret = inside && at.matches("textarea, input") && [at.selectionStart, at.selectionEnd, at.scrollTop];
     const column = inside && at.closest("[data-column]")?.dataset.column;
     const typing = inside && at.closest(".answer") && at.closest("[data-card]")?.dataset.card;
@@ -454,23 +410,27 @@ const board = (() => {
     const steady = anchors(at);
     const scrolled = new Map([...root.querySelectorAll("[data-scroll]")].map(el => [el.dataset.scroll, el.scrollTop]));
     tick();
-    const from = movers();
+    const from = movers(new Map(data.cards.map(card => [card.id, kept(card.id) ? "mine" : card.column])));
     place(build());
     glide(from);
     arrived = new Set();
-    for (const el of root.querySelectorAll("[data-scroll]")) if (scrolled.get(el.dataset.scroll)) el.scrollTop = scrolled.get(el.dataset.scroll);
-    hold(steady);
+    if (!looked) {
+      for (const el of root.querySelectorAll("[data-scroll]")) if (scrolled.get(el.dataset.scroll)) el.scrollTop = scrolled.get(el.dataset.scroll);
+      hold(steady);
+    }
+    looked = false;
+    find.mark(root);
     for (const el of root.querySelectorAll("[data-scroll]")) ours.set(el, el.scrollTop);
     paintPane();
     seen();
-    if (!inside || (!wanted && root.contains(document.activeElement))) return;
+    if (!(inside || wanted && at === document.body) || (!wanted && root.contains(document.activeElement))) return;
     const home = column && root.querySelector(`[data-column="${column}"]`), others = home ? [...home.querySelectorAll(".open")] : [];
     const same = key && root.querySelector(`[data-key="${CSS.escape(key)}"]`);
     // A card that left takes its button along. Stay in the column instead of following the card.
     // Someone who was answering must not type into the next card.
     const next = same && (!column || home?.contains(same)) ? same : typing ? root.querySelector(`[data-key="${CSS.escape("ask:" + typing)}"]`) || home?.querySelector("h2") : others[Math.min(Math.max(index, 0), others.length - 1)] || home?.querySelector("h2") ||
       root.querySelector("h2, .tabs button");
-    next?.focus({preventScroll: true});
+    next?.focus({preventScroll: true, ...(ring && {focusVisible: true})});
     if (caret && next === same) {
       same.setSelectionRange?.(caret[0], caret[1]);
       same.scrollTop = caret[2];
@@ -516,9 +476,10 @@ const board = (() => {
   }
   // For the keyboard, first on the page: the questions, however many buttons and cards come before them.
   skip.addEventListener("click", () => {
+    find.clear();  // it names the number of all questions
     if (limit === 1) tab = "mine";
     paint(true);
-    root.querySelector(".column.mine .answer:not(.left)")?.closest(".card").querySelector(".ask")?.focus();
+    root.querySelector(".column.mine .answer:not(.left)")?.closest(".card").querySelector(".ask")?.focus({focusVisible: true});
   });
   answers.protect(root);
   answers.protect(pane);
@@ -626,6 +587,10 @@ const board = (() => {
     if (overdue.length || gone.length) paint();
   }, 500);
 
+  // The server knows what was answered here in the last day: after a reload and from another window too. An answer that it has not
+  // told of yet comes from this page.
+  const knownAnswers = () => (data?.given || []).map(item => ({...item, said: answers.label(item)}));
+
   /* The chat next to the board: the card's requests, and the conversation that the other pages use (conversation.js). */
   const side = sidePane(pane, {state: "chat", shown: () => active === "board" ? open : null, behind: () => [root, skip], close: () => hide(),
     home: id => root.querySelector(`[data-key="${CSS.escape("card:" + id)}"]`) || root.querySelector("h2, .tabs button")});
@@ -646,6 +611,7 @@ const board = (() => {
       answers.forget();
     }
     passed.add(id);
+    find.add(id);  // from the history, or the next question: its card is on the board as well
     if (talk.parentElement !== pane) {
       pane.append(talk);
       document.getElementById("reply-latest").after(asks);  // the keyboard goes through the chat in the order that it is seen
@@ -699,7 +665,8 @@ const board = (() => {
       return;
     }
     if (open !== id || turn !== asking) return;
-    if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: name(shown), aside: waiting(shown).length > 0});
+    if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: name(shown), aside: waiting(shown).length > 0,
+      permission: waiting(shown).some(row => row.ask?.kind === "permission")});
     else conversation.render();
     talking = row ? sid : null;
     pane.classList.remove("loading");
@@ -719,7 +686,8 @@ const board = (() => {
     const caret = key && at.matches("textarea, input") && [at.selectionStart, at.selectionEnd];
     const [mark, label, time] = !now ? ["", words.gone] : now.column === "mine" ? ["", words.columns.mine, clock(during, now.since)] : status(now);
     // On from this card in the order of the board, and each card once before one that was skipped comes back.
-    const all = groups("mine", cardsOf("mine")).flatMap(([, cards]) => cards), here = all.findIndex(card => card.id === open) + 1;
+    const seen = new Set(inView("mine").map(card => card.id)), line = groups("mine", cardsOf("mine")).flatMap(([, cards]) => cards);
+    const all = [...line.filter(card => seen.has(card.id)), ...line.filter(card => !seen.has(card.id))], here = all.findIndex(card => card.id === open) + 1;
     const others = [...all.slice(here), ...all.slice(0, here)].filter(card => card.id !== open && isNow(card) && waiting(card).length && chats(card));
     // What the button said stays true: the answered card leaves the column, and with it the place to go on from.
     if (!others.some(card => card.id === coming)) coming = (others.find(card => !passed.has(card.id)) || others[0])?.id;
@@ -812,6 +780,7 @@ const board = (() => {
     if (side.covers()) hide(false);
     if (!card) return paint(true);
     unseen.delete(key);
+    find.add(card.id);
     if (limit === 1) tab = "mine";
     paint(true);
     const at = root.querySelector(`[data-key="${CSS.escape("ask:" + card.id)}"]`);
@@ -821,78 +790,10 @@ const board = (() => {
   news.addEventListener("click", reveal);
   root.addEventListener("scroll", () => { if (unseen.size) seen(); }, {capture: true, passive: true});
   document.addEventListener("visibilitychange", () => { if (data && !root.hidden) seen(); });
-  // Moves are many and soon old. What the user answered or wrote stays for the day. Text that was not sent is marked until read:
-  // a phone shows only the name of this list.
-  function note(line, kind = "lost", card, said, answer) {
-    log.unshift([Date.now() / 1000, line, kind, card, said, answer]);
-    const old = log.filter(entry => entry[2] === "move")[30] || log[200];
-    if (old) log.splice(log.indexOf(old), 1);
-    if (kind === "lost") history.classList.add("lost");
-  }
-  // Unsent words that are only in the log stay in this tab like those in a field.
-  const lost = () => log.filter(([at, , kind]) => kind === "lost" && Date.now() / 1000 - at < 86400).slice(0, 30);
-  function relog(entries) {
-    log.push(...entries);
-    if (entries.length) history.classList.add("lost");
-  }
-  history.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || !history.open) return;
-    event.preventDefault();
-    history.open = false;
-    history.querySelector("summary").focus();
-  });
-  // It opens under its name, or as far to the left as it must to fit. What stands before it in the line changes while it is open.
-  function placeLog() {
-    if (!history.open) return;
-    const list = history.lastElementChild;
-    list.style.translate = "";
-    list.style.translate = Math.min(0, document.documentElement.clientWidth - 8 - list.getBoundingClientRect().right) + "px";
-  }
-  history.addEventListener("toggle", () => {
-    if (history.open) history.classList.remove("lost");
-    placeLog();
-  });
-  document.addEventListener("click", event => {  // a press beside the open list closes it, and does nothing else
-    if (!history.open || history.contains(event.target) || !event.detail) return;  // no detail: a key pressed this button
-    history.open = false;
-    event.preventDefault();
-    event.stopPropagation();
-  }, true);
-  // The server knows what was answered here in the last day: after a reload and from another window too. An answer that it has not
-  // told of yet comes from this page.
-  const knownAnswers = () => (data?.given || []).map(item => ({...item, said: answers.label(item)}));
-  function answersGiven() {
-    const known = knownAnswers();
-    const mine = log.filter(([at, , kind, card, said]) => kind !== "answer" || !known.some(item => item.card === card && item.said.slice(0, 60) === said.slice(0, 60) && Math.abs(item.at - at) < 120));
-    return [...mine, ...known.map(({at, card, title, asked, said, kind}) => kind === "said" ? [at, `${title}: ${answers.wrote(said)}`, "said", card] :
-      [at, text().gave(title, asked, answers.saidText({said})), "answer", card, said, [asked, answers.saidText({said}), said, at]])].sort((a, b) => b[0] - a[0]);
-  }
-  function paintLog() {
-    const lines = answersGiven();
-    history.hidden = root.hidden || !lines.length;
-    if (!lines.length) return;
-    const [summary, list] = history.children;
-    const sign = JSON.stringify([language, lines.map(([at, line, , id]) => [Math.round(at / 60), line, Boolean(id && data.cards.some(card => card.id === id && chats(card)))])]);
-    if (list.dataset.sign === sign) return;
-    list.dataset.sign = sign;
-    const on = list.contains(document.activeElement) && document.activeElement.textContent;
-    summary.replaceChildren(make("span", {}, lines[0][1]), make("b", {}, text().log));
-    list.replaceChildren(...lines.map(([at, line, , id, , answer]) => {
-      const card = id && data.cards.find(card => card.id === id);
-      return make("li", {}, make("time", {}, new Date(at * 1000).toLocaleTimeString(language, {hour: "2-digit", minute: "2-digit"})),
-        card && chats(card) ? button("log:" + id + at, line, () => {
-          history.open = false;
-          show(id, answer);
-        }) : line);
-    }));
-    placeLog();
-    if (on) ([...list.querySelectorAll("button")].find(el => el.textContent === on) || summary).focus({preventScroll: true});
-  }
-
   function update(next) {
     raw = next;
     moves.follow(next.cards);
-    next = {...next, cards: next.cards.map(card => moves.shown(card, fit() > 1))};
+    next = {...next, cards: moves.lined(next.cards).map(card => moves.shown(card, fit() > 1))};
     const now = new Map(next.cards.map(card => [card.id, card.column])), before = data && new Set(requestsOf(data.cards).map(([key]) => key));
     const requests = requestsOf(next.cards), keys = new Set(requests.map(([key]) => key));
     // A question that closed without an answer from here: "all answered" would not be true.
@@ -915,10 +816,13 @@ const board = (() => {
       note(line, kind);
       paintLog();
     },
-    // id: a card that was just moved here, or taken back. Its column opens when it is folded, and a keyboard goes on from the card.
-    changed(id = null, sent = false) {
+    // The cards that a card of the backlog is put in order with.
+    // seen: without those that a search hides.
+    group: (id, seen = false) => groups("backlog", (seen ? inView : cardsOf)("backlog")).map(([, cards]) => cards.map(card => card.id)).find(ids => ids.includes(id)) || [],
+    // id: a card that was just moved here, or taken back. What hides it opens, and a keyboard goes on from the card.
+    changed(id = null, sent = false, keys = ["undo:", "card:"]) {
       if (!raw) return;
-      data = {...raw, cards: raw.cards.map(card => moves.shown(card, fit() > 1))};
+      data = {...raw, cards: moves.lined(raw.cards).map(card => moves.shown(card, fit() > 1))};
       places = new Map(data.cards.map(card => [card.id, card.column]));
       const card = id && data.cards.find(card => card.id === id);
       if (moves.dragging()) {  // a card is in the hand: the columns say where it can go
@@ -926,15 +830,30 @@ const board = (() => {
         return;
       }
       if (card && limit > 1 && !unfoldedColumns().includes(card.column)) rail = card.column;
+      if (card) groups(card.column, inView(card.column)).forEach(([, items, first], index) => { if (items.indexOf(card) >= first) unfolded.add(`fold:${card.column}:${index}`); });
       paint(Boolean(id));  // what happens by itself waits for a button that is held down and for a syllable that is being typed
       if (card) root.querySelector(`[data-card="${CSS.escape(id)}"]`)?.scrollIntoView({block: "nearest"});
-      if (card && !pane.contains(document.activeElement)) root.querySelector(["undo:", "card:"].map(key => `[data-key="${CSS.escape(key + id)}"]`).find(at => root.querySelector(at)))?.focus({preventScroll: true});
+      if (card && !pane.contains(document.activeElement)) root.querySelector(keys.map(key => `[data-key="${CSS.escape(key + id)}"]`).find(at => root.querySelector(at)))?.focus({preventScroll: true});
       if (sent && active === "board") {
         stopPolling();
         poll();
       }
     },
   });
+  boardLog.start({cards: () => data.cards, known: knownAnswers, chats, show});
+  find.start({here: () => active === "board" && !root.hidden,
+    changed() {
+      looked = find.on();  // with none, the card that was found stays in its place among the others
+      if (moves.dragging()) late = true;
+      else paint(true);
+    },
+    count: () => columns.reduce((n, column) => n + inView(column).length, 0),
+    first: () => root.querySelector(".card .open"),
+    closePane() {
+      if (!open) return false;
+      hide();
+      return true;
+    }});
   new ResizeObserver(() => {
     if (!data || root.hidden) return;
     side.fit();
@@ -971,9 +890,11 @@ const board = (() => {
       choice.setAttribute("aria-pressed", String(choice.dataset.layout === active));
     }
     stage.hidden = root.hidden = !here;
+    find.render(here, from?.[0] === active);  // a card opened that page, and Escape leads back here
     if (!here) {
       hide(false);
-      news.hidden = history.hidden = skip.hidden = true;
+      news.hidden = skip.hidden = true;
+      boardLog.hide();
       return;
     }
     if (remembered() !== "board") remember("board");  // opened from a link: "Tasks" comes back here as well

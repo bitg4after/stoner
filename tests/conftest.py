@@ -132,6 +132,15 @@ def _no_detached_deliver(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_screen_follower(monkeypatch):
+    """웹에서 Codex 창에 답한 뒤 화면을 이어 보는 스레드(tabscreen.follow)가 테스트가 끝난 뒤까지 남지 않게. 그 동작은 직접 불러서 봄."""
+    from stoner import top_web_write
+    calls = []
+    monkeypatch.setattr(top_web_write, "_follow", lambda *args: calls.append(args), raising=False)
+    return calls
+
+
+@pytest.fixture(autouse=True)
 def _no_launcher_probe(monkeypatch):
     """새 세션을 띄우기 전에 이 맥의 실제 cmux·herdr 에 묻지 않게. 확인 자체는 tests/test_launch_probe.py 가 되살려 봄."""
     from stoner import ingress

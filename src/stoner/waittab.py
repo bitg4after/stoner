@@ -107,10 +107,26 @@ def answered(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
         "AND o.closed_at IS NULL AND o.state NOT IN ('reissued', 'skipped') AND NOT (o.state = 'done' AND (o.answered_at IS NOT NULL OR o.danger IS NULL)) AND o.created_at >= w.since - ?) "
         "ORDER BY r.answered_at DESC LIMIT 1", (session_id, remote.STALE_SLACK, remote.STALE_SLACK)).fetchone()
     if not row:
-        return None
+        return _answered_by_key(conn, session_id)
     at, answer, mode, kind, reason = row
     # Esc ends the turn. A hook hands the decision to the agent, which goes on.
     return {"at": at, "reason": reason, "refused": kind == "permission" and answer == "n" and mode not in (remote.HOOK, "away")}
+
+
+def _answered_by_key(conn: sqlite3.Connection, session_id: str | None) -> dict | None:
+    """The same for a prompt of Codex, which has no request on record: the key from the web, after which the prompt was seen to close
+    (tabscreen). It answers the one prompt that the wait is about, by the key of its hook, and only while its screen shows no other one
+    (tabscreen.follow). A prompt that is not known for certain to be answered stays in sight."""
+    row = conn.execute(
+        "SELECT e.ts, json_extract(e.payload, '$.decision') FROM session_wait w JOIN agent_session s USING (session_id) "
+        "JOIN event_log e ON e.ts >= w.since AND e.kind = 'web_screen_key' AND e.source = 'web' AND json_extract(e.payload, '$.session') = w.session_id "
+        "AND json_extract(e.payload, '$.wait') = w.since AND json_extract(e.payload, '$.decision') IN ('y', 'n') "
+        "AND json_extract(e.payload, '$.prompt') = w.tool_use_id AND json_extract(e.payload, '$.until') > ? "
+        "WHERE w.session_id = ? AND w.cleared_at IS NULL AND w.reason = 'permission' AND s.agent = 'codex' "
+        "AND (SELECT COUNT(*) FROM codex_pending_command c WHERE c.session_id = w.session_id AND c.created_at >= w.since) <= 1 "
+        "AND NOT EXISTS (SELECT 1 FROM codex_pending_command c WHERE c.session_id = w.session_id AND c.created_at > e.ts) "
+        "ORDER BY e.ts DESC LIMIT 1", (time.time(), session_id)).fetchone()
+    return row and {"at": row[0], "reason": "permission", "refused": row[1] == "n"}
 
 
 # ---------- 기록·풂 ----------

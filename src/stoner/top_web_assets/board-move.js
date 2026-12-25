@@ -22,6 +22,8 @@ const boardMoves = (() => {
       note: {finish: "할 일만 끝냅니다. 에이전트는 멈추지 않습니다.", merge: "디스패처에게 요청만 보냅니다. 머지 승인은 지금처럼 승인 대화에서 합니다.",
         assign: "디스패처가 에이전트를 골라 맡깁니다. push, PR, 머지 승인은 들어 있지 않습니다."},
       partly: n => `할 일 ${n}개는 끝냈습니다.`, left: {changed: title => `${title}: 그사이 카드가 바뀌어 옮기지 않음`, asleep: title => `${title}: 창이 쉬는 동안이라 옮기지 않음`}, changed: "보고 있던 사이에 이 카드가 바뀌었습니다. 아무것도 하지 않았습니다.",
+      order: (n, all) => `이 묶음 ${all}개 중 ${n}번째입니다.`, to: {top: "맨 위로", up: "위로", down: "아래로", bottom: "맨 아래로"}, follows: "디스패처가 보는 할 일 목록과 정기 보고도 이 순서를 따릅니다. 자동으로 맡기지는 않습니다.", place: n => `${n}번째로 옮기기`,
+      placed: (n, all) => `${all}개 중 ${n}번째로 옮겼습니다.`, unplaced: "순서를 바꾸지 못했습니다.",
       did: {finish: title => `${title}: 할 일을 끝냄`, again: title => `${title}: 백로그에 다시 둠`, merge: title => `${title}: 머지를 요청함`, assign: title => `${title}: 배정을 요청함`},
       merge: list => `[보드] PR 머지 요청\n${list}\n\n이 메시지는 머지 승인이 아닙니다. 지금 절차대로 승인 대화를 열어 주세요.`,
       assign: (task, more) => `[보드] 배정 요청: 할 일 #${task}번을 에이전트에게 맡겨 주세요.${more && `\n\n전할 말: ${more}`}\n\n이 메시지에는 push, PR, 머지 승인이 들어 있지 않습니다.`,
@@ -40,6 +42,8 @@ const boardMoves = (() => {
       note: {finish: "Only the task is finished. The agent is not stopped.", merge: "This only asks the dispatcher. The merge is approved separately, as always.",
         assign: "The dispatcher picks an agent. This does not approve a push, a pull request or a merge."},
       partly: n => `${n} task${n > 1 ? "s were" : " was"} finished.`, left: {changed: title => `${title}: the card changed meanwhile, so it was not moved`, asleep: title => `${title}: the page was asleep, so it was not moved`}, changed: "This card changed while you were looking at it. Nothing was done.",
+      order: (n, all) => `It is number ${n} of ${all} in its group.`, to: {top: "To the top", up: "Up", down: "Down", bottom: "To the bottom"}, follows: "The task list and the reports of the dispatcher follow this order. Nothing is handed out by itself.", place: n => `Make it number ${n}`,
+      placed: (n, all) => `Now number ${n} of ${all}.`, unplaced: "The order could not be changed.",
       did: {finish: title => `${title}: task finished`, again: title => `${title}: back in the backlog`, merge: title => `${title}: merge requested`, assign: title => `${title}: agent requested`},
       merge: list => `[Board] Merge request\n${list}\n\nThis message does not approve the merge. Please open the usual approval.`,
       assign: (task, more) => `[Board] Please hand out task #${task} to an agent.${more && `\n\nTo add: ${more}`}\n\nThis message does not approve a push, a pull request or a merge.`,
@@ -205,6 +209,7 @@ const boardMoves = (() => {
   // What the ledger says goes first.
   function follow(cards) {
     const now = new Map(cards.map(card => [card.id, card]));
+    if (wish?.state === "kept") wish.ids = [];
     for (const [id, move] of moves) {
       const card = now.get(id), here = still(move, card);
       if (here && move.state === "wait" && !move.timer) wait(move);  // after a reload: its time begins when the card can be seen
@@ -219,9 +224,62 @@ const boardMoves = (() => {
     return {...card, note: "", column: move.to, status: move.kind === "finish" ? "done" : "unassigned", since: move.at / 1000};
   }
 
+  /* The order of the backlog: what to do first is at the top. It is an order only, and nothing is handed out. So it is sent at once:
+     taking it back is just another order. */
+  let wish = null, busy = false;  // wish: the card that was put somewhere, the order that the page shows until the server has it, and the one before
+  const orders = card => personal && movable(card) && card.column === "backlog" && !["wait", "sending", "sent", "left"].includes(moves.get(card.id)?.state);
+  async function put(id, ids, was) {
+    clearTimeout(wish?.timer);
+    wish = {id, ids, was, state: "sending"};
+    hooks.changed(id, false, ["card:"]);
+    if (busy) return;  // one at a time: the newest order goes when the last one has arrived
+    busy = true;
+    let ok, sent;
+    do {
+      sent = wish;
+      try {
+        ({ok} = await postWrite("/api/board/order", {order: sent.ids}, crypto.randomUUID()));
+      } catch { ok = false; }
+    } while (sent !== wish);
+    busy = false;
+    wish.state = ok ? "kept" : "failed";
+    if (ok) sent.timer = setTimeout(() => {
+      wish = null;
+      hooks.changed();
+    }, SHOWN);
+    else wish.ids = [];
+    hooks.changed(null, true);
+  }
+  function place(id, at) {
+    const all = hooks.group(id), ids = all.filter(other => other !== id);
+    if (at < 0 || at > ids.length || all[at] === id) return;
+    ids.splice(at, 0, id);
+    put(id, ids, wish?.id === id && wish.state !== "failed" && wish.was || all);  // several steps are taken back at once
+  }
+  // Up and down go past the next card that is in sight, and past those that a search hides on the way.
+  const step = (id, key) => {
+    const all = hooks.group(id), seen = hooks.group(id, true), by = key === "up" ? -1 : 1, next = seen[seen.indexOf(id) + by];
+    place(id, {top: 0, bottom: all.length - 1}[key] ?? (next ? all.indexOf(next) : all.indexOf(id) + by));
+  };
+  // As the user put it, until the server says the same.
+  function lined(cards) {
+    const at = new Map((wish?.ids || []).map((id, i) => [id, i])), here = card => card.column === "backlog" && at.has(card.id);
+    const row = cards.filter(here).sort((a, b) => at.get(a.id) - at.get(b.id));
+    return cards.map(card => here(card) ? row.shift() : card);
+  }
+  function placed(id) {
+    const say = text(), all = hooks.group(id);
+    if (wish.state === "failed") return make("div", {class: "moving failed"}, make("span", {role: "status"}, say.unplaced), button("drop:" + id, say.close, () => {
+      wish = null;
+      hooks.changed(id);
+    }));
+    return wish.was && all.includes(id) && make("div", {class: "moving"}, make("span", {role: "status"}, say.placed(all.indexOf(id) + 1, all.length)), button("undo:" + id, say.undo, () => put(id, wish.was, null)));
+  }
+
   // The line on the card.
   function line(id) {
     const move = moves.get(id), say = text();
+    if (!move && wish?.id === id) return placed(id);
     if (!move || move.state === "sent") return null;
     const says = {wait: say.wait[move.kind === "finish" && move.lands && move.from === "work" ? "leaves" : move.kind], sending: say.sending, asked: say.asked[move.kind], failed: [move.done.length > 0 && say.partly(move.done.length), say.failed[move.why], move.why === "other" && words()[move.detail]].filter(part => typeof part === "string").join(" ")}[move.state];
     // How long it can still be taken back. The board may draw the card again meanwhile: the line goes on from where it was.
@@ -249,7 +307,16 @@ const boardMoves = (() => {
   function menu(id) {
     const card = hooks.find(id), say = text();
     if (!card) return;
-    dialog(id, title(say.of(card.title)), make("p", {}, say.where), make("ul", {}, COLUMNS.map(column => {
+    const all = orders(card) ? hooks.group(id) : [], at = all.indexOf(id);
+    dialog(id, title(say.of(card.title)), all.length > 1 && make("div", {class: "order", role: "group", "aria-labelledby": "board-order"}, make("p", {id: "board-order"}, say.order(at + 1, all.length)),
+      make("div", {class: "row"}, Object.entries(say.to).map(([key, name]) => {
+        const off = ["top", "up"].includes(key) ? !at : at === all.length - 1;
+        return button("order:" + key, name, () => {
+          if (off) return;
+          box.close();
+          step(id, key);
+        }, {"aria-disabled": off && "true"});
+      })), card.task && make("p", {class: "note"}, say.follows)), make("p", {}, say.where), make("ul", {}, COLUMNS.map(column => {
       const {kind, why} = rule(card, column);
       return make("li", {}, button("to:" + column, hooks.name(column), () => { if (kind) go(card, column); }, {"aria-disabled": why && "true", "aria-describedby": "board-to-" + column}),
         make("span", {id: "board-to-" + column}, why || say.can[kind]));
@@ -310,13 +377,30 @@ const boardMoves = (() => {
       if (column !== card.column && at.dataset.column) at.append(make("p", {class: "drop"}, kind ? text().can[kind] : why));
     }
   }
+  // Between which cards of its own group it would go.
+  function between(y) {
+    for (const el of document.querySelectorAll("#board :is(.before, .after)")) el.classList.remove("before", "after");
+    grip.near = null;
+    if (y === null) return;
+    const others = [...grip.el.parentElement.children].filter(el => el !== grip.el), ids = others.map(el => el.dataset.card);
+    const next = others.findIndex(el => y < el.getBoundingClientRect().top + el.offsetHeight / 2), at = next < 0 ? others.length : next;
+    if (!others.length) return;
+    others[Math.min(at, others.length - 1)].classList.add(next < 0 ? "after" : "before");
+    grip.near = {before: ids.slice(0, at), next: ids.slice(at)};
+  }
+  // The board may have heard of other cards while this one was in the hand. Those behind "Show more" or hidden by a search were not in sight.
+  function spot(id, {before, next}) {
+    const ids = hooks.group(id).filter(other => other !== id), here = other => ids.includes(other);
+    return next.some(here) ? ids.indexOf(next.find(here)) : ids.indexOf(before.findLast(here)) + 1;
+  }
   function over(event) {
     const at = document.elementFromPoint(event.clientX, event.clientY)?.closest("#board :is([data-column], .rail)");
     const column = at && (at.dataset.column || at.dataset.key.slice(5)), {kind, why} = column ? rule(grip.card, column) : {};
     for (const el of document.querySelectorAll("#board .aim")) if (el !== at) el.classList.remove("aim");
     if (kind) at.classList.add("aim");
     grip.to = kind ? column : null;
-    const says = column === grip.card.column ? "" : kind ? text().can[kind] : why || "";
+    between(column === "backlog" && orders(grip.card) ? event.clientY : null);
+    const says = column === "backlog" && grip.card.column === column && !personal ? text().no.connect : grip.near ? text().place(spot(grip.card.id, grip.near) + 1) : column === grip.card.column ? "" : kind ? text().can[kind] : why || "";
     if (grip.says.textContent !== says) grip.says.textContent = says;
     // All of it stays in the window, with the line that says what a drop does.
     const {offsetWidth: width, offsetHeight: height} = grip.copy, within = (at, most) => Math.max(8, Math.min(at, most - 8)) + "px";
@@ -331,7 +415,7 @@ const boardMoves = (() => {
     el.classList.remove("leaving");
     root.classList.remove("dragging");
     for (const part of root.querySelectorAll(".drop")) part.remove();
-    for (const part of root.querySelectorAll(".can, .cannot, .home, .aim")) part.classList.remove("can", "cannot", "home", "aim");
+    for (const part of root.querySelectorAll(".can, .cannot, .home, .aim, .before, .after")) part.classList.remove("can", "cannot", "home", "aim", "before", "after");
     hooks.changed();
   }
   function start(root, given) {
@@ -356,7 +440,7 @@ const boardMoves = (() => {
     });
     document.addEventListener("pointerup", event => {
       if (!grip || event.pointerId !== grip.id) return;
-      const {copy, to, card} = grip;
+      const {copy, to, card, near} = grip;
       end(root);
       if (!copy) return;
       // The press began on the title of the card: it was no click. Chromium gives the click to the board, which has the pointer.
@@ -365,6 +449,7 @@ const boardMoves = (() => {
       document.addEventListener("click", stop, {capture: true, once: true});
       setTimeout(() => document.removeEventListener("click", stop, true));
       if (to) go(card, to);
+      else if (near) place(card.id, spot(card.id, near));
     });
     for (const what of ["pointercancel", "contextmenu"]) document.addEventListener(what, () => { if (grip) end(root); }, true);
     window.addEventListener("blur", () => { if (grip) end(root); });
@@ -381,6 +466,11 @@ const boardMoves = (() => {
       }
     }, true);
     root.addEventListener("keydown", event => {
+      const key = event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.isComposing && {ArrowUp: "up", ArrowDown: "down"}[event.key], at = key && hooks.find(event.target.closest("[data-card]")?.dataset.card);
+      if (at && orders(at)) {
+        event.preventDefault();
+        return step(at.id, key);
+      }
       if (!(event.key.toLowerCase() === "m" || event.code === "KeyM" && !/^[a-z]$/i.test(event.key)) || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.target.matches("input, textarea, select")) return;
       const card = hooks.find(event.target.closest("[data-card]")?.dataset.card);
       if (!card || !movable(card)) return;
@@ -411,5 +501,5 @@ const boardMoves = (() => {
       else if (!move.posts) ready(move);
     }
   }
-  return {start, follow, shown, line, handle, store, restore, dragging: () => Boolean(grip?.copy)};
+  return {start, follow, shown, lined, line, handle, store, restore, pending: id => moves.has(id) || wish?.id === id, dragging: () => Boolean(grip?.copy)};
 })();

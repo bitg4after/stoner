@@ -23,7 +23,7 @@ const boardParts = (() => {
 // The rules are in docs/spec/agent-board.md, "답하는 동안 지킬 것".
 const boardAnswers = (() => {
   const {add, make, button} = boardParts;
-  const QUIET = 500, STILL_OPEN = 30000, OPENS = ".open, .opens", PRESSED = ".answer button, " + OPENS;
+  const QUIET = 500, AFTER = 800, STILL_OPEN = 30000, OPENS = ".open, .opens", PRESSED = ".answer button, " + OPENS;
   const labels = {
     ko: {hint: "답을 입력하세요", to: name => `${name}의 질문에 답하기`, send: "답 보내기", sending: said => `보내는 중입니다: ${said}`,
       said: said => `보낸 답: ${said}`, allow: "허용", deny: "거부", openToAllow: "대화에서 허용하기", openWhole: "전체 보고 허용하기", openToSee: "대화에서 보고 답하기", screen: "화면 읽고 답하기",
@@ -137,7 +137,7 @@ const boardAnswers = (() => {
       if (ok && result.answered !== false) Object.assign(state, {done: Date.now(), body: "", confirm: "", unsure: ""});
       // A server error can follow the key that it could not record.
       else if (status >= 500) Object.assign(state, {error: text().check, unsure: state.unsure || said});
-      else Object.assign(state, {signature: null, error: ok ? [result.result, result.unsure && text().check].filter(Boolean).join(". ") : ["conflict", "missingRow", "targetChanged"].includes(result.error) ?
+      else Object.assign(state, {signature: null, error: ok ? [result.result, result.unsure && text().check].filter(Boolean).join(". ") : ["conflict", "missingRow", "targetChanged", "maybeDecision"].includes(result.error) ?
         text().closed : words()[result.error] || words().saveFailed, unsure: state.unsure || (result.unsure ? said : "")});
     } catch {
       Object.assign(state, {error: text().retry, unsure: state.unsure || said});  // the same answer keeps its request ID
@@ -204,6 +204,7 @@ const boardAnswers = (() => {
     if (ask.listed && !pane) return add(box, button("open:" + id, t.openToSee, open, {class: "opens"}));
     const act = (name, label, answer, cls) => button(`${name}:${id}`, label, () => send(row, card, box, label, answer), {class: cls});
     if (cut && ["choice", "question"].includes(what)) return add(box, button("open:" + id, t.openToSee, open, {class: "opens"}));
+    if (what === "permission" && ask.unknown) box.append(make("p", {class: "why"}, words().askUnknown));
     if (what === "permission" && !cut && !ask.masked) return add(box, make("div", {class: "row"}, act("allow", t.allow, "y", "main"), act("deny", t.deny, "n")));
     if (what === "danger" || what === "permission") {
       if (!pane) return add(box, make("div", {class: "row"}, button("open:" + id, cut && !ask.danger ? t.openWhole : t.openToAllow, open, {class: "opens"}), act("deny", t.deny, "n")));
@@ -239,6 +240,10 @@ const boardAnswers = (() => {
   document.addEventListener("keydown", event => {
     if (["PageDown", "PageUp", "ArrowDown", "ArrowUp", "Home", "End", " "].includes(event.key)) byHand = performance.now();
   }, true);
+  // The list of keys opened or closed, and the board moved with it. A press on its way, the second one of a double click, or the Enter that
+  // closed the list was not meant for what is there now, and must not answer it.
+  let paused = -Infinity;
+  const pause = () => { paused = performance.now(); };
   function protect(area) {
     let known = new Map(), press = null, took = null;
     const id = el => el.dataset.key ? el.dataset.key + "\n" + el.textContent : el;
@@ -271,7 +276,13 @@ const boardAnswers = (() => {
     }, 100);
     const steady = (el, when, pointer) => {
       const was = known.get(id(el));
-      return Boolean(was) && when - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, look(el)));
+      return Boolean(was) && when - paused >= AFTER && when - (pointer ? was.still : was.born) >= QUIET && !(pointer && moved(was, look(el)));
+    };
+    // When the press was made, which is earlier than now on a busy page. A time that cannot be is not believed: one from another
+    // clock would let every press through, or none.
+    const pressed = event => {
+      const now = performance.now();
+      return event.timeStamp <= now && event.timeStamp > now - 5000 ? event.timeStamp : now;
     };
     const answer = event => event.target.closest(".answer button:not(.opens)");
     // Opening a card answers nothing, so it only waits when the card has just moved: then another one was meant.
@@ -282,18 +293,18 @@ const boardAnswers = (() => {
     // A press counts from its beginning: the button may arrive while the finger is already down.
     area.addEventListener("pointerdown", event => {
       const el = answer(event);
-      press = {el: el && id(el), steady: Boolean(el) && steady(el, event.timeStamp, true)};
+      press = {el: el && id(el), steady: Boolean(el) && steady(el, pressed(event), true)};
     }, true);
     area.addEventListener("click", event => {
-      const el = answer(event), pointer = event.detail > 0, began = pointer && press;  // the focus follows a button that moves
+      const el = answer(event), at = pressed(event), pointer = event.detail > 0, began = pointer && press;  // the focus follows a button that moves
       press = null;
       if (!event.isTrusted) return;
       const opens = !el && pointer && event.target.closest(OPENS), card = event.target.closest("[data-card]")?.dataset.card;
       // The second tap of a double tap on an answer: the button is gone, and the card is under the finger.
-      if (opens && (slipped(opens, event.timeStamp) || (took && took.card === card && event.timeStamp - took.at < QUIET))) return refuse(event, opens);
+      if (opens && (slipped(opens, at) || (took && took.card === card && at - took.at < QUIET))) return refuse(event, opens);
       if (!el) return;
-      if (steady(el, event.timeStamp, pointer) && (!began || (began.el === id(el) && began.steady))) {
-        took = {card, at: event.timeStamp};
+      if (steady(el, at, pointer) && (!began || (began.el === id(el) && began.steady))) {
+        took = {card, at};
         return;
       }
       refuse(event, el);
@@ -334,7 +345,8 @@ const boardAnswers = (() => {
   }
 
   // What was typed survives a reload in this tab. "allow" is typed again. An answer on its way keeps its request ID: sent again, it counts once.
-  const store = () => [...entries.values()].filter(state => !state.done && (state.sending || state.body.trim()))
+  // Safari breaks off a request before it says that the page goes, so an answer on its way is by then one that may have arrived.
+  const store = () => [...entries.values()].filter(state => !state.done && (state.sending || state.unsure || state.body.trim()))
     .map(({key, body, title, error, unsure, signature, request, said, card, sending, asked, closed, why, born}) => ({key, body, title, born, signature, request, said, card, asked, closed, why, confirm: "",
       error: sending ? text().retry : error, unsure: sending ? unsure || said : unsure}));
   const restore = kept => { for (const state of kept) if (!entries.has(state.key)) entries.set(state.key, state); };
@@ -347,7 +359,7 @@ const boardAnswers = (() => {
     const state = entries.get(key(row)) || {};
     return [key(row), kind(row), state.sending, state.done, state.error];
   };
-  return {astray: () => text().astray, key, kind, unconnected, left, remains, drop, store, restore, done, sending, controls, protect, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), wrote: said => text().wrote(said), answeredElsewhere: (asked, said) => text().elsewhereSaid(asked, said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
+  return {astray: () => text().astray, key, kind, unconnected, left, remains, drop, store, restore, done, sending, controls, protect, pause, reconcile, overdue, forget, unsent, look, saidText: state => text().said(state.said), wrote: said => text().wrote(said), answeredElsewhere: (asked, said) => text().elsewhereSaid(asked, said), label: ({kind, said}) => kind === "permission" ? {y: text().allow, n: text().deny}[said] || said : said, sendingText: state => text().sending(state.said),
     missed: state => state.unsure ? text().unsure(state.unsure) : text().missed(state.said, state.error),
     onchange(fn) { changed = fn; }};
 })();

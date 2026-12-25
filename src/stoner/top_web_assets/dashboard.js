@@ -15,7 +15,7 @@ const labels = {
     loading: "연결 중…", live: "갱신 중", clearFilters: "검색어와 거르기 지우기",
     noMatch: ["조건에 맞는 것이 없습니다", "검색어나 거르기를 바꿔 보세요."],
     emptyViews: {
-      tasks: ["열린 할 일이 없습니다", "디스패처나 세션에 일을 맡기면 누가 하고 있고 어디까지 됐는지 여기에 나옵니다."],
+      tasks: ["열린 할 일이 없습니다", "디스패처(일을 받아 알맞은 세션에 나눠 주는 세션)나 다른 세션에 일을 맡기면 누가 하고 있고 어디까지 됐는지 여기에 나옵니다."],
       sessions: ["켜진 세션이 없습니다", "터미널에서 claude 나 codex 를 켜면 여기에 나옵니다. 켰는데 안 보이면 stoner doctor 로 설치를 확인하세요."],
       responses: ["답을 기다리는 질문이 없습니다", "작업자가 묻거나 허락을 기다리면 여기에 나옵니다."],
       onlyDispatcher: ["디스패처 말고 켜진 세션이 없습니다", "디스패처에게 일을 맡기거나 터미널에서 claude 나 codex 를 켜면 여기에 나옵니다."],
@@ -26,7 +26,7 @@ const labels = {
       docs: ["읽을 문서가 없습니다", "stoner 설명서가 여기에 나옵니다."]
     },
     close: "상세 닫기",
-    auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
+    auth: "이 브라우저는 아직 이 대시보드에 연결되지 않았습니다. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
     replaced: "stoner가 업데이트되어 이 화면은 더 이상 갱신되지 않습니다. 새로 열린 창을 쓰세요.",
     replacedDraft: "stoner가 업데이트됐습니다. 쓰던 글은 여기서 보낼 수 있습니다. 보낸 뒤에는 새로 열린 창을 쓰세요.",
@@ -47,14 +47,14 @@ const labels = {
       run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다."},
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
-    askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
+    askUnknown: "❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요", responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDangerSeen: kind => `⚠ 위험 확인 (${kind})`,
     askMasked: runs => "비밀값 같은 부분을 가렸습니다. " + (runs === "runs" ? "가린 곳 안에서도 명령이 실행될 수 있습니다. 그 세션의 탭에서 전체 명령을 확인한 뒤 '허용'을 입력하세요." : "명령을 확인하고 '허용'을 입력하세요."),
-    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 확인된 작업 배정과 그 회신만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
+    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, answerMissed: "전하지 못했습니다. 작업자는 아직 기다립니다.", answerUnsure: "전해졌는지 알 수 없습니다. 탭 화면에서 확인하세요.", saidBefore: "작업자가 묻기 전에 한 말", runsIn: "실행 폴더", messageHidden: "이 메시지의 글은 여기서 볼 수 없습니다. 이 컴퓨터의 세션이 보낸 것으로 확인된 글만 보입니다.", operatorRequired: "연결되지 않은 브라우저에서는 할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요.", confirmDanger: "'허용' 을 입력해야 함", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함",
     openChat: "대화 열기", original: "배경과 원문 보기", decisions: n => `결정할 사항 ${n}개`, answer: "답변 보내기", showScreen: "🖥 탭 화면 보기", focusSession: "⇥ 세션 탭으로 이동", focusFailed: "이동 실패", refreshScreen: "↻ 새로 읽기", protectedSession: "dispatcher·보호 중인 세션 탭에는 웹으로 키를 넣지 않음",
     screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "이 작업자의 탭을 찾지 못해 여기서는 답할 수 없습니다. 컴퓨터에서 그 탭을 열어 답하세요.", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
-    saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
+    saving: "저장 중…", stored: "저장됨", sent: "메시지를 보냈습니다.",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
     editTags: "태그 편집", addTag: "붙일 태그 검색", removeTag: name => `#${name} 제거`, noTags: "붙은 태그 없음",
     newTag: name => `#${name} 등록하고 추가`, newTagDescription: name => `#${name} 설명`,
@@ -69,6 +69,7 @@ const labels = {
     availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
     recommendedSessions: "추천 세션", recentActivity: "최근 활동 순", searchResults: "검색 결과",
     invalid: "입력값을 확인해 주세요.", decideInPrompt: "보내지 않았습니다. 허용과 거부는 메시지가 아니라 확인창에서 답하세요.",
+    maybeDecision: "아직 보내지 않았습니다. 허용이나 거부라면 확인창에서 답하세요. 작업자에게 할 말이면 한 번 더 보내세요.",
     promptClosed: "확인창이 닫혀 보내지 않았습니다. 다시 보내면 메시지로 갑니다.", conflict: "다른 곳에서 수정된 항목. 닫은 뒤 다시 열어 주세요.",
     missingRow: "해당 항목을 찾을 수 없음.", protected: "보호된 항목은 웹에서 편집할 수 없음.",
     writeDenied: "서버에 DB 쓰기 권한이 없어 저장하지 못함.",
@@ -79,7 +80,7 @@ const labels = {
     moreWorktrees: n => `+${n}곳`,
     sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
     resultLeft: "남음", resultDone: "끝남", noResults: "핵심 결과가 아직 없습니다.",
-    goals: "목표", goalLead: "목표 담당", goalWorker: "워커", otherSessions: "일반 세션",
+    goals: "목표", goalLead: "목표 담당", goalWorker: "작업자", otherSessions: "일반 세션",
     keyResults: "핵심 결과", goalDue: "기한", overdue: days => `${days}일 지남`, offlineLead: "담당 미접속", noLead: "미배정",
     workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
     moreWorkedTrees: n => `작업한 곳 ${n}개 더 보기`, lookedTrees: n => `참고한 곳 ${n}개`,
@@ -116,7 +117,7 @@ const labels = {
     loading: "Connecting…", live: "Live", clearFilters: "Clear search and filters",
     noMatch: ["Nothing matches", "Try another search or filter."],
     emptyViews: {
-      tasks: ["No open tasks", "Give work to the dispatcher or a session, and see here who has it and how far it is."],
+      tasks: ["No open tasks", "Give work to the dispatcher, the session that hands work out to the others, or to a session itself, and see here who has it and how far it is."],
       sessions: ["No sessions are running", "Start claude or codex in a terminal and it appears here. If it does not, check the setup with stoner doctor."],
       responses: ["No question is waiting for you", "When a worker asks something or needs permission, it appears here."],
       onlyDispatcher: ["Only the dispatcher is running", "Give it work, or start claude or codex in a terminal, and the session appears here."],
@@ -148,10 +149,10 @@ const labels = {
       run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it."},
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
-    askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
+    askUnknown: "❔ Kind not recognized: read the command before you press", responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDangerSeen: kind => `⚠ Risky action (${kind})`,
     askMasked: runs => "A part that looks like a secret is hidden. " + (runs === "runs" ? "A command may run inside it. Check the whole command in the tab of that session, then type 'allow'." : "Check the command, then type 'allow'."),
-    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only verified assignments and their replies are.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
+    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, answerMissed: "Not delivered. The worker is still waiting.", answerUnsure: "It is unknown whether this arrived. Check the tab screen.", saidBefore: "What the worker said before it asked", runsIn: "Runs in", messageHidden: "The text of this message is not available here. Only text that is confirmed to come from a session on this computer is.", operatorRequired: "Only a connected browser can do this. In the browser that opened first, use More → Connect another browser.", confirmDanger: "Type 'allow' first", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer",
     openChat: "Open chat", original: "Background and original request", decisions: n => n === 1 ? "1 decision" : `${n} decisions`, answer: "Send answer", showScreen: "🖥 Show tab screen", focusSession: "⇥ Go to session tab", focusFailed: "Could not focus", refreshScreen: "↻ Read again", protectedSession: "The web does not type into dispatcher or guarded session tabs",
     screenChanged: "The screen changed — check the new screen and press again", noTerminal: "The tab of this worker was not found, so it cannot be answered here. Open that tab on the computer and answer there.", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
@@ -170,6 +171,7 @@ const labels = {
     availableTags: "Available tags", noTagMatch: "No matching tags",
     recommendedSessions: "Suggested sessions", recentActivity: "By recent activity", searchResults: "Search results",
     invalid: "Check the entered values.", decideInPrompt: "Not sent. Allow or deny in the prompt, not in a message.",
+    maybeDecision: "Not sent yet. To allow or deny, use the prompt. To send this as a message, press Send again.",
     promptClosed: "Not sent: the prompt has closed. Send again to send it as a message.", conflict: "This item changed elsewhere. Close and reopen the editor.",
     missingRow: "This item is unavailable.", protected: "This item is protected from web edits.",
     writeDenied: "The server does not have permission to write to the database.",
@@ -256,7 +258,8 @@ function apiHeaders(privateView = false) {
 const pageId = crypto.randomUUID();
 let replaced = false, leaving = false, told = "";
 const stranded = () => personal ? dispatchInbox.stranded() : [];
-const unsent = () => conversation.unsent() || board.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open ||
+const unsavedText = new Map();  // of the editor (keepTyping)
+const unsent = () => conversation.unsent() || board.unsent() || Boolean(stranded().length) || dispatcher.unsent() || ui.editor.open || unsavedText.size > 0 ||
   [...document.querySelectorAll("input.setting-input")].some(input => input.value !== input.defaultValue);
 // sendable: the server can still save what this page sends.
 function serverNotice(sendable) {
@@ -283,7 +286,7 @@ const draftKey = "stoner-top-unsent";
 function keepDrafts() {
   if (!personal) return;
   try {
-    const kept = {board: board.store(), talk: conversation.keep(), lost: board.lost(), moves: boardMoves.store()};
+    const kept = {board: board.store(), talk: conversation.keep(), lost: board.lost(), moves: boardMoves.store(), typed: [...unsavedText]};
     if (Object.values(kept).some(list => list.length)) sessionStorage.setItem(draftKey, JSON.stringify(kept));
     else sessionStorage.removeItem(draftKey);
   } catch { /* no storage: leaving still asks */ }
@@ -298,15 +301,32 @@ function takeDrafts() {  // the page has them now: a copy of this tab must not s
   }
 }
 document.addEventListener("visibilitychange", () => { if (document.hidden) keepDrafts(); else takeDrafts(); });
-addEventListener("pagehide", keepDrafts);
+let agreed = [];  // the texts that the question before leaving is about, until its answer is known
+addEventListener("pagehide", () => {
+  agreed.forEach(text => { text.agreed = true; });
+  keepDrafts();
+});
 if (personal) try {
   const kept = takeDrafts();
   board.restore(kept.board || []);
   conversation.restore(kept.talk || []);
   board.relog(kept.lost || []);
   boardMoves.restore(kept.moves || []);
+  (kept.typed || []).forEach(([key, text]) => unsavedText.set(key, text));
 } catch { /* written by another version */ }
-addEventListener("beforeunload", event => { if (conversation.unsent() || board.unsent()) event.preventDefault(); });
+addEventListener("beforeunload", event => {
+  const texts = [...unsavedText.values()];
+  agreed = [];
+  if (!conversation.unsent() && !board.unsent() && !openText() && texts.every(text => text.agreed)) return;
+  event.preventDefault();
+  // Text that waits in a closed editor asks until the user leaves in spite of it (pagehide), and then no more. To stay is no such answer.
+  // A page that nobody touched yet shows no question.
+  if (navigator.userActivation?.hasBeenActive !== false) agreed = texts;
+  // Nothing tells that the user stays, but then the page lives on. A page that goes is gone before this. When it is slow, it asks once more.
+  // The page stands still while the question is open. The first timer runs when it is answered, and the second starts only then.
+  setTimeout(() => setTimeout(() => { agreed = []; }, 1000));
+});
+for (const kind of ["pointerdown", "keydown"]) addEventListener(kind, () => { agreed = []; }, true);
 // Chromium hides a closing page after pagehide. Its last word must stay "closed".
 addEventListener("pagehide", () => { leaving = true; if (told || unsent()) tellServer(pageId + ";closed"); });
 addEventListener("pageshow", () => { leaving = false; });
@@ -339,7 +359,8 @@ function rememberToken() {
 const states = Object.fromEntries(views.map(view => [view, {search: "", filter: "", audience: "", status: "", selected: null, data: null}]));
 if (personal) states.dispatcher = {data:null};
 let active = views[0];
-let responseCount = 0;
+let responseCount = 0;  // questions
+let ownActions = 0;  // to do by hand: "Needs you" of the tasks counts them too, so the badge does
 let language = document.documentElement.lang;
 let timer;
 let inFlight;
@@ -446,6 +467,12 @@ function taskState(row) {
   if (row.state === "waiting-session" && row.ask) return "waiting-user";  // 기다리는 동안 물은 것이 있음
   return taskStateGroups[row.state] || row.state;
 }
+
+// What the user has just answered is on its way back to work. "Stopped" next to it read as if the answer had failed.
+const stateText = row => {
+  const state = taskState(row);
+  return state === "idle" && row.answered === "ok" ? inLanguage("답함", "Answered") : words().stateLabels[state] || "";
+};
 
 function taskMatches(row, key) {
   return !key || (key === "quiet" ? row.quiet : taskState(row) === key);
@@ -560,8 +587,19 @@ function selectRow(id) {
 
 function chooseRow(id, openDesk = false) {
   selectRow(id);
+  // A question for the dispatcher that was left half written: open it, unless the agent waits for an answer.
+  const row = taskList() && chosen(states.tasks);
+  if (row && !row.ask && row.binding?.task && !row.managed && dispatcher.taskActivity(row.id).draft && !conversation.hasDraft(row)) openDesk = true;
   if (openDesk) dispatcher.ask();
   else topNav.save();
+}
+
+function pressRow(id) {
+  chooseRow(id);
+  ui.detail.scrollTop = 0;
+  // A tap opens the transcript without raising the on-screen keyboard.
+  if (!touchPointer.matches && conversation.focus()) return;
+  if (!paneList() || listPane.covers()) ui.close.focus({preventScroll:paneList()});  // beside the list, the keys go on in the list
 }
 
 async function postWrite(path, payload, requestId) {
@@ -828,7 +866,7 @@ function renderRows(state, preserveSelect = true) {
       if (index === 0) td.dataset.tone = row.tone;
       if (active === "tasks" && index === 0) {
         const status = taskState(row);
-        td.textContent = words().stateLabels[status] || text;
+        td.textContent = stateText(row) || text;
         if (status !== row.state || row.ask?.kind === "action") {
           const note = node("small", text);
           note.className = "task-status-note";
@@ -851,11 +889,7 @@ function renderRows(state, preserveSelect = true) {
             closeDetail();
             return;
           }
-          chooseRow(row.id);
-          ui.detail.scrollTop = 0;
-          // A tap opens the transcript without raising the on-screen keyboard.
-          if (!touchPointer.matches && conversation.focus()) return;
-          if (!paneList() || listPane.covers()) ui.close.focus({preventScroll:paneList()});  // beside the list, the keys go on in the list
+          pressRow(row.id);
         });
         td.append(button);
         if (taskList()) {
@@ -896,7 +930,7 @@ function renderRows(state, preserveSelect = true) {
           const note = node("div", row.decisions ? words().decisions(row.decisions.length) + " · " + row.reason : row.reason);
           note.className = "task-reason";
           note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user" || row.answered === "late");
-          if (row.answered === "ok") note.dataset.answered = "";
+          if (["ok", "read"].includes(row.answered)) note.dataset.answered = "";
           td.append(note);
         }
         if (active === "messages" && row.reply) button.textContent = "↳ " + button.textContent;
@@ -1281,9 +1315,8 @@ async function renderMessage(row) {
   const box = element("message-text");
   if (active === "memos") {  // what was written comes first; when and where it belongs take one line
     const [state, , work, when] = row.cells;
-    const head = node("p", [state, when, work].filter(Boolean).join(" · "));
+    const head = node("p", [state, when, memoFact(row, "정확한 시각", "Exact time"), work].filter(Boolean).join(" · "));
     head.className = "message-route";
-    head.title = memoFact(row, "정확한 시각", "Exact time");
     const text = memoFact(row, "내용", "Content");
     const body = node("p", text || inLanguage("적은 내용이 더 없습니다.", "Nothing else was written."));
     body.className = text ? "message-body" : "message-note";
@@ -1366,6 +1399,7 @@ function renderDetail() {
   const previous = ui.detail.dataset.workerTask;
   const taskId = taskList() && row ? row.id : "";
   ui.detail.dataset.workerTask = taskId;
+  ui.detail.classList.toggle("no-talk", Boolean(taskList() && row && !row.message?.to));  // nobody to talk to: show what is known
   if (active === "tasks" && previous !== taskId && (taskId || previous)) revealTask(taskId || previous);
   const more = element("session-info");
   const menu = element("task-more");
@@ -1508,8 +1542,8 @@ function placePane(row) {
   const line = element("detail-line"), owner = element("detail-owner");
   line.hidden = owner.hidden = !(open && active === "tasks");
   if (line.hidden) return;
-  const state = taskState(row), what = node("span", (words().stateLabels[state] || row.cells[0]) + " " + row.cells[1]);
-  what.className = state === "working" ? "live" : state === "idle" ? "halt" : "";
+  const state = taskState(row), what = node("span", (stateText(row) || row.cells[0]) + " " + row.cells[1]);
+  what.className = state === "working" ? "live" : state === "idle" && row.answered !== "ok" ? "halt" : "";
   // The first part of the reason says how long it has waited: "Reply question waiting 38m · …"
   line.replaceChildren(what, node("time", row.reason?.split(" · ")[0].replace(/^⚠ /, "") || row.cells[4]));
   owner.textContent = row.cells[3];
@@ -1574,7 +1608,7 @@ function renderReport(periods) {
 function render() {
   const state = states[active];
   document.documentElement.lang = language;
-  document.title = (responseCount ? `(${responseCount}) ` : "") + "stoner top";
+  document.title = (responseCount + ownActions ? `(${responseCount + ownActions}) ` : "") + "stoner top";
   renderSectionToggle();
   // 정리(AI) 는 할 일·작업·세션 화면의 도구 (버튼 하나·백그라운드 작업 하나를 같이 씀)
   const clean = element("clean-open");
@@ -1587,7 +1621,7 @@ function render() {
   goals.hidden = !goalCount;
   if (!goals.hidden) {
     goals.textContent = words().goals + " " + goalCount + " ›";
-    goals.title = language === "ko" ? "목표 담당 세션과 워커 보기" : "View goal leads and workers";
+    goals.title = language === "ko" ? "목표 담당 세션과 작업자 보기" : "View goal leads and workers";
   }
   if (active === "sessions" && state.data?.goals?.length) {
     ui.heading.append(node("small", words().goals + " " + state.data.goals.length));
@@ -1617,8 +1651,8 @@ function render() {
   for (const button of ui.views.querySelectorAll("button[data-view]")) {
     const view = button.dataset.view;
     button.textContent = words().views[views.indexOf(view)];
-    if (view === "responses" && responseCount) {
-      button.append(node("small", String(responseCount)));
+    if (view === "responses" && responseCount + ownActions) {
+      button.append(node("small", String(responseCount + ownActions)));
     }
     button.setAttribute("aria-current", String(view === (active === "board" ? "tasks" : active)));
   }
@@ -1714,12 +1748,18 @@ async function poll() {
       const data = await response.json();
       if (request.signal.aborted) return;
       if (taskList()) dispatchInbox.observeTasks(state.data?.previews, data.previews);
+      const opened = chosen(state);
       state.data = data;
       responseCount = data.responseCount ?? responseCount;
+      ownActions = data.ownActions ?? ownActions;
       language = data.lang;
       if (view === "responses") {
         conversation.reconcileResponses(data.rows);
-        if (state.selected && !chosen(state)) state.selected = null;
+        if (state.selected && !chosen(state)) {
+          if (performance.now() - noticedAt > 3000) responseNotice([opened && rowTitle(opened), words().responseClosed].filter(Boolean).join(" · "));
+          state.selected = null;
+          cameBack();
+        }
       }
       if (document.documentElement.dataset.palette !== data.palette) {
         document.documentElement.dataset.palette = data.palette;
@@ -2161,7 +2201,23 @@ function recipientPicker(context) {
 }
 
 // The response list owns its receipt so it remains visible after the answered row disappears.
+let noticedAt = -Infinity;
+const listBox = element("list");
+let settledList;
+// The open request ended, so the list is under a finger that was on its way to a button. It takes no press until it was seen.
+function cameBack() {
+  clearTimeout(settledList);
+  listBox.classList.add("settling");
+  settledList = setTimeout(() => listBox.classList.remove("settling"), 800);
+}
+listBox.addEventListener("click", event => {
+  if (!listBox.classList.contains("settling")) return;
+  event.preventDefault();
+  event.stopPropagation();
+}, true);
+
 function responseNotice(message, body = "") {
+  noticedAt = performance.now();
   const notice = element("response-notice");
   const item = node("div");
   const close = node("button", "×");
@@ -2274,9 +2330,27 @@ function dangerNote(text) {
   return warn;
 }
 
+// Consent to a risky command. It is for now: it must not stay armed next to Deny, or for whoever picks up the phone later.
+function typedConsent(changed) {
+  const typed = node("input");
+  let armed;
+  typed.placeholder = words().typeAllow;
+  typed.setAttribute("aria-label", words().typeAllow);
+  typed.autocomplete = "off";
+  typed.autocapitalize = "none";
+  const clear = () => { clearTimeout(armed); typed.value = ""; changed(false); };
+  typed.addEventListener("input", () => {
+    changed(["허용", "allow"].includes(typed.value.trim().toLowerCase()));
+    clearTimeout(armed);
+    if (typed.value) armed = setTimeout(clear, 60000);
+  });
+  return {typed, clear};
+}
+
 function askPanel(row) {
   const {ask} = row;
-  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, row.says, row.folder, ask]);
+  const key = JSON.stringify([language, active, row.id, row.message?.to, row.pending, row.requestRef, row.binding, row.hints, row.question, row.says, row.folder, ask,
+    ask.kind === "action" && [row.stateEdit?.version, quickTaskDone?.id === row.id && quickTaskDone, Boolean(quickTaskDone?.pending)]]);
   if (askPanels.has(key)) {
     const panel = askPanels.get(key);
     if (!panel.isConnected) panel.withdraw?.();  // consent typed before the panel was closed
@@ -2305,7 +2379,10 @@ function askPanel(row) {
   box.setAttribute("aria-label", words().askKinds[ask.kind] || ask.kind);
   if (writable && ask.kind === "permission" && ask.note === "codex" && ask.screen) {
     box.classList.add("codex-request");
-    box.append(approvalPanel(ask));
+    // The request leaves the list when its prompt has closed, and this panel with it.
+    const approval = approvalPanel(ask, result => { if (active === "responses") responseNotice(rowTitle(row) + " · " + result.result); });
+    box.withdraw = approval.withdraw;
+    box.append(approval);
     askPanels.clear();
     askPanels.set(key, box);
     return box;
@@ -2350,7 +2427,8 @@ function askPanel(row) {
   const status = node("span");
   status.setAttribute("role", "status");
   const controls = () => box.querySelectorAll("button, input");
-  async function send(answer, confirm) {
+  let consent = null;  // the box for the word that a risky request asks for
+  async function send(answer, confirm = consent?.value.trim().toLowerCase()) {
     if (!box.isConnected || box.getAttribute("aria-busy") === "true") return;
     box.setAttribute("aria-busy", "true");
     const pressed = document.activeElement, keyboard = box.contains(pressed);
@@ -2360,7 +2438,7 @@ function askPanel(row) {
     status.textContent = words().saving;
     try {
       const {ok, result} = await postWrite(ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer`,
-        {token: ask.token, answer, ...(confirm ? {confirm} : {})},
+        {token: ask.token, answer, ...(confirm && answer !== "n" ? {confirm} : {})},
         crypto.randomUUID());
       const missed = !ok || result.answered === false;
       const why = ok ? result.result : words()[result.error] || words().saveFailed;
@@ -2391,7 +2469,22 @@ function askPanel(row) {
     if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
     if (ask.note === "tabMany" && !ask.screen) box.append(node("p", words().askMany));
     const elsewhere = ["tab", "tabMany"].includes(ask.note) && !ask.screen;  // read-only: there is no tab screen to open here
-    if (ask.note !== "reply" || !said) box.append(node("p", elsewhere ? words().askElsewhere : words().askNotes[ask.note] || ask.note));
+    const alone = ask.kind === "action" && paned && !row.message?.to;  // the button below says it all
+    if (!alone && (ask.note !== "reply" || !said)) box.append(node("p", elsewhere ? words().askElsewhere : words().askNotes[ask.note] || ask.note));
+    if (ask.kind === "action" && paned && writable && row.stateEdit) {  // its own work: there is nobody to answer
+      const actions = node("div"), done = node("button", "✓ " + words().taskDone);
+      actions.className = "task-ask-actions";
+      done.type = "button";
+      done.className = "task-ask-done";
+      done.disabled = Boolean(quickTaskDone?.pending);
+      done.onclick = () => {
+        ui["task-quick-done"].click();
+        ui.close.focus({preventScroll: true});  // this button is drawn again
+      };
+      if (quickTaskDone?.id === row.id) status.textContent = words()[quickTaskDone.error || "saving"] || words().saveFailed;
+      actions.append(done, status);
+      box.append(actions);
+    }
     const reply = ask.note === "reply" && writable && row.message?.to ? row.message : null;
     ask.options.forEach((label, index) => {
       if (!reply) {
@@ -2409,6 +2502,7 @@ function askPanel(row) {
     if (ask.danger) box.append(dangerNote(words().askDangerSeen(ask.danger)));
     box.append(node("p", words().askElsewhere));
   } else if (ask.kind === "permission") {
+    if (ask.unknown) box.append(node("p", words().askUnknown));
     // 권한: 허용·거부. 위험 확인은 명령 원문을 보여 주고 '허용' 을 입력해야 허용
     if (ask.danger) {
       box.append(dangerNote(words().askDanger(ask.danger)));
@@ -2422,19 +2516,11 @@ function askPanel(row) {
     allow.className = "task-ask-allow";
     deny.addEventListener("click", () => send("n"));
     if (ask.danger || ask.masked) {
-      const typed = node("input");
-      typed.placeholder = words().typeAllow;
-      typed.setAttribute("aria-label", words().typeAllow);
+      const {typed, clear} = typedConsent(given => { allow.disabled = !given; });
+      consent = typed;
       allow.disabled = true;
-      // Consent is for now. It must not stay armed next to Deny, or for whoever picks up the phone later.
-      let armed;
-      box.withdraw = () => { clearTimeout(armed); typed.value = ""; allow.disabled = true; };
-      typed.addEventListener("input", () => {
-        allow.disabled = !["허용", "allow"].includes(typed.value.trim().toLowerCase());
-        clearTimeout(armed);
-        if (typed.value) armed = setTimeout(box.withdraw, 60000);
-      });
-      allow.addEventListener("click", () => send("y", typed.value.trim().toLowerCase()));
+      box.withdraw = clear;
+      allow.addEventListener("click", () => send("y"));
       actions.append(typed);
     } else {
       allow.addEventListener("click", () => send("y"));
@@ -2466,7 +2552,16 @@ function askPanel(row) {
     updates.hidden = true;
     box.append(updates);
   }
-  if (writable && ask.screen) box.append(screenPanel(ask));
+  if (writable && ask.screen) {
+    const screen = screenPanel(ask, async result => {
+      if (focused) responseNotice(target + " · " + result.result);
+      stopPolling();
+      await poll();
+    });
+    const withdraw = box.withdraw;
+    box.withdraw = () => { withdraw?.(); screen.withdraw(); };
+    box.append(screen);
+  }
   box.append(status);
   askPanels.clear();
   askPanels.set(key, box);
@@ -2480,7 +2575,7 @@ const reviewedScreens = new Map();
 
 // Show semantic choices only for a complete Codex run prompt identified by the server.
 // A tap still submits one existing numeric key, with the original hash and wait timestamp.
-function approvalPanel(ask) {
+function approvalPanel(ask, answered) {
   const tr = (ko, en) => language === "ko" ? ko : en;
   const box = node("div"), bar = node("div"), summary = node("div"), keys = node("div");
   const status = node("div"), raw = node("pre"), stamp = node("small"), manual = node("details");
@@ -2514,11 +2609,22 @@ function approvalPanel(ask) {
   box.append(bar, summary, raw, keys, manual, status);
   original.hidden = manual.hidden = raw.hidden = true;
   let view, busy = false;
+  const {typed, clear} = typedConsent(given => { for (const el of box.querySelectorAll("[data-allows]")) el.disabled = !given; });
+  box.withdraw = clear;
+  // A risky command takes the same word as anywhere else. The server asks for it too (top_risk).
+  const allowing = button => {
+    if (view.danger || view.masked) {
+      button.dataset.allows = "";
+      button.disabled = true;
+    }
+    return button;
+  };
   function usable() {
     return box.isConnected && !busy && view?.waitSince && view?.hash && ask.keys;
   }
   function invalidate() {
     view = null;
+    clear();
     keys.replaceChildren();
     manual.open = false;
     manual.hidden = true;
@@ -2584,10 +2690,14 @@ function approvalPanel(ask) {
         const option = SCREEN_OPTION.exec(line);
         if (option) choices.add(option[1]);
       }
+      summary.append(...riskNotes(view));
       const controls = node("div");
       controls.className = "task-ask-actions";
-      for (const k of [...choices, "y","n","up","down","enter"]) {
-        controls.append(button("manual-key", ({up:"↑",down:"↓",enter:"Enter"})[k] || k, () => press(k)));
+      if (view.danger || view.masked) controls.append(typed);
+      keys.append(button("approval-deny", words().deny, () => press("n", false)));
+      for (const k of [...choices, "y","up","down","enter"]) {
+        const key = button("manual-key", ({up:"↑",down:"↓",enter:"Enter"})[k] || k, () => press(k));
+        controls.append(["up", "down"].includes(k) ? key : allowing(key));
       }
       manual.replaceChildren(manual.firstElementChild, controls);
       manual.hidden = false;
@@ -2598,11 +2708,12 @@ function approvalPanel(ask) {
     const heading = node("small", tr("실행할 명령", "Command to run"));
     const command = node("pre", details.command);
     command.dir = "ltr";
-    summary.append(reason, heading, command);
-    keys.append(button("approval-once", words().allowOnce, () => press("1", true)),
-      button("approval-deny", words().deny, () => press(details.deny, false)));
+    summary.append(reason, heading, command, ...riskNotes(view));
+    if (view.danger || view.masked) keys.append(typed);
+    keys.append(allowing(button("approval-once", words().allowOnce, () => press("1", true))),
+      button("approval-deny", words().deny, () => press("n", false)));
     box.closest(".task-ask")?.screenRead?.();
-    if (details.prefix) keys.append(button("approval-scope", words().reviewScope + " ›", reviewScope));
+    if (details.prefix) keys.append(allowing(button("approval-scope", words().reviewScope + " ›", reviewScope)));
     // On a small display sticky choices can sit over the tail. Make that overflow explicit.
     requestAnimationFrame(() => {
       if (!command.isConnected || command.getBoundingClientRect().bottom <= keys.getBoundingClientRect().top) return;
@@ -2635,16 +2746,17 @@ function approvalPanel(ask) {
   }
   async function press(key, allow) {
     if (!usable()) return;
-    const {hash, waitSince} = view;
+    const {hash, waitSince} = view, confirm = typed.value.trim().toLowerCase();
     busy = refresh.disabled = true;
     keys.replaceChildren();
     manual.hidden = true;
     status.textContent = words().saving;
     try {
-      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince}, crypto.randomUUID());
+      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince, ...(confirm ? {confirm} : {})}, crypto.randomUUID());
       if (ok && result.sent) {
         const sent = allow === undefined ? tr("키 전달됨", "Key sent") : allow ? tr("✓ 허용 전달됨", "✓ Allow sent") : tr("✕ 거부 전달됨", "✕ Deny sent");
         status.textContent = sent + tr(" · Codex의 처리 결과를 기다립니다.", " · waiting for Codex.");
+        if (result.decision) answered?.(result);
       } else {
         invalidate();
         status.textContent = (words()[result.error] || result.result || words().saveFailed) + " " +
@@ -2671,7 +2783,10 @@ function markReviewed(ask, view) {
   });
 }
 
-function screenPanel(ask) {
+// answered: called when a key was a clear answer to the request of this panel.
+const riskNotes = found => [found.danger && dangerNote(words().askDanger(found.danger)), found.masked && dangerNote(words().askMasked(found.masked)),
+  found.unknown && node("p", words().askUnknown)].filter(Boolean);
+function screenPanel(ask, answered) {
   const box = node("div");
   box.className = "tab-screen";
   const open = node("button", words().showScreen);
@@ -2679,6 +2794,29 @@ function screenPanel(ask) {
   const pre = node("pre");
   const keys = node("div");
   keys.className = "task-ask-actions";
+  // With buttons of its own above, the request is read here and answered there. The keys stay for a terminal that these do not reach.
+  const manual = ask.kind === "permission" && ask.token && node("details");
+  if (manual) {
+    manual.className = "screen-keys";
+    manual.append(node("summary", language === "ko" ? "직접 키 선택" : "Choose a key manually"), keys);
+    manual.hidden = true;
+  }
+  // The same step as the button Allow. The server asks for it too, by what the screen shows (top_risk).
+  let risky = false;
+  const note = node("div");
+  // The way to say no. It is always one press, and it does not hide with the keys.
+  const refusal = node("div");
+  refusal.className = "task-ask-actions";
+  const {typed, clear} = typedConsent(gate);
+  const mayAllow = button => !["up", "down", "n"].includes(button.dataset.key);
+  function gate(given) {
+    if (risky) for (const button of keys.querySelectorAll("button")) button.disabled = !given && mayAllow(button);
+  }
+  const free = () => {
+    controls().forEach(el => { el.disabled = false; });
+    gate(["허용", "allow"].includes(typed.value.trim().toLowerCase()));
+  };
+  box.withdraw = clear;
   const status = node("span");
   status.setAttribute("role", "status");
   let hash = "", waitSince, quiet = 0;
@@ -2692,6 +2830,11 @@ function screenPanel(ask) {
     if (pre.textContent && pre.textContent !== view.screen) quiet = performance.now() + 500;
     pre.textContent = view.screen;
     keys.replaceChildren();
+    refusal.replaceChildren();
+    clear();
+    risky = Boolean(view.danger || view.masked);
+    if (manual) manual.hidden = true;
+    note.replaceChildren(...(ask.danger || ask.masked || ask.unknown ? [] : riskNotes(view)));
     if (!ask.keys || !view.screen?.trim() || (ask.note === "codex" && !waitSince)) return;
     if (ask.kind === "question" && ask.token && !ask.note) return;
     const options = new Map();
@@ -2699,14 +2842,20 @@ function screenPanel(ask) {
       const found = SCREEN_OPTION.exec(line);
       if (found) options.set(found[1], found[2]);
     });
+    if (manual) manual.hidden = false;
+    if (ask.kind === "permission") refusal.append(keyButton("✕ " + words().deny, "n"));
+    if (risky) keys.append(node("p", language === "ko" ? "번호와 Enter는 '허용'을 입력해야 눌립니다. 거부는 거부 단추로 합니다." :
+      "The numbers and Enter need the word 'allow'. To refuse, press Deny."), typed);
     options.forEach((label, digit) => keys.append(keyButton(`${digit}. ${label}`, digit)));
     // 확인창 답에 필요한 키만 (서버도 y·n·숫자·방향키·Enter 만 받음, 자유 글 없음)
-    [["y", "y"], ["n", "n"], ["↑", "up"], ["↓", "down"], ["Enter", "enter"]]
+    // The letter y does nothing in a prompt of Claude. Codex has a panel of its own.
+    [...ask.kind === "permission" ? [] : [["y", "y"], ["n", "n"]], ["↑", "up"], ["↓", "down"], ["Enter", "enter"]]
       .forEach(([label, value]) => keys.append(keyButton(label, value)));
   }
   function keyButton(label, value) {
     const button = node("button", label);
     button.type = "button";
+    button.dataset.key = value;
     button.addEventListener("click", () => { if (performance.now() >= quiet) press(value); });
     return button;
   }
@@ -2719,41 +2868,48 @@ function screenPanel(ask) {
       if (!response.ok || view.error) {
         pre.textContent = checked.textContent = "";
         keys.replaceChildren();
+        refusal.replaceChildren();
         status.textContent = words()[view.error] || words().saveFailed;
       }
       else {
         waitSince = view.waitSince;
         show(view);
         open.textContent = words().refreshScreen;
-
       }
     } catch {
       status.textContent = words().offline;
     }
-    controls().forEach(el => { el.disabled = false; });
+    free();
   }
   async function press(key) {
     controls().forEach(el => { el.disabled = true; });
     status.textContent = words().saving;
     try {
-      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince}, crypto.randomUUID());
+      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince, ...(risky && typed.value ? {confirm: typed.value.trim().toLowerCase()} : {})}, crypto.randomUUID());
       if (!ok) status.textContent = words()[result.error] || words().saveFailed;
       else {
         status.textContent = result.sent ? result.result : words()[result.error] || result.result;
+        if (result.error === "confirmDanger" && !risky) {  // one of several prompts: only the server saw which one is shown
+          risky = true;
+          keys.prepend(typed);
+        }
         if (result.screen !== undefined) show(result);  // 화면이 바뀌었으면 새 화면을 보여 주고 다시 누르게
         else if (result.sent) {
           keys.replaceChildren();
+          refusal.replaceChildren();
           hash = "";
+          clear();
           setTimeout(() => { if (box.isConnected) load(); }, 700);
+          if (result.decision) await answered?.(result);
         }   // 보낸 뒤 화면이 어떻게 바뀌었는지 다시 읽음
       }
     } catch {
       status.textContent = words().offline;
     }
-    controls().forEach(el => { el.disabled = false; });
+    free();
   }
   open.addEventListener("click", load);
-  box.append(open, checked, pre, keys, status);
+  box.append(open, checked, pre, note, refusal, manual || keys, status);
   return box;
 }
 
@@ -2764,6 +2920,69 @@ function taskMessageButton({to, replyTo, reason}) {
   button.disabled = !to;
   if (to) button.addEventListener("click", () => openEditor("messages", {id: to}, false, replyTo));
   return button;
+}
+
+// Escape closes the editor, also by accident. The text of a memo or a message waits for the next time that it is opened (unsavedText).
+const typedFields = () => [...ui["edit-fields"].querySelectorAll('[name="title"], [name="subject"], [name="body"]')];
+const typedText = () => Object.fromEntries(typedFields().map(field => [field.name, field.value]));
+// Whether the open editor has text that is kept nowhere yet.
+const openText = () => Boolean(ui.editor.open && editContext?.textKey) &&
+  JSON.stringify(typedText()) !== JSON.stringify(editContext.shown?.values || editContext.written);
+// The window comes back as it was left, with the recipient and also without one. An entry may hold an older one that was not used yet.
+function settle(context) {  // the text that came back was used, or is not wanted
+  if (!context.shown || unsavedText.get(context.textKey) !== context.shown) return;
+  if (context.shown.older) unsavedText.set(context.textKey, context.shown.older);
+  else unsavedText.delete(context.textKey);
+}
+function keepTyping(context, id) {
+  if (!["memos", "messages"].includes(context.view)) return;
+  context.textKey = JSON.stringify([context.view, id ?? null, context.replyTo ?? null, context.data?.dispatch ?? null]);
+  context.written = typedText();
+  context.startTo = id ?? null;
+  const kept = unsavedText.get(context.textKey);
+  if (!kept) return;
+  const fill = values => typedFields().forEach(field => {
+    field.value = values[field.name] ?? field.value;
+    field.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  const note = node("p"), said = node("span"), actions = node("span"), drop = node("button", inLanguage("버리기", "Discard"));
+  const back = () => {
+    context.shown = kept;
+    context.startTo = kept.to ?? null;
+    said.textContent = inLanguage("저장하지 않은 글을 되살렸습니다.", "Your unsaved text is back.");
+    context.recipientGone = () => { said.textContent = inLanguage("저장하지 않은 글을 되살렸습니다. 받을 세션이 끝났거나 다른 세션으로 이어졌으니 다시 고르세요.", "Your unsaved text is back. The session it was for has ended or goes on as another one. Pick a session."); };
+    fill(kept.values);
+  };
+  note.className = "unsaved-note";
+  note.setAttribute("role", "status");
+  drop.type = "button";
+  drop.onclick = () => {
+    if (context.shown) fill(context.written);
+    context.shown = kept;
+    settle(context);
+    context.shown = null;
+    context.startTo = id ?? null;
+    context.recipientGone = null;
+    context.restart?.();
+    note.remove();
+    typedFields().at(-1).focus();
+  };
+  actions.append(drop);
+  note.append(said, actions);
+  ui["edit-fields"].prepend(note);
+  // Someone else changed the memo since. The old text must not go over the new one unseen.
+  if (kept.version !== context.data?.version) {
+    said.textContent = inLanguage("그사이 메모가 바뀌었습니다. 아래는 바뀐 글입니다.", "This memo has changed since. Below is the new text.");
+    const use = node("button", inLanguage("쓰던 글로 바꾸기", "Replace with my text"));
+    use.type = "button";
+    use.onclick = () => {
+      back();
+      use.remove();
+      typedFields().at(-1).focus();
+    };
+    actions.prepend(use);
+  } else back();
+  return typedFields().at(-1);
 }
 
 async function openEditor(view, row, editingState = false, replyTo = null) {
@@ -2828,7 +3047,9 @@ async function openEditor(view, row, editingState = false, replyTo = null) {
     body.maxLength = 4000;
     body.required = true;
   }
+  const typing = keepTyping(context, row?.id);
   ui.editor.showModal();
+  typing?.focus();  // not on "Discard"
   if (send || view === "tasks") ui["edit-fields"].querySelector(send && row?.id ? "textarea" : editingState ? "select" : "input").focus();
   if (!send) return;
   try {
@@ -2837,7 +3058,9 @@ async function openEditor(view, row, editingState = false, replyTo = null) {
     if (!response.ok) return editError(response.status === 401 ? "auth" : "unavailable");
     const {rows} = await response.json();
     if (editContext !== context || !ui.editor.open) return;
-    setRecipients(rows, row?.id);
+    context.restart = () => { if (context.startTo) setRecipients(rows, context.startTo); };
+    setRecipients(rows, context.startTo);
+    if (rows.length && context.startTo && !rows.some(item => item.id === context.startTo)) context.recipientGone?.();
     if (!rows.length) editError("noSessions");
   } catch {
     if (editContext === context && ui.editor.open) editError("offline");
@@ -2882,8 +3105,19 @@ ui["task-quick-done"].addEventListener("click", async () => {
     if (active === "tasks" && quickTaskDone === progress) renderDetail();
   }
 });
-ui["cancel-edit"].addEventListener("click", () => ui.editor.close());
-ui.editor.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
+ui["cancel-edit"].addEventListener("click", () => {
+  settle(editContext);
+  ui.editor.close();
+});
+ui.editor.addEventListener("cancel", event => {
+  if (saving) return event.preventDefault();
+  const context = editContext;
+  if (!context.textKey) return;
+  const values = typedText(), to = context.recipient === undefined ? context.startTo : context.recipient;  // undefined: the list is still loading
+  settle(context);
+  if (JSON.stringify(values) === JSON.stringify(context.written)) return;
+  unsavedText.set(context.textKey, {values, version: context.data?.version, to, older: unsavedText.get(context.textKey)});
+});
 ui["edit-form"].addEventListener("submit", async event => {
   event.preventDefault();
   if (!editContext || saving || ui["save-edit"].disabled) return;
@@ -2907,7 +3141,10 @@ ui["edit-form"].addEventListener("submit", async event => {
   } else if (view === "memos" && data?.dispatch) {
     payload = {...data.dispatch, title: values.title, body: values.body};
   } else if (view === "memos" && id) {
-    if (values.title === data.title && values.body === data.body) return ui.editor.close();
+    if (values.title === data.title && values.body === data.body) {
+      settle(editContext);
+      return ui.editor.close();
+    }
     payload = {title: values.title, body: values.body, version: data.version};
   } else if (view === "settings") {
     let parsed;
@@ -2928,6 +3165,11 @@ ui["edit-form"].addEventListener("submit", async event => {
     if (!editContext.recipient) return editError("invalid");
     payload = {to: editContext.recipient, subject: values.subject, body: values.body};
     if (editContext.replyTo) payload.replyTo = editContext.replyTo;
+    const {asked} = editContext;  // whether these words are meant for the prompt
+    if (asked && asked.body === payload.body && asked.to === payload.to) {
+      if (Date.now() - asked.at < 1500) return;  // a double press is not a second thought
+      payload.sure = true;
+    }
   }
   saving = true;
   ui["save-edit"].disabled = true;
@@ -2938,9 +3180,11 @@ ui["edit-form"].addEventListener("submit", async event => {
     const path = savingNote ? "/api/dispatcher/memo" : `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}${editingState ? "/state" : ""}`;
     const {ok, result} = await postWrite(path, payload, editContext.requestId);
     if (!ok) {
+      if (result.error === "maybeDecision") Object.assign(editContext, {asked: {body: payload.body, to: payload.to, at: Date.now()}, requestId: crypto.randomUUID()});
       return editError(result.error, view === "settings" && result.detail
         ? `${words()[result.error] || words().saveFailed} · ${result.detail}` : result.detail);
     }
+    settle(editContext);
     ui.editor.close();
     status(view === "messages" ? "sent" : "stored");
     if (savingNote) {
@@ -3369,7 +3613,13 @@ document.addEventListener("keydown", event => {
 });
 // After the keys above: Escape first closes a menu of the pane. The address already names the row, so Back closes the pane by itself.
 const listPane = sidePane(ui.detail, {shown: () => paneList() && !ui.detail.hidden ? states[active].selected : null,
-  behind: () => [element("list"), element("task-states")], home: () => null, close: closeDetail});
+  behind: () => [element("list"), element("task-states")], home: () => null, close: closeDetail,
+  pick: el => {
+    const title = el.closest("#rows .row-title"), id = title?.closest("[data-id]").dataset.id;
+    if (!id || id === states[active].selected) return false;
+    pressRow(id);
+    return true;
+  }});
 // The head stays while the pane scrolls (dispatcher.css). Its height depends on the title, and what is scrolled to must end up below it.
 const measureHead = () => ui.detail.style.setProperty("--head", ui.detail.querySelector("header").offsetHeight + "px");
 new ResizeObserver(measureHead).observe(ui.detail.querySelector("header"));

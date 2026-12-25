@@ -101,7 +101,7 @@ def _tail(path, agent, sid, inode, length, modified):
 
 
 def _read(path, agent, sid, inode, length, modified, limit, turn=False):
-    """turn: whole texts, and where a turn began that no user wrote (_words)."""
+    """turn: back to the last words of the agent and no further, with whole texts and where a turn began that no user wrote (_words, _end)."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
@@ -148,11 +148,12 @@ def _read(path, agent, sid, inode, length, modified, limit, turn=False):
                         "mine": role == "user",
                         "kind": role,
                         "text": text if turn else text[:4000],
+                        **({"error": str(raw.get("error") or "error")} if turn and raw.get("isApiErrorMessage") else {}),
                     }
                 )
         except (KeyError, TypeError, OverflowError, OSError, ValueError, RecursionError):
             continue
-        if len(result) >= MAX_ROWS:
+        if len(result) >= MAX_ROWS or turn and result and result[-1]["kind"] == "assistant":
             break
     return tuple(reversed(result[:MAX_ROWS]))
 
@@ -184,7 +185,7 @@ def _known_path(agent, sid, now):
     return path
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=512)
 def _words(path, agent, sid, inode, length, modified):
     """The agent's own text in this turn, whoever began it. A session that waits does not write, so this is read once."""
     for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES, turn=True)):
@@ -195,8 +196,33 @@ def _words(path, agent, sid, inode, length, modified):
     return ""
 
 
+CUT = ("[Request interrupted by user]", "[Request interrupted by user for tool use]")  # what Claude Code writes after Esc, and nothing else
+
+
+@lru_cache(maxsize=512)  # more than there are cards: a smaller one is emptied by every look at the board
+def _end(path, agent, sid, inode, length, modified, ended):
+    """How the record of an agent that stands still ends: (why, its last words of that turn). why: a kind of account.KINDS or "error"
+    for a failed request, "cut" when the user stopped it, "said" when it ends with its words, else None. ended: its turn is over, so what follows is no new turn but a
+    command that was typed in the terminal."""
+    from stoner import account
+    why, last = None, True
+    for row in reversed(_read(path, agent, sid, inode, length, modified, WORDS_BYTES, turn=True)):
+        if row["kind"] == "assistant":
+            if last:
+                why = account.KINDS.get(row["error"], "error") if "error" in row else "said"
+            return why, row["text"]
+        if row["mine"] and row["text"] in CUT:
+            why = "cut"
+        elif row["kind"] == "user" or row["kind"] == "hidden" and not (ended and last):
+            break
+        last = last and row["kind"] == "hidden"
+    return why, ""
+
+
 def _shorten(text):
-    """The end of a text, from the start of a sentence: a warning usually comes last."""
+    """The end of a text, from the start of a sentence: a warning usually comes last. Screened like the log of what was allowed
+    (web._shown), which knows more ways to write a password than the general rule that _parts has applied."""
+    text = web._shown({"kind": "permission", "tool_name": "Bash", "summary": text[-1000:], "full_summary": text[-1000:], "command": text[-1000:], "truncated": 0})[0]
     text = " ".join(re.sub(r"\*\*|`|^\s*#+\s*", "", text, flags=re.MULTILINE).split())
     if len(text) <= WORDS:
         return text
@@ -210,9 +236,11 @@ def _before_asking(conn, card, row):
     names that were chosen for the others. For the operator's browser only, like the rest of this module."""
     ask, sid = row.get("ask") or {}, card.get("session")
     if question := row.get("question"):
-        if row.get("decisions"):
-            return ""
         lines = question.splitlines()
+        if items := row.get("decisions"):  # all of them are shown. What came before may be needed to answer, unless it is only a heading
+            at = next((i for i, text in enumerate(lines) if items[0] in " ".join(text.strip("#*_ ").split())), 0)
+            before = [text for text in lines[:at] if text.strip()]
+            return "" if not before or web.decision_heading(before[-1]) else _shorten("\n".join(before))
         line = (row.get("questionLine") or ask.get("summary") or "").rstrip("…")
         at = next((i for i, text in enumerate(lines) if line and line in " ".join(text.strip("#*_ ").split())), None)
         if at is None:
@@ -221,15 +249,31 @@ def _before_asking(conn, card, row):
         return _shorten("\n".join([*lines[:at], first[:first.index(line)]]) if at or not first.startswith(line) else "\n".join(lines[1:]))
     if not sid or ask.get("kind") not in ("permission", "choice", "question") or not ask.get("token"):
         return ""
-    if guard.guarded(conn, sid) or mailbox.is_dispatcher(conn, sid) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
-        return ""
+    return _shorten(_of_record(conn, card, _words) or "")
+
+
+def _of_record(conn, card, read, *more):
+    """read() of the record of the agent of a card, or None. Not of the dispatcher, nor of a session that is guarded."""
+    sid = card.get("session")
+    if not sid or guard.guarded(conn, sid) or mailbox.is_dispatcher(conn, sid) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
+        return None
     try:
         if path := _known_path(card["agent"], sid, time.time()):
             info = path.stat()
-            return _shorten(_words(path, card["agent"], sid, info.st_ino, info.st_size, info.st_mtime_ns))
+            return read(path, card["agent"], sid, info.st_ino, info.st_size, info.st_mtime_ns, *more)
     except (KeyError, OSError, RuntimeError, ValueError, RecursionError):
         pass
-    return ""
+    return None
+
+
+def _why_stopped(conn, card):
+    """Its last words, and the reason when its record knows more than the ledger. For the operator's browser only, too."""
+    ended = bool(conn.execute("SELECT 1 FROM agent_session WHERE session_id=? AND turn_ended_at>=COALESCE(last_prompt_at,0)", (card.get("session"),)).fetchone())
+    why, text = _of_record(conn, card, _end, ended) or (None, "")
+    if why == "said" and not ended:
+        why = "unknown"  # no limit either, whatever the ledger still keeps: a failed request would be the last thing here
+    says = _shorten(text) if text else ""
+    return {**card, **({"why": why} if why and card.get("why") else {}), **({"says": says} if says else {})}
 
 
 def task_previews(conn, rows):
@@ -318,7 +362,14 @@ def _bodies(conn, ids):
 def message_text(conn, mid):
     if conn.execute("SELECT 1 FROM message WHERE id=?", (mid,)).fetchone() is None:
         raise top_web_write.Rejected(404, "missingRow")
-    return {"id": mid, "text": _bodies(conn, [mid]).get(mid) or _own(conn, [mid]).get(mid)}
+    return {"id": mid, "text": _bodies(conn, [mid]).get(mid) or _own(conn, [mid]).get(mid) or _between_sessions(conn, mid)}
+
+
+def _between_sessions(conn, mid):
+    """Text of any other message between two sessions of this computer. Only where the user opens it, never in a list."""
+    row = conn.execute(f"SELECT text FROM temp.{web.SESSIONS_VIEW} WHERE id=? AND NOT EXISTS "
+                       "(SELECT 1 FROM session_guard WHERE session_id IN (sender, receiver))", (mid,)).fetchone()
+    return row[0] if row else None
 
 
 def _own(conn, ids):
@@ -344,7 +395,9 @@ def with_said(conn, answered):
     marks = ",".join("?" for _ in answered)
     said = dict(conn.execute(f"SELECT id,text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE id IN ({marks})", [item["id"] for item in answered]))
     for item in answered:
-        if item.get("decision") and not item["id"].startswith("request:key-"):  # Codex 명령은 화면에만 있고 기록하지 않음
+        if item["id"].startswith("request:key-"):  # a prompt of Codex has no record but the one of its key
+            said[item["id"]] = conn.execute("SELECT json_extract(payload, '$.asked') FROM event_log WHERE id = ?", (item["id"][12:],)).fetchone()[0]
+        elif item.get("decision"):
             row, = remote._rows(conn, "rowid = ?", (int(item["id"].split(":")[1]),))
             ask = web._request(row)
             said[item["id"]] = web.t("비밀값이 있을 수 있어 명령을 가림") if ask.get("secret") else ask["summary"]
@@ -387,7 +440,7 @@ def with_questions(conn, view, rows):
         if text and row["ask"]["summary"]:
             row = {**row, "question": text}  # A shared choice already states its question. The reply is background.
         elif text:
-            items = web._decisions(text)
+            items = web._decisions(text) or web.questions(text)
             line = web.question_line(text, items)
             row = {**row, "question": text, "questionLine": line}
             if view == "responses":
@@ -408,8 +461,8 @@ def with_board_questions(conn, cards):
         says = _before_asking(conn, card, row)
         return {**row, "says": says} if says else row
 
-    return [{**card, "requests": [request(card, shown[row["id"]]) for row in card["requests"]]} if card.get("requests") else card
-            for card in cards]
+    return [{**card, "requests": [request(card, shown[row["id"]]) for row in card["requests"]]} if card.get("requests") else
+            _why_stopped(conn, card) if card["status"] == "stopped" and not card.get("managed") else card for card in cards]
 
 
 def given(conn, now, sid=None):
@@ -424,7 +477,7 @@ def given(conn, now, sid=None):
     mine = f"AND COALESCE(m.to_value, json_extract(e.payload, '$.session')) IN ({','.join('?' * len(ids))}) " if ids else ""
     events = conn.execute(
         "SELECT e.ts, e.payload, m.to_value FROM event_log e LEFT JOIN message m ON e.kind = 'top_message' AND m.id = json_extract(e.payload, '$.id') "
-        "WHERE e.ts > ? AND (e.kind = 'web_answer' OR e.kind = 'web_approval' AND json_extract(e.payload, '$.answered') "
+        "WHERE e.ts > ? AND (e.kind = 'web_answer' OR e.kind = 'web_screen_key' AND json_extract(e.payload, '$.decision') IN ('y','n') OR e.kind = 'web_approval' AND json_extract(e.payload, '$.answered') "
         "OR e.kind = 'top_message' AND m.to_type = 'session') " + mine + "ORDER BY e.ts DESC LIMIT 100",
         (now - 86400, *ids)).fetchall()
     whole = bool(sid)
@@ -441,6 +494,8 @@ def given(conn, now, sid=None):
             asked = web.t("비밀값이 있을 수 있어 명령을 가림") if ask.get("secret") else ask["summary"]
             if kind == "choice" and said.isdigit() and 0 < int(said) <= len(ask["options"]):
                 said = ask["options"][int(said) - 1]
+        elif payload.get("decision"):
+            asked, sid, kind, said = payload.get("asked") or "", payload["session"], "permission", payload["decision"]
         else:
             row = conn.execute(f"SELECT text FROM temp.{web.TOP_OPERATOR_VIEW} WHERE sid = ? AND id = ?", (sid, mid)).fetchone()
             if not row or kind == "said" and mailbox.is_dispatcher(conn, sid):

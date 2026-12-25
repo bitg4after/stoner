@@ -101,7 +101,7 @@ def _authorizer(action, table, column, _db, source):
         if (table, column) == ("inbound", "text"):
             return sqlite3.SQLITE_DENY
         if (table, column) == ("message", "body") and source in (top_web_data.TOP_REPLIES_VIEW, top_web_data.TOP_OPERATOR_VIEW, top_web_data.WORKER_VIEW,
-                                                                  top_web_data.NOTICE_VIEW):
+                                                                  top_web_data.NOTICE_VIEW, top_web_data.SESSIONS_VIEW):
             return sqlite3.SQLITE_OK
         if (table, column) in {("message", "body"), ("terminal_prompt", "text")} and source != top_web_data.PROMPT_LINKS_VIEW:
             return sqlite3.SQLITE_DENY
@@ -208,6 +208,11 @@ def _assets(interval: int, lang: str, writable: bool):
         "/side-pane.css": ("text/css; charset=utf-8", (ASSETS / "side-pane.css").read_bytes()),
         "/board-answer.js": ("application/javascript; charset=utf-8", (ASSETS / "board-answer.js").read_bytes()),
         "/board-move.js": ("application/javascript; charset=utf-8", (ASSETS / "board-move.js").read_bytes()),
+        "/board-words.js": ("application/javascript; charset=utf-8", (ASSETS / "board-words.js").read_bytes()),
+        "/board-find.js": ("application/javascript; charset=utf-8", (ASSETS / "board-find.js").read_bytes()),
+        "/board-glide.js": ("application/javascript; charset=utf-8", (ASSETS / "board-glide.js").read_bytes()),
+        "/board-log.js": ("application/javascript; charset=utf-8", (ASSETS / "board-log.js").read_bytes()),
+        "/board-keys.js": ("application/javascript; charset=utf-8", (ASSETS / "board-keys.js").read_bytes()),
         "/board.js": ("application/javascript; charset=utf-8", (ASSETS / "board.js").read_bytes()),
         "/board.css": ("text/css; charset=utf-8", (ASSETS / "board.css").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
@@ -345,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._json(401, {"error": "auth"})
             return
-        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest", TABS_CLOSE) and not self._operator():
+        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest", "/api/board/order", TABS_CLOSE) and not self._operator():
             return
         if self.path in OPERATOR_POSTS and self.path != "/api/operator/claim" and not self._operator():
             return
@@ -411,8 +416,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == TABS_CLOSE:  # 끝난 탭 닫기 (운영자만): 닫기 직전에 기준을 다시 확인, saved_writes 에 안 남김
                 self._json(200, finished_tabs_close(json.loads(body)))
                 return
-            # Whether a prompt was in view is not part of the message (top_message.check_decision): a retry may differ in it.
-            fingerprint = (self.path, hashlib.sha256(body.replace(b',"prompted":true', b"")).digest()) if request_id else None
+            # top_message.WRITER is not part of the message: a retry may differ in it.
+            fingerprint = (self.path, hashlib.sha256(re.sub(rb',"(?:prompted|sure)":true', b"", body)).digest()) if request_id else None
             previous = server.saved_writes.get(request_id)
             if previous is not None:
                 saved_fingerprint, result = previous
@@ -662,7 +667,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(HTTPServer):
     # A browser requests several assets at once. Keep DB writes serialized while multiple tabs load.
-    request_queue_size = 32
+    request_queue_size = 64
 
     def load_prs(self, repos):
         from stoner import pr_digest

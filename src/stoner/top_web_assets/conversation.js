@@ -7,20 +7,20 @@ const conversation = (() => {
       replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말", notAnswer: "위 질문의 답으로 가지 않습니다.", sentBeside: "말을 보냈습니다. 위 질문은 아직 답을 기다립니다.",
       closedQuestion: "요청이 닫히거나 교체됐습니다.", changes: n => "요청 이후 최근 활동 " + n + "건",
       checkDelivery: "전달 여부를 알 수 없습니다. 다시 보내기 전에 세션을 확인하세요.",
-      answer: "질문에 글로 답장", choiceApart: "여기 쓴 글은 메시지로 갑니다. 답은 위 보기에서 고르세요.", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
+      answer: "질문에 글로 답장", choiceApart: "여기 쓴 글은 메시지로 갑니다. 답은 위 보기에서 고르세요.", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "지금 일 다음에 하기", queued: "지금 일이 끝나면 시작",
       denied: "거부 전송", started: "시작됨", steered: "보완 전달", held: "보류", decided: "결정 전달", resolved: "요청 해소", declined: "거부", scoped: "범위 내 허용",
       completed: "명령 완료", failed: "명령 실패", turnDone: "작업 완료", turnStopped: "작업 중단",
       unverified: "발신 세션 미검증", replyStage: "응답", waiting: "Codex 응답 대기", historyLive: "임시 대화 · 서버를 종료하면 사라집니다.",
       revoke: "허용 철회", cancel: "예약 취소", scope: (cmd, n, end) => `${cmd} · ${n}회 남음 · ${end}까지`,
       turnChanged: "진행 중인 작업이 바뀌었습니다. 초안을 옮길지 확인하세요.", turnMove: "지금 작업으로 초안 옮기기",
-      disconnected: "Codex 연결 종료 · 전송할 수 없습니다.", queueHint: "지금 작업이 성공하면 다음 턴을 시작합니다.",
+      disconnected: "Codex 연결 종료 · 전송할 수 없습니다.", queueHint: "지금 작업이 성공하면 이어서 시작합니다.",
       write: "바로 답장을 입력하세요", to: "받는 세션", message: "메시지", reply: "답장", send: "보내기",
       note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 닫기",
       owner: "맡은 세션", noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 허락이나 거부가 되지 않습니다. 확인창에 따로 답하세요.",
       changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기", tooLong: (now, most) => `지금 ${now}자입니다. ${most}자까지 보낼 수 있습니다.`,
-      taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "저장됨 · 수신 미확인",
+      taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "보냄 · 아직 확인 안 됨",
       history: "최근 대화 · 공개 제목, 이 탭에서 보낸 글과 Top에 온 회신", me: "나", quote: "인용 답장", unquote: "인용 해제",
-      pending: "전달 대기", delivered: "전달 기록 있음", acknowledged: "수신 확인", answered: "회신 도착",
+      pending: "전달 대기", delivered: "전달됨", acknowledged: "확인함", answered: "회신 도착",
       expired: "전달 기한 만료", activity: "세션 소식", handoff: "작업 배정", other: "제목 없음",
       choose: "전송 방식을 선택하세요", retry: "저장 여부 미확인 · 같은 내용으로 재시도할 수 있습니다.",
       add: "기존 초안 아래에 보기 추가", more: n => `열린 요청 ${n}건 · 내 응답에서 모두 보기`,
@@ -32,20 +32,20 @@ const conversation = (() => {
       replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it", notAnswer: "This does not answer the question above.", sentBeside: "Sent. The question above still waits for an answer.",
       closedQuestion: "The request was closed or replaced.", changes: n => "Recent activity since this request (" + n + ")",
       checkDelivery: "Delivery is uncertain. Check the session before sending again.",
-      answer: "Type an answer", choiceApart: "Text here goes as a message. Pick the answer above.", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
-      denied: "Denial sent", started: "Started", steered: "Steer received", held: "Held", decided: "Decision sent", resolved: "Request resolved", declined: "Declined", scoped: "In scope",
-      completed: "Command completed", failed: "Command failed", turnDone: "Turn completed", turnStopped: "Turn stopped",
+      answer: "Type an answer", choiceApart: "Text here goes as a message. Pick the answer above.", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Add to the current work", queue: "Do after the current work", queued: "Starts after the current work",
+      denied: "Denial sent", started: "Started", steered: "Added", held: "Held", decided: "Decision sent", resolved: "Request resolved", declined: "Declined", scoped: "In scope",
+      completed: "Command completed", failed: "Command failed", turnDone: "Work completed", turnStopped: "Work stopped",
       unverified: "Unverified sender", replyStage: "Response", waiting: "Waiting for Codex", historyLive: "Temporary conversation · cleared when the server exits",
       revoke: "Revoke", cancel: "Cancel queued request", scope: (cmd, n, end) => `${cmd} · ${n} left until ${end}`,
-      turnChanged: "The active turn has changed. Review the draft before moving it.", turnMove: "Move draft to this turn",
-      disconnected: "Codex disconnected. Sending is disabled.", queueHint: "Starts another turn if the current turn succeeds.",
+      turnChanged: "The current work has changed. Review the draft before moving it.", turnMove: "Move draft to the current work",
+      disconnected: "Codex disconnected. Sending is disabled.", queueHint: "Starts when the current work succeeds.",
       write: "Type a reply", to: "Recipient", message: "Message", reply: "Reply", send: "Send",
       note: "Note for later", leave: "Leave note", shortcuts: "Enter send · Shift+Enter new line · Esc close",
       owner: "Session", noteHint: "Available at the session’s next activity without waking it.", blocked: "Messages cannot grant permission. Use the controls above.",
       changed: "The assignment or question changed. Your draft is safe.", move: "Move draft to new target", tooLong: (now, most) => `${now} characters. At most ${most} can be sent.`,
-      taskEnded: "This task has ended. Open the session for a new request.", saved: "Saved · awaiting receipt",
+      taskEnded: "This task has ended. Open the session for a new request.", saved: "Sent · not confirmed yet",
       history: "Recent conversation · public subjects, messages sent here and local replies", me: "Me", quote: "Quote", unquote: "Clear quote",
-      pending: "Queued", delivered: "Delivery recorded", acknowledged: "Acknowledged", answered: "Reply received",
+      pending: "Queued", delivered: "Delivered", acknowledged: "Seen", answered: "Reply received",
       expired: "Expired", activity: "Session update", handoff: "Assignment", other: "No subject",
       choose: "Delivery mode", retry: "Save not confirmed. Retry with the same content.",
       add: "Append to existing draft", more: n => `${n} open requests · View all responses`,
@@ -177,8 +177,9 @@ const conversation = (() => {
     const {draft} = current;
     draft.body = field.value;
     draft.closedAt = null;
+    draft.sure = false;
     // A bare "yes" written in front of a permission prompt must not be sent as a message, even when the prompt closes first.
-    draft.prompted = Boolean(draft.body.trim()) && (draft.prompted || current.row.ask?.kind === "permission" || Boolean(current.row.aside));
+    draft.prompted = Boolean(draft.body.trim()) && (draft.prompted || current.row.ask?.kind === "permission" || Boolean(current.row.permission));
     if (draft.agent && !draft.body.trim()) draft.payload = draft.signature = null;  // thrown away: the same words written later are another message
     draft.mode = mode.value;
     draft.feedback = "";
@@ -632,7 +633,8 @@ const conversation = (() => {
     try {
       const path = direct ? row.ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer` :
         row.managed ? "/api/codex" : "/api/messages";
-      const {ok, status, result} = await postWrite(path, draft.prompted && !direct && draft.mode !== "answer" ? {...payload, prompted: true} : payload, draft.request);
+      const {ok, status, result} = await postWrite(path, direct || draft.mode === "answer" ? payload :
+        {...payload, ...draft.prompted && {prompted: true}, ...draft.sure && {sure: true}}, draft.request);
       if (!direct) draft.uncertain = status >= 500;
       draft.error = !ok || (direct && !result.answered);
       if (direct) {
@@ -651,7 +653,7 @@ const conversation = (() => {
         if (!row.managed) originals.set(result.id, {body:payload.body, key});
         if (originals.size > 100) originals.delete(originals.keys().next().value);
         draft.body = "";
-        draft.prompted = false;
+        draft.prompted = draft.sure = false;
         draft.quote = draft.request = draft.signature = draft.suggestion = null;
         draft.savedId = result.id;
         atEnd = true;  // the next refresh shows what was just sent
@@ -668,8 +670,9 @@ const conversation = (() => {
         if (["decideInPrompt", "promptClosed"].includes(result.error)) {
           draft.prompted = result.error === "decideInPrompt";  // once it is closed, the same words again are a message
           draft.payload = draft.signature = null;
-          if (!draft.prompted) draft.closedAt = Date.now();
+          if (!draft.prompted) Object.assign(draft, {closedAt: Date.now(), sure: true});
         }
+        if (result.error === "maybeDecision") Object.assign(draft, {sure: true, payload: null, signature: null, closedAt: Date.now()});
         draft.feedback = words()[result.error] || words().saveFailed;
       }
     } catch {

@@ -72,6 +72,33 @@ def test_scrub_cases():
     assert s(once) == once  # 두 번 가려도 같음 (읽을 때 다시 가림)
 
 
+SECRET, COMMIT = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "e4ac9093a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+
+@pytest.mark.parametrize("text", [
+    "The AWS secret access key is {}.", "AWS 비밀 키는 {}입니다", "AKIAIOSFODNN7EXAMPLE {}", "AKIAIOSFODNN7EXAMPLE:{}", "key AKIAIOSFODNN7EXAMPLE\nsecret {}",
+    "I put {} there. It is the secret access key of the build.", "aws_secret_access_key={}", "액세스 키 {}"])
+def test_an_aws_secret_is_hidden_beside_its_name(text):
+    from stoner import shellmask
+    for shown in (incident.scrub_credentials(text.format(SECRET)), shellmask.hide(text.format(SECRET)).text, shellmask.hide_data(text.format(SECRET)).text):
+        assert SECRET not in shown and SECRET[20:] not in shown and "[가림]" in shown
+    assert incident.scrub_credentials(incident.scrub_credentials(text.format(SECRET))) == incident.scrub_credentials(text.format(SECRET))
+
+
+@pytest.mark.parametrize("text", [
+    f"The aws secret key page is merged as {COMMIT}.", f"AKIA keys are gone since {COMMIT}", f"git show {COMMIT.upper()} # aws secret", f"commit {COMMIT}",
+    f"{SECRET} is a sample without a name", f"aws secret page: {SECRET}{SECRET}", f"aws secret page: src/{SECRET}", "aws secret page: src/components/board/cards/Stopped/index"])
+def test_a_commit_and_other_long_words_are_not_taken_for_an_aws_secret(text):
+    from stoner import shellmask
+    assert incident.aws_secrets(text) == [] and incident.scrub_credentials(text) == text and shellmask.hide(text).text == text
+
+
+def test_an_aws_secret_in_another_command_than_its_key_id_is_hidden():
+    from stoner import shellmask
+    shown = shellmask.hide(f"export A=AKIAIOSFODNN7EXAMPLE; ./deploy {SECRET} && git show {COMMIT}")
+    assert SECRET not in shown.text and "AKIA" not in shown.text and COMMIT in shown.text and "./deploy" in shown.text
+
+
 def test_slow_floor_threshold_and_setting(conn):
     assert not incident.check_slow("hook", 150)           # 바닥 아래: 설정도 안 읽음
     assert not incident.check_slow("hook", 700)           # 기본 800ms 아래

@@ -13,6 +13,7 @@ const AGENTS: [&str; 3] = ["claude", "codex", "gemini"];
 /// hook timeout(설치값)보다 먼저 스스로 끝내기 위한 여유 (adapters.WAIT_MARGIN_SEC)
 const WAIT_MARGIN_SEC: f64 = 60.0;
 const POLL_SEC: f64 = 3.0;
+const DISPATCHER_POLL_SEC: f64 = 0.3; // adapters.DISPATCHER_POLL_SEC
 /// hooks_install.WAIT_TIMEOUT 과 같음
 const DEFAULT_TIMEOUT_SEC: i64 = 7 * 86400;
 
@@ -97,6 +98,13 @@ fn batch_delay(
         }
         until = until.min(at);
     }
+    if is_dispatcher(conn, session_id)? {
+        return Ok(until - now);
+    }
+    Ok(0.0)
+}
+
+fn is_dispatcher(conn: &Connection, session_id: &str) -> Result<bool, Delegate> {
     let role: Option<String> = conn
         .query_row(
             "SELECT session_id FROM session_role WHERE role = 'dispatcher'",
@@ -104,12 +112,58 @@ fn batch_delay(
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(sid) = role {
-        if db::resolve_session(conn, &sid)? == session_id {
-            return Ok(until - now);
-        }
+    Ok(match role {
+        Some(sid) => db::resolve_session(conn, &sid)? == session_id,
+        None => false,
+    })
+}
+
+// adapters._seen: (changes when another connection commits, last message row)
+fn seen(conn: &Connection) -> Result<(i64, i64), Delegate> {
+    let version = conn
+        .prepare_cached("PRAGMA data_version")?
+        .query_row([], |row| row.get(0))?;
+    let last = conn
+        .prepare_cached("SELECT COALESCE(max(rowid), 0) FROM message")?
+        .query_row([], |row| row.get(0))?;
+    Ok((version, last))
+}
+
+// adapters._nap: the dispatcher rests less when a message arrived that may be its own.
+// Without `mail` it waits for the end of the turn, so any change counts.
+fn nap(
+    conn: &Connection,
+    session_id: &str,
+    poll: f64,
+    mut before: (i64, i64),
+    mail: bool,
+) -> Result<(), Delegate> {
+    if !is_dispatcher(conn, session_id)? {
+        std::thread::sleep(Duration::from_secs_f64(poll));
+        return Ok(());
     }
-    Ok(0.0)
+    let end = std::time::Instant::now() + Duration::from_secs_f64(poll);
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_secs_f64(DISPATCHER_POLL_SEC)));
+        let now = seen(conn)?;
+        if now.0 != before.0
+            && (!mail
+                || now.1 != before.1
+                    && conn
+                        .prepare_cached(
+                            "SELECT 1 FROM message WHERE rowid > ? AND to_type <> 'channel' \
+                             AND NOT (to_type = 'session' AND to_value <> ?) LIMIT 1",
+                        )?
+                        .exists(params![before.1, session_id])?)
+        {
+            return Ok(());
+        }
+        before = now;
+    }
 }
 
 fn poll_mail(
@@ -128,13 +182,14 @@ fn poll_mail(
         .optional()
     };
     while stoner_native::now() < deadline {
+        let before = seen(conn)?; // before the check, so that a commit during it is seen
         let (current, stopped) = waiter(conn)?.unwrap_or_default();
         if current.as_deref() != Some(token) {
             return Ok(0);
         }
         // The parallel Stop hook has not necessarily committed the turn boundary yet.
         if !stopped {
-            std::thread::sleep(Duration::from_secs_f64(poll));
+            nap(conn, session_id, poll, before, false)?;
             continue;
         }
         let now = stoner_native::now();
@@ -203,7 +258,7 @@ fn poll_mail(
             );
             return Ok(2);
         }
-        std::thread::sleep(Duration::from_secs_f64(poll));
+        nap(conn, session_id, poll, before, true)?;
     }
     Ok(0)
 }

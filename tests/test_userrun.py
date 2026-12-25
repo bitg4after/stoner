@@ -1884,6 +1884,7 @@ def test_cli_request_list_show(env, monkeypatch, capsys):
     out = capsys.readouterr().out
     run_id = re.search(r"#(\w{6}) 등록함", out).group(1)
     assert "에이전트는 코드를 볼 수 없고" in out
+    assert "(10분 뒤)" in out and "대신" not in out
     assert (row(env, run_id)["requester"], row(env, run_id)["expires_at"] - row(env, run_id)["created_at"]) == ("agent-1", 600)
     code = announce(env)
     monkeypatch.setattr(sys, "argv", ["stoner", "run", "list"])
@@ -3833,3 +3834,14 @@ def test_replacing_its_own_request_does_not_tell_the_session_to_ask_first(env, m
     assert new["requester"] == "agent-1"
     got = env.conn.execute("SELECT body, priority FROM message WHERE sender = 'stoner' AND to_value = 'agent-1' ORDER BY rowid").fetchall()[n:]
     assert len(got) == 1 and "할 일 없음" in got[0][0] and "물을 것" not in got[0][0] and got[0][1] == "normal"
+
+
+def test_cli_request_tells_when_the_lifetime_is_shortened(env, monkeypatch, capsys):
+    with store.connect() as conn:
+        store.set_setting(conn, userrun.TTL_KEY, "7200")
+    monkeypatch.setattr(sys, "argv", ["stoner", "run", "request", str(script(env)), "--summary", "x", "--ttl", "5h"])
+    cli.main()
+    out = capsys.readouterr().out
+    run_id = re.search(r"#(\w{6}) 등록함", out).group(1)
+    when = time.strftime("%m-%d %H:%M", time.localtime(row(env, run_id)["expires_at"]))
+    assert f"--ttl 5시간 대신 2시간 뒤인 {when} 에 만료됨" in out

@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
 from contextlib import closing
 
@@ -102,6 +103,23 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
     return ref
 
 
+ORDER_MAX = 2000  # cards of the backlog that keep the place that the user gave them
+
+
+def _board_order(conn, payload: dict) -> dict:
+    """What to do first, as the user put it. An order only: nothing is handed out and no task changes."""
+    ids = payload.get("order")
+    if set(payload) != {"order"} or not isinstance(ids, list) or not 0 < len(ids) <= ORDER_MAX or len({str(key) for key in ids}) != len(ids) or not all(
+            isinstance(key, str) and re.fullmatch(r"(?:task:[1-9][0-9]{0,18}|goal:\S{1,64})", key) for key in ids):
+        raise ValueError
+    # The page sends one group of the column. The others keep their order behind it. What is done gives its place up: a list that
+    # only grows would push open work out at its end, and that would come back at the top as new.
+    gone = {f"task:{tid}" for (tid,) in conn.execute(f"SELECT id FROM task WHERE state IN ({','.join('?' * len(tasks.DONE_STATES))})", tasks.DONE_STATES)}
+    rest = [key for key in tasks.backlog_order(conn) if key not in {*ids, *gone}]
+    store.set_setting(conn, tasks.BACKLOG_ORDER, json.dumps([*ids, *rest][:ORDER_MAX], ensure_ascii=False))
+    return {"order": len(ids)}
+
+
 def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
     """내 답 필요: 할 일을 맡은 세션이 기다리는 확인에 답함 (채널 버튼·답과 같은 remote 경로·검사).
     권한은 y(허용)·n(거부). 위험 확인을 허용하려면 confirm 에 '허용' 을 한 번 더 받음. 권한 답은 event_log 에 남김.
@@ -153,19 +171,14 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError
-        from stoner import top_web_data
+        from stoner import top_risk, top_web_data
         if answer == "y" and top_web_data.unread(row):
             raise Rejected(403, "permissionAtTerminal")
         # A risky command, or one with a hidden part, takes two steps, as in the channels (hiddenask).
-        if answer == "y" and (row["danger"] or top_web_data._shown(row)[2]) and payload.get("confirm", "").strip() not in ("허용", "allow"):
+        if answer == "y" and top_risk.needs_word(top_web_data._request(row)) and not top_risk.given(payload):
             raise Rejected(400, "confirmDanger")
         result = report(remote._answer(conn, row, answer, now, source="web")[0])
-        what = top_web_data._shown(row)[0][:200]  # as the person who allowed it read it
-        conn.execute(
-            "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
-            (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
-             json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "work": work, "answer": answer,
-                         "danger": row["danger"], "result": result["result"], "answered": result["answered"]}, ensure_ascii=False)))
+        _log_permission(conn, row, answer, result, now, ref, work)
         return result
     if row["danger"]:
         raise Rejected(403, "permissionAtTerminal")
@@ -180,6 +193,16 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'web_answer', '', ?, 'web')",
                      (now, json.dumps({"token": row["token"], "session": row["session_id"], "work": work})))
     return result
+
+
+def _log_permission(conn, row, answer: str, result: dict, now: float, ref, work) -> None:
+    from stoner import top_web_data
+    what = top_web_data._shown(row)[0][:200]  # as the person who allowed it read it
+    conn.execute(
+        "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
+        (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
+         json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "work": work, "answer": answer,
+                     "danger": row["danger"], "result": result["result"], "answered": result["answered"]}, ensure_ascii=False)))
 
 
 def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> int:
@@ -219,8 +242,8 @@ def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> i
 
 
 def _message(conn, payload: dict, now: float, request_id=None):
-    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "aside", "prompted"} != {"to", "subject", "body"} \
-            or payload.get("prompted", True) is not True:
+    if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "aside", *top_message.WRITER} != {"to", "subject", "body"} \
+            or any(payload.get(key, True) is not True for key in top_message.WRITER):
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
     reply_to, bound, quote = payload.get("replyTo"), payload.get("binding"), payload.get("quote")
@@ -245,10 +268,10 @@ def _message(conn, payload: dict, now: float, request_id=None):
         from stoner import top_web_data
         aside = "aside" in payload
         # The agent would take "yes, looks good" for the answer to what it is asking.
-        title = subject.strip() or (top_web_data.t("지금 묻고 있는 것의 답이 아님") if aside and top_web_data.asking(conn, recipient, now) else None)
+        title = subject.strip() or (top_message.not_the_answer() if aside and top_web_data.asking(conn, recipient, now) else None)
         return top_message.send(conn, recipient, body, now, subject=title, reply_to=reply_to, bound=bound, quote=quote,
                                 note=payload.get("mode") == "note", receipt=receipt, wait_since=since, aside=aside,
-                                prompted="prompted" in payload)
+                                prompted="prompted" in payload, sure="sure" in payload)
     return _enqueue(conn, payload, now, request_id, send, bound is not None or since is not None)
 
 
@@ -256,7 +279,7 @@ def _enqueue(conn, payload, now, request_id, send, pinned):
     # The HTTP server's short cache can be evicted or restarted. Keep the receipt with the message,
     # without copying its contents to the event stream. BEGIN IMMEDIATE serializes competing retries.
     if request_id:
-        digest = hashlib.sha256(json.dumps({k: v for k, v in payload.items() if k != "prompted"}, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps({k: v for k, v in payload.items() if k not in top_message.WRITER}, sort_keys=True).encode()).hexdigest()
         saved = conn.execute("SELECT payload FROM event_log WHERE ts>=? AND kind='top_message' AND source='web' "
                              "AND summary=? ORDER BY ts DESC LIMIT 1", (now - 86400, request_id)).fetchone()
         if saved:
@@ -268,6 +291,8 @@ def _enqueue(conn, payload, now, request_id, send, pinned):
         mid, wake = send((request_id, digest) if request_id else None)
     except top_message.PromptClosed:
         raise Rejected(409, "promptClosed") from None
+    except top_message.MaybeDecision:
+        raise Rejected(409, "maybeDecision") from None
     except top_message.DecideInPrompt:
         raise Rejected(409, "decideInPrompt") from None
     except top_message.StaleTarget:
@@ -329,8 +354,8 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     기록(event_log)·알림만 짧은 트랜잭션으로 남김.
     쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
     dispatcher·보호 중인 세션 탭에는 넣지 않음."""
-    from stoner import answered, guard, remote, tabscreen
-    if payload.keys() - {"waitSince"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in ("hash", "key")):
+    from stoner import answered, guard, remote, tabscreen, top_risk, top_web_data
+    if payload.keys() - {"waitSince", "confirm"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in payload.keys() - {"waitSince"}):
         raise ValueError
     if "waitSince" in payload and type(payload["waitSince"]) not in (float, int):
         raise ValueError
@@ -352,22 +377,44 @@ def _screen_keys(sid: str, payload: dict) -> dict:
             "AND reason IN ('permission','question') AND since=?", (sid, payload["waitSince"]),
         ).fetchone():
             raise Rejected(409, "targetChanged")
-        result = tabscreen.press(conn, sid, payload["hash"], key)
+        result = tabscreen.press(conn, sid, payload["hash"], key, top_risk.given(payload))
+        row, prompt = result.pop("row", None), result.pop("prompt", None)
+        asked = (top_web_data.command_text if result.pop("recorded", False) else top_web_data.screen_text)(result.pop("asked", ""))
+        now = time.time()
+        if tried := result.pop("tried", None):  # on record as an answer that did not go in, and the dispatcher hears of it
+            with conn:
+                conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'web_screen_key', ?, ?, 'web')",
+                             (now, "웹 탭 화면의 답: 전하지 못함", json.dumps({"session": sid, "key": key, "answer": tried, "answered": False,
+                                                                    "result": result["result"]}, ensure_ascii=False)))
+                answered.announce(conn, sid, "screen", remote._answer_label({"kind": "permission"}, tried), result["result"], now, what=asked, entered=False)
         if not result["sent"]:
             return result
-        now = time.time()
         label = key
         with conn:
-            conn.execute(
+            event = conn.execute(
                 "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "
                 "VALUES (?, NULL, 'web_screen_key', ?, ?, 'web')",
                 (now, f"웹 탭 화면에서 키: {label}", json.dumps({
-                    "session": sid, "key": label, **({"decision": result["decision"], "wait": payload.get("waitSince")} if "decision" in result else {}),
-                }, ensure_ascii=False)))
+                    "session": sid, "key": label,
+                    # The answer to a prompt that has no record of its own (top_history.given).
+                    **({"decision": result["decision"], "answer": result["decision"], "wait": payload.get("waitSince"), "asked": asked[:500],
+                        "work": tasks.current(conn, sid)} if "decision" in result and not row else {}),
+                    **({"prompt": prompt, "until": now + tabscreen.CLEAR_FOR} if prompt else {}),
+                }, ensure_ascii=False))).lastrowid
             if key not in ("up", "down"):  # Keep an audit row for navigation without waking anyone.
                 said = remote._answer_label({"kind": "permission"}, result["decision"]) if "decision" in result else label
-                answered.announce(conn, sid, "screen", said, result["result"], now)
+                answered.announce(conn, sid, "screen", said, result["result"], now,
+                                  what=" ".join(filter(None, (row["tool_name"], remote.shown(row)))) if row else asked)
+            if row:
+                _log_permission(conn, row, result["decision"], {**result, "answered": True}, now, None, tasks.current(conn, sid))
+    if prompt:
+        _follow(db, event, sid)
     return result
+
+
+def _follow(db, event: int, sid: str) -> None:
+    from stoner import tabscreen
+    threading.Thread(target=tabscreen.follow, args=(db, event, sid), daemon=True).start()
 
 
 def _focus(sid: str, payload: dict) -> dict:
@@ -400,7 +447,8 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     if dispatch_note:
         path = "/api/memos"
     match = re.fullmatch(r"/api/(tasks|memos|messages|settings|dispatcher)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
-    if not match and not session:
+    board = path == "/api/board/order"
+    if not match and not session and not board:
         raise Rejected(404, "missingRow")
     view, row_id, state_route = match.groups() if match else ("sessions", None, None)
     if (view == "tasks" and row_id is None) or (view in ("messages", "settings", "dispatcher") and row_id) or (state_route and view != "tasks"):
@@ -413,6 +461,8 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
         now = time.time()
+        if board:
+            return _board_order(conn, payload)
         if session and session[2] == "review":
             from stoner import remote
             if set(payload) != {"since"} or type(payload["since"]) not in (float, int):

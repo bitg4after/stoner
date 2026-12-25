@@ -10,13 +10,14 @@ from pathlib import Path
 from queue import Empty, Queue
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import threading
 import time
 
-from stoner import codex_telegram as rpc, guard_exception, i18n, incident, readonly, top_message, top_web, top_web_write
+from stoner import codex_telegram as rpc, guard_exception, i18n, incident, readonly, top_message, top_risk, top_web, top_web_write
 
 t = i18n.translator(
     {
@@ -30,7 +31,7 @@ t = i18n.translator(
 ENDPOINT = "/api/codex"
 SCOPE_TTL = 15 * 60
 SCOPE_USES = 3
-ASK_FIELDS = ("token", "kind", "summary", "options", "details", "other", "tool", "path", "repeatable", "cancelsTurn", "until")
+ASK_FIELDS = ("token", "kind", "summary", "options", "details", "other", "tool", "path", "repeatable", "cancelsTurn", "until", "danger", "unknown")
 
 
 def repeatable(command, cwd):
@@ -126,12 +127,16 @@ class Thread:
         if data.keys() == {"token", "text"} and all(isinstance(v, str) for v in data.values()):
             item = self._answer(data["token"], "text", text=data["text"].strip())
             return {"id": item["id"]}
-        if data.keys() == {"token", "answer"} and all(isinstance(v, str) for v in data.values()):
+        if data.keys() - {"confirm"} == {"token", "answer"} and all(isinstance(v, str) for v in data.values()):
             if data["answer"] == "scoped":
                 raise ValueError
+            card = self.pending.get(data["token"])
+            if card and card["kind"] == "permission" and data["answer"] != "n" and top_risk.needs_word(card) and not top_risk.given(data):
+                raise top_web_write.Rejected(400, "confirmDanger")
             self._answer(data["token"], data["answer"])
             return {"id": self.thread, "result": "✓"}
-        if data.keys() - {"prompted"} != {"to", "turn", "generation", "mode", "body"} or data.get("prompted", True) is not True:
+        if data.keys() - {*top_message.WRITER} != {"to", "turn", "generation", "mode", "body"} \
+                or any(data.get(key, True) is not True for key in top_message.WRITER):
             raise ValueError
         if type(data["generation"]) is not int or any(data[k] != v for k, v in self.target().items()) or self.requests:
             stale()
@@ -143,11 +148,14 @@ class Thread:
                 raise top_web_write.Rejected(409, "decideInPrompt")
             if "prompted" in data:
                 raise top_web_write.Rejected(409, "promptClosed")
+        elif "sure" not in data and top_message.brief(body.strip()) and any(card["kind"] == "permission" for card in self.pending.values()):
+            raise top_web_write.Rejected(409, "maybeDecision")
         can_start = not self.turn and (mode == "start" or (mode == "plan" and self.model))
         can_steer = mode == "steer" and self.turn and not self.pending
         if mode == "queue" and self.turn and not self.queued:
             item = self._record(body, "queued", True)
-            self.queued = (item, body)
+            asked = any(card["kind"] == "permission" for card in self.pending.values())  # it is read after the answer, also after a denial
+            self.queued = (item, f"[{top_message.not_the_answer()}]\n{body}" if asked else body)
         elif can_start or can_steer:
             item = self._record(body, "pending", True)
             self._turn(item, body, steer=mode == "steer", plan=mode == "plan")
@@ -236,6 +244,7 @@ class Thread:
                 negative=negative,
                 cancelsTurn=negative == "cancel",
                 options=[],
+                **top_risk.of_command("Bash", command if isinstance(command, str) else shlex.join(command), self.cwd),
             )
         elif method == rpc.QUESTION:
             question = rpc.question_preview(params, self.thread, self.turn)
