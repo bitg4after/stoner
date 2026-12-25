@@ -207,6 +207,7 @@ def listen_clock(monkeypatch):
         elapsed[0] += seconds
 
     monkeypatch.setattr(install, "time", SimpleNamespace(time=time.time, monotonic=lambda: elapsed[0], sleep=sleep))
+    monkeypatch.setattr(lifecycle, "time", install.time)
     monkeypatch.setattr(install.proc, "start_id", lambda pid: str(time.time()))
 
 
@@ -1048,6 +1049,97 @@ def test_brew_update_rejects_unverified_listener(fake_homebrew, monkeypatch, unc
     monkeypatch.setenv("TEST_STALE_LISTEN", "1")
     assert lifecycle.update() != 0
     assert "doctor --compact" not in calls.read_text()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+@pytest.mark.parametrize("loaded", [True, False])
+@pytest.mark.parametrize("changed", [True, False])
+@pytest.mark.parametrize("outcome", ["success", "timeout", "failure"])
+def test_brew_listener_rollback(fake_homebrew, monkeypatch, capfd, loaded, changed, outcome):
+    exe, _, _, plists, *_ = fake_homebrew
+    prefix = exe.parents[1]
+    old = prefix.resolve()
+    new = old.with_name("0.2.3")
+    monkeypatch.setattr(lifecycle, "_brew_registrations", lambda *_: None)
+    monkeypatch.setattr(sys, "prefix", str(old / "libexec"))
+    monkeypatch.setattr(install, "code_identity", lambda: {"version": "old", "module": str(prefix / "libexec/stoner")})
+    brew = str(prefix.parents[1] / "bin/brew")
+    if not changed:
+        assert lifecycle._brew_update_locked(brew, prefix, False) == 0
+    before = plists[1].read_bytes()
+    if not loaded:
+        monkeypatch.setenv("TEST_UNLOADED_LABEL", install.LISTEN_LABEL)
+    shutil.copytree(old, new)
+    starts = []
+    run = subprocess.run
+
+    def launch(argv, *args, **kwargs):
+        if argv[0] == "/bin/launchctl" and argv[-1].endswith((install.LISTEN_LABEL, plists[1].name)):
+            if argv[1] in ("kickstart", "bootstrap"):
+                starts.append((prefix.resolve(), argv[1]))
+                if prefix.resolve() == new and outcome == "failure":
+                    raise OSError("start failed")
+            if prefix.resolve() == old or outcome == "timeout":
+                monkeypatch.setenv("TEST_STALE_LISTEN", "1")
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    capfd.readouterr()
+    assert lifecycle._brew_update_locked(brew, prefix, False) == int(outcome != "success")
+    output = capfd.readouterr()
+    assert starts[0] == (new, "kickstart" if loaded and not changed else "bootstrap")
+    if outcome == "success":
+        assert len(starts) == 1 and "Homebrew update complete" in output.out
+    else:
+        assert prefix.resolve() == old and plists[1].read_bytes() == before
+        assert starts[1:] == [(old, "kickstart" if loaded and not changed else "bootstrap")]
+        assert "Homebrew update failed" in output.err and "Verified the previous listener restarted" in output.err
+        assert "stoner install-listen" not in output.err
+    assert install.time.monotonic() <= 90
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+def test_brew_missing_registration_during_rollback_and_failed_recovery(fake_homebrew, monkeypatch, capfd):
+    exe, _, calls, plists, *_ = fake_homebrew
+    prefix = exe.parents[1]
+    brew = str(prefix.parents[1] / "bin/brew")
+    monkeypatch.setattr(lifecycle, "_brew_registrations", lambda *_: None)
+    assert lifecycle._brew_update_locked(brew, prefix, False) == 0
+    old = prefix.resolve()
+    shutil.copytree(old, old.with_name("0.2.3"))
+    calls.write_text("")
+    capfd.readouterr()
+    monkeypatch.setenv("TEST_STALE_LISTEN", "1")
+    run = subprocess.run
+
+    def missing_on_rollback(argv, *args, **kwargs):
+        if prefix.resolve() == old and argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith(install.LISTEN_LABEL):
+            monkeypatch.setenv("TEST_UNLOADED_LABEL", install.LISTEN_LABEL)
+            monkeypatch.setattr(subprocess, "run", run)
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", missing_on_rollback)
+    start = install.time.monotonic()
+    assert lifecycle._brew_update_locked(brew, prefix, False) == 1
+    assert f"bootstrap gui/{os.getuid()} {plists[1]}" in calls.read_text()
+    assert "stoner install-listen --channel telegram" in capfd.readouterr().err
+    assert install.time.monotonic() - start <= 90
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+@pytest.mark.parametrize("bad", ["missing", "empty", "malformed"])
+def test_brew_skips_unreadable_listen_channel(fake_homebrew, monkeypatch, capfd, bad):
+    exe, _, calls, plists, *_ = fake_homebrew
+    prefix = exe.parents[1]
+    monkeypatch.setattr(lifecycle, "_brew_registrations", lambda *_: None)
+    data = plistlib.loads(plists[1].read_bytes())
+    data["ProgramArguments"] = [str(exe), "listen"] + (["--channel", ""] if bad == "empty" else [])
+    before = b"broken" if bad == "malformed" else plistlib.dumps(data)
+    plists[1].write_bytes(before)
+    assert lifecycle._brew_update_locked(str(prefix.parents[1] / "bin/brew"), prefix, False) == 0
+    assert plists[1].read_bytes() == before
+    assert install.LISTEN_LABEL not in calls.read_text()
+    assert "Skipping listen" in capfd.readouterr().err
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")

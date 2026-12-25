@@ -12,7 +12,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from stoner import codex_config, distribution, guard_exception, hooks_install, i18n, install, store, userrun
+from stoner import channels, codex_config, distribution, guard_exception, hooks_install, i18n, install, store, userrun
 from stoner.proc import run
 
 _EN = {
@@ -23,6 +23,9 @@ _EN = {
         "Homebrew change cancelled: run stoner update yourself in a regular terminal ({reason})",
     "listen 을 다시 올리지 못함: {error} — `stoner install-listen` 으로 다시 등록":
         "Could not start listen again: {error} — re-register with `stoner install-listen`",
+    "경고: 채널을 읽을 수 없어 listen 확인을 건너뜀 ({plist})":
+        "Warning: Skipping listen verification because the channel could not be read ({plist})",
+    "이전 listen 다시 시작 확인": "Verified the previous listener restarted",
     "Homebrew 전환 완료": "Switched to Homebrew",
     "Homebrew 업데이트 완료": "Homebrew update complete",
     "Homebrew 업데이트 실패: {error}": "Homebrew update failed: {error}",
@@ -311,10 +314,21 @@ def _ensure_listen() -> None:
               file=sys.stderr)
 
 
+def _restore_listen(domain: str, channel: str, limit: float) -> None:
+    """The previous plist and keg links are back. A loaded job can still be running the failed keg."""
+    try:
+        loaded, pid = install._listen_status(f"{domain}/{install.LISTEN_LABEL}", channel, launchctl="/bin/launchctl")
+        install._start_listen(domain, channel, pid, kick=loaded, launchctl="/bin/launchctl", limit=limit)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        install._listen_failure(channel, exc)
+    else:
+        print(t("이전 listen 다시 시작 확인"), file=sys.stderr)
+
+
 def _restore(action, *args, **kwargs) -> None:
     try:
         action(*args, **kwargs)
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         print(t("이전 등록 복구 실패: {error}", error=exc), file=sys.stderr)
 
 
@@ -373,15 +387,21 @@ def _brew_registrations(exe: Path, env: dict[str, str], rollback: ExitStack) -> 
             raise ValueError(f"{codex}: stoner MCP")
 
 
-def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, restart: ExitStack) -> None:
+def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, restart: ExitStack, listen: ExitStack) -> None:
     if sys.platform != "darwin":
         return
     domain = f"gui/{os.getuid()}"
-    for label in (install.LABEL, install.LISTEN_LABEL, install.WATCHDOG_LABEL, install.REMINDERS_LABEL,
-                  install.report_label("daily"), install.report_label("weekly")):
+    # Handle listen last so other agents cannot consume its recovery window.
+    for label in (install.LABEL, install.WATCHDOG_LABEL, install.REMINDERS_LABEL,
+                  install.report_label("daily"), install.report_label("weekly"), install.LISTEN_LABEL):
         plist = install.LAUNCH_AGENTS / f"{label}.plist"
         if not plist.is_file():
             continue
+        if label == install.LISTEN_LABEL:
+            channel = install.listen_plist_channel()
+            if channel not in channels.NAMES:
+                print(t("경고: 채널을 읽을 수 없어 listen 확인을 건너뜀 ({plist})", plist=plist), file=sys.stderr)
+                continue
         before = plist.read_bytes()
         data = plistlib.loads(before)
         args = data["ProgramArguments"]
@@ -397,34 +417,34 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, r
             env.setdefault(key, value)
         if label == install.LISTEN_LABEL:
             data.setdefault("ProcessType", install.LISTEN_PROCESS_TYPE)  # 예전 등록에는 없음. 직접 고른 값은 둠
-            channel = install.listen_plist_channel()
-            if not channel:
-                raise ValueError(plist)
+            limit = time.monotonic() + 2 * install.LISTEN_READY_SEC
             # The updater still imports the previous keg. Ask the newly linked Python what listen will load.
             python = exe.parents[1] / "libexec/bin/python"
             expected = json.loads(subprocess.check_output(
                 [str(python), "-I", "-c", "import json; from stoner.install import code_identity; print(json.dumps(code_identity()))"],
                 text=True, timeout=10))
             loaded, old_pid = install._listen_status(service, channel, launchctl="/bin/launchctl")
+            listen.pop_all()  # Replace the early-failure registration check with a verified restart.
+            restart.callback(_restore_listen, domain, channel, limit)
         else:
             loaded = subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0
         changed = data != plistlib.loads(before)
         if changed:
             if loaded:
-                subprocess.run(["/bin/launchctl", "bootout", service], check=True)
-                restart.callback(_restore, _bootstrap, domain, label, plist)
+                if label == install.LISTEN_LABEL:
+                    subprocess.run(["/bin/launchctl", "bootout", service], check=True, timeout=10)
+                else:
+                    subprocess.run(["/bin/launchctl", "bootout", service], check=True)
+                    restart.callback(_restore, _bootstrap, domain, label, plist)
             rollback.callback(_restore, plist.write_bytes, before)
             plist.write_bytes(plistlib.dumps(data))
         if label == install.LISTEN_LABEL:
             # Keep an unchanged registration, but verify even a previously unloaded job.
             if changed or not loaded:
-                rollback.callback(_restore, subprocess.run, ["/bin/launchctl", "bootout", service], capture_output=True)
-            try:
-                install._start_listen(domain, channel, old_pid, kick=loaded and not changed,
-                                      expected=expected, launchctl="/bin/launchctl")
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                install._listen_failure(channel, exc)
-                raise
+                rollback.callback(_restore, subprocess.run, ["/bin/launchctl", "bootout", service], capture_output=True, timeout=10)
+            # Leave 35s for rollback, including launchd’s 30s throttle on a quick restart.
+            install._start_listen(domain, channel, old_pid, kick=loaded and not changed,
+                                  expected=expected, launchctl="/bin/launchctl", limit=limit - 35)
         elif changed and loaded:
             _bootstrap(domain, label, plist)
             rollback.callback(_restore, subprocess.run, ["/bin/launchctl", "bootout", service], check=True)
@@ -493,7 +513,8 @@ def _brew_update_locked(brew: str, prefix: Path | None, migrating: bool) -> int:
             except BlockingIOError:
                 print(t("Homebrew 업데이트가 이미 진행 중"), file=sys.stderr)
                 return 1
-            restart.callback(_ensure_listen)  # On failure, check after rollback and before releasing the lock.
+            listen = restart.enter_context(ExitStack())
+            listen.callback(_ensure_listen)  # On failure, check after rollback and before releasing the lock.
             paths = {}
             if os.environ.get("STONER_HOME") or store.stoner_home() != lock_dir:
                 paths["STONER_HOME"] = str(store.stoner_home().resolve())
@@ -509,7 +530,7 @@ def _brew_update_locked(brew: str, prefix: Path | None, migrating: bool) -> int:
             exe = prefix / "bin/stoner"
             env = {**os.environ, **paths}
             _brew_registrations(exe, env, rollback)
-            _brew_launch_agents(exe, paths, rollback, restart)
+            _brew_launch_agents(exe, paths, rollback, restart, listen)
             link = link_path()
             if migrating and link.is_symlink() and link.resolve() == (venv_dir() / "bin/stoner").resolve():
                 link.unlink()

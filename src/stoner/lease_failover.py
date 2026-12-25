@@ -781,11 +781,9 @@ def _resume_answered(conn, now: float) -> None:
         "JOIN delivery d ON d.message_id=r.id AND d.session_id=a.session_id "
         "WHERE q.reply_to=a.handoff_id AND q.kind='reply' AND q.sender=a.session_id AND q.to_type='session' "
         "AND r.kind='reply' AND r.sender=q.to_value AND r.to_type='session' AND r.to_value=a.session_id "
-        # Manual waits have no question ID of their own. Prefer the open prompt, then the worker's latest direct reply.
+        # Without a prompt ID, a later progress reply must not hide the question.
         "AND q.created_at>=a.assigned_at AND q.id=COALESCE("
-        "(SELECT w.reply_id FROM session_wait w WHERE w.session_id=a.session_id AND w.cleared_at IS NULL), "
-        "(SELECT last.id FROM message last WHERE last.reply_to=a.handoff_id AND last.kind='reply' "
-        "AND last.sender=a.session_id AND last.to_type='session' ORDER BY last.created_at DESC, last.rowid DESC LIMIT 1)) "
+        "(SELECT w.reply_id FROM session_wait w WHERE w.session_id=a.session_id AND w.cleared_at IS NULL), q.id) "
         "AND r.created_at>=MAX(t.manual_state_at,a.assigned_at,q.created_at) "
         "AND (d.acked_at IS NOT NULL OR (d.status='delivered' AND d.adapter!='codex-queue' "
         "AND NOT (d.adapter='cmux-message' AND EXISTS (SELECT 1 FROM agent_session s "

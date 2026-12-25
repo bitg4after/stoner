@@ -405,12 +405,12 @@ def listen_plist_channel() -> str | None:
     return args[args.index("--channel") + 1] if "--channel" in args[:-1] else None
 
 
-def _listen_ctl(*args, launchctl="launchctl"):
-    return subprocess.run([launchctl, *args], capture_output=True, text=True, timeout=10)
+def _listen_ctl(*args, launchctl="launchctl", timeout=10):
+    return subprocess.run([launchctl, *args], capture_output=True, text=True, timeout=timeout)
 
 
-def _listen_status(target: str, channel: str, *, launchctl="launchctl") -> tuple[bool, int | None]:
-    status = _listen_ctl("print", target, launchctl=launchctl)
+def _listen_status(target: str, channel: str, *, launchctl="launchctl", timeout=10) -> tuple[bool, int | None]:
+    status = _listen_ctl("print", target, launchctl=launchctl, timeout=timeout)
     if status.returncode:
         if status.returncode == 113 or "Could not find service" in status.stderr:
             return False, None
@@ -451,13 +451,14 @@ def install_listen(channel: str, dry_run: bool, uninstall: bool, show: bool = Tr
         return
     target = f"{domain}/{LISTEN_LABEL}"
     try:
+        limit = time.monotonic() + 2 * LISTEN_READY_SEC
         loaded, old_pid = _listen_status(target, channel)
         plist.parent.mkdir(parents=True, exist_ok=True)
         _private_log(data["StandardOutPath"])
         plist.write_bytes(plistlib.dumps(data))
         if loaded:
             _listen_ctl("bootout", target)
-        _start_listen(domain, channel, old_pid, kick=False)
+        _start_listen(domain, channel, old_pid, kick=False, limit=limit)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         _listen_failure(channel, exc)
         raise SystemExit(1)
@@ -470,7 +471,7 @@ def _listen_failure(channel, error):
 
 
 def _start_listen(domain: str, channel: str, old_pid: int | None, *, kick: bool,
-                  expected: dict | None = None, launchctl="launchctl") -> None:
+                  expected: dict | None = None, launchctl="launchctl", limit: float) -> None:
     """A timed-out bootstrap may already have registered the job. Only retry a confirmed absence."""
     target = f"{domain}/{LISTEN_LABEL}"
     if expected is None:
@@ -480,25 +481,31 @@ def _start_listen(domain: str, channel: str, old_pid: int | None, *, kick: bool,
     registered_at = None
     error = target
     retries = BOOTSTRAP_RETRIES
-    deadline = time.monotonic() + LISTEN_READY_SEC
+    deadline = min(limit, time.monotonic() + LISTEN_READY_SEC)
     saw_new_pid = False
     pid = None
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         if command:
             before = time.time()
             try:
-                result = _listen_ctl(*command, launchctl=launchctl)
+                result = _listen_ctl(*command, launchctl=launchctl, timeout=min(10, remaining))
                 if command == bootstrap and result.returncode not in (0, BOOTSTRAP_EIO):
                     retries = 0  # Only EIO or an uncertain timeout warrants retrying a failed bootstrap.
-                registered_at = before if result.returncode == 0 else None
+                # A retry can race the first registration. Keep the earliest possible start.
+                if result.returncode == 0 and registered_at is None:
+                    registered_at = before
                 error = result.stderr.strip() or target
             except subprocess.TimeoutExpired as exc:
-                registered_at = before
+                if registered_at is None:
+                    registered_at = before
                 error = str(exc)
             command = None
-        time.sleep(BOOTSTRAP_RETRY_SEC)
+        time.sleep(min(BOOTSTRAP_RETRY_SEC, max(0, deadline - time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            loaded, pid = _listen_status(target, channel, launchctl=launchctl)
+            loaded, pid = _listen_status(target, channel, launchctl=launchctl, timeout=min(10, remaining))
         except (OSError, subprocess.TimeoutExpired) as exc:
             # Unknown status: poll again without submitting another registration.
             error = str(exc)
@@ -513,7 +520,7 @@ def _start_listen(domain: str, channel: str, old_pid: int | None, *, kick: bool,
             continue
         if not saw_new_pid:
             saw_new_pid = True
-            deadline = time.monotonic() + LISTEN_READY_SEC
+            deadline = min(limit, time.monotonic() + LISTEN_READY_SEC)
         if registered_at is None:
             continue
         started = proc.start_id(pid)  # macOS p_starttime, in Unix seconds
@@ -542,8 +549,9 @@ def restart_listen() -> bool:
         return False
     domain = f"gui/{os.getuid()}"
     try:
+        limit = time.monotonic() + 2 * LISTEN_READY_SEC
         loaded, old_pid = _listen_status(f"{domain}/{LISTEN_LABEL}", channel)
-        _start_listen(domain, channel, old_pid, kick=loaded)
+        _start_listen(domain, channel, old_pid, kick=loaded, limit=limit)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         _listen_failure(channel, exc)
         return False

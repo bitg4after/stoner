@@ -434,6 +434,28 @@ def test_listen_timeout_reports_whether_pid_started(listen_launchctl, capsys, st
     assert detail in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("first", [0, "timeout"])
+def test_bootstrap_retry_eio_does_not_forget_pending_start(listen_launchctl, first):
+    calls = listen_launchctl(["pid = 10", None, "pid = 12"], iter([first, 5]))
+    install.install_listen("telegram", False, False, show=False)
+    assert calls.count("bootstrap") == 2
+
+
+def test_slow_status_cannot_extend_listen_wait_past_90s(listen_launchctl, monkeypatch):
+    listen_launchctl(["pid = 10"] + ["state = waiting"] * 3 + ["pid = 12"], delay=120)
+    run = install.subprocess.run
+
+    def slow(cmd, **kwargs):
+        if cmd[1] == "print":
+            install.time.sleep(min(9, kwargs["timeout"]))
+        return run(cmd, **kwargs)
+
+    monkeypatch.setattr(install.subprocess, "run", slow)
+    with pytest.raises(SystemExit):
+        install.install_listen("telegram", False, False, show=False)
+    assert install.time.monotonic() - 1000 <= 90
+
+
 def test_bootstrap_wrong_version(listen_launchctl, capsys):
     listen_launchctl(["pid = 10", "pid = 12"], version="old")
     with pytest.raises(SystemExit) as exc:
