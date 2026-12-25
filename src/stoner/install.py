@@ -25,6 +25,8 @@ _EN = {
         "Failed to verify listen registration, new PID or version ({err}). Recover with stoner install-listen --channel {channel}",
     "등록 실패: {err}": "registration failed: {err}",
     "제거: {plist}": "removed: {plist}",
+    "listen 실행 중 (PID {pid}), 새 설치본인지 확인 못 함": "listen is running (PID {pid}), but the new install could not be verified",
+    "새 listen 이 시작되지 않음 ({err})": "the new listener did not start ({err})",
     "설치: {plist} (stoner listen {channel} 상시 실행)": "installed: {plist} (stoner listen {channel} always on)",
     "설치: {plist} ({when} report {kind})": "installed: {plist} ({kind} report {when})",
     "설치: {plist} ({n}초마다 디스패처 감시, 채널 {channel})":
@@ -216,6 +218,7 @@ def listen_plist(channel: str) -> tuple[Path, dict]:
     return listen_plist_path(), data
 
 
+LISTEN_READY_SEC = 45  # launchd 재기동 제한(30초)과 이전 listener의 잠금 해제를 기다림
 BOOTSTRAP_RETRIES = 5
 BOOTSTRAP_RETRY_SEC = 1.0
 BOOTSTRAP_EIO = 5  # "Bootstrap failed: 5: Input/output error": 앞 bootout 정리가 덜 끝났거나 이미 올라와 있음
@@ -402,12 +405,12 @@ def listen_plist_channel() -> str | None:
     return args[args.index("--channel") + 1] if "--channel" in args[:-1] else None
 
 
-def _listen_ctl(*args):
-    return subprocess.run(["launchctl", *args], capture_output=True, text=True, timeout=10)
+def _listen_ctl(*args, launchctl="launchctl"):
+    return subprocess.run([launchctl, *args], capture_output=True, text=True, timeout=10)
 
 
-def _listen_status(target: str, channel: str) -> tuple[bool, int | None]:
-    status = _listen_ctl("print", target)
+def _listen_status(target: str, channel: str, *, launchctl="launchctl") -> tuple[bool, int | None]:
+    status = _listen_ctl("print", target, launchctl=launchctl)
     if status.returncode:
         if status.returncode == 113 or "Could not find service" in status.stderr:
             return False, None
@@ -466,19 +469,27 @@ def _listen_failure(channel, error):
             err=error, channel=channel), file=sys.stderr)
 
 
-def _start_listen(domain: str, channel: str, old_pid: int | None, *, kick: bool) -> None:
+def _start_listen(domain: str, channel: str, old_pid: int | None, *, kick: bool,
+                  expected: dict | None = None, launchctl="launchctl") -> None:
     """A timed-out bootstrap may already have registered the job. Only retry a confirmed absence."""
     target = f"{domain}/{LISTEN_LABEL}"
-    expected = code_identity()
+    if expected is None:
+        expected = code_identity()
     bootstrap = ("bootstrap", domain, str(listen_plist_path()))
     command = ("kickstart", "-k", target) if kick else bootstrap
     registered_at = None
     error = target
-    for _ in range(BOOTSTRAP_RETRIES + 1):
+    retries = BOOTSTRAP_RETRIES
+    deadline = time.monotonic() + LISTEN_READY_SEC
+    saw_new_pid = False
+    pid = None
+    while time.monotonic() < deadline:
         if command:
             before = time.time()
             try:
-                result = _listen_ctl(*command)
+                result = _listen_ctl(*command, launchctl=launchctl)
+                if command == bootstrap and result.returncode not in (0, BOOTSTRAP_EIO):
+                    retries = 0  # Only EIO or an uncertain timeout warrants retrying a failed bootstrap.
                 registered_at = before if result.returncode == 0 else None
                 error = result.stderr.strip() or target
             except subprocess.TimeoutExpired as exc:
@@ -487,15 +498,23 @@ def _start_listen(domain: str, channel: str, old_pid: int | None, *, kick: bool)
             command = None
         time.sleep(BOOTSTRAP_RETRY_SEC)
         try:
-            loaded, pid = _listen_status(target, channel)
+            loaded, pid = _listen_status(target, channel, launchctl=launchctl)
         except (OSError, subprocess.TimeoutExpired) as exc:
             # Unknown status: poll again without submitting another registration.
             error = str(exc)
             continue
-        if not loaded:
+        if not loaded and not saw_new_pid:
+            if not retries:
+                break
+            retries -= 1
             command = bootstrap
             continue
-        if registered_at is None or not pid or pid == old_pid:
+        if not pid or pid == old_pid:
+            continue
+        if not saw_new_pid:
+            saw_new_pid = True
+            deadline = time.monotonic() + LISTEN_READY_SEC
+        if registered_at is None:
             continue
         started = proc.start_id(pid)  # macOS p_starttime, in Unix seconds
         if not started or not registered_at <= float(started) <= time.time():
@@ -508,7 +527,9 @@ def _start_listen(domain: str, channel: str, old_pid: int | None, *, kick: bool)
                 and record.get("version") == expected["version"] and record.get("module") == expected["module"]
                 and isinstance(record.get("started"), (int, float)) and registered_at <= record["started"] <= time.time()):
             return
-    raise OSError(error)
+    if pid and pid != old_pid:
+        raise OSError(t("listen 실행 중 (PID {pid}), 새 설치본인지 확인 못 함", pid=pid))
+    raise OSError(t("새 listen 이 시작되지 않음 ({err})", err=error))
 
 
 def restart_listen() -> bool:

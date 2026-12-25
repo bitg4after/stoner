@@ -140,6 +140,57 @@ def test_manual_wait_resumes_after_direct_answer_delivery(conn, ack):
     assert paused(conn, tid) == (None, clock.wall)
 
 
+@pytest.mark.parametrize("adapter", ["hook", "cmux-message", "codex-queue"])
+def test_manual_wait_ignores_old_answer_and_queue_until_ack(conn, adapter):
+    tid, _ = assigned(conn)
+    hid = handoff_of(conn, tid)
+    enable(conn)
+    fake = FakeAdapter()
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id=?", (WORK,))
+        old, = conn.execute("SELECT id FROM message WHERE reply_to=?", (hid,)).fetchone()
+        current = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP,
+                               reply_to=hid, body="Which branch?", now=NOW - 1)
+    set_state(conn, tid, "waiting-session", NOW)
+    with conn:
+        answer = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                              reply_to=old if adapter == "hook" else current, body="Answer", now=NOW + 1)
+        mailbox.mark_delivered(conn, [answer], WORK, adapter, NOW + 2)
+    fake.check(conn, NOW + 3)
+    assert paused(conn, tid) == (None, NOW)
+    with conn:
+        mailbox.ack(conn, answer, WORK, NOW + 4)
+    if adapter == "hook":
+        fake.check(conn, NOW + 5)
+        assert paused(conn, tid) == (None, NOW)
+        with conn:
+            answer = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                                  reply_to=current, body="main", now=NOW + 6)
+            mailbox.mark_delivered(conn, [answer], WORK, "hook", NOW + 7)
+    fake.check(conn, NOW + 8)
+    assert paused(conn, tid) == (LEASE, None)
+
+
+def test_manual_wait_uses_recorded_question_despite_later_progress(conn):
+    tid, _ = assigned(conn)
+    hid = handoff_of(conn, tid)
+    set_state(conn, tid, "waiting-session", NOW)
+    with conn:
+        question, = conn.execute("SELECT id FROM message WHERE reply_to=?", (hid,)).fetchone()
+        conn.execute("INSERT INTO session_wait(session_id,since,reason,reply_id) VALUES (?,?,'ask-reply',?)",
+                     (WORK, NOW, question))
+        progress = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP,
+                                reply_to=hid, body="[progress] Tests ran.", now=NOW + 1)
+    for target, state in [(progress, "waiting-session"), (question, "working")]:
+        with conn:
+            answer = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                                  reply_to=target, body="OK", now=NOW + 2)
+            mailbox.mark_delivered(conn, [answer], WORK, "hook", NOW + 3)
+        FakeAdapter().check(conn, NOW + 4)
+        assert tasks.get(conn, tid).state == state
+        assert paused(conn, tid) == (None, NOW)  # The independent session prompt is still open.
+
+
 def test_native_working_ack_after_long_wait(conn, native_dir):
     import json
     import os

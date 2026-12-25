@@ -197,14 +197,26 @@ def test_update_pulls_and_reregisters(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def registered_listen(monkeypatch):
+def listen_clock(monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    elapsed = [0.0]
+
+    def sleep(seconds):
+        elapsed[0] += seconds
+
+    monkeypatch.setattr(install, "time", SimpleNamespace(time=time.time, monotonic=lambda: elapsed[0], sleep=sleep))
+    monkeypatch.setattr(install.proc, "start_id", lambda pid: str(time.time()))
+
+
+@pytest.fixture
+def registered_listen(monkeypatch, listen_clock):
     import time
 
     path, data = install.listen_plist("telegram")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(plistlib.dumps(data))
-    monkeypatch.setattr(install, "BOOTSTRAP_RETRY_SEC", 0)
-    monkeypatch.setattr(install.proc, "start_id", lambda pid: str(time.time()))
     calls = []
 
     def simulate(*, loaded=True, kick=0, pid=12, version=None):
@@ -241,6 +253,26 @@ def test_source_update_restart_failure(monkeypatch, registered_listen, bad, caps
     assert lifecycle.update() != 0
     assert calls[1][1] == "kickstart"
     assert "stoner install-listen --channel telegram" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("stale,bad", [(False, False), (True, False), (True, True)])
+def test_current_source_restarts_only_stale_listener(monkeypatch, registered_listen, stale, bad):
+    run, calls = registered_listen(version="old" if bad else None)
+    monkeypatch.setattr(lifecycle.distribution, "brew_prefix", lambda: None)
+    monkeypatch.setattr(lifecycle.distribution, "brew_command", lambda _: None)
+    monkeypatch.setattr(lifecycle, "_git", lambda *a: "" if a[0] == "log" else "current")
+    monkeypatch.setattr(lifecycle, "vendored_top", lambda: None)
+    monkeypatch.setattr(lifecycle, "fetch_update", lambda c: ("current", None))
+    monkeypatch.setattr(lifecycle, "in_home_venv", lambda: True)
+    pid = os.getpid()
+    install.listen_code_path().with_name("listen.lock").write_text(str(pid))
+    record = {**install.code_identity(), "pid": pid}
+    if stale:
+        record["version"] = "old"
+    install.listen_code_path().write_text(json.dumps(record))
+    monkeypatch.setattr(subprocess, "run", run)
+    assert lifecycle.update() == int(bad)
+    assert sum(c[1] == "kickstart" for c in calls) == int(stale)
 
 
 def test_update_restarts_registered_listen(tmp_path, monkeypatch, registered_listen):
@@ -610,7 +642,7 @@ def test_homebrew_skill_link_replaces_versioned_link(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def fake_homebrew(tmp_path, monkeypatch):
+def fake_homebrew(tmp_path, monkeypatch, listen_clock):
     from stoner import distribution, guard_exception, store
 
     home = Path.home()
@@ -712,8 +744,13 @@ fi
     real_run = subprocess.run
     bootstrap_log = []
     launchctl_commands = []
+    listener = 10
+    identity = {"version": "new", "module": str(libexec / "stoner")}
 
     def fake_run(argv, *args, **kwargs):
+        nonlocal listener
+        if argv[:3] == [str(libexec / "bin/python"), "-I", "-c"] and "code_identity" in argv[3]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(identity), "")
         if argv == [str(exe), "doctor", "--compact"]:
             with calls.open("a") as log:
                 log.write("doctor --compact\n")
@@ -721,7 +758,26 @@ fi
             return real_run(argv, *args, **kwargs)
         launchctl_commands.append(argv[0])
         result = real_run([str(fake_bin / "launchctl"), *argv[1:]], *args, **kwargs)
+        if argv[2].endswith("/" + install.LISTEN_LABEL):
+            if argv[1] == "bootout":
+                listener = None
+            elif argv[1] == "print" and kwargs.get("text"):
+                if listener is None or result.returncode:
+                    return subprocess.CompletedProcess(argv, 113, "", "Could not find service")
+                record = {**identity, "pid": listener, "started": install.time.time()}
+                if os.environ.get("TEST_STALE_LISTEN"):
+                    record["version"] = "old"
+                install.listen_code_path().write_text(json.dumps(record))
+                live = (f"{argv[2]} = {{\n\targuments = {{\n\t\t{exe}\n\t\tlisten\n"
+                        f"\t\t--channel\n\t\ttelegram\n\t}}\n\tpid = {listener}\n}}")
+                return subprocess.CompletedProcess(argv, 0, live, "")
+        if argv[1] == "kickstart":
+            listener += 1
         if argv[1] == "bootstrap" and result.returncode == 0:
+            if Path(argv[3]).stem == install.LISTEN_LABEL:
+                listener = 12
+                if os.environ.get("TEST_UNLOADED_LABEL") == install.LISTEN_LABEL:
+                    monkeypatch.delenv("TEST_UNLOADED_LABEL")
             plist = plistlib.loads(Path(argv[3]).read_bytes())
             target = Path(plist.get("Program") or plist["ProgramArguments"][0])
             bootstrap_log.append((Path(argv[3]), target.resolve()))
@@ -982,6 +1038,19 @@ def test_brew_update_keeps_unchanged_launch_agents(fake_homebrew, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+@pytest.mark.parametrize("unchanged", [False, True])
+def test_brew_update_rejects_unverified_listener(fake_homebrew, monkeypatch, unchanged):
+    exe, _, calls, *_ = fake_homebrew
+    monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
+    if unchanged:
+        assert lifecycle.update() == 0
+        calls.write_text("")
+    monkeypatch.setenv("TEST_STALE_LISTEN", "1")
+    assert lifecycle.update() != 0
+    assert "doctor --compact" not in calls.read_text()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
 @pytest.mark.parametrize("chosen", [None, "Adaptive"])
 def test_brew_update_gives_old_listen_registration_app_priority(fake_homebrew, monkeypatch, chosen):
     """예전 등록에는 ProcessType 이 없음 → listen 에만 넣고, 직접 고른 값은 바꾸지 않음."""
@@ -1011,7 +1080,7 @@ def test_brew_update_leaves_listen_up_even_if_it_was_down(fake_homebrew, monkeyp
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
 def test_brew_update_reports_when_listen_cannot_come_back(fake_homebrew, monkeypatch, capfd):
-    """끝내 못 올리면 조용히 넘어가지 않고 다시 등록하는 명령을 알려 줌 (update 결과 코드는 그대로)."""
+    """끝내 못 올리면 update 실패와 다시 등록하는 명령을 알려 줌."""
     from stoner import install
     for stream in (sys.stdin, sys.stdout, sys.stderr):  # capfd 가 바꾼 스트림도 터미널로
         monkeypatch.setattr(stream, "isatty", lambda: True)
@@ -1027,7 +1096,7 @@ def test_brew_update_reports_when_listen_cannot_come_back(fake_homebrew, monkeyp
         return real_run(argv, *args, **kwargs)
 
     monkeypatch.setattr(lifecycle.subprocess, "run", eio_for_listen)
-    assert lifecycle.update() == 0
+    assert lifecycle.update() != 0
     assert "stoner install-listen" in capfd.readouterr().err
 
 

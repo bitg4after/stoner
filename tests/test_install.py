@@ -320,14 +320,20 @@ def test_existing_wide_data_folder_is_narrowed_on_setup_connect(tmp_path, monkey
 @pytest.fixture
 def listen_launchctl(tmp_path, monkeypatch):
     import subprocess
-    import time
+    from types import SimpleNamespace
 
+    clock = [1000.0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    time = SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0], sleep=sleep)
+    monkeypatch.setattr(install, "time", time)
     monkeypatch.setattr(install, "listen_plist_path", lambda: tmp_path / "listen.plist")
-    monkeypatch.setattr(install, "BOOTSTRAP_RETRY_SEC", 0)
     monkeypatch.setattr(install.proc, "start_id", lambda pid: str(time.time() if pid != 10 else 1))
     calls = []
 
-    def simulate(states, result=0, channel="telegram", version=None):
+    def simulate(states, result=0, channel="telegram", version=None, delay=0):
         def run(cmd, **kwargs):
             assert cmd[0] == "launchctl" and kwargs["timeout"] > 0
             calls.append(cmd[1])
@@ -345,7 +351,8 @@ def listen_launchctl(tmp_path, monkeypatch):
                     record = {**install.code_identity(), "pid": int(line.split()[-1]), "started": time.time()}
                     if version is not None:
                         record["version"] = version
-                    install.listen_code_path().write_text(json.dumps(record))
+                    if time.time() >= 1000 + delay:
+                        install.listen_code_path().write_text(json.dumps(record))
                 args = f"\targuments = {{\n\t\tstoner\n\t\tlisten\n\t\t--channel\n\t\t{channel}\n\t}}"
                 return subprocess.CompletedProcess(cmd, 0, f"{cmd[2]} = {{\n{args}\n\t{state}\n}}", "")
             assert cmd[1] in ("bootout", "bootstrap")
@@ -406,6 +413,25 @@ def test_bootstrap_timeout_exhausted(listen_launchctl, capsys):
         install.install_listen("telegram", False, False, show=False)
     assert exc.value.code == 1 and calls == ["print", "bootout"] + ["bootstrap", "print"] * 6
     assert "stoner install-listen --channel telegram" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("missing", [0, 5])
+def test_listen_waits_for_delayed_identity_without_registering_again(listen_launchctl, missing):
+    states = ["pid = 10"] + [None] * missing + ["pid = 12", None, "pid = 12"]
+    calls = listen_launchctl(states, delay=43 + missing)
+    install.install_listen("telegram", False, False, show=False)
+    assert calls.count("bootstrap") == 1 + missing
+    assert install.time.monotonic() == 1043 + missing
+
+
+@pytest.mark.parametrize("state,detail", [("pid = 12", "실행 중"), ("state = waiting", "시작되지 않음")])
+def test_listen_timeout_reports_whether_pid_started(listen_launchctl, capsys, state, detail):
+    calls = listen_launchctl(["pid = 10", state], delay=100)
+    with pytest.raises(SystemExit):
+        install.install_listen("telegram", False, False, show=False)
+    assert calls.count("bootstrap") == 1
+    assert 1045 <= install.time.monotonic() <= 1046
+    assert detail in capsys.readouterr().err
 
 
 def test_bootstrap_wrong_version(listen_launchctl, capsys):

@@ -397,19 +397,35 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, r
             env.setdefault(key, value)
         if label == install.LISTEN_LABEL:
             data.setdefault("ProcessType", install.LISTEN_PROCESS_TYPE)  # 예전 등록에는 없음. 직접 고른 값은 둠
-        loaded = subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0
-        if data == plistlib.loads(before):
-            # 다시 쓰고 bootstrap 하면 macOS 가 항목마다 '백그라운드 항목이 추가됨' 알림을 띄움.
-            # 실행 경로가 opt 링크라 내용이 같으면 주기 작업은 다음 회차에 새 코드로 돎. 상시 실행인 listen 만 다시 띄움
-            if loaded and label == install.LISTEN_LABEL:
-                subprocess.run(["/bin/launchctl", "kickstart", "-k", service], check=True)
-            continue
-        if loaded:
-            subprocess.run(["/bin/launchctl", "bootout", service], check=True)
-            restart.callback(_restore, _bootstrap, domain, label, plist)
-        rollback.callback(_restore, plist.write_bytes, before)
-        plist.write_bytes(plistlib.dumps(data))
-        if loaded:
+            channel = install.listen_plist_channel()
+            if not channel:
+                raise ValueError(plist)
+            # The updater still imports the previous keg. Ask the newly linked Python what listen will load.
+            python = exe.parents[1] / "libexec/bin/python"
+            expected = json.loads(subprocess.check_output(
+                [str(python), "-I", "-c", "import json; from stoner.install import code_identity; print(json.dumps(code_identity()))"],
+                text=True, timeout=10))
+            loaded, old_pid = install._listen_status(service, channel, launchctl="/bin/launchctl")
+        else:
+            loaded = subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0
+        changed = data != plistlib.loads(before)
+        if changed:
+            if loaded:
+                subprocess.run(["/bin/launchctl", "bootout", service], check=True)
+                restart.callback(_restore, _bootstrap, domain, label, plist)
+            rollback.callback(_restore, plist.write_bytes, before)
+            plist.write_bytes(plistlib.dumps(data))
+        if label == install.LISTEN_LABEL:
+            # Keep an unchanged registration, but verify even a previously unloaded job.
+            if changed or not loaded:
+                rollback.callback(_restore, subprocess.run, ["/bin/launchctl", "bootout", service], capture_output=True)
+            try:
+                install._start_listen(domain, channel, old_pid, kick=loaded and not changed,
+                                      expected=expected, launchctl="/bin/launchctl")
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                install._listen_failure(channel, exc)
+                raise
+        elif changed and loaded:
             _bootstrap(domain, label, plist)
             rollback.callback(_restore, subprocess.run, ["/bin/launchctl", "bootout", service], check=True)
 
@@ -499,8 +515,7 @@ def _brew_update_locked(brew: str, prefix: Path | None, migrating: bool) -> int:
                 link.unlink()
             rollback.pop_all()
             restart.pop_all()
-            _ensure_listen()
-    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         print(t("Homebrew 업데이트 실패: {error}", error=exc), file=sys.stderr)
         return 1
 
@@ -555,6 +570,8 @@ def update() -> int:
     updates.mark_updated(conn, time.time())  # 받았으니 알림을 지움 (다음 확인은 하루 뒤)
     conn.close()
     if not changes:
+        if install.listen_plist_path().is_file() and install._running_problems() and not install.restart_listen():
+            return 1
         print(t("이미 최신"))
         return 0
     print(t("받은 변경 {n}개", n=len(changes)))
