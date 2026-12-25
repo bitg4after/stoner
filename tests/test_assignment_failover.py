@@ -1952,6 +1952,7 @@ def test_codex_folder_trust_holds_one_tab_until_claim(conn, monkeypatch, replace
     monkeypatch.setattr(ingress, "work_template", lambda _: ingress.WORK_TEMPLATES["cmux"])
     monkeypatch.setattr(ingress, "spawn", lambda _, sid, *args, **kw: launches.append(sid))
     with conn:
+        store.set_setting(conn, lease_failover.APPROVED_AT, str(NOW - 2000))
         if replacement:
             conn.execute("UPDATE agent_session SET agent='codex', ended_at=? WHERE session_id=?", (NOW + 1, WORK))
         else:
@@ -1975,6 +1976,10 @@ def test_codex_folder_trust_holds_one_tab_until_claim(conn, monkeypatch, replace
     notices = []
     monkeypatch.setattr(ingress, "notice", lambda c, ch, mid, text, *a: notices.append(text))
     for at in (NOW + 200, expiry + 1, expiry + store.CODEX_LAUNCH_TTL + 2):
+        if at > expiry + 1:  # A different launch reserves first after the Mac wakes up.
+            with conn:
+                store.reserve_codex_launch(conn, "other", "/tmp", at)
+                assert not store.claim_codex_launch(conn, sid, NEW, cwd, at)
         ingress.watch(conn, None, at, log=lambda *_: None)
     assert len(launches) == int(replacement)
     assert len(notices) == 1 and "surface:7" in notices[0] and "Trust and continue" in notices[0]

@@ -359,9 +359,10 @@ def _note_closed_reply(conn, parent, sender, recipient, notes):
     from stoner import tasks
 
     row = conn.execute(
-        "SELECT a.task_id, t.state, h.state "
+        "SELECT t.id, t.state, h.state "
         "FROM message p JOIN message h ON h.id=CASE WHEN p.kind='reply' THEN p.reply_to ELSE p.id END "
-        "JOIN assignment a ON a.handoff_id=h.id JOIN task t ON t.id=a.task_id "
+        "LEFT JOIN assignment a ON a.handoff_id=h.id "
+        "JOIN task t ON t.id=a.task_id OR (a.task_id IS NULL AND t.handoff_id=h.id) "
         "WHERE p.id=? AND p.to_type='session' AND h.kind='handoff' AND h.to_type='session' AND h.to_value=? "
         "AND ((p.kind='handoff' AND p.sender=?) OR (p.kind='reply' AND p.sender=? AND p.to_value=?))",
         (parent, recipient, sender, recipient, sender)).fetchone()

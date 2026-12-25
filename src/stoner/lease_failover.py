@@ -771,11 +771,29 @@ def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) 
     return None, t("lease 만료 · 깨워도 응답 없음")
 
 
+def _resume_answered(conn, now: float) -> None:
+    """Only a delivered answer to this worker's reply on the current handoff ends a manual wait."""
+    answered = (
+        "SELECT t.id FROM assignment a JOIN task t ON t.id=a.task_id "
+        "WHERE a.ended_at IS NULL AND t.done_at IS NULL AND t.state='waiting-session' "
+        "AND t.owner=a.session_id AND t.handoff_id=a.handoff_id AND EXISTS ("
+        "SELECT 1 FROM message q JOIN message r ON r.reply_to=q.id "
+        "JOIN delivery d ON d.message_id=r.id AND d.session_id=a.session_id "
+        "WHERE q.reply_to=a.handoff_id AND q.kind='reply' AND q.sender=a.session_id AND q.to_type='session' "
+        "AND r.kind='reply' AND r.sender=q.to_value AND r.to_type='session' AND r.to_value=a.session_id "
+        "AND r.created_at>=MAX(t.manual_state_at,a.assigned_at) AND (d.status='delivered' OR d.acked_at IS NOT NULL))")
+    if conn.execute(answered + " LIMIT 1").fetchone():
+        with conn:
+            # Repeat under the write lock. The regular wait check below still honors other open prompts.
+            conn.execute(f"UPDATE task SET state='working', updated_at=? WHERE id IN ({answered})", (now,))
+
+
 def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=None, launch=None,
           log=lambda *_: None) -> list[tuple[int, int, str]]:
     """한 회차. 한 일 [(할 일, epoch, 결과)]: resume-tried · resumed · reconciling · launched-ok · candidate · exit ·
     reassigned · launch-failed."""
     _cleanup(conn)
+    _resume_answered(conn, now)
     on, generation = _gate(conn)
     activated = _activated_at(conn) if on else None
     legacy: list[Row] = []   # 켜기 전에 끝난 배정 (#265 ①·리뷰 4): 재배정·후보 아님

@@ -327,7 +327,7 @@ def listen_launchctl(tmp_path, monkeypatch):
     monkeypatch.setattr(install.proc, "start_id", lambda pid: str(time.time() if pid != 10 else 1))
     calls = []
 
-    def simulate(states, result=0, channel="telegram"):
+    def simulate(states, result=0, channel="telegram", version=None):
         def run(cmd, **kwargs):
             assert cmd[0] == "launchctl" and kwargs["timeout"] > 0
             calls.append(cmd[1])
@@ -339,6 +339,13 @@ def listen_launchctl(tmp_path, monkeypatch):
                     return subprocess.CompletedProcess(cmd, 113, "", "Could not find service")
                 if isinstance(state, int):
                     return subprocess.CompletedProcess(cmd, state, "", "query failed")
+                for line in state.splitlines():
+                    if not line.strip().startswith("pid = "):
+                        continue
+                    record = {**install.code_identity(), "pid": int(line.split()[-1]), "started": time.time()}
+                    if version is not None:
+                        record["version"] = version
+                    install.listen_code_path().write_text(json.dumps(record))
                 args = f"\targuments = {{\n\t\tstoner\n\t\tlisten\n\t\t--channel\n\t\t{channel}\n\t}}"
                 return subprocess.CompletedProcess(cmd, 0, f"{cmd[2]} = {{\n{args}\n\t{state}\n}}", "")
             assert cmd[1] in ("bootout", "bootstrap")
@@ -346,6 +353,8 @@ def listen_launchctl(tmp_path, monkeypatch):
             if cmd[1] == "bootstrap":
                 assert cmd[-1] == str(install.listen_plist_path()) and install.listen_plist_channel() == channel
                 code = result if isinstance(result, int) else next(result)
+                if code == "timeout":
+                    raise subprocess.TimeoutExpired(cmd, 10)
             return subprocess.CompletedProcess(cmd, code, "", "error" if code else "")
 
         monkeypatch.setattr(install.subprocess, "run", run)
@@ -375,6 +384,35 @@ def test_install_listen_retries_missing_service_and_waits_for_pid(listen_launchc
     assert calls.count("bootstrap") == 2
     assert calls.count("bootout") == 1
     assert "설치:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_bootstrap_timeout_rechecks_before_retry(listen_launchctl, missing):
+    states = ["pid = 10"] + ([None] if missing else []) + ["pid = 12"]
+    calls = listen_launchctl(states, iter(["timeout", 0]))
+    install.install_listen("telegram", False, False, show=False)
+    assert calls == ["print", "bootout"] + ["bootstrap", "print"] * (1 + missing)
+
+
+def test_bootstrap_timeout_polls_unknown_status_without_resubmitting(listen_launchctl):
+    calls = listen_launchctl(["pid = 10", OSError("busy"), "pid = 12"], iter(["timeout"]))
+    install.install_listen("telegram", False, False, show=False)
+    assert calls == ["print", "bootout", "bootstrap", "print", "print"]
+
+
+def test_bootstrap_timeout_exhausted(listen_launchctl, capsys):
+    calls = listen_launchctl(["pid = 10", None], iter(["timeout"] * 6))
+    with pytest.raises(SystemExit) as exc:
+        install.install_listen("telegram", False, False, show=False)
+    assert exc.value.code == 1 and calls == ["print", "bootout"] + ["bootstrap", "print"] * 6
+    assert "stoner install-listen --channel telegram" in capsys.readouterr().err
+
+
+def test_bootstrap_wrong_version(listen_launchctl, capsys):
+    listen_launchctl(["pid = 10", "pid = 12"], version="old")
+    with pytest.raises(SystemExit) as exc:
+        install.install_listen("telegram", False, False, show=False)
+    assert exc.value.code == 1 and "stoner install-listen --channel telegram" in capsys.readouterr().err
 
 
 def test_install_listen_waits_out_old_registration(listen_launchctl):

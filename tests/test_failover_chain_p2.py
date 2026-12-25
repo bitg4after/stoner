@@ -13,7 +13,7 @@ import pytest
 
 from stoner import assignment, lease_failover, mailbox, oprequest, shared, store, tasks, watchdog
 from tests.test_assignment_failover import (  # noqa: F401  (conn fixture)
-    DISP, LEASE, NOW, WORK, Clock, FakeAdapter, assigned, conn, enable, epochs, events_to, open_wait)
+    DISP, LEASE, NOW, WORK, Clock, FakeAdapter, assigned, conn, enable, epochs, events_to, handoff_of, open_wait)
 from tests.test_operation_request import (  # noqa: F401  (fixtures)
     T0, _fresh_listen, code_of, cycle, env, launcher, only, type_in)
 from tests.test_userrun import OWNER, group
@@ -108,6 +108,61 @@ def test_long_wait_still_gets_one_wake_or_exit_notice(conn, wait, dead):
     assert fake.woken == ([] if dead else [WORK])
     assert len(events_to(conn, DISP)) == int(dead)
     assert all("candidate" not in text for text in events_to(conn, DISP))
+
+
+@pytest.mark.parametrize("ack", [False, True])
+def test_manual_wait_resumes_after_direct_answer_delivery(conn, ack):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    set_state(conn, tid, "waiting-session", NOW)
+    with conn:
+        question, = conn.execute("SELECT id FROM message WHERE reply_to=?", (handoff_of(conn, tid),)).fetchone()
+        other = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                             reply_to=handoff_of(conn, tid), body="Other", now=NOW + 1)
+        mailbox.mark_delivered(conn, [other], WORK, "hook", NOW + 2)
+        answer = mailbox.send(conn, kind="reply", sender=DISP, to_type="session", to_value=WORK,
+                              reply_to=question, body="Yes", now=NOW + 3)
+    fake.check(conn, NOW + 4)
+    assert paused(conn, tid) == (None, NOW)
+    with conn:
+        mailbox.mark_delivered(conn, [answer], WORK, "hook", NOW + 5)
+        if ack:
+            mailbox.ack(conn, answer, WORK, NOW + 6)
+    fake.check(conn, NOW + 7)
+    assert tasks.get(conn, tid).state == "working"
+    assert paused(conn, tid) == (LEASE, None)
+    clock.run(LEASE + 10)
+    fake.check(conn, clock.wall)
+    assert fake.woken == [WORK]
+    set_state(conn, tid, "waiting-session", clock.wall)
+    fake.check(conn, clock.wall + 1)
+    assert paused(conn, tid) == (None, clock.wall)
+
+
+def test_native_working_ack_after_long_wait(conn, native_dir):
+    import json
+    import os
+    import subprocess
+
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    set_state(conn, tid, "waiting-session", NOW)
+    fake.check(conn, NOW)
+    clock.sleep(lease_failover.STALE_SEC + 1)
+    args = {"id": handoff_of(conn, tid), "session": WORK, "state": "working"}
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ack", "arguments": args}}
+    env = {k: os.environ[k] for k in ("HOME", "STONER_DB", "PATH")}
+    env.update(STONER_HOME=env["HOME"] + "/.stoner", STONER_PYTHON="/no-python-for-this-test")
+    result = subprocess.run([str(native_dir / "stoner-mcp")], input=json.dumps(rpc) + "\n", env=env,
+                            capture_output=True, text=True, check=True, timeout=5)
+    assert not json.loads(result.stdout)["result"]["isError"]
+    assert paused(conn, tid) == (LEASE, None)
+    clock.run(LEASE + 10)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + 1)
+    assert fake.woken == [WORK]
 
 
 def test_dead_waiter_replacement_starts_with_its_own_lease(conn):

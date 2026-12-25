@@ -196,7 +196,54 @@ def test_update_pulls_and_reregisters(tmp_path, monkeypatch):
     assert lifecycle.update() == 0 and calls[-1][:3] == ["git", "-C", str(installed / "tools" / "stoner")]  # 이미 최신
 
 
-def test_update_restarts_registered_listen(tmp_path, monkeypatch):
+@pytest.fixture
+def registered_listen(monkeypatch):
+    import time
+
+    path, data = install.listen_plist("telegram")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps(data))
+    monkeypatch.setattr(install, "BOOTSTRAP_RETRY_SEC", 0)
+    monkeypatch.setattr(install.proc, "start_id", lambda pid: str(time.time()))
+    calls = []
+
+    def simulate(*, loaded=True, kick=0, pid=12, version=None):
+        def run(args, **kw):
+            calls.append(args)
+            if args[1] == "print":
+                if len(calls) == 1 and not loaded:
+                    return subprocess.CompletedProcess(args, 113, "", "")
+                current = 10 if len(calls) == 1 else pid
+                record = {**install.code_identity(), "pid": current, "started": time.time()}
+                if version is not None:
+                    record["version"] = version
+                install.listen_code_path().write_text(json.dumps(record))
+                live = (f"{args[2]} = {{\n\targuments = {{\n\t\tstoner\n\t\tlisten\n"
+                        f"\t\t--channel\n\t\ttelegram\n\t}}\n\tpid = {current}\n}}")
+                return subprocess.CompletedProcess(args, 0, live, "")
+            return subprocess.CompletedProcess(args, kick, "", "error" if kick else "")
+        return run, calls
+    return simulate
+
+
+@pytest.mark.parametrize("bad", [{"kick": 1}, {"pid": 10}, {"version": "old"}])
+def test_source_update_restart_failure(monkeypatch, registered_listen, bad, capsys):
+    run, calls = registered_listen(**bad)
+    monkeypatch.setattr(lifecycle.distribution, "brew_prefix", lambda: None)
+    monkeypatch.setattr(lifecycle.distribution, "brew_command", lambda _: None)
+    monkeypatch.setattr(lifecycle, "_git", lambda *a: "change")
+    monkeypatch.setattr(lifecycle, "vendored_top", lambda: None)
+    monkeypatch.setattr(lifecycle, "fetch_update", lambda c: ("old", None))
+    monkeypatch.setattr(lifecycle, "in_home_venv", lambda: True)
+    monkeypatch.setattr(lifecycle, "_stoner", lambda: ["fake"])
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: run(args, **kw) if args[0] == "launchctl"
+                        else subprocess.CompletedProcess(args, 0, "", ""))
+    assert lifecycle.update() != 0
+    assert calls[1][1] == "kickstart"
+    assert "stoner install-listen --channel telegram" in capsys.readouterr().err
+
+
+def test_update_restarts_registered_listen(tmp_path, monkeypatch, registered_listen):
     """떠 있는 listen 은 예전 코드를 계속 쓰므로 update 가 변경을 받으면 다시 띄움."""
     origin = tmp_path / "origin.git"
     git("init", "-q", "--bare", "-b", "main", str(origin), cwd=tmp_path)
@@ -211,9 +258,7 @@ def test_update_restarts_registered_listen(tmp_path, monkeypatch):
     (work / "a.py").write_text("2")
     git("commit", "-qam", "change", cwd=work)
     git("push", "-q", "origin", "HEAD:main", cwd=work)
-    install.listen_plist_path().parent.mkdir(parents=True)
-    install.listen_plist_path().write_text("x")
-
+    launchctl, _ = registered_listen()
     calls = []
     monkeypatch.setattr(lifecycle, "_brew_available", lambda _: False)
     monkeypatch.setattr(lifecycle, "SRC", installed)
@@ -223,7 +268,7 @@ def test_update_restarts_registered_listen(tmp_path, monkeypatch):
 
     def fake_run(args, **kw):
         calls.append(args)
-        return subprocess.CompletedProcess(args, 0, "", "") if args[0] == "launchctl" else real_run(args, **kw)
+        return launchctl(args, **kw) if args[0] == "launchctl" else real_run(args, **kw)
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert lifecycle.update() == 0
     kick = [c for c in calls if c[:3] == ["launchctl", "kickstart", "-k"]]
@@ -1043,38 +1088,19 @@ def test_brew_upgrade_and_read_only_check(capsys, fake_homebrew, monkeypatch):
     assert link.is_symlink()
 
 
-def test_listen_restart_bootstraps_when_unloaded(monkeypatch, capsys):
-    """#216: plist 는 있는데 launchd 에서 내려가 있으면 kickstart('Could not find service') 대신 다시 등록."""
-    install.listen_plist_path().parent.mkdir(parents=True, exist_ok=True)
-    install.listen_plist_path().write_text("x")
-    calls = []
-
-    def fake_run(args, **kw):
-        calls.append(args)
-        rc = 113 if args[1] == "print" else 0  # print 실패 = 안 올라와 있음
-        return subprocess.CompletedProcess(args, rc, "", "")
-    monkeypatch.setattr(subprocess, "run", fake_run)
+@pytest.mark.parametrize("loaded", [True, False])
+def test_listen_restart_verifies_new_process(monkeypatch, registered_listen, loaded):
+    run, calls = registered_listen(loaded=loaded)
+    monkeypatch.setattr(subprocess, "run", run)
     assert install.restart_listen() is True
-    assert [c[1] for c in calls] == ["print", "bootstrap"]
-    assert calls[1][3] == str(install.listen_plist_path())
-    assert "다시 등록함" in capsys.readouterr().out
+    assert [c[1] for c in calls] == ["print", "kickstart" if loaded else "bootstrap", "print"]
+    if not loaded:
+        assert calls[1][3] == str(install.listen_plist_path())
 
 
-def test_listen_restart_kickstarts_when_loaded(monkeypatch):
-    install.listen_plist_path().parent.mkdir(parents=True, exist_ok=True)
-    install.listen_plist_path().write_text("x")
-    calls = []
-    monkeypatch.setattr(subprocess, "run",
-                        lambda args, **kw: calls.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
-    assert install.restart_listen() is True
-    assert [c[1] for c in calls] == ["print", "kickstart"]
-
-
-def test_listen_restart_reports_bootstrap_failure(monkeypatch, capsys):
-    install.listen_plist_path().parent.mkdir(parents=True, exist_ok=True)
-    install.listen_plist_path().write_text("x")
+def test_listen_restart_reports_bootstrap_failure(monkeypatch, capsys, registered_listen):
     monkeypatch.setattr(install, "BOOTSTRAP_RETRIES", 0)
     monkeypatch.setattr(subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(
         args, 113 if args[1] == "print" else 5, "", "Bootstrap failed: 5: Input/output error"))
     assert install.restart_listen() is False
-    assert "install-listen" in capsys.readouterr().out
+    assert "install-listen" in capsys.readouterr().err

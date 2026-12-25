@@ -574,7 +574,8 @@ def update() -> int:
                 ["install-skill"]):
         subprocess.run(_stoner() + sub)
     if install.listen_plist_path().exists():  # 떠 있는 listen 은 예전 코드를 계속 씀
-        install.restart_listen()
+        if not install.restart_listen():
+            return 1
     print(t("hook·주기 sync 는 새 코드를 사용함. 실행 중인 Claude Code 에서는 /mcp → stoner → Reconnect, 등록 경로가 바뀌었거나 다른 에이전트면 세션을 다시 시작"))
     # 이 프로세스는 옛 코드라 목록도 새 프로세스에서 (listen 은 방금 다시 띄워서 빠짐)
     subprocess.run([sys.executable, "-c", "from stoner import stale, store\n"
