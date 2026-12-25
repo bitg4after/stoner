@@ -367,11 +367,12 @@ def test_keys_lead_to_the_field_to_the_cards_and_back(named):  # noqa: F811
     page.keyboard.press("Escape")  # also from a card, which keeps the focus
     expect(field).to_have_value("")
     expect(_card(page, "session:a").locator(".open")).to_be_focused()
-    _find(page, "bravo")
-    _drag(page, "session:b", "done", drop=False)
+    _find(page, "alpha")
+    _drag(page, "session:a", "done", drop=False)
+    expect(page.locator("#board .lifted")).to_be_visible()
     page.keyboard.press("Escape")  # it lets go of the card, and that is all
     page.mouse.up()
-    expect(field).to_have_value("bravo")
+    expect(field).to_have_value("alpha")
 
 
 def test_the_words_are_gone_after_a_reload_and_in_no_address(named):  # noqa: F811
@@ -392,6 +393,7 @@ def test_the_words_are_gone_after_a_reload_and_in_no_address(named):  # noqa: F8
     _find(page, "new")
     page.wait_for_timeout(QUIET)
     _card(page, f"task:{ids['new']}").locator(".open").click()
+    page.locator("#board-pane").get_by_role("button", name="Show in the task list").click()
     expect(page.locator("#board")).to_be_hidden()
     page.locator("#close").click()
     expect(page.locator("#find-words")).to_have_value("new")

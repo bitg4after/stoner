@@ -2,7 +2,7 @@
 import json
 import os
 
-from stoner import mailbox, mcp_server, oprequest, store
+from stoner import ingress, mailbox, mcp_server, oprequest, store
 from tests.test_operation_request import (  # noqa: F401  (fixtures)
     T0, TTL, _fresh_listen, card, code_of, cycle, delivered, env, launcher, only, refuse_attach, send_fails, type_in)
 from tests.test_userrun import group
@@ -92,3 +92,20 @@ def test_expired_request_is_never_presented(env, monkeypatch):  # noqa: F811
     cycle(env, T0 + TTL + 1)
     assert only(env)["state"] == "expired"
     assert not [t for t, _, _ in env.ch.sent]
+
+
+def test_approved_launch_without_a_tab_is_not_called_launched(env, launcher, monkeypatch):  # noqa: F811
+    """전에는 탭을 못 만들어도 "🚀 새 작업 세션 띄움" 이라고 해서, 승인한 사람도 dispatcher 도 일이 시작된 줄 알았음."""
+    monkeypatch.setattr(ingress, "launch_error", lambda sid, wait=0: "no herdr server is running")
+    with env.conn:
+        store.revive_session(env.conn, "disp", os.getpid())  # 확인된 dispatcher 라야 할 일이 생김
+    mid = _approved_launch_handoff(env, monkeypatch)
+    row = only(env)
+    assert row["state"] == "approved" and row["result_ref"] == mid  # 넘긴 기록은 남음
+    said = [str(x) for x in env.ch.sent if "no herdr server is running" in str(x)]
+    (told,), = env.conn.execute("SELECT body FROM message WHERE sender = 'stoner' AND to_value = 'disp'").fetchall()
+    assert len(said) == 1 and "띄움" not in said[0] and "stoner " not in said[0]
+    task, = env.conn.execute("SELECT id FROM task WHERE handoff_id = ?", (mid,)).fetchone()
+    assert "띄움" not in told and "no herdr server is running" in told
+    # 작업 폴더 밖에서는 --supersedes 가 거절되므로 그렇게 하라고 하지 않음
+    assert f"stoner task set {task} --state declined" in told and "--supersedes" not in told

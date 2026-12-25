@@ -110,9 +110,9 @@ def test_the_columns_say_what_a_drop_would_do_and_why_not(board):
     page.keyboard.press("Escape")
     page.mouse.up()
     expect(page.locator("#board :is(.drop, .lifted, .moving)")).to_have_count(0)
-    # A question is answered, not moved.
+    # A question is answered, not moved: its card does not come along, so that nobody carries it from one refusal to the next.
     _drag(page, "session:b", "done", drop=False)
-    expect(column("done").locator(".drop")).to_have_text("It moves when you answer.")
+    expect(page.locator("#board :is(.drop, .lifted, .can, .cannot)")).to_have_count(0)
     page.mouse.up()
     page.wait_for_timeout(WAIT + 300)
     assert _state(conn, ids["b"]) == "working"
@@ -537,10 +537,10 @@ def test_an_agent_whose_work_was_finished_stays_on_the_board(board):
     expect(page.locator("#board-pane")).to_contain_text("All of it is ready")
     expect(page.locator("#reply-body")).to_be_visible()  # and more can be written to it
     page.keyboard.press("Escape")
-    # It has nothing to move, and says so.
+    # It has nothing to move, so it stays where it is.
     expect(agent.locator(".handle")).to_have_count(0)
     _drag(page, "session:a", "backlog", drop=False)
-    expect(page.locator("#board [data-column=backlog] .drop")).to_have_text("It has no work to move. Write new work in its chat.")
+    expect(page.locator("#board :is(.drop, .lifted)")).to_have_count(0)
     page.mouse.up()
     expect(page.locator("#board .moving")).to_have_count(0)
 

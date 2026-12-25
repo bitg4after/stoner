@@ -13,6 +13,7 @@ from stoner import guard, mailbox, store, top_message, top_web_data as web, top_
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ROWS = 120
+LAST_WORDS = 300  # an agent that has more to do still says for a moment what came of the work that it just finished
 WORDS_BYTES, WORDS = 64 * 1024, 140  # what an agent said just before it asked: read at most, show at most
 
 
@@ -273,7 +274,7 @@ def _why_stopped(conn, card):
     if why == "said" and not ended:
         why = "unknown"  # no limit either, whatever the ledger still keeps: a failed request would be the last thing here
     says = _shorten(text) if text else ""
-    return {**card, **({"why": why} if why and card.get("why") else {}), **({"says": says} if says else {})}
+    return {**card, **({"why": why} if why and card.get("why") not in (None, "refused") else {}), **({"says": says} if says else {})}
 
 
 def task_previews(conn, rows):
@@ -509,18 +510,43 @@ def given(conn, now, sid=None):
     return found
 
 
+def work_span(conn, sid, task):
+    """When a session was at a task that is over: (from, to, whether it had other work at the same time). None while it is still at it.
+    A terminal record does not say which work its words belong to, so only the times tell. It ends when the next work comes: the user may
+    finish a task while its agent is still busy with it, and what the agent says then is about this task. If the next work was there already,
+    the agent went on with that one soon after. An agent that ended left no time at which it was done."""
+    row = conn.execute("SELECT m.created_at, t.done_at, t.handoff_id FROM task t JOIN message m ON m.id=t.handoff_id WHERE t.id=? AND t.owner=?",
+                       (task, sid)).fetchone()
+    if not row or (row[1] is None and top_message.live(conn, sid)):
+        return None
+    began, done, root = row
+    given = conn.execute(
+        "SELECT m.id, COALESCE((SELECT MIN(d.delivered_at) FROM delivery d WHERE d.message_id=m.id AND d.session_id=?1 AND d.status='delivered'), m.created_at) AS at "
+        "FROM message m WHERE m.kind='handoff' AND m.to_type || ':' || m.to_value='session:' || ?1 "
+        "AND m.id<>?2 AND NOT EXISTS (SELECT 1 FROM task_followup f WHERE f.message_id=m.id AND f.task_id=?3) ORDER BY at", (sid, root, task)).fetchall()
+    held = dict(conn.execute("SELECT handoff_id, done_at FROM task WHERE owner=? AND handoff_id IS NOT NULL", (sid,)))
+    others = [(at, mid in held, held.get(mid)) for mid, at in given]
+    ends = done if done is not None else float("inf")
+    beside = [until for at, other, until in others if other and at <= ends and (until is None or until > began)]
+    after = next((at for at, *_ in others if at > ends), float("inf"))
+    if done is not None and any(until is None or until > done for until in beside):
+        after = min(after, done + LAST_WORDS)
+    return began - 60, after, bool(beside)
+
+
 def timeline(conn, sid, now, *, task=None):
     session = conn.execute("SELECT agent FROM agent_session WHERE session_id=?", (sid,)).fetchone()
     if not session:
         raise top_web_write.Rejected(404, "missingRow")
     if guard.guarded(conn, sid) or mailbox.is_dispatcher(conn, sid):
         raise top_web_write.Rejected(403, "protectedSession")
-    roots = []
+    roots, during = [], None
     if task is not None:
         row = conn.execute("SELECT handoff_id FROM task WHERE id=? AND owner=?", (task, sid)).fetchone()
         if not row or not row[0]:
             raise top_web_write.Rejected(404, "missingRow")
         roots.append(row[0])
+        during = work_span(conn, sid, task)
         roots.extend(mid for mid, in conn.execute(
             "SELECT f.message_id FROM task_followup f JOIN message h ON h.id=f.message_id "
             "WHERE f.task_id=? AND h.to_type='session' AND h.to_value=?", (task, sid)
@@ -544,6 +570,8 @@ def timeline(conn, sid, now, *, task=None):
             # Follow-ups belong in the history. Only the current assignment is a reply target.
             item.update(root=roots[0], canQuote=False)
     terminal = _terminal(session[0], sid)
+    if during:
+        terminal = [item for item in terminal if during[0] <= item["time"] < during[1]]
     # The answers to its questions. One that was typed into the terminal stands there as the user's own words.
     for item in given(conn, now, sid):
         if item["kind"] not in ("", "said") and not any(

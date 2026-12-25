@@ -462,11 +462,11 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
 .worker-open #reply-status:empty { display: none; }
 .worker-open #detail #reply-body { min-height: 2.45rem; padding-block: .38rem; max-height: 16dvh; }
 .worker-open #history-tools:has(#reply-filters[hidden]):has(#reply-preview:empty) { display: none; }
-.worker-open #conversation:has(.codex-request) #history-tools { order: -3; }
-.worker-open #conversation:has(.codex-request) #reply-history { order: -2; min-height: 0; }
-.worker-open #conversation:has(.codex-request) #reply-latest { order: -1; }
-.worker-open #reply-requests:has(.codex-request) { max-height: max(8rem, calc(100dvh - 25rem)); min-height: 0; flex: 0 1 auto; }
-#conversation .codex-request { padding: 1.15rem 1.35rem; border: 1px solid color-mix(in srgb, var(--wait) 40%, var(--line)); border-radius: .94rem; background: var(--surface); }
+.worker-open #conversation:has(.permission-request) #history-tools { order: -3; }
+.worker-open #conversation:has(.permission-request) #reply-history { order: -2; min-height: 0; }
+.worker-open #conversation:has(.permission-request) #reply-latest { order: -1; }
+.worker-open #reply-requests:has(.permission-request) { max-height: max(8rem, calc(100dvh - 25rem)); min-height: 0; flex: 0 1 auto; }
+#conversation .permission-request { padding: 1.15rem 1.35rem; border: 1px solid color-mix(in srgb, var(--wait) 40%, var(--line)); border-radius: .94rem; background: var(--surface); }
 .ask-compact .approval-head { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .65rem; font-size: .85rem; }
 .ask-compact .approval-head strong { background: color-mix(in srgb,var(--wait) 10%,var(--bg)); color: var(--wait-ink); padding: .28rem .58rem; border-radius: .42rem; }
 .ask-compact .approval-head span { color: var(--muted); }
@@ -482,6 +482,7 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
   font: .87rem/1.56 ui-monospace,Menlo,monospace; max-height: none; margin: 0; overflow: visible;
   border-radius: 0 0 .55rem .55rem; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext;
 }
+#conversation .approval-summary code { padding: 0; background: none; font: inherit; }
 #conversation .ask-compact .task-ask-actions:not(:empty) { margin-top: .7rem; gap: .62rem; }
 /* Keep decisions reachable when a long command scrolls inside the request. */
 #conversation .ask-compact > .task-ask-actions:not(:empty) {
@@ -493,6 +494,10 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
 #conversation .approval-once { color: var(--bg); background: var(--accent-ink); border-color: var(--accent); }
 #conversation .approval-deny { color: var(--fg); background: var(--surface); }
 #conversation .approval-scope { margin-left: auto; }
+/* A field before each button: the word to allow, and what to say with a denial. One row where there is room, so that Deny stays in view. */
+#conversation .deny-row { display: flex; flex: 1 1 12.5rem; gap: .5rem; align-items: center; }
+#conversation .task-ask-actions .deny-row .deny-why { flex: 1 1 6rem; max-width: 26rem; min-width: 0; }
+#detail.side-pane .task-ask-actions > input, .side-pane .answer .row > input:not(.deny-why) { flex: 0 1 6.6rem; width: 6.6rem; }
 #conversation .approval-once:hover { filter: brightness(1.08); }
 #conversation .ask-compact [role="status"] { color: var(--wait-ink); font-size: .87rem; }
 #approval-review { width: min(42rem, 94vw); padding: 1.35rem 1.55rem; overflow: auto; }
@@ -507,13 +512,13 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
 @media(max-width: 1000px) {
   .worker-open #detail #desk-quick { font-size: .75rem; white-space: nowrap; padding: .4rem; }
   .worker-open #detail #detail-title { font-size: 1rem; line-height: 1.4; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-  #conversation .codex-request { padding: .72rem .8rem; }
+  #conversation .permission-request { padding: .72rem .8rem; }
   #conversation .approval-summary p { font-size: .96rem; }
   #conversation .approval-summary pre, #approval-review pre { font-size: .82rem; line-height: 1.44; padding-inline: .7rem; }
   #conversation .ask-compact .approval-head { font-size: .8rem; gap: .28rem .42rem; }
   #conversation .approval-head button { font-size: .8rem; padding-inline: .25rem; }
   .worker-open #results #reply-compose { padding: .53rem .7rem; }
-  .worker-open #reply-requests:has(.codex-request) { max-height: max(7rem,calc(100dvh - 18rem)); }
+  .worker-open #reply-requests:has(.permission-request) { max-height: max(7rem,calc(100dvh - 18rem)); }
 }
 @media (max-width: 570px) {
   .worker-open #detail #desk-quick { max-width: 6rem; overflow: hidden; white-space: nowrap; }
@@ -522,6 +527,7 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
   #conversation .approval-head small { font-size: .76rem; }
   #conversation .approval-scope { font-size: .82rem; margin-inline: auto; }
   #conversation .ask-compact :is(.approval-once,.approval-deny) { padding: .56rem .96rem; flex: 1 1 36%; }
+  #conversation .ask-compact .deny-row .approval-deny { flex: 0 0 auto; }
   #conversation .approval-summary pre { font-size: .8rem; padding-bottom: .65rem; }
   #approval-review { padding: 1.05rem; }
   #approval-review button { padding-inline: .6rem; }
@@ -529,11 +535,22 @@ html[data-personal]:has(body:not(.worker-open,.task-open)) { scroll-padding-bott
 @media (max-height: 740px) {
   .worker-open #detail > header { min-height: 3rem; padding-block: .48rem; }
   .worker-open #conversation .task-ask:has(> .task-ask-danger) { padding-block: .4rem; gap: .22rem; line-height: 1.35; }
-  .worker-open #reply-requests:has(.codex-request) { max-height: max(6rem,calc(100dvh - 17.5rem)); }
-  #conversation .codex-request { padding-block: .64rem; }
+  .worker-open #reply-requests:has(.permission-request) { max-height: max(6rem,calc(100dvh - 17.5rem)); }
+  #conversation .permission-request { padding-block: .64rem; }
   #conversation .approval-summary p { margin-block: .32rem .6rem; }
   #conversation .approval-summary pre { font-size: .81rem; line-height: 1.45; }
   #conversation .ask-compact .task-ask-actions:not(:empty) { margin-top: .48rem; }
+}
+
+/* The smallest phones: the field says by itself what to type, and one row holds the answer, so that the message box stays in view. */
+@media (max-height: 600px) and (max-width: 570px) {
+  #conversation .task-ask-danger .how { display: none; }
+  #conversation .ask-compact > .task-ask-actions:has(input) { flex-wrap: nowrap; gap: .4rem; }
+  #conversation .ask-compact > .task-ask-actions:has(input) > * { flex: 1 1 0; min-width: 0; padding-inline: .5rem; }
+  #conversation .ask-compact > .task-ask-actions > input { flex-grow: 1.5; }
+  #conversation .task-ask-actions .deny-row { display: contents; }
+  #conversation .task-ask-actions .deny-row .deny-why { display: none; }
+  #conversation .task-ask-actions .deny-row .approval-deny { flex: 1 1 0; min-width: 0; padding-inline: .5rem; }
 }
 
 /* Needs you: the request is the only scrolling area above the answer. */
@@ -561,7 +578,7 @@ body:not([data-page="responses"]) #response-notice, #response-notice:empty { dis
 }
 .worker-open[data-page="responses"] #results #reply-compose { margin-top: 0; }
 .worker-open[data-page="responses"] #detail #reply-body { min-height: 4.4rem; }
-.worker-open[data-page="responses"] #reply-requests .task-ask:not(.codex-request) {
+.worker-open[data-page="responses"] #reply-requests .task-ask:not(.permission-request) {
   display: flex; flex-direction: column; align-items: stretch; padding: .3rem .2rem; gap: .82rem; border: none;
 }
 [data-page="responses"] .request-heading strong { font-size: 1.12rem; letter-spacing: -.02em; }
@@ -584,7 +601,7 @@ body:not([data-page="responses"]) #response-notice, #response-notice:empty { dis
 [data-page="responses"] #conversation .task-ask > .tab-screen:not(:has(pre:not(:empty))) > button { font-size: .84rem; padding: .35rem .55rem; color: var(--muted); }
 @media (max-width: 720px), (max-height: 740px) {
   .worker-open[data-page="responses"] #results #detail #conversation { padding-block: .6rem max(.65rem,env(safe-area-inset-bottom)); gap: .42rem; }
-  .worker-open[data-page="responses"] #reply-requests .task-ask:not(.codex-request) { gap: .38rem; }
+  .worker-open[data-page="responses"] #reply-requests .task-ask:not(.permission-request) { gap: .38rem; }
   [data-page="responses"] .response-questions li { font-size: .96rem; gap: .5rem; padding-block: .58rem; }
   [data-page="responses"] .response-questions li::before { font-size: .82rem; width: 1.4rem; line-height: 1.4rem; }
   .worker-open[data-page="responses"] #detail #reply-body { min-height: 2.7rem; }

@@ -343,7 +343,7 @@ def test_a_risky_command_is_allowed_only_in_the_chat(dispatcher_page, seeded, de
     expect(_button(card, "Allow")).to_have_count(0)
     _button(card, "Allow in the chat").click()
     expect(pane.locator(".request .ask")).to_be_focused()
-    allow, typed = _button(pane, "Allow"), pane.locator(".request input")
+    allow, typed = _button(pane, "Allow"), pane.locator(".request input:not(.deny-why)")
     expect(allow).to_be_disabled()
     typed.fill("yes")
     expect(allow).to_be_disabled()
@@ -400,7 +400,9 @@ def test_choices_and_the_way_back_to_other_pages(dispatcher_page, seeded, delive
     page.wait_for_timeout(QUIET)
     card.locator(".open").click()
     expect(page.locator("#board-pane #conversation")).to_be_visible()
-    _button(page.locator("#board-pane"), f"Show task #{tid}").click()
+    _button(page.locator("#board-pane"), f"About task #{tid}").click()
+    expect(page.locator("#board-pane #conversation")).to_be_visible()  # it unfolds above the chat, and only its link leaves the board
+    _button(page.locator("#board-pane"), "Show in the task list").click()
     expect(page.locator("#detail #conversation")).to_be_visible()  # the same chat, back on its own page
     expect(page.locator("#board-pane")).to_be_hidden()
 
@@ -792,12 +794,12 @@ def test_the_chat_opens_in_view_and_back_closes_it(dispatcher_page, seeded, deli
     card.locator(".open").click()
     expect(pane.locator("h2")).to_be_in_viewport()
     expect(page.locator("#board")).to_have_attribute("inert", "")
-    pane.locator(".request input").fill("allow")
+    pane.locator(".request input:not(.deny-why)").fill("allow")
     page.go_back()
     expect(pane).to_be_hidden()
     expect(page.locator("#board")).to_be_visible()
     card.locator(".open").click()
-    expect(pane.locator(".request input")).to_have_value("")  # typed again each time
+    expect(pane.locator(".request input:not(.deny-why)")).to_have_value("")  # typed again each time
     expect(_button(pane, "Allow")).to_be_disabled()
     pane.locator(".x").click()
     expect(pane).to_be_hidden()
@@ -1152,9 +1154,9 @@ def test_the_keyboard_comes_back_from_a_card_without_an_agent(dispatcher_page, s
     title = _button(page.locator('[data-column="backlog"]'), "Nobody has this")
     title.focus()
     page.keyboard.press("Enter")
-    expect(page.locator("#close")).to_be_focused()
+    expect(page.locator("#board-pane-title")).to_be_focused()
     page.keyboard.press("Escape")
-    expect(page.locator("#board")).to_be_visible()
+    expect(page.locator("#board-pane")).to_be_hidden()
     expect(title).to_be_focused()
 
 
@@ -1304,7 +1306,7 @@ def test_uncovering_the_board_gives_no_press_to_a_card(dispatcher_page, seeded, 
         page.mouse.dblclick(*where)
     else:
         if how == "close":
-            _button(page.locator("#board-pane"), "Close chat").click()
+            _button(page.locator("#board-pane"), "Close").click()
         else:
             page.go_back() if how == "back" else page.keyboard.press("Escape")
         expect(page.locator("#board-pane")).to_be_hidden()
@@ -1326,7 +1328,7 @@ def test_a_chat_that_opens_again_takes_no_press_at_once(dispatcher_page, seeded,
     card.click()
     page.wait_for_timeout(QUIET)
     where = _centre(_button(pane, "Allow"))
-    _button(pane, "Close chat").click()
+    _button(pane, "Close").click()
     page.wait_for_timeout(QUIET)
     card.click()
     page.mouse.click(*where)
@@ -1648,7 +1650,7 @@ def test_a_risky_choice_and_a_held_enter_send_nothing(dispatcher_page, seeded, d
     _open(page)
     expect(_button(_card(page, "session:b"), "Yes")).to_have_count(0)
     _button(_card(page, "session:a"), "Allow in the chat").click()
-    typed = page.locator("#board-pane .request input")
+    typed = page.locator("#board-pane .request input:not(.deny-why)")
     page.wait_for_timeout(QUIET)
     typed.focus()
     page.keyboard.down("Enter")
@@ -2130,7 +2132,7 @@ def test_a_command_with_a_hidden_part_is_not_allowed_with_one_press(dispatcher_p
     asked = page.locator("#board-pane .request")
     expect(asked).to_contain_text("A part that looks like a secret is hidden.")
     expect(_button(asked, "Allow")).to_be_disabled()
-    asked.locator("input").fill("allow")
+    asked.locator("input").first.fill("allow")
     page.wait_for_timeout(QUIET)
     _button(asked, "Allow").click()
     expect(page.locator("#board-pane .said")).to_contain_text("You answered: Allow")
@@ -2698,7 +2700,7 @@ def test_the_word_may_be_typed_as_the_button_says_it(dispatcher_page, seeded, de
     _open(page)
     _card(page, "session:a").locator(".open").click()
     pane = page.locator("#board-pane")
-    pane.locator(".answer input").fill("Allow")
+    pane.locator(".answer input:not(.deny-why)").fill("Allow")
     page.wait_for_timeout(QUIET)
     _button(pane, "Allow").click()
     expect(pane).to_contain_text("You answered: Allow")

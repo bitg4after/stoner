@@ -181,13 +181,13 @@ def dispatch_receipt(conn, mid):
 
 
 def referenced_dispatch(conn, sender, refs):
-    """Link a handoff to a delivered Top request without granting channel/approval authority."""
+    """(request, its topic): link a handoff to a delivered Top request without granting channel/approval authority."""
     for ref in refs:
         mid = ref.removeprefix("#")
         receipt = dispatch_receipt(conn, mid)
         if (receipt and receipt["to"] == sender
                 and conn.execute("SELECT 1 " + RECEIVED + " AND p.id=? AND p.to_value=?", (mid, sender)).fetchone()):
-            return receipt["topic"]
+            return mid, receipt["topic"]
     return None
 
 

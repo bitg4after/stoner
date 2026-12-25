@@ -212,6 +212,7 @@ def _assets(interval: int, lang: str, writable: bool):
         "/board-find.js": ("application/javascript; charset=utf-8", (ASSETS / "board-find.js").read_bytes()),
         "/board-glide.js": ("application/javascript; charset=utf-8", (ASSETS / "board-glide.js").read_bytes()),
         "/board-log.js": ("application/javascript; charset=utf-8", (ASSETS / "board-log.js").read_bytes()),
+        "/board-about.js": ("application/javascript; charset=utf-8", (ASSETS / "board-about.js").read_bytes()),
         "/board-keys.js": ("application/javascript; charset=utf-8", (ASSETS / "board-keys.js").read_bytes()),
         "/board.js": ("application/javascript; charset=utf-8", (ASSETS / "board.js").read_bytes()),
         "/board.css": ("text/css; charset=utf-8", (ASSETS / "board.css").read_bytes()),

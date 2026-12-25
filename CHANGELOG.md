@@ -6,6 +6,33 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.30] - 2026-12-25
+
+### Changed
+
+- **Web**: a risky command says what will happen and what cannot be undone, the most dangerous part first. Where this is not certain, it says that it may be impossible to undo.
+- **Web**: the permission requests of Claude and Codex look the same: heading, reason, command, risk, **Allow** and **Deny** have the same names and order, and **Show tab screen** is in the same place.
+- **Web**: a request of Codex shows its command in the list and on its card. Before, it only said "Review the Codex screen", as if it had to be answered somewhere else. When the command is not known, it says **You can answer here**.
+- **Web**: the **Tasks** list and the board count by one rule. **Working** on the board leaves out agents that have stopped and shows them beside it. The list has **Review or merge** and **Backlog**, and a goal lead that waits for its agents is in progress, not stopped. **Sessions** uses the same rule. Before, it called a session that had stopped in the middle of its work **Idle**, like one that has no work.
+- **Web**: an agent that has stopped counts as stopped until it has read your message. Before, it counted as working as soon as you sent one.
+- **Web**: when the dispatcher has answered, the page names the tasks that came of your message, or says that there are none.
+- **Web**: beside **Deny** you can write the reason. It goes to the agent as a message once the prompt is seen to have closed, and is not sent while the prompt is open.
+- **Web**: a finished task shows its chat and the reply. Before, it had only a number and two times, and what was done had to be looked up in its session.
+- **Web**: an agent whose request you denied stays **Stopped: you denied it** until it goes on. Before, it was **Working** for a moment and then stopped for an unknown reason.
+- **Web**: the card of work whose pull request is merged says that it is not marked done. A goal without a lead shows how many of its agents have stopped.
+- **Web**: the **Report** counts the sessions that were seen and those that worked in a worktree. Before, it called the second number **Active sessions**.
+- **Web**: when the tab of a worker is not found, the page says that you can still send it a message. Before, it only said that you cannot answer.
+- **Web**: every card of the board opens at the right, beside the board. Before, finished work, work that nobody has and goals led to the task list or to the page of sessions.
+- **Web**: finished work shows the chat from when it was handed out until the next work came to its agent. Work whose agent ended shows it from when it was handed out. Before, both showed the latest words of the agent, whatever they were about. When the agent had other work at the same time, the pane says that words about it may be in the chat.
+- **Web**: an open card has a button for its usual next step: ask for an agent, ask for the merge, finish, or hand out again later. The facts of its task unfold above the chat.
+- **Web**: a card that asks something can no longer be dragged. It moves when you answer, and every column refused it.
+
+### Fixed
+
+- When a launch approved in the run chat could not open its tab, the chat and the dispatcher are told so, with the reason and how to hand the work off again. Before, both read that a worker session was launched.
+- **Web**: the column of the card that is open no longer folds. Before, a press on a finished card or a card of the backlog made that card disappear.
+- **Web**: work of your own that no agent has can be finished on the board.
+
 ## [0.2.29] - 2026-12-25
 
 ### Added

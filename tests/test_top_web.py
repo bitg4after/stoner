@@ -278,6 +278,8 @@ def test_report_counts_day_and_week_on_readonly_db(monkeypatch):
                 "INSERT INTO event_log(ts,kind,summary,source) VALUES(?,'pr_merged','Preview',?)",
                 [(now - 3600, "sync"), (now - 86400, "sync"), (now - 3600, "backfill"), (now - 7 * 86400, "sync")],
             )
+            conn.executemany("INSERT INTO agent_session(session_id,agent,started_at,last_seen_at) VALUES(?,'claude',?,?)",
+                             [("today", now - 9 * 86400, now - 60), ("monday", now - 2 * 86400, now - 2 * 86400), ("before", now - 9 * 86400, now - 8 * 86400)])
     finally:
         conn.close()
     dashboard = top_web.Dashboard("/r", 5)
@@ -288,6 +290,8 @@ def test_report_counts_day_and_week_on_readonly_db(monkeypatch):
         label = top_web_data.t("PR 머지")
         assert (dict(daily["metrics"])[label], dict(weekly["metrics"])[label]) == (1, 2)
         assert dashboard.conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        seen = top_web_data.t("움직인 세션")
+        assert (dict(daily["metrics"])[seen], dict(weekly["metrics"])[seen]) == (1, 2)
     finally:
         dashboard.close()
 
@@ -1386,7 +1390,7 @@ def test_web_task_message_goes_to_owner_as_reply(browser_api, seeded):
     assert conn.execute("SELECT reply_to FROM message WHERE body = 'hi' AND sender = 'user'").fetchone() == ("h-1",)
     with conn:
         conn.execute("UPDATE agent_session SET ended_at = 1 WHERE session_id = 'web-sid'")
-    assert task_rows()[str(task_id)]["message"] == {"reason": "ownerEnded"}
+    assert task_rows()[str(task_id)]["message"] == {"reason": "ownerEnded", "past": {"session": "web-sid", "task": task_id}}  # its chat stays to read
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
@@ -1949,7 +1953,8 @@ def test_answer_panel_warns_about_a_closed_risky_prompt(closed_prompt, dispatche
     page, expect = dispatcher_page
     page.goto(page.url.split("#")[0] + "?view=responses")
     page.locator("#rows tr[data-id]", has_text="Tab task").locator(".row-title").click()
-    expect(page.locator(".task-ask-danger")).to_have_text("⚠ Risky action (delete)")
+    expect(page.locator(".task-ask-danger")).to_contain_text("⚠ Risky action (delete)")
+    expect(page.locator(".task-ask-danger")).not_to_contain_text("type 'allow'")  # it cannot be allowed here
     expect(page.locator(".task-ask")).to_contain_text("rm -rf build/ && make")
 
 
@@ -1970,12 +1975,12 @@ def test_an_answer_that_did_not_arrive_says_so(browser_api, closed_prompt, dispa
     expect(ask.locator("blockquote")).to_have_text("The old build is in the way.")
     expect(ask).to_contain_text("Runs in ~/shop")
     allow = ask.get_by_role("button", name="Allow")
-    ask.locator("input").fill("allow")
+    ask.locator("input").first.fill("allow")
     expect(allow).to_be_enabled()
     ask.get_by_role("button", name="Deny").click()
     said = ask.locator('[role="status"][data-missed="true"]')
     expect(said).to_contain_text("Not delivered. The worker is still waiting.")
-    expect(ask.locator("input")).to_have_value("")
+    expect(ask.locator("input").first).to_have_value("")
     expect(allow).to_be_disabled()
     assert page.locator("#response-notice div").count() == 0 and page.locator("#answered").is_hidden()
     events = browser_api("/api/events")[2].decode()
@@ -2526,7 +2531,7 @@ def test_reply_question_never_replaces_another_request(browser_api, seeded, disp
     page, expect = dispatcher_page
     page.goto(page.url.split("#")[0] + "?view=responses")
     page.locator("#rows tr[data-id]").filter(has_text="git push").locator(".row-title").click()
-    expect(page.locator(".task-ask > p").first).to_have_text("Bash · git push origin main")
+    expect(page.locator(".task-ask .approval-summary")).to_have_text("Command to rungit push origin main")
     expect(page.locator(".task-ask")).not_to_contain_text("Start with 24?")
 
 
@@ -5141,9 +5146,9 @@ def test_task_mobile_keeps_both_permission_actions_in_view(browser_api, seeded, 
     expect(deny).to_be_enabled()
     expect(allow).to_be_in_viewport(ratio=1)
     expect(deny).to_be_in_viewport(ratio=1)
-    expect(find("#reply-requests .tab-screen button").first).to_be_in_viewport(ratio=1)
+    expect(find("#reply-requests .approval-head button").first).to_be_in_viewport(ratio=1)
     expect(find("#reply-send")).to_be_in_viewport(ratio=1)
-    confirmation = find(".task-ask-actions input")
+    confirmation = find(".task-ask-actions input:not(.deny-why)")
     confirmation.focus()
     page.set_viewport_size({"width": 320, "height": 245})
     expect(confirmation).to_be_in_viewport(ratio=1)
@@ -5443,7 +5448,7 @@ def test_browser_can_queue_dashboard_assets_for_two_tabs():
 
     paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-inbox.js",
              "/dispatch-history.js", "/conversation.js", "/clean.js", "/side-pane.js", "/side-pane.css", "/board-answer.js", "/board-move.js", "/board-words.js", "/board-find.js",
-             "/board-glide.js", "/board-log.js", "/board.js", "/board-keys.js", "/board.css"]
+             "/board-glide.js", "/board-log.js", "/board-about.js", "/board.js", "/board-keys.js", "/board.css"]
     with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
         clients = []
         for path in paths * 2:
@@ -5507,6 +5512,27 @@ def test_dispatcher_searches_unread_replies_beyond_first_page(browser_api, seede
     page.go_back()
     expect(find("#qa-search")).to_have_value("회신 0-00")
     expect(rows).to_have_count(1)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("handed", [True, False])
+def test_what_came_of_a_word_to_the_dispatcher_is_named(browser_api, seeded, dispatcher_page, _no_detached_deliver, handed):
+    """The dispatcher said that it had passed the work on, and nothing told which task that was, or that there was none."""
+    conn, _ = seeded
+    page, expect = dispatcher_page
+    page.locator("#desk-input").fill("Lock the login after five failures")
+    with page.expect_response("**/api/dispatcher") as sent:
+        page.locator("#desk-send").click()
+    question, now = sent.value.json()["id"], time.time()
+    with conn:
+        mailbox.mark_delivered(conn, [question], "desk", "hook-inject", now)
+        if handed:
+            mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value="web-sid", subject="Lock", body="Do it",
+                         refs=["#" + question], sender_verified=True, now=now)
+        _desk_answer(conn, question, "Passed on", now + 1)
+    if handed:
+        task = next(t for t in _personal(browser_api)[1]["topics"] if t["id"] == "d:" + question)["workers"][0]["task"]
+    expect(page.locator("#desk-notice")).to_have_text(f"Answered · Task #{task}" if handed else "Answered · no task came of it", timeout=15000)
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

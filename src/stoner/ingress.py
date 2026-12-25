@@ -219,6 +219,8 @@ _EN = {
     "⚠️ 탭을 만들지 못해 이 일을 맡은 세션이 없음: {err}": "⚠️ No tab could be opened, so no session has this work: {err}",
     "까닭을 고친 뒤 옛 할 일을 닫으며 다시 넘기기: stoner send … --kind handoff --supersedes {task}":
         "fix the cause, then hand it off again and close the old task: stoner send … --kind handoff --supersedes {task}",
+    "까닭을 고친 뒤 옛 할 일을 닫고 다시 넘기기 (새 승인 카드가 나감): stoner task set {task} --state declined":
+        "fix the cause, close the old task and hand it off again (a new approval card is posted): stoner task set {task} --state declined",
     "✅ dispatcher 가 떴음 ({sid})": "✅ The dispatcher is running ({sid})",
     "까닭을 고친 뒤 다시 넘기기": "fix the cause, then hand it off again",
     "⚠️ dispatcher 탭을 만들지 못함: {err} → 기다리는 요청이 있으면 다시 띄움":
@@ -1935,6 +1937,10 @@ class OutsideRoot(ValueError):
         self.profile = profile
 
 
+class NoTab(str):
+    """handoff_new 의 보고 가운데 탭을 만들지 못한 것 (기록은 남고 맡은 세션은 없음). 첫 줄이 까닭, 둘째 줄이 다시 넘기는 법."""
+
+
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine=None,
                 model=None, effort=None, light=False, bypass=False, tags=(), tag_new=None, approved_dir: str | None = None, approved_profile=False,
@@ -2017,9 +2023,12 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     report = profile.report(sid, worker=True)
     if err := launch_error(sid, LAUNCH_WAIT_SEC):
         task = conn.execute("SELECT id FROM task WHERE handoff_id = ? ORDER BY id DESC LIMIT 1", (msg_id,)).fetchone()
-        report = t("⚠️ 탭을 만들지 못해 이 일을 맡은 세션이 없음: {err}", err=err) + "\n" + (
-            t("까닭을 고친 뒤 옛 할 일을 닫으며 다시 넘기기: stoner send … --kind handoff --supersedes {task}", task=task[0]) if task
-            else t("까닭을 고친 뒤 다시 넘기기"))
+        again = t("까닭을 고친 뒤 다시 넘기기")
+        if task and inside:
+            again = t("까닭을 고친 뒤 옛 할 일을 닫으며 다시 넘기기: stoner send … --kind handoff --supersedes {task}", task=task[0])
+        elif task:  # 작업 폴더 밖에서는 --supersedes 를 못 씀 (승인 카드가 못 실음)
+            again = t("까닭을 고친 뒤 옛 할 일을 닫고 다시 넘기기 (새 승인 카드가 나감): stoner task set {task} --state declined", task=task[0])
+        report = NoTab(t("⚠️ 탭을 만들지 못해 이 일을 맡은 세션이 없음: {err}", err=err) + "\n" + again)
     return msg_id, report
 
 

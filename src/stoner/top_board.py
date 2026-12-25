@@ -163,7 +163,7 @@ def snapshot(conn, now, responses) -> dict:
         chores = [chore(row) for row in rows if row.task.id in own]
         links = prs.get(sid, [])
         # An answered prompt keeps its wait until the tool ends. Allowed: it runs. Refused with Esc: the agent stopped there.
-        done = None if waits else waittab.answered(conn, sid)
+        done = None if waits else waittab.answered(conn, sid) or waittab.refused(conn, sid)
         answered, refused = (done["at"], done["refused"]) if done else (None, False)
         lane, began = lanes.view_state(conn, sid, now) if not done else lanes.IDLE if refused else lanes.RUNNING, answered or info.get("prompt")
         if not done and lane != lanes.RUNNING and answers.woken(conn, sid, now):  # a message woke it: no prompt hook, so the lane says idle
@@ -216,7 +216,11 @@ def snapshot(conn, now, responses) -> dict:
         if answered and status in ("running", "stopped"):
             silent = now - answered >= UNREAD and (info.get("seen") or 0) <= answered + UNREAD / 10
             made["answered"] = "refused" if refused else "silent" if silent else "given"
-        if made["status"] == "stopped" and not refused:
+        if made["status"] == "stopped" and rows and rows[0].stopped and rows[0].stopped.merged:
+            made["merged"] = rows[0].stopped.merged  # its work looks finished, and only the mark is missing
+        if made["status"] == "stopped" and refused:
+            made["why"] = "refused"
+        elif made["status"] == "stopped":
             # Why it stands still, as far as the ledger knows. The end of its record may say more (top_history._why_stopped).
             # A failed request leaves no end of its turn. One that ended after the limit began has gone on since, while the ledger
             # keeps the limit until the next look at it. Most turns of Codex end without a word, so their end alone does not tell
@@ -265,7 +269,8 @@ def snapshot(conn, now, responses) -> dict:
         if not group["owner"] and name not in covered and not starting:  # covered: its lead's own work is here to hand out again
             key = f"goal:{name}"
             cards[key] = card(key, BACKLOG, "goal", None, title=web._text(name), goals=[name], due=group["due"],
-                              results=[group["done"], group["total"]], workers=len(group["workers"]))
+                              results=[group["done"], group["total"]], workers=len(group["workers"]),
+                              halted=sum(cards.get(f"session:{sid}", {}).get("status") in HALTED for sid in group["workers"]))
 
     shown, ready = {made.get("task") for made in cards.values() if made["column"] != DONE}, {}
     for row in finished:
@@ -293,6 +298,48 @@ def snapshot(conn, now, responses) -> dict:
         "goals": [web._text(group["name"]) for group in groups],
         "ownActions": len(own),
     }
+
+
+HALTED = ("stopped", "unread")  # a message starts nothing until it is read
+
+
+def agree_sessions(conn, now, rows, responses) -> None:
+    """The same for the page of sessions. It called one that stands still in the middle of its work "Idle", like one that has no work."""
+    found = {card["session"]: card for card in snapshot(conn, now, responses)["cards"] if card.get("session") and card["column"] != DONE}
+    stopped, working = web._text(tasks.t(tasks.LABELS[tasks.IDLE])), web.t("진행 중")
+    for row in rows:
+        card = found.get(row["id"])
+        if not card or row["tone"] == "warn":  # it waits for the user, and the row says for what
+            continue
+        label, tone = {MINE: (web.t("내 답 필요"), "warn"), REVIEW: (web.t("검토·머지 대기"), "")}.get(
+            card["column"], (stopped, "halt") if card["status"] in HALTED else (working, "ok"))
+        others = [name for name in row["filters"] if name != row["cells"][4]]  # its agent, and its part in a goal
+        row["cells"][4], row["tone"], row["filters"] = label, tone, [*others, label]
+
+
+def agree(conn, now, rows, responses) -> None:
+    """Give the rows of the task list the state that their card has here, so that both pages count by one rule (place()).
+    What only the user can do for one task says nothing about another task of the same agent, so that one keeps its own state."""
+    found = {}
+    for card in snapshot(conn, now, responses)["cards"]:
+        for task_id in (card.get("task"), *(more["task"] for more in card.get("more", []))):
+            if task_id is not None:
+                found[str(task_id)] = card
+    for row in rows:
+        halted = row.pop("halted", "")
+        card = found.get(str(row["id"]))
+        if not card or row["state"] in tasks.DONE_STATES or (card["column"] == MINE and not row.get("ask")):
+            continue
+        status = card["status"]
+        row["place"] = {MINE: "waiting-user", REVIEW: "to-review", BACKLOG: "backlog"}.get(card["column"], "idle" if status in HALTED else "working")
+        if row["state"] == tasks.IDLE and row["place"] == "working":
+            row["cells"][0], row["tone"] = web._text(tasks.t(tasks.LABELS["working"])), "ok"
+        if row["place"] == "backlog" and row["state"] == "working":  # nobody has it, so nobody works on it
+            row["cells"][0], row["tone"] = web.t("백로그"), "muted"
+        if halted and status in ("crew", "unread"):  # its own turn is over, and that is no reason to call it stopped
+            says = web.t("맡긴 일 {n}개의 결과를 기다리는 중", n=card["crew"]["total"]) if status == "crew" else web.t("보낸 말을 읽기 전")
+            row["reason"] = row["reason"].replace(halted, says, 1)
+            row["quiet"] = row["quiet"] and status != "crew"
 
 
 def _channel(conn, request) -> str:
