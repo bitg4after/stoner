@@ -6,9 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.31] - 2026-12-26
+
 ### Fixed
 
-- On macOS, `install-listen` checks the active channel before replacing a listener and rechecks registration after a timeout. It retries only if the service is missing. Both installation and source updates verify the new PID, start time, code path and version, and report a recovery command on failure.
+- On macOS, `install-listen` checks the active channel before replacing a listener and rechecks registration after a timeout. It retries only if the service is missing, and waits up to 45 seconds for the new listener. Installation, source updates and Homebrew updates verify the new PID, start time, code path and version, and exit with an error and a recovery command on failure. Before, a listener that did not come back was reported as restarted.
 - Assignments waiting for a user or another session no longer wake a worker or send an expiry notice to renew a lease.
 - When a Codex worker in cmux asks whether to trust a folder, Stoner keeps the tab and sends one notice with the tab name and the choice to review.
 - When the dispatcher replies to a completed task, only the sender sees a reminder to use a new handoff for further instructions.
