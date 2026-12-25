@@ -150,6 +150,8 @@ stoner update --source ~/stoner                                   # or use a che
 - The preset itself preserves existing schedules. The setup scheduling step registers periodic sync when you pass `--schedule`, including with `--preset minimal`. Without `--schedule`, an actual setup on macOS offers to register sync if no sync job is installed and you are running setup without a preset or with `--preset full`.
 - If setup stops halfway, the next `stoner setup --preset …` names the unfinished step and finishes it.
 
+On macOS, `install-listen` leaves the service and plist untouched if the status check fails or another channel is registered. It retries a missing registration up to five times using the same plist and checks the listener’s PID and start time. On failure it exits with status 1 and prints the command to retry for the requested channel. Check message delivery separately.
+
 ### Engine delivery receipts (optional)
 
 Engine delivery receipts are off by default. To enable a transport, run `stoner config set engine_contract_codex_queue on` from your own terminal and enter the number shown. The other transport keys are `engine_contract_cmux_message` and `engine_contract_herdr_prompt`. If `on` is already saved but pending, run `stoner config approve engine_contract_codex_queue` (or use the corresponding key) and enter the number. Set the same key to `off` to roll back. See [Engine adapter v1](spec/engine-adapter-v1.md).

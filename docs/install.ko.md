@@ -150,6 +150,8 @@ stoner update --source ~/stoner                                   # 이미 받�
 - 프리셋 자체는 기존 예약을 유지합니다. setup의 예약 단계는 `--schedule`을 주면 `--preset minimal`에서도 주기 sync를 등록합니다. `--schedule` 없이 macOS에서 실제 setup을 실행할 때, 기존 sync 예약이 없고 프리셋을 생략했거나 `--preset full`을 선택했으면 등록 여부를 묻습니다.
 - setup 이 중간에 멈추면 다음 `stoner setup --preset …` 이 끝나지 않은 단계를 알리고 이어서 끝냅니다.
 
+macOS에서 `install-listen`은 상태 조회에 실패하거나 다른 채널이 등록돼 있으면 서비스와 plist를 그대로 둡니다. 등록이 누락되면 같은 plist로 최대 다섯 번 재시도하고 수신 서비스의 새 PID와 시작 시각을 확인합니다. 실패하면 종료 코드 1과 함께 요청한 채널의 재설치 명령을 안내합니다. 메시지 전달 여부는 별도로 확인하세요.
+
 ### 엔진 전달 영수증 (선택)
 
 엔진 전달 영수증은 기본으로 꺼져 있습니다. 사용할 경로를 켜려면 사용자 터미널에서 `stoner config set engine_contract_codex_queue on`을 실행하고 화면에 나온 번호를 입력하세요. 다른 경로의 키는 `engine_contract_cmux_message`와 `engine_contract_herdr_prompt`입니다. 이미 `on`으로 저장됐지만 승인 대기 중이라면 `stoner config approve engine_contract_codex_queue`(또는 해당 키)를 실행하고 번호를 입력하세요. 되돌리려면 같은 키를 `off`로 바꿉니다. [엔진 어댑터 v1](spec/engine-adapter-v1.md)을 참고하세요.

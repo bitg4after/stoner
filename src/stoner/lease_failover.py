@@ -9,9 +9,7 @@ stoner listen 관리 회차(ingress.watch)마다 한 번. 작업 세션이 맡�
 써서 종료 기록만 봄). 세션 기록이 없으면 stoner 가 띄운 세션의 기동 창이 지났을 때만 확정 종료, 그 밖은 알 수 없음.
 
 - 살아 있거나 알 수 없고 lease 안 끝남 → 아무것도 안 함.
-- lease 만료, 확정 종료 아님, 사용자 대기 (열린 session_wait 또는 그 뒤 활동이 없는 열린 remote_ask) → 깨우지도
-  재배정하지도 않음. 대기마다 dispatcher 에 한 번만 알림 ('⏸ 사용자 대기' 머리글). 깨우기 기록도 지워 대기 시간이 응답 대기로
-  세지지 않음. 대기가 풀리면 다음 회차에 resume 부터 다시 (12-12 failover 연쇄: 확인 창에 멈춘 세션을 응답 없음으로 봄).
+- 사용자·다른 세션 대기 중에는 lease 를 멈추고 만료 알림도 보내지 않음. 대기가 풀리면 같은 epoch 에 새 lease.
 - lease 만료, 살아 있음, 턴을 끝내고 쉬는 목표 담당의 '담당을 준 할 일' → 깨우지 않고 같은 epoch 에 새 lease (goals.resting_lead).
   담당은 다음 일을 기다리는 것이 일이라 조용한 것이 실패가 아님. 턴 도중에 멈춘 담당과 담당의 다른 할 일은 아래 규칙 그대로.
 - 확정 종료 → 바로 확정 실패: resume@exited 를 지원하는 어댑터가 없음 (engine_capabilities).
@@ -80,16 +78,13 @@ _EN = {
     "🔁 재배정 후보 (확인 필요 — 이어 맡기려면 stoner send --handoff --reassign):":
         "🔁 reassignment candidates (needs a look — to continue, stoner send --handoff --reassign):",
     "  할 일 #{id} epoch {epoch} · {owner} · {why}": "  task #{id} epoch {epoch} · {owner} · {why}",
+    "오래된 배정의 담당 세션 종료": "Worker sessions ended on old assignments",
     "세션 종료": "session ended", "lease 만료": "lease expired", "lease 만료 · 깨워도 응답 없음": "lease expired, no answer to a wake",
     "lease 만료 · 이 일에 응답 없음 (세션은 다른 일로 움직임)":
         "lease expired, no answer about this task (the session is busy with other work)",
     "기동 실패": "launch failed",
     "lease 만료 · 깨우기가 닿지 않음 (대기 기록 없음, 탭 확인 필요)":
         "lease expired, the wake never reached the session (no recorded wait; check its tab)",
-    "⏸ 사용자 대기 중이라 lease 가 끝나도 재배정하지 않음 (사용자에게 알릴 것):":
-        "⏸ waiting for the user, so not reassigned although the lease ran out (tell the user):",
-    "권한 확인 창": "permission prompt", "질문": "question", "확인 창": "prompt",
-    "{what} 대기 ({at} 부터)": "waiting on a {what} (since {at})",
     "자동 재배정 {n}회 도달 · 더 띄우지 않음 (사용자에게 알릴 것)":
         "reassigned automatically {n} times; no further launch (tell the user)",
     "기동 확인": "worker registered",
@@ -151,7 +146,7 @@ LAUNCH_GRACE = 600.0   # 기동 기록(spawned_work)도 없는 pending intent �
 RETRY_SEC = 300.0      # 띄우기 실패 뒤 다시 재배정하기까지
 MAX_ATTEMPTS = 3       # 같은 배정에서 시도할 수 있는 기동 횟수
 MAX_LAUNCHES = 1       # 한 회차에 띄우는 새 세션 수
-STALE_SEC = 2 * 86400  # 배정·마지막 활동이 이보다 오래면 손대지 않음 (할 일표에는 그대로 보임)
+STALE_SEC = 2 * 86400  # 오래된 배정은 종료 알림과 대기 해제 후 첫 깨우기만 허용
 UNREACHED_ROUNDS = 3   # 깨우기가 안 닿은 채 resume_sec × 이만큼 (활성 시간) 지나면 재배정 대신 '확인 필요' 알림
 MAX_REASSIGNS = 2      # 할 일 하나를 자동으로 새 세션에 넘기는 횟수 (epoch 을 넘어 셈: launch_intent launched). 넘으면 알림만
 REACHED = ("cmux-input", "herdr")  # ingress.nudge 가 바로 턴을 일으킨 전달 방식. cmux 메시지는 닿음이 아님 (_default_wake)
@@ -186,7 +181,9 @@ class Row:
     alive_seen: float | None = None  # ALIVE_KIND since
     acked_at: float | None = None    # 이 배정 handoff 의 마지막 상태 ack (수락 등, 점검 사이의 재개 근거 — 2차 리뷰 3)
     launch: tuple | None = None     # (attempts, launch_id, deadline or next retry)
-    wait: tuple | None = None       # (since, 무엇) 사용자 대기 (_wait_of)
+    wait: bool = False
+    paused: bool = False
+    released: bool = False
     reassigns: int = 0              # 이 할 일의 자동 재배정 횟수 (epoch 합계)
 
     def quiet_since_before(self, activated: float) -> bool:
@@ -207,7 +204,8 @@ _ROWS_SQL = (
     "s.ended_at, s.last_seen_at, s.continued_in, li.id, li.state, li.created_at, li.updated_at, "
     "wr.since, wr.attempt_at, wr.tried, wc.tried, wl.ref, wa.since, m.state_ack_at, "
     "att.attempts, att.launch_id, att.retry_at, "
-    "(SELECT COUNT(*) FROM launch_intent x WHERE x.task_id = a.task_id AND x.state = 'launched'), wr.alerted_at "
+    "(SELECT COUNT(*) FROM launch_intent x WHERE x.task_id = a.task_id AND x.state = 'launched'), wr.alerted_at, "
+    "t.state, a.lease_paused_at, wu.attempt_at = a.lease_until_active_tick "
     "FROM assignment a JOIN task t ON t.id = a.task_id "
     "LEFT JOIN message m ON m.id = COALESCE(a.handoff_id, t.handoff_id) "
     "LEFT JOIN agent_session s ON s.session_id = a.session_id "
@@ -217,39 +215,32 @@ _ROWS_SQL = (
     "LEFT JOIN watchdog wc ON wc.kind = ? AND wc.ref = a.task_id || ':' || a.epoch "
     "LEFT JOIN watchdog wl ON wl.kind = ? AND wl.ref = a.task_id || ':' || a.epoch "
     "LEFT JOIN watchdog wa ON wa.kind = ? AND wa.ref = a.task_id || ':' || a.epoch "
-    "WHERE a.ended_at IS NULL ORDER BY a.task_id")
+    "LEFT JOIN watchdog wu ON wu.kind = ? AND wu.ref = a.task_id || ':' || a.epoch "
+    "WHERE a.ended_at IS NULL AND t.done_at IS NULL ORDER BY a.task_id")
 
 
-def _waits(conn, now: float) -> tuple[dict, dict]:
-    """사용자 대기 근거를 한 번에: ({세션: (since, reason)} 열린 session_wait, {세션: 마지막 열린 확인 창 시각} remote_ask).
-    remote_ask 는 failover.open_dialog 처럼 watchdog.WINDOW 안에 기록된 것만: Esc 로 닫혀 기록이 안 바뀐 옛 창이
-    영원히 '대기' 로 남아 재배정을 막지 않게."""
-    from stoner import failover, watchdog
-    waits = {sid: (since, reason) for sid, since, reason in conn.execute(
-        "SELECT session_id, since, reason FROM session_wait WHERE cleared_at IS NULL")}
-    asks = dict(conn.execute(f"SELECT session_id, MAX(COALESCE(origin_at, created_at)) FROM remote_ask "
-                             f"WHERE {failover.OPEN_ASK_SQL} AND created_at > ? GROUP BY session_id",
-                             (now - watchdog.WINDOW,)))
-    return waits, asks
-
-
-def _wait_of(sid: str, seen: float | None, waits: dict, asks: dict) -> tuple | None:
-    """(since, 무엇) 또는 None. 열린 session_wait (권한·질문 창, 질문으로 끝난 글·회신), 또는 기록 뒤 hook 활동이 없는
-    열린 remote_ask (guard ask 처럼 session_wait 없이 뜬 창 — failover.open_dialog 와 같은 판정). 둘 다 사용자 답을 기다리는
-    것이라 lease 가 끝나도 응답 없음이 아님."""
-    if sid in waits:
-        since, reason = waits[sid]
-        return since, t("권한 확인 창") if reason == "permission" else t("질문")
-    at = asks.get(sid)
-    if at is not None and (seen or 0) <= at:
-        return at, t("확인 창")
-    return None
+def _waits(conn, now: float) -> set[str]:
+    """사용자 답을 기다리는 세션. 오래된 확인 창은 failover.open_dialog 와 같은 기한을 둠."""
+    from stoner import failover, unstarted, watchdog
+    waits = {sid for sid, in conn.execute("SELECT session_id FROM session_wait WHERE cleared_at IS NULL")}
+    waits.update(sid for sid, in conn.execute(
+        f"SELECT session_id FROM remote_ask r WHERE {failover.OPEN_ASK_SQL} AND created_at > ? "
+        "AND COALESCE((SELECT last_seen_at FROM agent_session s WHERE s.session_id=r.session_id), 0) "
+        "<= COALESCE(origin_at, created_at)", (now - watchdog.WINDOW,)))
+    waits.update(sid for sid, in conn.execute(
+        "SELECT l.launch_id FROM codex_launch l JOIN watchdog w ON w.ref=l.launch_id "
+        "WHERE w.kind=? AND w.tried=? AND l.expires_at>=?", (unstarted.KIND, unstarted.TRUST_PROMPT, now)))
+    # tasks.approval_since: 표시상 waiting-user가 되는 실행·기동 승인 대기도 포함.
+    waits.update(store.resolve_session(conn, sid) for sid, in conn.execute(
+        "SELECT requester FROM user_run WHERE state='announced' AND expires_at>?1 "
+        "UNION SELECT requester FROM operation_request WHERE state='presented' AND expires_at>?1", (now,)))
+    return waits
 
 
 def _rows(conn, now: float | None = None) -> list[Row]:
     out = []
-    waits, asks = _waits(conn, time.time() if now is None else now)
-    for r in conn.execute(_ROWS_SQL, (RESUME_KIND, CANDIDATE_KIND, LEGACY_KIND, ALIVE_KIND)):
+    waits = _waits(conn, time.time() if now is None else now)
+    for r in conn.execute(_ROWS_SQL, (RESUME_KIND, CANDIDATE_KIND, LEGACY_KIND, ALIVE_KIND, assignment.RELEASE_KIND)):
         sid, agent, pid, ended, seen = r[2], r[6], r[7], r[8], r[9]
         if r[10]:  # 다른 세션으로 이어진 옛 ID (드묾): 이어받은 세션 기준
             sid = store.resolve_session(conn, sid)
@@ -259,7 +250,7 @@ def _rows(conn, now: float | None = None) -> list[Row]:
         out.append(Row(r[0], r[1], sid, r[3], r[4], r[5], agent, pid, ended, seen,
                        r[11:15] if r[11] else None, (*r[15:18], r[26]) if r[15] is not None else None, json.loads(r[18] or "[]"),
                        r[19] is not None, r[20], r[21], r[22:25] if r[22] is not None else None,
-                       _wait_of(sid, seen, waits, asks), r[25] or 0))
+                       sid in waits or r[27] in assignment.WAITING_STATES, r[28] is not None, bool(r[29]), r[25] or 0))
     return out
 
 
@@ -464,10 +455,10 @@ def _cleanup(conn) -> None:
     """끝난 배정의 감시 기록을 지움. 지울 것이 있을 때만 쓰기.
     ref('task:epoch')를 나눠 task_id 로 열린 배정 부분 인덱스(idx_assignment_active)를 한 번씩만 찾음 — 이어 붙인 문자열로
     비교하면 후보마다 열린 배정 전체를 다시 훑음 (#164 r2 후속: 후보 300개에서 VM 명령 약 36만)."""
-    sql = ("FROM watchdog WHERE kind IN (?, ?, ?, ?) AND NOT EXISTS (SELECT 1 FROM assignment a WHERE a.ended_at IS NULL "
+    sql = ("FROM watchdog WHERE kind IN (?, ?, ?, ?, ?) AND NOT EXISTS (SELECT 1 FROM assignment a WHERE a.ended_at IS NULL "
            "AND a.task_id = CAST(substr(watchdog.ref, 1, instr(watchdog.ref, ':') - 1) AS INTEGER) "
            "AND a.task_id || ':' || a.epoch = watchdog.ref)")
-    kinds = (RESUME_KIND, CANDIDATE_KIND, LEGACY_KIND, ALIVE_KIND)
+    kinds = (RESUME_KIND, CANDIDATE_KIND, LEGACY_KIND, ALIVE_KIND, assignment.RELEASE_KIND)
     if conn.execute(f"SELECT 1 {sql} LIMIT 1", kinds).fetchone():
         with conn:
             conn.execute(f"DELETE {sql}", kinds)
@@ -641,6 +632,16 @@ def _tell_refused(conn, task_id: int, sid: str, engine: str, now: float) -> None
                      + (f" (stoner close {sid[:8]})" if engine == "claude" else ""), now)
 
 
+def replacement_current(conn, task_id, epoch, owner, seen, lease, approval, engine, now):
+    """Recheck the same ownership and approval fence for a launch extension and a claim."""
+    latest = assignment.latest(conn, task_id)
+    return (latest and latest[0] == epoch and latest[3] is None
+            and store.resolve_session(conn, latest[1]) == owner
+            and _unchanged(conn, task_id, epoch, (owner, seen, lease))
+            and (approval is None or _gate(conn) == (True, approval))
+            and (engine != "codex" or not _guarded_task(conn, task_id, now)))
+
+
 def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: str, now: float) -> bool | None:
     """Transfer a staged task on registration. None means this is an ordinary launch."""
     from pathlib import Path
@@ -654,15 +655,11 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
     if engine != expected_engine or str(Path(cwd).resolve()) != expected_cwd or now > deadline:
         _tell_refused(conn, task_id, session_id, engine, now)
         return False
-    latest = assignment.latest(conn, task_id)
-    if (session_id == owner or not latest or latest[0] != epoch or latest[3] is not None
-            or store.resolve_session(conn, latest[1]) != owner
-            or not _unchanged(conn, task_id, epoch, (owner, seen, lease))
-            or (approval is not None and _gate(conn) != (True, approval))
-            or (engine == "codex" and _guarded_task(conn, task_id, now))):
+    if session_id == owner or not replacement_current(conn, task_id, epoch, owner, seen, lease, approval, engine, now):
         _fail_attempt(conn, launch_id, now, rejected=True)
         _tell_refused(conn, task_id, session_id, engine, now)
         return False
+    latest = assignment.latest(conn, task_id)
     _forward_held_results(conn, task_id, epoch, owner, now)
     new_epoch, _ = assignment._reassign(conn, task_id, epoch, session_id, now)
     goals.inherit_orchestrator(conn, owner, session_id, latest[2], now)
@@ -776,7 +773,7 @@ def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) 
 
 def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=None, launch=None,
           log=lambda *_: None) -> list[tuple[int, int, str]]:
-    """한 회차. 한 일 [(할 일, epoch, 결과)]: resume-tried · resumed · reconciling · launched-ok · candidate ·
+    """한 회차. 한 일 [(할 일, epoch, 결과)]: resume-tried · resumed · reconciling · launched-ok · candidate · exit ·
     reassigned · launch-failed."""
     _cleanup(conn)
     on, generation = _gate(conn)
@@ -793,14 +790,26 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
     alive = alive or _default_alive(conn, live, {r.sid: r for r in rows})
     wake = wake or _default_wake(conn)
     done: list[tuple[int, int, str]] = []
+    exits: list[Row] = []
     candidates: list[tuple[Row, str]] = []
     unsure: list[tuple[Row, str]] = []
     blocked: list[tuple[Row, str]] = []
-    waiting: list[tuple[Row, str]] = []
     launches = 0
     for row in rows:
         if not row.sender or row.sender.startswith("external:") or row.sid == disp:
             continue  # 채널 요청 접수·dispatcher 자신의 일은 dispatcher failover 쪽
+        # 기존 waiting-session 행과 화면에서 감지한 대기도 같은 규칙. 변경할 때만 잠금 안에서 다시 확인.
+        if row.wait != row.paused and (row.lease_until is not None or row.paused):
+            with conn:
+                assignment.begin(conn)
+                current = conn.execute("SELECT t.state FROM task t JOIN assignment a ON a.task_id=t.id "
+                                       "WHERE t.id=? AND a.epoch=? AND a.ended_at IS NULL",
+                                       (row.task_id, row.epoch)).fetchone()
+                if not current:
+                    continue
+                row.wait = current[0] in assignment.WAITING_STATES or row.sid in _waits(conn, now)
+                assignment.pause_lease(conn, row.task_id, row.epoch, row.wait, now)
+                row.lease_until = assignment._lease_of(conn, row.task_id, row.epoch)
         if on and row.launch and (pending := row.launch[1]):
             if now <= row.launch[2] and not (error := _launch_error(pending)):
                 done.append((row.task_id, row.epoch, "launch-pending"))
@@ -817,9 +826,21 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
             done.append((row.task_id, row.epoch, "launch-failed"))
             continue
         tracked = row.launch or any(key.startswith("blocked:") for key in row.notice_keys)
-        if now - max(row.assigned_at, row.last_seen or 0) > STALE_SEC and not tracked:
-            continue
         old = activated is not None and row.quiet_since_before(activated)
+        if now - max(row.assigned_at, row.last_seen or 0) > STALE_SEC and not tracked:
+            # Never auto-launch old work. A confirmed exit still warrants one notice.
+            life = alive(row.sid) if row.agent is not None else _missing_session(conn, row.sid, now)
+            if life is False:
+                if old:
+                    legacy.append(row)
+                elif not row.legacy and not any(key.endswith(f":{t('세션 종료')}") for key in row.notice_keys):
+                    exits.append(row)
+            elif (on and row.released and not row.wait and not row.resume and lease > 0
+                  and row.lease_until is not None and row.lease_until <= clock
+                  and not goals.resting_lead(conn, row.sid, row.task_id)):
+                result, _ = _resume(conn, row, clock, now, holdings[row.sid], wake, log)
+                done.append((row.task_id, row.epoch, result))
+            continue
         why, failed_at = None, None
         if row.intent and row.intent[1] == "pending":
             if not on:
@@ -848,10 +869,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                 if row.resume:  # 대기 중엔 깨우기 응답 시간을 세지 않음: 풀리면 resume 부터 다시
                     with conn:
                         conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (RESUME_KIND, row.ref))
-                if expired:
-                    since, what = row.wait
-                    waiting.append((row, t("{what} 대기 ({at} 부터)", what=what,
-                                           at=time.strftime("%m-%d %H:%M", time.localtime(since)))))
+                if row.wait:
                     done.append((row.task_id, row.epoch, "user-wait"))
                 continue
             elif life is True and goals.resting_lead(conn, row.sid, row.task_id):
@@ -911,13 +929,12 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
     done += [(r.task_id, r.epoch, "legacy") for r in new_marks]
     if new_marks:
         log(f"lease failover: {len(new_marks)} assignment(s) had ended before it was turned on — left for cleanup")
-    for header, items in (
-        (t("🔁 재배정 후보 (자동 재배정 꺼짐 — 이어 맡기려면 stoner send --handoff --reassign, 자동: assignment_failover):"),
+    for outcome, header, items in (
+        ("exit", t("오래된 배정의 담당 세션 종료"), [(r, t("세션 종료"), "exit") for r in exits]),
+        ("candidate", t("🔁 재배정 후보 (자동 재배정 꺼짐 — 이어 맡기려면 stoner send --handoff --reassign, 자동: assignment_failover):"),
          [(r, why, "off") for r, why in candidates]),
-        (t("🔁 재배정 후보 (확인 필요 — 이어 맡기려면 stoner send --handoff --reassign):"),
+        ("candidate", t("🔁 재배정 후보 (확인 필요 — 이어 맡기려면 stoner send --handoff --reassign):"),
          [(r, why, "attention") for r, why in unsure] + [(r, why, "blocked") for r, why in blocked]),
-        (t("⏸ 사용자 대기 중이라 lease 가 끝나도 재배정하지 않음 (사용자에게 알릴 것):"),
-         [(r, why, "wait") for r, why in waiting]),
     ):
         keys = {r.ref: f"{mode}:{why}" for r, why, mode in items}
         items = [(r, why) for r, why, _mode in items if keys[r.ref] not in r.notice_keys]
@@ -932,8 +949,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                     conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, alerted_at, tried) "
                                  "VALUES (?, ?, ?, 0, ?, ?)",
                                  (CANDIDATE_KIND, r.ref, now, now, json.dumps([*r.notice_keys, keys[r.ref]])))
-            if not header.startswith("⏸"):  # 대기 알림은 회차 결과(user-wait)에 이미 있음
-                done += [(r.task_id, r.epoch, "candidate") for r, _line in chunk]
+            done += [(r.task_id, r.epoch, outcome) for r, _line in chunk]
         log(header)
     return done
 

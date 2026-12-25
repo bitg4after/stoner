@@ -1120,7 +1120,10 @@ def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: flo
         return False
     assignment.begin(conn)
     reserved = conn.execute(
-        "SELECT 1 FROM codex_launch WHERE launch_id = ? AND cwd = ? AND expires_at >= ?",
+        "SELECT 1 FROM codex_launch l WHERE launch_id = ? AND cwd = ? AND expires_at >= ? "
+        # An earlier trust prompt may have extended a reservation before the handoff ended.
+        "AND NOT EXISTS (SELECT 1 FROM spawned_work w JOIN assignment a ON a.handoff_id=w.handoff_id "
+        "WHERE w.session_id=l.launch_id AND (a.ended_at IS NOT NULL OR a.session_id<>l.launch_id))",
         (launch_id, str(Path(cwd).resolve()), now),
     ).fetchone()
     if not reserved or lease_failover.claim_replacement(conn, launch_id, session_id, cwd, "codex", now) is False:

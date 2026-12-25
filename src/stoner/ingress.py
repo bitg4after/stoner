@@ -1781,6 +1781,9 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
         if profile.engine == "codex":
             # 훅 검토 화면을 찾을 수 있게 이 실행의 탭에 고유 이름을 붙임 (_codex_hook_review_visible)
             tab_title = _codex_dispatcher_workspace(session_id)
+    elif template == WORK_TEMPLATES["cmux"] and profile.engine == "codex":
+        from stoner import unstarted
+        tab_title = f"{name or 'stoner-work'} {unstarted.codex_tag(session_id)}"
     if "{script}" in rendered_template:
         script = write_launcher(session_id, cwd, prompt, name, cmux_tab=template == WORK_TEMPLATES["cmux"],
                                 profile=profile, worker=template in WORK_TEMPLATES.values(), tab_title=tab_title)
@@ -2364,6 +2367,12 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
     if account.blocked(conn):
         exclude.update(row[0] for row in conn.execute("SELECT session_id FROM agent_session WHERE agent = 'claude'"))
     alerts = watchdog.check(conn, now, live, frozenset(exclude), log)
+    try:  # Codex 신뢰 창이면 재배정 판정 전에 기존 탭의 기동 예약을 연장
+        from stoner import unstarted
+        alerts += unstarted.check(conn, now)
+    except Exception:  # 실패해도 감시 회차는 계속
+        from stoner import incident
+        incident.record_exc("unstarted")
     try:  # M1c-2: 배정 failover (resume 우선 → 확정 실패 뒤 CAS 재배정, 기본은 dispatcher 에 후보 알림만)
         from stoner import lease_failover
         lease_failover.check(conn, now, live=live, log=log)
@@ -2372,12 +2381,6 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
         incident.record_exc("lease-failover")
     if asked := watchdog.expired_asks(conn, now):  # 답 없이 만료된 질문 → dispatcher 에 '다시 물을지' (채널 알림 아님)
         log(asked.splitlines()[0])
-    try:  # 띄웠는데 시작 창(MCP 고르기 등)에 멈춰 기록도 없는 세션: 위 감시는 세션 기록이 있어야 봄
-        from stoner import unstarted
-        alerts += unstarted.check(conn, now)
-    except Exception:  # 실패해도 감시 회차는 계속
-        from stoner import incident
-        incident.record_exc("unstarted")
     for a in alerts:
         log(a.text.splitlines()[0])
     if any(a.managed_approval for a in alerts) and remote.live_dispatcher(conn, live):

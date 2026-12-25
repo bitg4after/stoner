@@ -1211,12 +1211,21 @@ def test_setting_is_listed_with_its_help(conn, monkeypatch, capsys):
 NEW = "n" * 8 + "-0000-0000-0000-000000000003"
 
 
-def test_assignment_already_ended_when_turned_on_is_not_reassigned(conn, monkeypatch, capsys):
+@pytest.mark.parametrize("timing", ["recent", "early_check", "late_check"])
+def test_assignment_already_ended_when_turned_on_is_not_reassigned(conn, monkeypatch, capsys, timing):
     """#265 ①: turning failover on must not wake up owner-ended tasks from days before."""
     tid, _ = assigned(conn)
     clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))  # WORK ended before failover was approved
     clock.run(60)
+    if timing != "recent":
+        with conn:
+            conn.execute("UPDATE agent_session SET ended_at=?, last_seen_at=? WHERE session_id=?", (NOW - 50, NOW - 50, WORK))
     enable(conn)
+    if timing == "early_check":
+        fake.check(conn, clock.wall)
+        assert lease_failover.cleanup_assignments(conn)
+    if timing != "recent":
+        clock.sleep(lease_failover.STALE_SEC + 1)
     fake.check(conn, clock.wall)
     fake.check(conn, clock.wall + RETRY_PAD)
     assert fake.launched == [] and [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
@@ -1616,9 +1625,9 @@ def wait_notices(conn):
 
 
 @pytest.mark.parametrize("on", [True, False])
-def test_open_permission_prompt_is_not_a_failure_and_is_told_once(conn, on):
+def test_open_permission_prompt_pauses_without_lease_notice(conn, on):
     """A session sitting on a permission prompt makes no tool calls, so its lease always runs out. That is the user's
-    turn, not a dead session: no wake, no relaunch, no off-mode candidate — one notice per wait."""
+    turn, not a dead session: no wake, no relaunch, no off-mode candidate — no expiry notice."""
     tid, _ = assigned(conn)
     if on:
         enable(conn)
@@ -1629,8 +1638,8 @@ def test_open_permission_prompt_is_not_a_failure_and_is_told_once(conn, on):
     clock.run(RESUME * 10)
     fake.check(conn, clock.wall)
     assert fake.woken == [] and fake.launched == [] and len(epochs(conn, tid)) == 1
-    assert len(wait_notices(conn)) == 1 and f"#{tid}" in wait_notices(conn)[0]
-    assert "permission prompt" in wait_notices(conn)[0]
+    assert not wait_notices(conn)
+    assert not assignment.expired_assignments(conn)
     assert not any("candidates" in b for b in events_to(conn, DISP))
 
 
@@ -1648,7 +1657,10 @@ def test_resume_starts_over_after_the_wait_clears(conn):
     with conn:
         conn.execute("UPDATE session_wait SET cleared_at = ? WHERE session_id = ?", (clock.wall, WORK))
     fake.check(conn, clock.wall)
-    assert fake.woken == [WORK, WORK] and fake.launched == []  # a fresh resume, not an instant failure
+    assert fake.woken == [WORK] and fake.launched == []
+    clock.run(LEASE)
+    fake.check(conn, clock.wall)
+    assert fake.woken == [WORK, WORK]
 
 
 def test_open_remote_ask_without_session_wait_counts_until_later_activity(conn):
@@ -1665,6 +1677,9 @@ def test_open_remote_ask_without_session_wait_counts_until_later_activity(conn):
     assert fake.woken == []
     touch(conn, WORK, clock.wall + 1)  # answered in the tab: the tool ran afterwards
     fake.check(conn, clock.wall + 2)
+    assert fake.woken == []
+    clock.run(LEASE)
+    fake.check(conn, clock.wall)
     assert fake.woken == [WORK]
 
 
@@ -1925,3 +1940,132 @@ def test_failed_tab_ends_the_launch_window_early(conn, monkeypatch):
     monkeypatch.setattr(ingress, "launch_error", lambda sid, wait=0: "no server" if sid == started[0] else None)
     done = lease_failover.check(conn, clock.wall + 8, alive=fake.alive, wake=fake.wake, launch=launch)
     assert (tid, 1, "launch-failed") in done and len(started) == 1
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_codex_folder_trust_holds_one_tab_until_claim(conn, monkeypatch, replacement):
+    from stoner import adapters, unstarted, watchdog
+
+    enable(conn)
+    tid, _ = assigned(conn)
+    launches = []
+    monkeypatch.setattr(ingress, "work_template", lambda _: ingress.WORK_TEMPLATES["cmux"])
+    monkeypatch.setattr(ingress, "spawn", lambda _, sid, *args, **kw: launches.append(sid))
+    with conn:
+        if replacement:
+            conn.execute("UPDATE agent_session SET agent='codex', ended_at=? WHERE session_id=?", (NOW + 1, WORK))
+        else:
+            conn.execute("DELETE FROM agent_session WHERE session_id=?", (WORK,))
+            store.reserve_codex_launch(conn, WORK, "/tmp", NOW)
+            tabs.record_work(conn, WORK, NOW, "fix", NOW + store.CODEX_LAUNCH_TTL, engine="codex",
+                             cwd="/tmp", handoff_id=handoff_of(conn, tid))
+    if replacement:
+        lease_failover.check(conn, NOW + 2, alive=lambda sid: False)
+    sid, cwd, expiry = conn.execute("SELECT launch_id, cwd, expires_at FROM codex_launch").fetchone()
+    monkeypatch.setattr(adapters, "cmux_surfaces", lambda: [
+        {"id": "S", "ref": "surface:7", "type": "terminal", "title": f"fix [codex-{sid[:8]}]"}])
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+
+    def screen(args, **kwargs):
+        assert args == ["cmux", "read-screen", "--surface", "S"]
+        return "Trust this folder?\nsecret path\n› 1. Trust and continue\n  2. Open restricted"
+
+    monkeypatch.setattr(unstarted, "run", screen)
+    monkeypatch.setattr(watchdog, "check", lambda *a: [])
+    notices = []
+    monkeypatch.setattr(ingress, "notice", lambda c, ch, mid, text, *a: notices.append(text))
+    for at in (NOW + 200, expiry + 1, expiry + store.CODEX_LAUNCH_TTL + 2):
+        ingress.watch(conn, None, at, log=lambda *_: None)
+    assert len(launches) == int(replacement)
+    assert len(notices) == 1 and "surface:7" in notices[0] and "Trust and continue" in notices[0]
+    assert "secret" not in notices[0]
+    with conn:
+        store.insert_session(conn, NEW, "codex", None, [], cwd, None, at + 1)
+        assert store.claim_codex_launch(conn, sid, NEW, cwd, at + 1)
+    assert tasks.get(conn, tid).owner == NEW
+
+
+def test_waiting_user_on_board_pauses_lease_for_pending_approval(conn):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    with conn:
+        conn.execute("INSERT INTO user_run (id,path,sha256,size,summary,requester,state,created_at,expires_at) "
+                     "VALUES ('ask','file','hash',1,'review',?,'announced',?,?)", (WORK, NOW, NOW + LEASE * 3))
+    clock.run(LEASE)
+    assert tasks.detail(conn, tid, clock.wall).shown_state == "waiting-user"
+    fake.check(conn, clock.wall)
+    assert not events_to(conn, DISP)
+    assert not assignment.expired_assignments(conn)
+
+
+@pytest.mark.parametrize("mode", ["reassigned", "superseded", "done", "race", "extended", "prose", "scrollback",
+                                  "no-cursor", "duplicate"])
+def test_trust_prompt_only_for_current_assignment_and_visible_choices(conn, monkeypatch, mode):
+    from stoner import adapters, promptwatch, remote, unstarted, watchdog
+
+    tid, _ = assigned(conn)
+    hid = handoff_of(conn, tid)
+    expiry = NOW + store.CODEX_LAUNCH_TTL
+    with conn:
+        conn.execute("DELETE FROM agent_session WHERE session_id=?", (WORK,))
+        store.reserve_codex_launch(conn, WORK, "/tmp", NOW)
+        tabs.record_work(conn, WORK, NOW, "fix", expiry, engine="codex", cwd="/tmp", handoff_id=hid)
+    monkeypatch.setattr(unstarted, "_trust_retry", {})
+    monkeypatch.setattr(unstarted, "_pids", lambda: {})
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+    monkeypatch.setattr(adapters, "cmux_surfaces", lambda: [
+        {"type": "terminal", "id": "S", "title": f"fix {unstarted.codex_tag(WORK)}"}])
+    prompt = "Trust this folder?\n/tmp\n› 1. Trust and continue\n  2. Open restricted"
+
+    def screen(*args, **kwargs):
+        if mode == "race":
+            assignment.reassign(conn, tid, 1, NEW, expiry + 1)
+        return {"prose": "Docs about Trust this folder?\nTrust and continue\nMore text",
+                "scrollback": prompt + "\n› New question", "no-cursor": prompt.replace("›", "")}.get(mode, prompt)
+
+    monkeypatch.setattr(unstarted, "run", screen)
+    if mode == "duplicate":
+        monkeypatch.setattr(remote, "live_dispatcher", lambda *a: DISP)
+        monkeypatch.setattr(watchdog, "check", lambda *a: [])
+        monkeypatch.setattr(promptwatch, "check", lambda *a, **kw: [])
+        for at in (NOW + 200, NOW + 210):
+            ingress.watch(conn, None, at, log=lambda *_: None)
+        assert len([m for m in events_to(conn, DISP) if "Trust and continue" in m]) == 1
+        return
+    if mode in ("prose", "scrollback", "no-cursor"):
+        assert not unstarted.check(conn, NOW + 200)
+        assert conn.execute("SELECT expires_at FROM codex_launch").fetchone() == (expiry,)
+        return
+    if mode == "extended":
+        assert unstarted.check(conn, NOW + 200)
+    if mode in ("reassigned", "extended"):
+        assignment.reassign(conn, tid, 1, NEW, expiry + 1)
+    elif mode == "superseded":
+        with conn:
+            tasks.supersede(conn, [tid], "replacement", expiry + 1)
+    elif mode == "done":
+        with conn:
+            tasks.update(conn, tid, expiry + 1, state="done", caller=DISP)
+    assert not unstarted.check(conn, expiry + 2)
+    with conn:
+        assert not store.claim_codex_launch(conn, WORK, "late", "/tmp", expiry + 3)
+    assert not mailbox.pending_for(conn, "late", expiry + 4)
+
+
+def test_staged_trust_never_extends_a_replaced_epoch(conn, monkeypatch):
+    from stoner import adapters, unstarted
+
+    enable(conn)
+    tid, _ = assigned(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex', ended_at=? WHERE session_id=?", (NOW + 1, WORK))
+    lease_failover.check(conn, NOW + 2, alive=lambda sid: False, launch=lambda *a: None)
+    sid, expiry = conn.execute("SELECT launch_id, expires_at FROM codex_launch").fetchone()
+    assignment.reassign(conn, tid, 1, NEW, expiry + 1)
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+    monkeypatch.setattr(adapters, "cmux_surfaces", lambda: [
+        {"type": "terminal", "id": "S", "title": f"fix {unstarted.codex_tag(sid)}"}])
+    monkeypatch.setattr(unstarted, "run", lambda *a, **kw:
+                        "Trust this folder?\n/tmp\n› 1. Trust and continue\n  2. Open restricted")
+    assert not unstarted.check(conn, expiry + 2)
+    assert conn.execute("SELECT retry_at FROM assignment_launch_attempt").fetchone() == (expiry,)

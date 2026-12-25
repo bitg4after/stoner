@@ -11,9 +11,9 @@ d) a one-time approved `--to new` launch is not run when the requester itself ha
 """
 import pytest
 
-from stoner import assignment, mailbox, oprequest, shared, store, tasks
+from stoner import assignment, lease_failover, mailbox, oprequest, shared, store, tasks, watchdog
 from tests.test_assignment_failover import (  # noqa: F401  (conn fixture)
-    DISP, LEASE, NOW, WORK, Clock, FakeAdapter, assigned, conn, enable, epochs)
+    DISP, LEASE, NOW, WORK, Clock, FakeAdapter, assigned, conn, enable, epochs, events_to, open_wait)
 from tests.test_operation_request import (  # noqa: F401  (fixtures)
     T0, _fresh_listen, code_of, cycle, env, launcher, only, type_in)
 from tests.test_userrun import OWNER, group
@@ -33,11 +33,12 @@ def set_state(conn, tid, state, at):
 
 # ---------------------------------------------------------------- b) waiting-user pauses the lease
 
-def test_waiting_user_pauses_the_lease_and_failover_leaves_the_session(conn):
+@pytest.mark.parametrize("state", ["waiting-user", "waiting-session"])
+def test_waiting_pauses_the_lease_and_failover_leaves_the_session(conn, state):
     tid, _ = assigned(conn)
     enable(conn)
     clock, fake = Clock(conn), FakeAdapter()
-    set_state(conn, tid, "waiting-user", clock.wall)
+    set_state(conn, tid, state, clock.wall)
     assert paused(conn, tid) == (None, clock.wall)
     clock.run(LEASE * 4)
     fake.check(conn, clock.wall)
@@ -47,6 +48,20 @@ def test_waiting_user_pauses_the_lease_and_failover_leaves_the_session(conn):
     # a PostToolUse while paused renews nothing and does not bring the lease back
     assignment.renew_on_tool_use(conn, WORK)
     assert paused(conn, tid)[0] is None
+
+
+def test_listener_pauses_existing_waiting_session_and_resumes(conn):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    with conn:  # already waiting when upgrading
+        conn.execute("UPDATE task SET state='waiting-session' WHERE id=?", (tid,))
+    clock.run(LEASE * 2)
+    assert not assignment.expired_assignments(conn)
+    fake.check(conn, clock.wall)
+    assert paused(conn, tid) == (None, clock.wall)
+    assert not conn.execute("SELECT 1 FROM message WHERE kind='event'").fetchone()
+    set_state(conn, tid, "working", clock.wall)
+    assert paused(conn, tid) == (assignment.active_clock(conn) + LEASE, None)
 
 
 def test_answer_resumes_the_same_epoch_with_a_fresh_lease(conn):
@@ -64,6 +79,82 @@ def test_answer_resumes_the_same_epoch_with_a_fresh_lease(conn):
     fake.check(conn, clock.wall)
     assert fake.woken == [WORK]
     assert [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
+
+
+@pytest.mark.parametrize("wait", ["waiting-user", "waiting-session", "session_wait"])
+@pytest.mark.parametrize("dead", [True, False])
+def test_long_wait_still_gets_one_wake_or_exit_notice(conn, wait, dead):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    if wait == "session_wait":
+        open_wait(conn, WORK, NOW)
+    else:
+        set_state(conn, tid, wait, NOW)
+    fake.check(conn, NOW)
+    clock.sleep(lease_failover.STALE_SEC + 1)
+    if dead:
+        fake.alive_set.discard(WORK)
+    elif wait == "session_wait":
+        with conn:
+            conn.execute("UPDATE session_wait SET cleared_at=?", (clock.wall,))
+    else:
+        set_state(conn, tid, "working", clock.wall)
+    fake.check(conn, clock.wall)
+    clock.run(LEASE + 1)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + 1)
+    assert not fake.launched
+    assert fake.woken == ([] if dead else [WORK])
+    assert len(events_to(conn, DISP)) == int(dead)
+    assert all("candidate" not in text for text in events_to(conn, DISP))
+
+
+def test_dead_waiter_replacement_starts_with_its_own_lease(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    set_state(conn, tid, "waiting-session", NOW)
+    fake.check(conn, NOW)
+    fake.alive_set.discard(WORK)
+    fake.check(conn, NOW + 1)
+    assert len(fake.launched) == len(events_to(conn, DISP)) == 1
+    assert paused(conn, tid)[0] is not None
+    clock.run(2 * LEASE)
+    fake.check(conn, clock.wall)
+    assert fake.woken == fake.launched
+
+
+@pytest.mark.parametrize("waiting", [True, False])
+@pytest.mark.parametrize("already_reported", [True, False])
+def test_old_confirmed_exit_is_reported_once_with_failover_off(conn, waiting, already_reported):
+    tid, _ = assigned(conn)
+    if waiting:
+        set_state(conn, tid, "waiting-session", NOW)
+    fake = FakeAdapter(alive=[DISP])
+    if already_reported:
+        fake.check(conn, NOW)
+    for offset in (1, 2):
+        assert not any(result == "candidate" for _, _, result in fake.check(conn, NOW + lease_failover.STALE_SEC + offset))
+    assert not fake.launched and not fake.woken
+    notice, = events_to(conn, DISP)
+    assert ("candidate" in notice) == already_reported
+
+
+def test_two_long_waits_each_get_a_fresh_wake(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    for count in (1, 2):
+        set_state(conn, tid, "waiting-session", clock.wall)
+        clock.sleep(lease_failover.STALE_SEC + 1)
+        fake.check(conn, clock.wall)
+        set_state(conn, tid, "working", clock.wall)
+        clock.sleep(3 * watchdog.WINDOW)
+        watchdog.prune(conn, clock.wall)
+        clock.run(LEASE + 1)
+        fake.check(conn, clock.wall)
+        assert len(fake.woken) == count
 
 
 def test_waiting_user_pauses_an_already_expired_lease(conn):

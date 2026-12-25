@@ -6,6 +6,13 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, `install-listen` checks the active channel before replacing a listener and verifies the new PID and start time. On failure it prints a recovery command.
+- Assignments waiting for a user or another session no longer wake a worker or send an expiry notice to renew a lease.
+- When a Codex worker in cmux asks whether to trust a folder, Stoner keeps the tab and sends one notice with the tab name and the choice to review.
+- When the dispatcher replies to a completed task, only the sender sees a reminder to use a new handoff for further instructions.
+
 ## [0.2.30] - 2026-12-25
 
 ### Changed

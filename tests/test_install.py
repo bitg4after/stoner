@@ -317,14 +317,106 @@ def test_existing_wide_data_folder_is_narrowed_on_setup_connect(tmp_path, monkey
     assert store.secure_data_dir() == 0
 
 
-def test_listen_reinstall_preserves_watch_settings(tmp_path, monkeypatch):
-    import plistlib
+@pytest.fixture
+def listen_launchctl(tmp_path, monkeypatch):
     import subprocess
+    import time
+
+    monkeypatch.setattr(install, "listen_plist_path", lambda: tmp_path / "listen.plist")
+    monkeypatch.setattr(install, "BOOTSTRAP_RETRY_SEC", 0)
+    monkeypatch.setattr(install.proc, "start_id", lambda pid: str(time.time() if pid != 10 else 1))
+    calls = []
+
+    def simulate(states, result=0, channel="telegram"):
+        def run(cmd, **kwargs):
+            assert cmd[0] == "launchctl" and kwargs["timeout"] > 0
+            calls.append(cmd[1])
+            if cmd[1] == "print":
+                state = states.pop(0) if len(states) > 1 else states[0]
+                if isinstance(state, Exception):
+                    raise state
+                if state is None:
+                    return subprocess.CompletedProcess(cmd, 113, "", "Could not find service")
+                if isinstance(state, int):
+                    return subprocess.CompletedProcess(cmd, state, "", "query failed")
+                args = f"\targuments = {{\n\t\tstoner\n\t\tlisten\n\t\t--channel\n\t\t{channel}\n\t}}"
+                return subprocess.CompletedProcess(cmd, 0, f"{cmd[2]} = {{\n{args}\n\t{state}\n}}", "")
+            assert cmd[1] in ("bootout", "bootstrap")
+            code = 0
+            if cmd[1] == "bootstrap":
+                assert cmd[-1] == str(install.listen_plist_path()) and install.listen_plist_channel() == channel
+                code = result if isinstance(result, int) else next(result)
+            return subprocess.CompletedProcess(cmd, code, "", "error" if code else "")
+
+        monkeypatch.setattr(install.subprocess, "run", run)
+        return calls
+
+    return simulate
+
+
+@pytest.mark.parametrize("initial,state,code", [
+    ("pid = 10", None, 0), ("pid = 10", "pid = 10", 0), ("pid = 10", "pid = 10", 5),
+    ("pid = 10", "state = waiting", 0), ("pid = 10", None, 1), (None, "pid = 10", 5),
+    (None, "pid = 10", 0), (None, "pid = 12", 5), (None, "other = {\n\t\tpid = 12\n\t}", 0),
+])
+def test_install_listen_requires_new_pid(listen_launchctl, capsys, initial, state, code):
+    listen_launchctl([initial, state], code)
+    with pytest.raises(SystemExit) as exc:
+        install.install_listen("telegram", False, False, show=False)
+    assert exc.value.code
+    output = capsys.readouterr()
+    assert "설치:" not in output.out
+    assert "stoner install-listen --channel telegram" in output.err
+
+
+def test_install_listen_retries_missing_service_and_waits_for_pid(listen_launchctl, capsys):
+    calls = listen_launchctl(["pid = 10", None, "state = waiting", " state = running\n\tpid = 11\n"], channel="slack")
+    install.install_listen("slack", False, False, show=False)
+    assert calls.count("bootstrap") == 2
+    assert calls.count("bootout") == 1
+    assert "설치:" in capsys.readouterr().out
+
+
+def test_install_listen_waits_out_old_registration(listen_launchctl):
+    calls = listen_launchctl(["pid = 10", "pid = 10", None, "pid = 12"], iter([5, 0]))
+    install.install_listen("telegram", False, False, show=False)
+    assert calls == ["print", "bootout", "bootstrap", "print", "print", "bootstrap", "print"]
+
+
+@pytest.mark.parametrize("state", [OSError("query failed"), 5, "pid = 10", None],
+                         ids=["read_error", "nonzero", "other_channel", "absent"])
+def test_install_listen_preserves_other_service(listen_launchctl, capsys, state):
+    import plistlib
+
+    path, data = install.listen_plist("telegram")
+    previous = plistlib.dumps(data)
+    path.write_bytes(previous)
+    calls = listen_launchctl([state, None], 5, channel="slack" if state is None else "telegram")
+    with pytest.raises(SystemExit) as exc:
+        install.install_listen("slack", False, False, show=False)
+    assert exc.value.code and "stoner install-listen --channel slack" in capsys.readouterr().err
+    assert "bootout" not in calls
+    if state is None:
+        assert calls.count("bootstrap") == 6 and install.listen_plist_channel() == "slack"
+    else:
+        assert calls == ["print"] and path.read_bytes() == previous
+
+
+def test_install_listen_cannot_verify_process_start(listen_launchctl, monkeypatch):
+    listen_launchctl(["pid = 10", "pid = 12"])
+    monkeypatch.setattr(install.proc, "start_id", lambda _: None)
+    with pytest.raises(SystemExit) as exc:
+        install.install_listen("telegram", False, False, show=False)
+    assert exc.value.code
+
+
+def test_listen_reinstall_preserves_watch_settings(tmp_path, monkeypatch, listen_launchctl):
+    import plistlib
 
     path = tmp_path / "listen.plist"
     monkeypatch.setattr(install, "listen_plist_path", lambda: path)
     monkeypatch.setenv("STONER_DB", str(tmp_path / "data" / "stoner.db"))
-    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    listen_launchctl([None, "pid = 11"], channel="slack")
     watch = {"STONER_WATCH": "off", "STONER_WATCH_REPOS": "a/b", "STONER_WATCH_SECONDS": "600"}
     path.write_bytes(plistlib.dumps({"EnvironmentVariables": {**watch, "PATH": "old", "OTHER": "skip"}}))
     install.install_listen("slack", dry_run=False, uninstall=False, show=False)
@@ -340,11 +432,10 @@ def test_only_listen_asks_for_app_priority():
     assert "ProcessType" not in install.report_plist("daily", "09:00", False)[1]
 
 
-def test_listen_plist_sets_umask_and_log_is_private(tmp_path, monkeypatch):
-    import subprocess
+def test_listen_plist_sets_umask_and_log_is_private(tmp_path, monkeypatch, listen_launchctl):
     from stoner import ingress
     monkeypatch.setenv("STONER_DB", str(tmp_path / "data" / "stoner.db"))
-    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    listen_launchctl([None, "pid = 11"], channel="slack")
     assert install.listen_plist("slack")[1]["Umask"] == 0o077
     assert install.schedule_plist(600)["Umask"] == 0o077
     assert install.report_plist("daily", "09:00", False)[1]["Umask"] == 0o077
