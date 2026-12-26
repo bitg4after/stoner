@@ -1,7 +1,7 @@
 # ruff: noqa: F811
 import pytest
 
-from stoner import autonomy, mailbox, store, tasks
+from stoner import assignment, autonomy, goals, i18n, mailbox, store, tasks, watchdog
 from tests.test_goals import add
 from tests.test_tags import conn, dispatcher  # noqa: F401
 
@@ -31,11 +31,12 @@ def test_the_report_of_the_dispatcher_follows_the_order_of_the_board(conn, monke
     monkeypatch.setattr(autonomy.guard_exception, "person_at_terminal", lambda: True)
     dispatcher(conn)
     store.set_setting(conn, "autonomy.dispatcher", "high")
-    keys = [getattr(task, "id", task) for task in (tasks.add(conn, f"Task {n}", 5 + n) for n in range(3))]
-    autonomy.remind(conn, 10)
+    autonomy.remind(conn, 1)
+    keys = [tasks.add(conn, f"Task {n}", 5 + n) for n in range(2)]
     autonomy.remind(conn, 10810)
     assert "보드에서 정함" not in mailbox.pending_for(conn, "disp", 10810)[0].body  # nobody has put anything in order
     store.set_setting(conn, tasks.BACKLOG_ORDER, f'["task:{keys[1]}", "task:{keys[0]}"]')
+    keys.append(tasks.add(conn, "Task 2", 11000))
     autonomy.remind(conn, 21611)
     body = mailbox.pending_for(conn, "disp", 21611)[-1].body
     assert f"맡길 순서 (보드에서 정함): #{keys[2]} → #{keys[1]} → #{keys[0]}\n" in body and "자동 배정이 아니라" in body
@@ -261,3 +262,157 @@ def test_goal_default_change_reaches_inheriting_workers(conn):
     autonomy.configure(conn, "goal:rds", "low", None, None)
     autonomy.configure(conn, "goal-orchestrator", "normal", None, None)  # the goal's own setting wins
     assert conn.execute(query).fetchone()[0] == 1
+
+
+START, PERIOD = 100, 3 * 3600
+
+
+@pytest.fixture
+def leads(conn):
+    add(conn)
+    dispatcher(conn)
+    goals.register_orchestrator(conn, "rds", "s1", START)
+    store.set_setting(conn, "autonomy.dispatcher", "high")
+    autonomy.remind(conn, START)
+    return conn
+
+
+def reports(conn, n):
+    now = START + n * PERIOD
+    autonomy.remind(conn, now)
+    return sorted(sid for sid, in conn.execute(
+        "SELECT to_value FROM message WHERE sender='stoner' AND body LIKE '% 정기 보고 — %' AND created_at=?", (now,)))
+
+
+def handoff(conn, now=101):
+    return mailbox.send(conn, sender="disp", kind="handoff", to_type="session", to_value="s1",
+                        body="do it", now=now, sender_verified=True)
+
+
+def test_idle_resume_after_restart_and_reassignment(leads):
+    assert reports(leads, 1) == []
+    goals.check(leads, "rds", 1, "done", START + PERIOD + 1)
+    assert reports(leads, 1.5) == []
+    assert reports(leads, 2) == ["disp", "s1"]
+    assert reports(leads, 3) == []
+    leads.commit()
+    other = store.connect()
+    try:
+        watchdog.prune(other, START + PERIOD * 24)
+        assert "보고 쉬는 중(변화 없음, 마지막 보고 " in goals.show(other, "rds", "/w", START + PERIOD * 24)
+        with i18n.using_language("en"):
+            assert "Reports paused" in goals.show(other, "rds", "/w", START + PERIOD * 24)
+        autonomy.record(other, "goal:rds", "A", "B", "C", "s1", START + PERIOD * 23)
+        assert reports(other, 24) == ["disp", "s1"]
+        assert reports(other, 24.01) == []
+        assert "보고 쉬는 중" not in goals.show(other, "rds", "/w", START + PERIOD * 24)
+        assert reports(other, 25) == []
+        other.execute("INSERT INTO agent_session(session_id,agent,started_at,last_seen_at) VALUES('new','claude',1,1)")
+        goals.register_orchestrator(other, "rds", "new", START + PERIOD * 25 + 1, replace=True)
+        assert "보고 쉬는 중" not in goals.show(other, "rds", "/w", START + PERIOD * 25 + 2)
+        assert reports(other, 26) == []
+        goals.update(other, "rds", START + PERIOD * 26 + 1, kr_add=["more"])
+        assert reports(other, 27) == ["disp", "new"]
+    finally:
+        other.close()
+
+
+def test_reports_read_receipts_events_and_lease_do_not_feed_back(leads):
+    mid = handoff(leads)
+    assert reports(leads, 1) == ["disp", "s1"]
+    now = START + PERIOD + 1
+    report, = leads.execute("SELECT id FROM message WHERE sender='stoner' AND to_value='s1'").fetchone()
+    mailbox.mark_delivered(leads, [mid, report], "s1", "test", now)
+    mailbox.ack(leads, mid, "s1", now)
+    assignment.tick(leads, now)
+    assignment.tick(leads, now + 10)
+    assignment.renew_on_tool_use(leads, "s1")
+    assert leads.execute("SELECT lease_until_active_tick FROM assignment").fetchone() == (assignment.LEASE_DEFAULT + 10,)
+    mailbox.send(leads, sender="stoner", kind="event", to_type="session", to_value="s1", body="notice", now=now)
+    for ref, body in ((report, "nothing new"), (mid, "[정기 보고] 변화 없음"), (mid, "[progress] [정기 보고] done")):
+        mailbox.send(leads, sender="s1", kind="reply", to_type="session", to_value="disp", reply_to=ref, body=body, now=now)
+    assert reports(leads, 2) == []
+    mailbox.send(leads, sender="s1", kind="reply", to_type="session", to_value="disp", reply_to=mid,
+                 body="result", now=now + PERIOD)
+    assert reports(leads, 3) == ["disp", "s1"]
+    assert reports(leads, 4) == []
+
+
+def test_running_waiting_and_expiring(leads):
+    mid = handoff(leads)
+    mailbox.ack(leads, mid, "s1", 102, state="accepted")
+    assert reports(leads, 1) == ["disp", "s1"]
+    now = START + 2 * PERIOD
+    leads.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=? WHERE session_id='s1'", (now - 50, now - 5))
+    assert reports(leads, 2) == ["s1"]
+    assert reports(leads, 3) == []  # stale turn
+    leads.execute("INSERT INTO session_wait(session_id,since) VALUES('s1',?)", (now + PERIOD + 1,))
+    leads.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=? WHERE session_id='s1'", (now + 2 * PERIOD - 5, now + 2 * PERIOD - 5))
+    assert reports(leads, 4) == []
+    leads.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
+                  "VALUES('a','s1','question','?','sent',?)", (now + 3 * PERIOD - 3500,))
+    assert "s1" in reports(leads, 5)
+    leads.execute("UPDATE remote_ask SET state='done', answered_at=?", (now + 3 * PERIOD + 1,))
+    leads.execute("UPDATE session_wait SET cleared_at=?", (now + 3 * PERIOD + 1,))
+    assert reports(leads, 6) == ["disp", "s1"]
+    assert reports(leads, 7) == []
+
+
+def test_waiting_task_and_pending_question(leads):
+    tid = tasks.add(leads, "choose", 101, owner="s1", state="waiting-user")
+    ask = mailbox.send(leads, sender="s1", kind="event", to_type="channel", to_value="telegram",
+                       body="choose?", now=102, ttl=3 * PERIOD)
+    autonomy.memo.add(leads, "choose", author="s1", kind="pending", source=ask, notify=False, now=103)
+    assert "s1" not in reports(leads, 1)
+    assert "s1" not in reports(leads, 2)
+    assert "s1" in reports(leads, 3)
+    tasks.update(leads, tid, START + 3 * PERIOD + 1, state="review")
+    assert reports(leads, 4) == ["disp", "s1"]
+
+
+@pytest.mark.parametrize("failure", ["wake", "stall", "lease-candidate", "failed"])
+def test_dispatcher_sees_new_failure_even_when_waiting(leads, failure):
+    leads.execute("INSERT INTO session_wait(session_id,since) VALUES('disp',101)")
+    if failure == "failed":
+        tasks.add(leads, "failure", 102, state="failed")
+    else:
+        leads.execute("INSERT INTO watchdog(kind,ref,since,alerted_at) VALUES(?,'other',1,102)", (failure,))
+    assert reports(leads, 1) == ["disp"]
+    assert reports(leads, 2) == []
+
+
+def test_top_answer_not_a_notification_and_independent_report_clocks(leads):
+    from stoner import lanes, top_message
+    store.set_setting(leads, "report_hours.goal:rds", "1")
+    tid = tasks.add(leads, "plan", START - 1, owner="s1")
+    leads.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('s1',101,?)", (lanes.ASK_REASON,))
+    top_message.send(leads, "s1", "use plan B", 102, bound=top_message.binding(leads, tasks.get(leads, tid)))
+    assert reports(leads, 1 / 3) == ["s1"]
+    assert reports(leads, 2 / 3) == []
+    assert reports(leads, 1) == ["disp"]
+    mailbox.send(leads, kind="event", sender="user", to_type="session", to_value="s1",
+                 priority="wake", body="notice", now=START + PERIOD + 1)
+    assert reports(leads, 2) == []
+
+
+def test_alert_after_report_in_same_watchdog_tick(leads):
+    mid = handoff(leads)
+    assert reports(leads, 1) == ["disp", "s1"]
+    for sid in ("disp", "s1"):
+        ids = [m.id for m in mailbox.pending_for(leads, sid, START + PERIOD)]
+        mailbox.mark_delivered(leads, ids, sid, "test", START + PERIOD)
+    # Idle reports are skipped, but _stalled runs later in this very same tick.
+    alert, = watchdog.check(leads, START + 2 * PERIOD)
+    assert mid in alert.text and "확인·답 없음" in alert.text
+    assert reports(leads, 2) == []
+    assert reports(leads, 3) == ["disp"]
+    assert reports(leads, 4) == []
+
+
+def test_dead_owner_with_open_task_is_reported_once(leads):
+    handoff(leads)
+    assert reports(leads, 1) == ["disp", "s1"]
+    assert reports(leads, 2) == []
+    leads.execute("UPDATE agent_session SET ended_at=? WHERE session_id='s1'", (START + 2 * PERIOD + 1,))
+    assert reports(leads, 3) == ["disp"]
+    assert reports(leads, 4) == []

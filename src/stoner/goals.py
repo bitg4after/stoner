@@ -47,6 +47,8 @@ t = i18n.translator({
     "끝난 할 일 {n}": "done requests {n}",
     "마지막 활동 {when}": "last activity {when}",
     "활동 없음": "no activity",
+    "보고 쉬는 중(변화 없음, 마지막 보고 {when})": "Reports paused (no changes, last report {when})",
+    "없음": "none",
     "태그 (목표 없음)": "tags (no goal)",
     "목표 없음 — stoner goal add 이름 \"바라는 상태\" --due 날짜 --kr …": (
         "no goals — stoner goal add name \"desired state\" --due date --kr …"),
@@ -383,9 +385,19 @@ def listing(conn, now: float) -> str:
 
 def show(conn, name: str, root: str, now: float) -> str:
     """목표 하나: 블록 + 핵심 결과 근거 전체 + 묶인 할 일·작업 (태그 show 와 같은 목록)"""
+    from stoner import autonomy
     goal = _require(conn, name)
     by_tag = _units_by_tag(conn)
     out = render(conn, goal, now, workload(conn, goal["name"], by_tag.get(goal["name"], [])))
+    role = "goal:" + goal["name"]
+    for sid, owned in autonomy._owners(conn):
+        if owned == role and autonomy.policy(conn, role)[0] == "high" and conn.execute(
+                "SELECT 1 FROM watchdog WHERE kind='autonomy' AND ref=? AND tried='idle'", (f"{role}/{sid}",)).fetchone():
+            last, = conn.execute("SELECT MAX(created_at) FROM message WHERE to_type || ':' || to_value='session:' || ? "
+                                 "AND sender='stoner' AND kind='event' AND instr(body,?)=1", (sid, autonomy._report_head(role))).fetchone()
+            when = datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M") if last is not None else t("없음")
+            out.append("  " + t("보고 쉬는 중(변화 없음, 마지막 보고 {when})", when=when))
+            break
     for k in goal["krs"]:
         if k["done_at"] and "\n" in (k["evidence"] or ""):
             out.append(f"  {k['seq']}. " + t("근거: {text}", text=k["evidence"].strip()))

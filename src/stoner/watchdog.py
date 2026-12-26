@@ -929,7 +929,8 @@ def prune(conn: sqlite3.Connection, now: float) -> None:
     # 만료 질문 알림 기록은 ASK_WINDOW 동안 남김 (지우면 같은 질문을 다시 알림). 배정 failover 기록(LEASE_KINDS)은 그 배정이
     # 끝날 때 lease_failover 가 지움 — 열린 배정의 후보 알림을 기간이 지났다고 지우면 같은 후보를 다시 알림
     args = (ASK_KIND, cutoff, now - ASK_WINDOW, *LEASE_KINDS)
-    where = "(kind NOT IN (?1, ?4, ?5, ?6, ?7, ?8) AND since < ?2) OR (kind = ?1 AND since < ?3)"
+    # autonomy.remind owns the report cursors and removes them when the owner changes.
+    where = "(kind NOT IN ('autonomy', ?1, ?4, ?5, ?6, ?7, ?8) AND since < ?2) OR (kind = ?1 AND since < ?3)"
     if conn.execute(f"SELECT 1 FROM watchdog WHERE {where} LIMIT 1", args).fetchone():
         with conn:
             conn.execute(f"DELETE FROM watchdog WHERE {where}", args)
