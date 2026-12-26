@@ -416,3 +416,164 @@ def test_dead_owner_with_open_task_is_reported_once(leads):
     leads.execute("UPDATE agent_session SET ended_at=? WHERE session_id='s1'", (START + 2 * PERIOD + 1,))
     assert reports(leads, 3) == ["disp"]
     assert reports(leads, 4) == []
+
+
+@pytest.mark.parametrize("subject,body", [
+    (None, "변화 없음"), (None, "[progress] goal:rds 정기 보고: 변화 없음"),
+    ("rds 정기 보고", "지난번과 동일"), (None, "[#signal 정기 보고] 없음"),
+])
+def test_reports_on_role_handoff_and_reactions_do_not_restart_reports(leads, subject, body):
+    mid = handoff(leads)
+    goals.register_orchestrator(leads, "rds", "s1", 101, replace=True)
+    assert reports(leads, 1) == ["disp", "s1"]
+    now = START + PERIOD + 1
+    report = mailbox.send(leads, sender="s1", kind="reply", to_type="session", to_value="disp",
+                          reply_to=mid, subject=subject, body=body, now=now, sender_verified=True)
+    assert reports(leads, 2) == []
+    mailbox.send(leads, sender="disp", kind="reply", to_type="session", to_value="s1",
+                 reply_to=report, body="읽었습니다", now=now + PERIOD)
+    assert reports(leads, 3) == []
+    mailbox.ack(leads, mid, "s1", now + 2 * PERIOD, state="completed")
+    assert reports(leads, 4) == ["disp", "s1"]
+
+
+def test_leads_reacting_to_each_others_reports(leads):
+    add(leads, name="other")
+    store.insert_session(leads, "second", "claude", None, "", "/w", None, 101)
+    goals.register_orchestrator(leads, "other", "second", 102)
+    assert reports(leads, 1) == []
+    now = START + PERIOD + 1
+    for sender, to in (("s1", "second"), ("second", "s1")):
+        report = mailbox.send(leads, sender=sender, kind="event", to_type="session", to_value=to, body="소식", now=now)
+        mailbox.send(leads, sender=to, kind="reply", to_type="session", to_value=sender,
+                     reply_to=report, body="읽었습니다", now=now + 1)
+    assert reports(leads, 2) == []
+
+
+def test_direct_requests_and_terminal_input_but_not_dispatcher_channel_reply(leads):
+    from stoner import guard
+    from tests.test_ingress import FakeChannel, OWNER, ingest, msg
+
+    assert guard.record_prompt(leads, "disp", "새 요청", 101)
+    assert reports(leads, 1) == ["disp"]
+    store.set_setting(leads, "telegram_allowed_users", OWNER)
+    now = START + PERIOD + 1
+    ingest(leads, FakeChannel(), msg(1, "새 일"), now=now)
+    mid, = leads.execute("SELECT message_id FROM inbound WHERE status='routed'").fetchone()
+    assert reports(leads, 2) == ["disp"]
+    mailbox.send(leads, sender="disp", kind="reply", to_type="channel", to_value="telegram",
+                 reply_to=mid, body="답변", now=now + PERIOD)
+    assert reports(leads, 3) == []
+
+
+def test_another_worker_finishing_a_tagged_task(leads):
+    store.insert_session(leads, "worker", "claude", None, "", "/w", None, 1)
+    tid = tasks.add(leads, "subtask", START - 1, owner="worker")
+    leads.execute("INSERT INTO task_tag(task_id,tag,source,created_at) VALUES(?,'rds','cli',99)", (tid,))
+    assert reports(leads, 1) == []
+    tasks.update(leads, tid, START + PERIOD + 1, state="done")
+    assert reports(leads, 2) == ["disp", "s1"]
+    assert reports(leads, 3) == []
+
+
+def test_legacy_cursor_and_interval_change(leads):
+    leads.execute("UPDATE watchdog SET attempt_at=NULL WHERE kind='autonomy'")
+    goals.check(leads, "rds", 1, "done", 101)
+    store.set_setting(leads, "report_hours.goal:rds", "1")
+    assert reports(leads, 1 / 3) == ["s1"]
+    store.set_setting(leads, "report_hours.goal:rds", "6")
+    goals.check(leads, "rds", 2, "done", START + PERIOD)
+    assert reports(leads, 1) == ["disp"]
+    assert reports(leads, 2) == []
+    assert reports(leads, 2 + 1 / 3) == ["s1"]
+
+
+def test_clock_rollback_restarts_schedule_without_repeating_future_changes(leads):
+    goals.check(leads, "rds", 1, "old", START + 5 * PERIOD)
+    assert reports(leads, 6) == ["disp", "s1"]
+    assert reports(leads, 0) == []
+    goals.check(leads, "rds", 2, "new", START + 1)
+    assert reports(leads, 1) == ["disp", "s1"]
+    assert reports(leads, 2) == []
+
+
+def test_older_watchdog_without_attempt_column(leads):
+    leads.executescript("ALTER TABLE watchdog DROP COLUMN attempt_at; PRAGMA user_version=0;")
+    other = store.connect()
+    try:
+        assert reports(other, 1) == []
+        handoff(other, START + PERIOD + 1)
+        assert reports(other, 2) == ["disp", "s1"]
+    finally:
+        other.close()
+
+
+def test_input_before_first_watchdog_tick(conn):
+    from stoner import guard
+    dispatcher(conn)
+    store.set_setting(conn, "autonomy.dispatcher", "high")
+    assert guard.record_prompt(conn, "disp", "new request", START - 1)
+    autonomy.remind(conn, START)
+    assert reports(conn, 1) == ["disp"]
+    assert reports(conn, 2) == []
+
+
+def test_ack_range_uses_an_index(leads):
+    statements = []
+    leads.set_trace_callback(statements.append)
+    try:
+        assert reports(leads, 1) == []
+    finally:
+        leads.set_trace_callback(None)
+    checks = [q for q in statements if "state_ack_at" in q]
+    assert checks
+    for query in checks:
+        plan = [row[-1] for row in leads.execute("EXPLAIN QUERY PLAN " + query)]
+        assert not any(step.startswith("SCAN message") for step in plan), plan
+
+
+def test_idle_checks_do_not_hold_the_writer_lock(leads, monkeypatch):
+    leads.commit()
+    other = store.connect(timeout=0)
+    checked = []
+    original = autonomy._needs_report
+
+    def check(conn, sid, *args):
+        with other:
+            other.execute("BEGIN IMMEDIATE")
+        checked.append(sid)
+        return original(conn, sid, *args)
+
+    try:
+        monkeypatch.setattr(autonomy, "_needs_report", check)
+        assert reports(leads, 1) == []
+        assert sorted(checked) == ["disp", "s1"]
+    finally:
+        other.close()
+
+
+def test_batched_lead_progress_on_later_handoff_does_not_loop(leads):
+    mid = handoff(leads)
+    assert reports(leads, 1) == ["disp", "s1"]
+    mailbox.send(leads, sender="s1", sender_verified=True, kind="reply", to_type="session", to_value="disp",
+                 reply_to=mid, body="[progress] goal:rds 정기 보고: 동일", now=START + PERIOD + 1)
+    assert reports(leads, 2) == []
+
+
+def test_concurrent_watchdog_wins_only_once(leads, monkeypatch):
+    handoff(leads)
+    leads.commit()
+    other = store.connect(timeout=0)
+    original = autonomy._needs_report
+
+    def concurrent(conn, *args):
+        monkeypatch.setattr(autonomy, "_needs_report", original)
+        with other:
+            autonomy.remind(other, START + PERIOD)
+        return original(conn, *args)
+
+    try:
+        monkeypatch.setattr(autonomy, "_needs_report", concurrent)
+        assert reports(leads, 1) == ["disp", "s1"]
+    finally:
+        other.close()

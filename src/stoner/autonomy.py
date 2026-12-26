@@ -191,27 +191,34 @@ def close_reports(conn, role, sid, now):
         (now, sid, len(head), head, now))
 
 
-def _changed(conn, sid, role, since):
+def _changed(conn, sid, role, since, now):
     # task.updated_at also moves on a reply (including a report on the original handoff).
-    # Use the individual state timestamps instead. Delivery, lease and hook activity don't count.
+    # Count task results, not reactions to events, replies, or channel posts. The standing
+    # role handoff doubles as a report thread. On later tasks batch_until identifies routine
+    # progress from a lead. Choices and handoff state changes are counted separately.
     return conn.execute(
         "SELECT 1 FROM message m LEFT JOIN message p ON p.id=m.reply_to "
-        "WHERE m.created_at>?1 AND (m.sender=?2 OR (m.to_type='session' AND m.to_value=?2)) AND "
+        "WHERE m.created_at>?1 AND m.created_at<=?6 AND (m.sender=?2 OR (m.to_type='session' AND m.to_value=?2)) AND "
         "(m.kind='handoff' OR (m.kind='event' AND m.sender='user' AND EXISTS ("
         "SELECT 1 FROM event_log e WHERE e.kind='top_message' AND e.ts=m.created_at AND json_valid(e.payload) "
         "AND json_extract(e.payload,'$.id')=m.id AND json_extract(e.payload,'$.answered.since') IS NOT NULL)) OR "
-        "(m.kind='reply' AND m.sender!='stoner' AND instr(m.body,'[progress] [정기 보고]')!=1 AND "
-        "NOT (p.kind IS 'event' AND p.sender IS 'stoner') AND instr(m.body,'[정기 보고]')!=1)) "
-        "UNION ALL SELECT 1 FROM message WHERE kind='handoff' AND state_ack_at>?1 "
+        "(m.kind='reply' AND m.to_type='session' AND m.sender!='stoner' AND p.kind='handoff' AND ("
+        "m.reply_choices IS NOT NULL OR (NOT EXISTS (SELECT 1 FROM session_role r WHERE r.role GLOB 'goal:*' "
+        "AND r.session_id=m.sender AND p.to_value=m.sender AND (p.created_at=r.assigned_at OR m.batch_until IS NOT NULL)) "
+        "AND instr(m.body,'[progress] [정기 보고]')!=1 AND instr(m.body,'[정기 보고]')!=1)))) "
+        "UNION ALL SELECT 1 FROM message WHERE kind='handoff' AND state_ack_at>?1 AND state_ack_at<=?6 "
         "AND (sender=?2 OR (to_type='session' AND to_value=?2)) "
         "UNION ALL SELECT 1 FROM task WHERE (owner=?2 OR (?3='dispatcher' AND owner IS NULL)) "
-        "AND (created_at>?1 OR done_at>?1 OR manual_state_at>?1) "
-        "UNION ALL SELECT 1 FROM goal_key_result WHERE goal=?4 AND (created_at>?1 OR done_at>?1 OR removed_at>?1) "
-        "UNION ALL SELECT 1 FROM remote_ask WHERE session_id=?2 AND state='done' AND answered_at>?1 "
-        "UNION ALL SELECT 1 FROM terminal_prompt WHERE session_id=?2 AND at>?1 "
-        "UNION ALL SELECT 1 FROM memo WHERE author=?2 AND kind='note' AND created_at>?1 AND instr(body,?5)=1 LIMIT 1",
+        "AND ((created_at>?1 AND created_at<=?6) OR (done_at>?1 AND done_at<=?6) OR (manual_state_at>?1 AND manual_state_at<=?6)) "
+        "UNION ALL SELECT 1 FROM task t WHERE t.done_at>?1 AND t.done_at<=?6 AND (?3='dispatcher' OR EXISTS ("
+        "SELECT 1 FROM task_tag g WHERE g.tag=?4 AND g.task_id=t.id AND g.removed_at IS NULL)) "
+        "UNION ALL SELECT 1 FROM goal_key_result WHERE goal=?4 AND ((created_at>?1 AND created_at<=?6) "
+        "OR (done_at>?1 AND done_at<=?6) OR (removed_at>?1 AND removed_at<=?6)) "
+        "UNION ALL SELECT 1 FROM remote_ask WHERE session_id=?2 AND state='done' AND answered_at>?1 AND answered_at<=?6 "
+        "UNION ALL SELECT 1 FROM terminal_prompt WHERE session_id=?2 AND at>?1 AND at<=?6 "
+        "UNION ALL SELECT 1 FROM memo WHERE author=?2 AND kind='note' AND created_at>?1 AND created_at<=?6 AND instr(body,?5)=1 LIMIT 1",
         (since, sid, role, role.removeprefix("goal:") if role.startswith("goal:") else None,
-         f"[decision {role}] ")).fetchone() is not None
+         f"[decision {role}] ", now)).fetchone() is not None
 
 
 def _failure(conn, since, now):
@@ -220,17 +227,17 @@ def _failure(conn, since, now):
         # watchdog.check records alerts after remind, so an alert at the previous tick is new.
         "SELECT 1 FROM watchdog WHERE kind IN ('wake','stall','unstarted','lease-candidate','ask-expired') "
         "AND alerted_at>=?1 AND alerted_at<?2 "
-        "UNION ALL SELECT 1 FROM task WHERE state='failed' AND done_at>?1 "
-        "UNION ALL SELECT 1 FROM message WHERE kind='handoff' AND state='failed' AND state_ack_at>?1 "
-        "UNION ALL SELECT 1 FROM outbound WHERE status='failed' AND updated_at>?1 "
+        "UNION ALL SELECT 1 FROM task WHERE state='failed' AND done_at>?1 AND done_at<=?2 "
+        "UNION ALL SELECT 1 FROM message WHERE kind='handoff' AND state='failed' AND state_ack_at>?1 AND state_ack_at<=?2 "
+        "UNION ALL SELECT 1 FROM outbound WHERE status='failed' AND updated_at>?1 AND updated_at<=?2 "
         "UNION ALL SELECT 1 FROM agent_session s JOIN task t ON t.owner=s.session_id "
-        "WHERE s.ended_at>?1 AND s.continued_in IS NULL AND t.done_at IS NULL LIMIT 1", (since, now)).fetchone() is not None
+        "WHERE s.ended_at>?1 AND s.ended_at<=?2 AND s.continued_in IS NULL AND t.done_at IS NULL LIMIT 1", (since, now)).fetchone() is not None
 
 
 def _needs_report(conn, sid, role, since, now, interval, owners):
     from stoner import answers, lanes, lease_failover, remote
     if role == "dispatcher" and (_failure(conn, since, now) or any(
-            _changed(conn, other, name, since) for other, name in owners if name.startswith("goal:"))):
+            _changed(conn, other, name, since, now) for other, name in owners if name.startswith("goal:"))):
         return True
     # Last scheduled opportunity before an unanswered question expires (remote and PENDING).
     asks = conn.execute(
@@ -245,7 +252,7 @@ def _needs_report(conn, sid, role, since, now, interval, owners):
         return True
     if sid in lease_failover._waits(conn, now) or lanes._waiting_task(conn, sid):
         return False
-    if _changed(conn, sid, role, since):
+    if _changed(conn, sid, role, since, now):
         return True
     if lanes.view_state(conn, sid, now) != lanes.RUNNING and not answers.woken(conn, sid, now):
         return False
@@ -257,6 +264,7 @@ def _needs_report(conn, sid, role, since, now, interval, owners):
 
 def remind(conn, now):
     active = set()
+    starts, resets, due = [], [], []
     owners = list(_owners(conn))
     for sid, role in owners:
         level, hours = policy(conn, role)
@@ -267,26 +275,43 @@ def remind(conn, now):
         # since tracks the schedule, attempt_at the last report (initially the start of observation).
         row = conn.execute("SELECT since, COALESCE(attempt_at,since) FROM watchdog WHERE kind='autonomy' AND ref=?", (ref,)).fetchone()
         if not row:
-            # Include the handoff that registered this owner just before the first watchdog tick.
-            first = conn.execute(
-                "SELECT r.assigned_at FROM session_role r JOIN message m ON m.created_at=r.assigned_at "
-                "WHERE r.role=? AND r.session_id=? AND m.kind='handoff' AND m.to_type='session' AND m.to_value=? "
-                "AND r.assigned_at>=? LIMIT 1", (role, sid, sid, now - hours * 3600)).fetchone()
-            start = math.nextafter(first[0], -math.inf) if first else now
-            conn.execute("INSERT OR IGNORE INTO watchdog(kind,ref,since,attempt_at) VALUES ('autonomy',?,?,?)", (ref, now, start))
-        elif now - row[0] >= hours * 3600 and conn.execute(
-                "UPDATE watchdog SET since=? WHERE kind='autonomy' AND ref=? AND since=?", (now, ref, row[0])).rowcount:
+            # Include requests between assignment and the first tick, at most one interval back.
+            first, = conn.execute(
+                "SELECT MIN(at) FROM (SELECT at FROM terminal_prompt WHERE session_id=?1 UNION ALL "
+                "SELECT created_at FROM message WHERE kind='handoff' AND to_type || ':' || to_value='session:' || ?1) "
+                "WHERE at BETWEEN MAX(?2,(SELECT assigned_at FROM session_role WHERE role=?3 AND session_id=?1)) AND ?4",
+                (sid, now - hours * 3600, role, now)).fetchone()
+            start = math.nextafter(first, -math.inf) if first is not None else now
+            starts.append((ref, now, start))
+        elif now < row[0]:
+            # Rebase the schedule after a wall clock rollback. Ignore future records until their time.
+            resets.append((now, min(now, row[1]), ref, row[0]))
+        elif now - row[0] >= hours * 3600:
             send = _needs_report(conn, sid, role, row[1], now, hours * 3600, owners)
-            conn.execute("UPDATE watchdog SET tried=?, attempt_at=? WHERE kind='autonomy' AND ref=?",
-                         (None if send else "idle", now if send else row[1], ref))
-            if not send:
-                continue
-            # MCP 메모는 아무 세션이나 남길 수 있으므로 담당자가 쓴 것만 셈
-            count = sum(author == sid for _, _, author in _entries(conn, role, row[1], limit=-1))
-            order = role == "dispatcher" and tasks.hand_out_line(conn, tasks.board(conn, now, include_reply=False)[0])
-            mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
-                         body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요. 보고 첫머리에 [정기 보고]를 붙이세요."
-                         + (f"\n{order}\n맡길 일은 이 순서로 보고하세요. 자동 배정이 아니라 사용자가 보드에서 정한 순서입니다." if order else ""))
+            due.append((sid, role, ref, *row, send))
+
+    # Inspect all owners before the first write. Claim each due interval once, even if another
+    # listener ran during the read phase. Claim and enqueue remain in the same transaction.
+    if starts:
+        conn.executemany("INSERT OR IGNORE INTO watchdog(kind,ref,since,attempt_at) VALUES ('autonomy',?,?,?)", starts)
+    if resets:
+        conn.executemany("UPDATE watchdog SET since=?, attempt_at=? WHERE kind='autonomy' AND ref=? AND since=?", resets)
+    for sid, role, ref, scheduled, since, send in due:
+        claimed = conn.execute(
+            "UPDATE watchdog SET since=?, tried=?, attempt_at=? WHERE kind='autonomy' AND ref=? AND since=?",
+            (now, None if send else "idle", now if send else since, ref, scheduled)).rowcount
+        if not claimed or not send:
+            continue
+        # A replacement may have closed the old owner's reports while we were reading.
+        if owner(conn, sid) != role or policy(conn, role)[0] != "high":
+            continue
+        # MCP 메모는 아무 세션이나 남길 수 있으므로 담당자가 쓴 것만 셈
+        count = conn.execute("SELECT COUNT(*) FROM memo WHERE author=? AND kind='note' AND instr(body,?)=1 "
+                             "AND created_at>? AND created_at<=?", (sid, f"[decision {role}] ", since, now)).fetchone()[0]
+        order = role == "dispatcher" and tasks.hand_out_line(conn, tasks.board(conn, now, include_reply=False)[0])
+        mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
+                     body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요. 보고 첫머리에 [정기 보고]를 붙이세요."
+                     + (f"\n{order}\n맡길 일은 이 순서로 보고하세요. 자동 배정이 아니라 사용자가 보드에서 정한 순서입니다." if order else ""))
     # Avoid acquiring a write lock during an idle watchdog pass.
     stale = [(kind, ref) for kind, ref in conn.execute(
         "SELECT kind,ref FROM watchdog WHERE kind='autonomy' OR (kind='autonomy-context' AND NOT EXISTS "
