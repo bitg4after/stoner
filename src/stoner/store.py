@@ -752,7 +752,7 @@ CREATE TABLE IF NOT EXISTS engine_event (
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
-MIGRATIONS = [("message", "batch_until", "REAL"),
+MIGRATIONS = [("message", "batch_until", "REAL"), ("watchdog", "attempt_at", "REAL"),
               ("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_base", "INTEGER NOT NULL DEFAULT 0"),
               ("agent_session", "waiter_token", "TEXT"), ("pull_request", "title", "TEXT"),
               ("agent_session", "title", "TEXT"), ("agent_session", "continued_in", "TEXT"),
@@ -816,9 +816,12 @@ MIGRATIONS = [("message", "batch_until", "REAL"),
               ("agent_session", "work_at", "REAL")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
-POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
+POST_MIGRATION = (
+    "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_handoff_ack ON message(state_ack_at) WHERE kind='handoff' AND state_ack_at IS NOT NULL",
+)
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
-SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS) + POST_MIGRATION).encode()) & 0x7FFFFFFF
+SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS) + repr(POST_MIGRATION)).encode()) & 0x7FFFFFFF
 
 
 def _owner() -> str:
@@ -1084,7 +1087,8 @@ def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connecti
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
                 if (table, column) == ("inbound", "peer"):
                     _backfill_inbound_peer(conn)
-        conn.execute(POST_MIGRATION)
+        for statement in POST_MIGRATION:
+            conn.execute(statement)
         _backfill_launch_expiry(conn)
         _backfill_assignments(conn)
         _restore_engine_receipts(conn)
