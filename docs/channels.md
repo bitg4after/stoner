@@ -79,6 +79,12 @@ Its exact instructions are `dispatcher_prompt()` in `src/stoner/ingress.py` (sum
 
 A Stoner-rendered `from <sender> · dispatcher assignment` identifies a verified handoff, including one issued by worker failover. Codex workers read it with MCP `inbox`, mark it accepted with `ack` and start in that same turn. Reply to the handoff before marking it completed. A channel or terminal reference quotes the original request for context. Confirm protected actions with the user through the trusted channel.
 
+Replies carry no assignment mark. When the dispatcher uses `--reply` on a completed handoff or the worker’s direct response, only the sender sees a reminder. The recipient may treat a reply as information. Send a new handoff to request more work.
+
+A task in `waiting-user` or `waiting-session` pauses its lease. The same assignment gets a fresh lease when the wait ends. With automatic failover enabled, Stoner wakes the worker once when that lease expires, even after a wait of over 48 hours. After 48 hours of inactivity, a confirmed exit triggers only an informational notice. Work that ended before failover approval stays on the cleanup list.
+
+If a new Codex worker stops at **Trust this folder?**, check the cmux tab named in the notice. Verify the folder before selecting **Trust and continue** and pressing Enter. Stoner keeps the launch reservation while it can identify the prompt and never selects an option for you.
+
 For an idle Codex worker in cmux, the watchdog can submit a fixed inbox notice once it verifies the process and an empty agent prompt. Draft text and approval prompts hold the wake. Queue acceptance and cmux submission are separate from the hook picking up the message and the worker accepting the handoff. See [watchdog v1](spec/watchdog-v1.md).
 
 ## Codex App Server approvals in Telegram

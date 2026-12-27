@@ -336,3 +336,37 @@ def test_codex_queue_notice_non_dispatcher_stays_reference(conn, codex_notice):
     text = notice()
     assert REFERENCE_ONLY in text and "비밀 본문" not in text
     assert "stoner inbox --session x1" in text
+
+
+@pytest.mark.parametrize("parent", ["handoff", "worker-reply"])
+def test_dispatcher_reply_only_warns_sender_after_completion(conn, monkeypatch, capsys, parent):
+    hid = send(conn, "disp", "x1", sender_verified=True)
+    target = hid if parent == "handoff" else send(conn, "x1", "disp", kind="reply", reply_to=hid, sender_verified=False)
+    mid = cli_send(monkeypatch, capsys, "disp", "--reply", target, "추가 시험")
+    assert mailbox.assignment_mark(conn, "reply", "disp", mid) is None
+    assert not conn.execute("SELECT 1 FROM task_followup WHERE message_id=?", (mid,)).fetchone()
+    with conn:
+        mailbox.ack(conn, hid, "x1", T + 1, state="completed")
+    monkeypatch.setattr(sys, "argv", ["stoner", "send", "--reply", target, "후속"])
+    cli.main()
+    assert "새 handoff" in capsys.readouterr().err
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    out = mcp_server.call("routine", {"operation": "send", "session": "disp",
+                                       "arguments": {"reply_to": target, "body": "다음 일"}})
+    assert "지시로 보지 않을 수" in out and "새 handoff" in out
+    assert conn.execute("SELECT body FROM message WHERE id=?", (conn_last_id(),)).fetchone() == ("다음 일",)
+    assert conn.execute("SELECT count(*) FROM assignment").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("done", [True, False])
+def test_no_reply_warning_for_open_work_or_former_dispatcher(conn, done):
+    hid = send(conn, "disp", "x1", sender_verified=True)
+    notes = []
+    with conn:
+        if done:
+            mailbox.ack(conn, hid, "x1", T, state="completed")
+            ingress.assign(conn, "w2", T + 1)
+        mid = mailbox.send(conn, kind="reply", sender="disp", to_type="session", to_value="x1", body="OK",
+                           reply_to=hid, now=T + 2, sender_verified=True, notes=notes)
+    assert not notes
+    assert mailbox.assignment_mark(conn, "reply", "disp", mid) is None

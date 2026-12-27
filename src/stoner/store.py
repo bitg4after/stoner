@@ -1109,7 +1109,14 @@ CODEX_LAUNCH_TTL = 3600
 
 
 def reserve_codex_launch(conn, launch_id: str, cwd: str, now: float) -> None:
-    conn.execute("DELETE FROM codex_launch WHERE expires_at < ?", (now,))
+    # After sleep the trust dialog may still be open. Keep the row for unstarted's next
+    # screen check, without extending the deadline or allowing an expired claim here.
+    conn.execute(
+        "DELETE FROM codex_launch WHERE expires_at < ? AND (expires_at <= 0 OR NOT EXISTS ("
+        "SELECT 1 FROM spawned_work w WHERE w.session_id=codex_launch.launch_id AND w.closed_at IS NULL "
+        "AND w.engine='codex' AND (EXISTS (SELECT 1 FROM assignment a WHERE a.handoff_id=w.handoff_id "
+        "AND a.session_id=w.session_id AND a.ended_at IS NULL) OR EXISTS (SELECT 1 FROM assignment_launch_attempt "
+        "WHERE launch_id=w.session_id))))", (now,))
     conn.execute("INSERT INTO codex_launch VALUES (?, ?, ?)", (launch_id, str(Path(cwd).resolve()), now + CODEX_LAUNCH_TTL))
 
 
@@ -1120,7 +1127,10 @@ def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: flo
         return False
     assignment.begin(conn)
     reserved = conn.execute(
-        "SELECT 1 FROM codex_launch WHERE launch_id = ? AND cwd = ? AND expires_at >= ?",
+        "SELECT 1 FROM codex_launch l WHERE launch_id = ? AND cwd = ? AND expires_at >= ? "
+        # An earlier trust prompt may have extended a reservation before the handoff ended.
+        "AND NOT EXISTS (SELECT 1 FROM spawned_work w JOIN assignment a ON a.handoff_id=w.handoff_id "
+        "WHERE w.session_id=l.launch_id AND (a.ended_at IS NOT NULL OR a.session_id<>l.launch_id))",
         (launch_id, str(Path(cwd).resolve()), now),
     ).fetchone()
     if not reserved or lease_failover.claim_replacement(conn, launch_id, session_id, cwd, "codex", now) is False:

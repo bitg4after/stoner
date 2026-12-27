@@ -177,3 +177,43 @@ def test_watch_round_posts_it_and_stale_lists_it(env, monkeypatch):
     monkeypatch.setattr(tabs, "done_tabs", lambda *a, **k: [])
     lines = tabs.stale_lines(env["conn"], 310.0)
     assert any(x.startswith("시작 못 함 (1개)") for x in lines) and "New MCP server found in this project: demo" in lines[-1]
+
+
+@pytest.mark.parametrize("mode", ["unrelated", "ambiguous", "ordinary", "revoked"])
+def test_codex_trust_needs_unique_tab_and_live_reservation(env, monkeypatch, mode):
+    conn = env["conn"]
+    with conn:
+        store.reserve_codex_launch(conn, SID, "/tmp", 100)
+        conn.execute("UPDATE spawned_work SET engine='codex', launch_expires_at=3700")
+        if mode == "revoked":
+            conn.execute("UPDATE codex_launch SET expires_at=0")
+    tab = {"type": "terminal", "id": "S", "title": "work [codex-11111111]"}
+    other = {**tab, "id": "T", "title": "unrelated"}
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+    monkeypatch.setattr(adapters, "cmux_surfaces", lambda: [other] if mode == "unrelated" else
+                        [tab, {**tab, "id": "T"}] if mode == "ambiguous" else [tab])
+    unstarted._trust_retry.clear()
+
+    def read(args, **kwargs):
+        assert mode == "ordinary"
+        return "A discussion of Trust this folder? and Trust and continue"
+
+    monkeypatch.setattr(unstarted, "run", read)
+    assert not texts(env, 301)
+    assert conn.execute("SELECT launch_expires_at FROM spawned_work").fetchone() == (3700,)
+
+
+def test_codex_cmux_worker_gets_launch_tag(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingress.subprocess, "Popen", lambda *a, **kw: None)
+    ingress.spawn(ingress.WORK_TEMPLATES["cmux"], SID, str(tmp_path), "work", name="title",
+                  profile=ingress.LaunchProfile("codex"))
+    assert "title [codex-11111111]" in ingress.launcher_path(SID).read_text()
+
+
+@pytest.mark.parametrize("cursor", [1, 2, 3])
+def test_codex_visible_menu_can_have_a_different_selection(cursor):
+    labels = ["Trust and continue", "Open restricted", "Quit"]
+    options = [("› " if i == cursor else "  ") + f"{i}. {label}" for i, label in enumerate(labels, 1)]
+    screen = "\n".join(["Trust this folder?", "/tmp", *options, "", "Press enter to continue", ""])
+    assert unstarted._trust_dialog(screen)
+    assert not unstarted._trust_dialog(screen + "the next prompt")
