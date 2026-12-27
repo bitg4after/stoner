@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- On the board, open an unassigned task to see its position in the full backlog group, even during a search. Open other cards that share a goal in the same pane.
+
 ## [0.2.31] - 2026-12-26
 
 ### Fixed

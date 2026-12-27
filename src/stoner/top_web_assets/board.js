@@ -219,6 +219,9 @@ const board = (() => {
   }
 
   // [name, cards, how many to show at first]. Order inside a column comes from the server.
+  function backlogGroup(id, seen = false) {
+    return groups("backlog", (seen ? inView : cardsOf)("backlog")).map(([, cards]) => cards.map(card => card.id)).find(ids => ids.includes(id)) || [];
+  }
   function groups(column, cards) {
     const all = grouped(column, cards);  // what was looked for does not stay behind "Show 2"
     return find.on() ? all.map(([name, items, first]) => [name, items, Math.max(first, LIMIT)]) : all;
@@ -716,7 +719,7 @@ const board = (() => {
     about.classList.toggle("beside", talks);
     if (about.hidden) return about.replaceChildren();
     const key = about.contains(document.activeElement) && document.activeElement.dataset.key;
-    const fresh = make("div", {}, boardAbout.view(shown, row, data.cards, {show, leave, name, alone, place: card => words.columns[card.column]}));
+    const fresh = make("div", {}, boardAbout.view(shown, row, data.cards, {show, leave, name, alone, backlogGroup, place: card => words.columns[card.column]}));
     if (about.innerHTML === fresh.innerHTML) return;
     about.replaceChildren(...fresh.childNodes);
     if (key) about.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({preventScroll: true});
@@ -874,7 +877,7 @@ const board = (() => {
     },
     // The cards that a card of the backlog is put in order with.
     // seen: without those that a search hides.
-    group: (id, seen = false) => groups("backlog", (seen ? inView : cardsOf)("backlog")).map(([, cards]) => cards.map(card => card.id)).find(ids => ids.includes(id)) || [],
+    group: backlogGroup,
     // id: a card that was just moved here, or taken back. What hides it opens, and a keyboard goes on from the card.
     changed(id = null, sent = false, keys = ["undo:", "card:"]) {
       if (!raw) return;
