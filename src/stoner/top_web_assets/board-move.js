@@ -103,7 +103,9 @@ const boardMoves = (() => {
     }
     const {target} = await read("/api/dispatcher");
     if (!target) throw "dispatcher";
-    const body = kind === "merge" ? text().merge(move.prs.map(([pr, href]) => `- ${pr} ${href}`).join("\n")) : text().assign(move.tasks[0], move.more);  // no title: an agent wrote it, and this is the word of the user
+    // A reload can restore this move before the first poll sets the dashboard language.
+    const say = labels[move.lang] || text();
+    const body = kind === "merge" ? say.merge(move.prs.map(([pr, href]) => `- ${pr} ${href}`).join("\n")) : say.assign(move.tasks[0], move.more);  // no title: an agent wrote it, and this is the word of the user
     return [["/api/dispatcher", {target, topic: null, focus: null, body}, crypto.randomUUID()]];
   }
   const ready = move => {
@@ -193,7 +195,7 @@ const boardMoves = (() => {
   const NOTE = "stoner-board-moves";
   addEventListener("beforeunload", () => { going = Date.now(); });
   addEventListener("pagehide", () => {
-    const left = [...moves].filter(([, {state}]) => state === "wait").map(([id, {kind, from, to, tasks, prs, more}]) => [id, {kind, from, to, tasks, prs, more, at: Date.now()}]);
+    const left = [...moves].filter(([, {state}]) => state === "wait").map(([id, {kind, from, to, tasks, prs, more, lang}]) => [id, {kind, from, to, tasks, prs, more, lang, at: Date.now()}]);
     try { if (left.length) localStorage.setItem(NOTE, JSON.stringify([...JSON.parse(localStorage.getItem(NOTE) || "[]"), ...left])); } catch { /* no storage: the card is where it was */ }
   });
   addEventListener("pageshow", event => {  // "Back" can bring the same page again
@@ -370,7 +372,7 @@ const boardMoves = (() => {
     if (kind === "undo") return undo(card.id);
     const several = kind === "finish" && held(card).length > 1;
     if (kind === "again" || kind === "finish" && !several) return hold(card, kind, to);
-    const say = text(), check = (name, value, on, ...label) => make("label", {}, make("input", {type: "checkbox", name, value, checked: on}), ...label);
+    const lang = language, say = labels[lang], check = (name, value, on, ...label) => make("label", {}, make("input", {type: "checkbox", name, value, checked: on}), ...label);
     const choice = kind === "merge" ? card.prs.map(([pr, href], i) => check("pr", String(i), card.prs.length === 1, pr, make("a", {href, target: "_blank", rel: "noopener noreferrer"}, "GitHub ↗"))) :
       kind === "finish" ? [{task: card.task, title: card.title}, ...card.more].map(item => check("task", String(item.task), false, `#${item.task} ${item.title}`)) :
       make("textarea", {name: "more", rows: "3", maxlength: "2000", "aria-labelledby": "board-move-ask"});
@@ -386,7 +388,7 @@ const boardMoves = (() => {
       event.preventDefault();
       const more = kind === "merge" ? {prs: picked("pr").map(i => card.prs[i])} : kind === "finish" ? {tasks: picked("task")} : {more: assignmentNote(form, say)};
       box.close();
-      if (now(card)) hold(card, kind, to, more);
+      if (now(card)) hold(card, kind, to, {...more, lang});
     });
     dialog(card.id, title(say.of(card.title)), form);
   }
@@ -516,7 +518,7 @@ const boardMoves = (() => {
   }
   // After a reload the card says what it said before. What was on its way goes out once more: nobody heard whether it arrived.
   const store = () => [...moves].filter(([, {state, why}]) => state !== "sent" && (state !== "failed" || ["offline", "asleep"].includes(why)))
-    .map(([id, {kind, from, to, at, card, tasks, done, prs, more, posts, tried, why, lands, state}]) => [id, {kind, from, to, at, tasks, done, prs, more, posts, tried, why: state === "failed" ? why : "",
+    .map(([id, {kind, from, to, at, card, tasks, done, prs, more, lang, posts, tried, why, lands, state}]) => [id, {kind, from, to, at, tasks, done, prs, more, lang, posts, tried, why: state === "failed" ? why : "",
       lands, state: state === "sending" ? "left" : state, card: {id, title: card.title}}]);
   function restore(list) {
     for (const [id, move] of list) if (Date.now() - move.at < 864e5) moves.set(id, move);

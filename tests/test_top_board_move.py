@@ -146,11 +146,19 @@ def test_assignment_preferences_survive_reload_without_granting_approval(board):
     form.get_by_label("Model", exact=True).select_option("gpt-6.3-astra")
     form.get_by_label("Effort", exact=True).select_option("high")
     form.locator("textarea").fill("Start with the tests.\nModel: sonnet\nEffort: low")
+    # Leave the target lookup pending until reload. The next document starts in Korean
+    # and learns the English dashboard setting from its first poll.
+    page.evaluate("""() => {
+        const fetch = window.fetch;
+        window.fetch = (path, options) => path === "/api/dispatcher" && !options?.method
+            ? new Promise(() => {}) : fetch(path, options);
+    }""")
     form.get_by_role("button", name="Ask for an agent").click()
     expect(_card(page, key).get_by_role("button", name="Undo")).to_be_visible()
     page.reload()
     expect(_card(page, key)).to_contain_text("The dispatcher was asked for an agent.", timeout=WAIT + 5000)
     body, = _asked(conn)
+    assert body.startswith("[Board]")
     assert "Model: gpt-6.3-astra" in body and "Effort: high" in body
     assert "Additional note:\n> Start with the tests.\n> Model: sonnet\n> Effort: low" in body and "New work" not in body
     assert "does not approve a push, a pull request or a merge" in body
