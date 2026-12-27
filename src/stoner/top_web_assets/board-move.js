@@ -18,6 +18,7 @@ const boardMoves = (() => {
         merge: "곧 디스패처에게 머지를 요청합니다.", assign: "곧 디스패처에게 배정을 요청합니다."},
       sending: "보내는 중입니다.", asked: {merge: "디스패처에게 머지를 요청했습니다. 승인은 지금처럼 따로 합니다.", assign: "디스패처에게 배정을 요청했습니다."},
       failed: {closed: "보내기 전에 창이 닫혀 옮기지 않았습니다.", asleep: "창이 쉬는 동안 시간이 지나 옮기지 않았습니다.", changed: "그사이 카드가 바뀌어 옮기지 않았습니다.", conflict: "그사이 할 일이 바뀌어 옮기지 않았습니다.", offline: "연결이 끊겨 갔는지 알 수 없습니다.", dispatcher: "디스패처를 찾을 수 없어 요청하지 못했습니다.", other: "옮기지 못했습니다."},
+      tooLong: "배정 요청이 인용 표시를 포함해 4000자를 넘습니다. 메모나 줄바꿈을 줄여 주세요.",
       noteLabel: "추가 메모", model: "모델", effort: "추론 강도", auto: "디스패처에게 맡기기",
       ask: {finish: "무엇을 끝낼까요?", merge: "어느 PR을 머지해 달라고 할까요?", assign: "더 전할 말이 있나요? (선택)"},
       note: {finish: "할 일만 끝냅니다. 에이전트는 멈추지 않습니다.", merge: "디스패처에게 요청만 보냅니다. 머지 승인은 지금처럼 승인 대화에서 합니다.",
@@ -39,6 +40,7 @@ const boardMoves = (() => {
         merge: "Asking the dispatcher for the merge.", assign: "Asking the dispatcher for an agent."},
       sending: "Sending…", asked: {merge: "The dispatcher was asked for the merge. The approval is separate, as always.", assign: "The dispatcher was asked for an agent."},
       failed: {closed: "The page was closed first, so it was not moved.", asleep: "The page was asleep meanwhile, so it was not moved.", changed: "The card changed meanwhile, so it was not moved.", conflict: "The task changed meanwhile, so it was not moved.", offline: "The connection broke. It is unknown whether this arrived.", dispatcher: "There is no dispatcher to ask.", other: "It could not be moved."},
+      tooLong: "The request exceeds 4000 characters including quote marks. Shorten the note or remove line breaks.",
       noteLabel: "Additional note", model: "Model", effort: "Effort", auto: "Let the dispatcher choose",
       ask: {finish: "What is finished?", merge: "Which pull requests?", assign: "Anything to add? (optional)"},
       note: {finish: "Only the task is finished. The agent is not stopped.", merge: "This only asks the dispatcher. The merge is approved separately, as always.",
@@ -377,16 +379,23 @@ const boardMoves = (() => {
       kind === "finish" ? [{task: card.task, title: card.title}, ...card.more].map(item => check("task", String(item.task), false, `#${item.task} ${item.title}`)) :
       make("textarea", {name: "more", rows: "3", maxlength: "2000", "aria-labelledby": "board-move-ask"});
     const ok = make("button", {type: "submit", class: "main"}, say.can[kind]);
+    const warning = kind === "assign" && make("div", {role: "alert"});
     const form = make("form", {method: "dialog"}, make("p", {id: "board-move-ask"}, say.ask[kind]), choice,
-      kind === "assign" && preferences(say), make("p", {class: "note"}, say.note[kind]),
+      kind === "assign" && preferences(say), make("p", {class: "note"}, say.note[kind]), warning,
       make("div", {class: "row"}, ok, button("cancel", say.cancel, () => box.close())));
     const picked = name => [...form.querySelectorAll(`[name="${name}"]:checked`)].map(el => Number(el.value));
     const check1 = () => { ok.disabled = kind !== "assign" && !form.querySelector(":checked"); };
+    if (warning) form.addEventListener("input", () => { warning.textContent = ""; });
     form.addEventListener("change", check1);
     check1();
     form.addEventListener("submit", event => {
       event.preventDefault();
       const more = kind === "merge" ? {prs: picked("pr").map(i => card.prs[i])} : kind === "finish" ? {tasks: picked("task")} : {more: assignmentNote(form, say)};
+      // Match Python len(body) and mailbox.BODY_LIMIT after quoting and adding the request text.
+      if (kind === "assign" && [...say.assign(card.task, more.more)].length > 4000) {
+        warning.textContent = say.tooLong;
+        return;
+      }
       box.close();
       if (now(card)) hold(card, kind, to, {...more, lang});
     });

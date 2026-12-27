@@ -138,6 +138,29 @@ def test_a_merge_is_asked_for_and_never_done(board):
     assert conn.execute("SELECT COUNT(*) FROM remote_ask WHERE session_id='c'").fetchone()[0] == 0
 
 
+def test_oversized_assignment_keeps_the_note_and_preferences_for_retry(board):
+    page, expect, conn, ids = board
+    key = f"task:{ids['new']}"
+    _menu(page, key, "Working")
+    form = page.locator(".board-move")
+    model = form.get_by_label("Model", exact=True)
+    model.select_option("sonnet")
+    note = form.locator("textarea")
+    multiline = "x\n" * 999 + "xx"  # 2000 characters before quoting each line
+    note.fill(multiline)
+    submit = form.get_by_role("button", name="Ask for an agent")
+    submit.click()
+    expect(form.get_by_role("alert")).to_contain_text("4000")
+    expect(note).to_have_value(multiline)
+    expect(model).to_have_value("sonnet")
+    assert _asked(conn) == []
+    note.fill("x" * 2000)
+    submit.click()
+    undo = _card(page, key).get_by_role("button", name="Undo")
+    expect(undo).to_be_visible()
+    undo.click()
+
+
 def test_assignment_preferences_survive_reload_without_granting_approval(board):
     page, expect, conn, ids = board
     key = f"task:{ids['new']}"
