@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - On the board, open an unassigned task to see its position in the full backlog group, even during a search. Open other cards that share a goal in the same pane.
+- Choose a model and reasoning effort when requesting an agent from the board backlog. Leave either choice to the dispatcher.
 
 ## [0.2.31] - 2026-12-26
 
