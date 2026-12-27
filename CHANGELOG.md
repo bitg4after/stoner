@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- On the web board, an answered permission card now says it is waiting for activity until the session records some, and on touch screens the last answered card stays for 8 seconds.
+
 ## [0.2.31] - 2026-12-26
 
 ### Fixed
