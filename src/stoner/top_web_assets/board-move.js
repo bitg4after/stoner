@@ -343,8 +343,11 @@ const boardMoves = (() => {
   function preferences(say) {
     const {models, efforts} = hooks.options();
     const option = value => make("option", {value}, value);
-    const field = (name, choices) => make("label", {}, say[name],
-      make("select", {name}, make("option", {value: ""}, say.auto), choices));
+    const field = (name, choices) => {
+      const id = "board-move-" + name;
+      return make("div", {class: "row"}, make("label", {for: id}, say[name]),
+        make("select", {id, name}, make("option", {value: ""}, say.auto), choices));
+    };
     return [
       field("model", Object.entries(models).map(([label, ids]) => make("optgroup", {label}, ids.map(option)))),
       field("effort", efforts.map(option)),
