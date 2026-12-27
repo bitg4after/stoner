@@ -177,9 +177,9 @@ const board = (() => {
         detail && make("p", {class: "now"}, detail),
         shown?.says && make("p", {class: "says"}, shown.says),
         !shown && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]),
-        // The answer has done its work: the agent goes on, and the card says so before it leaves. It stays as tall as it was.
+        // Keep the receipt separate from the latest session status.
         last && make("p", {class: last.sent ? "said ok" : "said", role: "status", tabindex: "-1", "data-key": "state:" + card.id}, last.text,
-          rested(card) && {running: make("span", {class: "live"}, words.back), stopped: make("span", {class: "halt"}, words.status.stopped)}[data.cards.find(({id}) => id === card.id)?.status]));
+          rested(card) && {waiting: make("span", {}, " · " + words.awaiting), running: make("span", {class: "live"}, words.back), stopped: make("span", {class: "halt"}, words.status.stopped)}[data.cards.find(({id}) => id === card.id)?.status]));
       if (tall.has(card.id)) el.style.minHeight = tall.get(card.id) + "px";
       if (row && open !== card.id && !answers.unconnected(row)) {
         const box = answers.controls(row, card, {cut, asked: says, open: () => visit(card.id)});
@@ -568,7 +568,7 @@ const board = (() => {
   // reading with the mouse at rest, another agent's button came under it.
   function leaving() {
     const idle = Date.now() - moved, ids = [...said.keys()], body = root.querySelector(".column.mine .body");
-    if (calm(cardsOf("mine"))) return idle >= 1500 ? ids : [];
+    if (calm(cardsOf("mine"))) return idle >= (touch ? 8000 : 1500) ? ids : [];
     const at = document.activeElement, typing = at.matches("textarea, input") && at.value && at.closest(".column.mine");
     const aims = pointer && document.elementFromPoint(...pointer)?.closest(".column.mine") || at.matches(":focus-visible") && at.closest(".column.mine");
     const stays = body && !side.covers() && (touch || typing || aims);  // a finger does not show where it aims
