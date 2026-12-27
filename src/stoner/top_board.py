@@ -10,7 +10,7 @@ session and response lists already show. The operator-only question text is adde
 import re
 from dataclasses import dataclass
 
-from stoner import account, answers, assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
+from stoner import account, answers, assignment, goals, ingress, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
 
 BACKLOG, WORK, MINE, REVIEW, DONE = COLUMNS = ("backlog", "work", "mine", "review", "done")
 UNREAD = 600  # a message that is not read for longer than this needs the user again
@@ -297,6 +297,7 @@ def snapshot(conn, now, responses) -> dict:
             (1 if made["column"] == MINE else -1), made["id"])),
         "goals": [web._text(group["name"]) for group in groups],
         "ownActions": len(own),
+        "assignmentOptions": {"models": ingress.WORKER_MODELS, "efforts": ingress.LAUNCH_EFFORTS["codex"]},
     }
 
 

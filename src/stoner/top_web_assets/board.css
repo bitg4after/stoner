@@ -150,7 +150,8 @@ body:not(.worker-open):is([data-page="tasks"], [data-page="board"]) main > heade
 .board-move .main { border-color: var(--strong); background: var(--strong); color: var(--surface); font-weight: 600; }
 .board-move .main:disabled { opacity: .45; }
 .board-move label { display: flex; gap: .55rem; align-items: center; min-height: 2.4rem; }
-.board-move textarea { width: 100%; box-sizing: border-box; padding: .5rem .6rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); font: inherit; }
+.board-move select { flex: 1; min-width: 0; min-height: 2.5rem; }
+.board-move select, .board-move textarea { width: 100%; box-sizing: border-box; padding: .5rem .6rem; border: 1px solid var(--rim); border-radius: .4rem; background: var(--surface); color: var(--ink); font: inherit; }
 .board-move .note { margin-top: .7rem; color: var(--soft); font-size: var(--small); }
 .board-move .row { display: flex; flex-wrap: wrap; gap: .5rem; }
 .board-move .order { margin-bottom: .9rem; padding-bottom: .9rem; border-bottom: 1px solid var(--line); }

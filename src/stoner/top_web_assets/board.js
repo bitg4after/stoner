@@ -870,6 +870,7 @@ const board = (() => {
     for (const id of tall.keys()) if (now.get(id) !== "mine" && !kept(id)) tall.delete(id);
   }
   moves.start(root, {
+    options: () => data.assignmentOptions,
     find: id => data?.cards.find(card => card.id === id), name: column => text().columns[column],
     note: (line, kind = "move") => {
       note(line, kind);

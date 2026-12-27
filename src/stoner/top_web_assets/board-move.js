@@ -18,9 +18,10 @@ const boardMoves = (() => {
         merge: "곧 디스패처에게 머지를 요청합니다.", assign: "곧 디스패처에게 배정을 요청합니다."},
       sending: "보내는 중입니다.", asked: {merge: "디스패처에게 머지를 요청했습니다. 승인은 지금처럼 따로 합니다.", assign: "디스패처에게 배정을 요청했습니다."},
       failed: {closed: "보내기 전에 창이 닫혀 옮기지 않았습니다.", asleep: "창이 쉬는 동안 시간이 지나 옮기지 않았습니다.", changed: "그사이 카드가 바뀌어 옮기지 않았습니다.", conflict: "그사이 할 일이 바뀌어 옮기지 않았습니다.", offline: "연결이 끊겨 갔는지 알 수 없습니다.", dispatcher: "디스패처를 찾을 수 없어 요청하지 못했습니다.", other: "옮기지 못했습니다."},
+      model: "모델", effort: "추론 강도", auto: "디스패처에게 맡기기",
       ask: {finish: "무엇을 끝낼까요?", merge: "어느 PR을 머지해 달라고 할까요?", assign: "더 전할 말이 있나요? (선택)"},
       note: {finish: "할 일만 끝냅니다. 에이전트는 멈추지 않습니다.", merge: "디스패처에게 요청만 보냅니다. 머지 승인은 지금처럼 승인 대화에서 합니다.",
-        assign: "디스패처가 에이전트를 골라 맡깁니다. push, PR, 머지 승인은 들어 있지 않습니다."},
+        assign: "배정 요청만 보냅니다. 기본 모델 외에는 원래 채널에서 모델 확인이 필요할 수 있습니다. push, PR, 머지 승인은 들어 있지 않습니다."},
       partly: n => `할 일 ${n}개는 끝냈습니다.`, left: {changed: title => `${title}: 그사이 카드가 바뀌어 옮기지 않음`, asleep: title => `${title}: 창이 쉬는 동안이라 옮기지 않음`}, changed: "보고 있던 사이에 이 카드가 바뀌었습니다. 아무것도 하지 않았습니다.",
       order: (n, all) => `이 묶음 ${all}개 중 ${n}번째입니다.`, to: {top: "맨 위로", up: "위로", down: "아래로", bottom: "맨 아래로"}, follows: "디스패처가 보는 할 일 목록과 정기 보고도 이 순서를 따릅니다. 자동으로 맡기지는 않습니다.", place: n => `${n}번째로 옮기기`,
       placed: (n, all) => `${all}개 중 ${n}번째로 옮겼습니다.`, unplaced: "순서를 바꾸지 못했습니다.",
@@ -38,9 +39,10 @@ const boardMoves = (() => {
         merge: "Asking the dispatcher for the merge.", assign: "Asking the dispatcher for an agent."},
       sending: "Sending…", asked: {merge: "The dispatcher was asked for the merge. The approval is separate, as always.", assign: "The dispatcher was asked for an agent."},
       failed: {closed: "The page was closed first, so it was not moved.", asleep: "The page was asleep meanwhile, so it was not moved.", changed: "The card changed meanwhile, so it was not moved.", conflict: "The task changed meanwhile, so it was not moved.", offline: "The connection broke. It is unknown whether this arrived.", dispatcher: "There is no dispatcher to ask.", other: "It could not be moved."},
+      model: "Model", effort: "Effort", auto: "Let the dispatcher choose",
       ask: {finish: "What is finished?", merge: "Which pull requests?", assign: "Anything to add? (optional)"},
       note: {finish: "Only the task is finished. The agent is not stopped.", merge: "This only asks the dispatcher. The merge is approved separately, as always.",
-        assign: "The dispatcher picks an agent. This does not approve a push, a pull request or a merge."},
+        assign: "An alternate model may need confirmation in the original channel. This does not approve a push, a pull request or a merge."},
       partly: n => `${n} task${n > 1 ? "s were" : " was"} finished.`, left: {changed: title => `${title}: the card changed meanwhile, so it was not moved`, asleep: title => `${title}: the page was asleep, so it was not moved`}, changed: "This card changed while you were looking at it. Nothing was done.",
       order: (n, all) => `It is number ${n} of ${all} in its group.`, to: {top: "To the top", up: "Up", down: "Down", bottom: "To the bottom"}, follows: "The task list and the reports of the dispatcher follow this order. Nothing is handed out by itself.", place: n => `Make it number ${n}`,
       placed: (n, all) => `Now number ${n} of ${all}.`, unplaced: "The order could not be changed.",
@@ -338,6 +340,22 @@ const boardMoves = (() => {
     dialog("", title(text().of(seen.title)), make("p", {role: "status"}, text().changed), button("cancel", text().close, () => box.close()));
     return null;
   }
+  function preferences(say) {
+    const {models, efforts} = hooks.options();
+    const option = value => make("option", {value}, value);
+    const field = (name, choices) => make("label", {}, say[name],
+      make("select", {name}, make("option", {value: ""}, say.auto), choices));
+    return [
+      field("model", Object.entries(models).map(([label, ids]) => make("optgroup", {label}, ids.map(option)))),
+      field("effort", efforts.map(option)),
+    ];
+  }
+  // Keep the choices with the user's note so undo, retry and reload share the same request.
+  function assignmentNote(form, say) {
+    const {model, effort, more} = form.elements;
+    return [model.value && `${say.model}: ${model.value}`, effort.value && `${say.effort}: ${effort.value}`,
+      more.value.trim()].filter(Boolean).join("\n");
+  }
   function go(seen, to) {
     box?.close();
     const card = now(seen), {kind} = card ? rule(card, to) : {};
@@ -350,7 +368,8 @@ const boardMoves = (() => {
       kind === "finish" ? [{task: card.task, title: card.title}, ...card.more].map(item => check("task", String(item.task), false, `#${item.task} ${item.title}`)) :
       make("textarea", {name: "more", rows: "3", maxlength: "2000", "aria-labelledby": "board-move-ask"});
     const ok = make("button", {type: "submit", class: "main"}, say.can[kind]);
-    const form = make("form", {method: "dialog"}, make("p", {id: "board-move-ask"}, say.ask[kind]), choice, make("p", {class: "note"}, say.note[kind]),
+    const form = make("form", {method: "dialog"}, make("p", {id: "board-move-ask"}, say.ask[kind]), choice,
+      kind === "assign" && preferences(say), make("p", {class: "note"}, say.note[kind]),
       make("div", {class: "row"}, ok, button("cancel", say.cancel, () => box.close())));
     const picked = name => [...form.querySelectorAll(`[name="${name}"]:checked`)].map(el => Number(el.value));
     const check1 = () => { ok.disabled = kind !== "assign" && !form.querySelector(":checked"); };
@@ -358,7 +377,7 @@ const boardMoves = (() => {
     check1();
     form.addEventListener("submit", event => {
       event.preventDefault();
-      const more = kind === "merge" ? {prs: picked("pr").map(i => card.prs[i])} : kind === "finish" ? {tasks: picked("task")} : {more: form.elements.more.value.trim()};
+      const more = kind === "merge" ? {prs: picked("pr").map(i => card.prs[i])} : kind === "finish" ? {tasks: picked("task")} : {more: assignmentNote(form, say)};
       box.close();
       if (now(card)) hold(card, kind, to, more);
     });

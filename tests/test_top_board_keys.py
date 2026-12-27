@@ -482,3 +482,28 @@ def test_the_list_of_keys_also_moves_the_keys_of_the_tab_screen(dispatcher_page,
     yes.click()
     page.wait_for_timeout(300)
     assert terminal["keys"] == [command]
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+def test_keyboard_among_sixty_agents_after_refresh(dispatcher_page, seeded, width):  # noqa: F811
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    with conn:
+        _agents(conn, 60, time.time())
+    _open(page, width, 844)
+    if width == 390:
+        page.locator("#board .tabs .work").click()
+    work = page.locator('#board [data-column="work"]')
+    work.locator(".link").click()
+    agents = work.locator('[data-card^="session:agent-"] .open')
+    expect(agents).to_have_count(60)
+    agents.nth(50).focus()
+    target = agents.nth(51).evaluate("el => el.closest('[data-card]').dataset.card")
+    assert _press(page, "ArrowDown") == target and _in_view(page)
+    _refresh(page)
+    assert _at(page) == target and _in_view(page)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.keyboard.press("Enter")
+    expect(page.locator("#board-pane")).to_be_visible()
+    page.keyboard.press("Escape")
+    assert _at(page) == target

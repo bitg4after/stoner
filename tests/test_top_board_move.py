@@ -138,11 +138,32 @@ def test_a_merge_is_asked_for_and_never_done(board):
     assert conn.execute("SELECT COUNT(*) FROM remote_ask WHERE session_id='c'").fetchone()[0] == 0
 
 
+def test_assignment_preferences_survive_reload_without_granting_approval(board):
+    page, expect, conn, ids = board
+    key = f"task:{ids['new']}"
+    _menu(page, key, "Working")
+    form = page.locator(".board-move")
+    form.get_by_label("Model", exact=True).select_option("gpt-6.3-astra")
+    form.get_by_label("Effort", exact=True).select_option("high")
+    form.locator("textarea").fill("Start with the tests.")
+    form.get_by_role("button", name="Ask for an agent").click()
+    expect(_card(page, key).get_by_role("button", name="Undo")).to_be_visible()
+    page.reload()
+    expect(_card(page, key)).to_contain_text("The dispatcher was asked for an agent.", timeout=WAIT + 5000)
+    body, = _asked(conn)
+    assert "Model: gpt-6.3-astra" in body and "Effort: high" in body
+    assert "Start with the tests." in body and "New work" not in body
+    assert "does not approve a push, a pull request or a merge" in body
+    assert tasks.get(conn, ids["new"]).owner is None
+
+
 def test_new_work_is_handed_out_by_the_dispatcher(board):
     page, expect, conn, ids = board
     key = f"task:{ids['new']}"
     _drag(page, key, "work")
     form = page.locator(".board-move")
+    form.get_by_label("Model", exact=True).select_option("sonnet")
+    form.get_by_label("Effort", exact=True).select_option("xhigh")
     form.locator("textarea").fill("Start with the tests.")
     form.get_by_role("button", name="Ask for an agent").click()
     card = _card(page, key, "backlog")
@@ -153,6 +174,7 @@ def test_new_work_is_handed_out_by_the_dispatcher(board):
     form.get_by_role("button", name="Ask for an agent").click()
     expect(card).to_contain_text("The dispatcher was asked for an agent.", timeout=WAIT + 5000)
     body, = _asked(conn)
+    assert "sonnet" not in body and "xhigh" not in body and "To add:" not in body
     # The title is the word of an agent, and this message is the word of the user.
     assert f"task #{ids['new']} " in body and "New work" not in body and "Start with" not in body and "does not approve a push, a pull request or a merge" in body
     assert tasks.get(conn, ids["new"]).owner is None

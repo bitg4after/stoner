@@ -616,3 +616,12 @@ def test_an_approval_marks_the_work_of_the_session_that_asked(seeded):
     with conn:  # which of its tasks a dispatcher asks for is not known
         conn.execute("INSERT INTO session_role(session_id, role, assigned_at) VALUES('web-sid', 'dispatcher', ?)", (now,))
     assert tasks.approval_since(conn, "web-sid", now) is None
+
+
+def test_board_assignment_options_follow_worker_profiles(seeded):
+    from stoner import ingress
+
+    conn, _ = seeded
+    options = top_board.snapshot(conn, time.time(), [])["assignmentOptions"]
+    assert options["models"] == ingress.WORKER_MODELS
+    assert all(set(options["efforts"]) == set(levels) for levels in ingress.LAUNCH_EFFORTS.values())
