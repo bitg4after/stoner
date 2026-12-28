@@ -384,9 +384,9 @@ def is_local(conn, m: Inbound) -> bool:
 
 def held(conn, ref: str) -> dict | None:
     """보류한 글의 기록 (이 기능이 생기기 전에 받은 것이면 None)."""
-    row = conn.execute("SELECT route, relay_id, address, key_fp, expires_at, approved_at FROM relay_message WHERE direction = 'in' AND ref = ?",
+    row = conn.execute("SELECT route, relay_id, address, key_fp, expires_at, approved_at, card_thread, card FROM relay_message WHERE direction = 'in' AND ref = ?",
                        (ref,)).fetchone()
-    return dict(zip(("route", "relay_id", "address", "key_fp", "expires_at", "approved_at"), row)) if row else None
+    return dict(zip(("route", "relay_id", "address", "key_fp", "expires_at", "approved_at", "card_thread", "card"), row)) if row else None
 
 
 def stale(conn, ref: str, now: float) -> str | None:

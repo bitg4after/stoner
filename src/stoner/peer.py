@@ -128,8 +128,8 @@ def approve(conn, ref: str, now: float, dispatcher: str) -> str:
     return t("✅ 승인함 → dispatcher #{id}", id=msg_id)
 
 
-def answer_button(conn, channel: str, data: str, now: float, dispatcher: str
-                  ) -> tuple[str, str | None, str | None]:
+def answer_button(conn, channel: str, data: str, now: float, dispatcher: str,
+                  *, notice=None, home=None) -> tuple[str, str | None, str | None]:
     """버튼 누름 → (누른 사람에게 보일 짧은 글, 버튼 메시지를 바꿀 본문 또는 None, 차단할 사람 ID 또는 None).
     누른 사람이 허용 사용자 본인인지는 ingress.route 가 먼저 판정함."""
     kind, _, ref = data.partition(":")
@@ -157,6 +157,8 @@ def answer_button(conn, channel: str, data: str, now: float, dispatcher: str
     local = bool(h) and h["route"] == "local"
     if local and ingress.relay_channel(conn, pressed):  # 받을 때 정한 승인 위치. relay 로 온 버튼 누름은 지어낼 수 있음
         return t("승인은 개인 대화 채널에서만 받음"), None, None
+    if local and (not notice or notice != h["card"] or not home or home != h["card_thread"]):
+        return t("이미 처리됨"), None, None
     if (h and h["approved_at"]) or (pressed != channel and not local):
         return t("이미 처리됨"), None, None
     if kind == APPROVE:

@@ -923,7 +923,7 @@ def _route_lane(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
         return Routed("ignored", callback=t("여기 버튼은 더 이상 쓰지 않음. 개인 대화 채널에서 /pending 으로 다시 받아 주세요"))
     if relay_trust.local_approval(conn):  # 승인은 이 PC 의 주 채널에서만 (설정 전에 받은 것도)
         return Routed("ignored", callback=t("승인은 개인 대화 채널에서만 받음"))
-    toast, edit, block = peer.answer_button(conn, m.channel, m.text, now, ROLE)
+    toast, edit, block = peer.answer_button(conn, m.channel, m.text, now, ROLE, notice=m.reply_to_ext, home=m.home_ref or m.thread_ref)
     return Routed("command", callback=toast, edit=edit, block=block)
 
 
@@ -995,7 +995,7 @@ def _route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
         toast, edit = bugreport.answer_button(m.text, m.thread_ref)
         return Routed("command", callback=toast, edit=edit)
     if m.callback_id and not m.peer and peer.is_button(m.text):  # 사람 간 메시지 승인·보내기 버튼
-        toast, edit, block = peer.answer_button(conn, m.channel, m.text, now, ROLE)
+        toast, edit, block = peer.answer_button(conn, m.channel, m.text, now, ROLE, notice=m.reply_to_ext, home=m.home_ref or m.thread_ref)
         return Routed("command", callback=toast, edit=edit, block=block)
     if m.callback_id and not m.peer:  # 권한 확인·질문 버튼 (remote.py)
         if _relay_locked(conn, m):
@@ -1129,8 +1129,16 @@ class _OneTx:
         pass
 
 
+def _check_transport(conn, ch):
+    # listen 시작 때 연 공유 앱을 설정 전환 뒤 개인 앱으로 믿지 않음. 받은 배치와 커서도 저장하기 전에 다시 확인.
+    if ch is not None and ch.name == "slack":
+        from stoner import relay_trust
+        if relay_trust._shared(ch) != relay_channel(conn, ch.name):
+            raise ChannelError("Slack 연결 방식이 변경됨. listen 재시작 필요")
+
+
 def ingest(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, channel: str,
-           now: float, done: list[tuple[Inbound, Routed]] | None = None) -> list[tuple[Inbound, Routed]]:
+           now: float, done: list[tuple[Inbound, Routed]] | None = None, *, transport=None) -> list[tuple[Inbound, Routed]]:
     """받은 말을 기록·분류하고 커서를 저장. 이미 받은 것(channel, external_id)은 건너뜀 → 몇 번을 다시 받아도 같은 결과.
     done: 같은 배치를 잠김 뒤 다시 적재할 때 넘김. 앞 회차에 커밋된 말의 결과(회신)가 여기 남아 있어야 함 —
     다시 적재하면 그 말은 이미 받은 것으로 건너뛰어 결과가 새로 생기지 않기 때문."""
@@ -1138,8 +1146,9 @@ def ingest(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, c
     done = [] if done is None else done
     for m in items:
         with conn:
-            if m.peer or (m.callback_id and is_peer_button(m.text)):  # 승인 판정(키·기한·상태)과 기록 사이에 다른 프로세스가 못 바꾸게
+            if transport is not None or m.peer or (m.callback_id and is_peer_button(m.text)):  # 승인 판정(키·기한·상태)과 기록 사이에 다른 프로세스가 못 바꾸게
                 conn.execute("BEGIN IMMEDIATE")
+            _check_transport(conn, transport)
             if conn.execute("SELECT 1 FROM inbound WHERE channel = ? AND external_id = ?",
                             (m.channel, m.external_id)).fetchone():
                 continue
@@ -1159,6 +1168,9 @@ def ingest(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, c
                  int(m.forwarded), int(m.peer), r.status, r.message_id, r.memo_id, now))
         done.append((m, r))
     with conn:
+        if transport is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            _check_transport(conn, transport)
         conn.execute("INSERT INTO channel_cursor (channel, cursor, updated_at) VALUES (?, ?, ?) "
                      "ON CONFLICT(channel) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
                      (channel, cursor, now))
@@ -1226,6 +1238,7 @@ def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, 
     for msg_id, sender, body, reply_to, attempts in outbound_due(conn, ch.name, now):
         if until is not None and (failed or time.monotonic() >= until):
             break
+        _check_transport(conn, ch)
         thread = thread_for(conn, ch.name, reply_to)
         thread_ref = (thread and thread[0]) or default_thread(conn, ch.name)
         status, ext, err = "failed", None, None
@@ -2538,6 +2551,7 @@ def remote_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, *,
     from stoner import remote
     # 버튼을 못 다는 채널(Slack)에는 보내지 않음. 만료 정리는 그대로
     thread = default_thread(conn, ch.name) if getattr(ch, "send_buttons", None) else None
+    _check_transport(conn, ch)
     remote.flush(conn, ch, now, thread, log, live=live)
 
 
@@ -2551,6 +2565,7 @@ def run_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> No
     """사용자 승인 원격 실행 (userrun.py): 새 요청을 승인 전용 대화에 알림, 만료·취소 정리. 실행은 하지 않음.
     상시 실행(listen)만 부름 — 코드가 이 프로세스 메모리에만 있어서 --once 로는 승인 요청을 올리지 않음."""
     from stoner import rerun, userrun
+    _check_transport(conn, ch)
     try:  # 만료된 요청 다시 받기: 다시 등록한 것이 이번 회차에 바로 올라가게 userrun.flush 앞에
         rerun.flush(conn, ch, now, log)
     except Exception as e:
@@ -2708,12 +2723,14 @@ def _reply_each(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
 
 def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log, alive=None) -> list[tuple[Inbound, Routed]]:
     """받기 한 회차. alive: 관리 스레드가 살아 있는지 (적재 재시도 대기 중에도 확인, _ingest_held)."""
+    _check_transport(conn, ch)
     cursor = get_cursor(conn, ch.name)
     items, new_cursor = ch.receive(cursor, timeout)
+    _check_transport(conn, ch)
     if any(m.peer for m in items):
         from stoner import relay_trust
         relay_trust.prepare(conn, ch, items, time.time())
-    done = _ingest_held(conn, items, new_cursor, ch.name, log, alive)
+    done = _ingest_held(conn, items, new_cursor, ch.name, log, alive, transport=ch if ch.name == "slack" else None)
     from stoner import userrun
     try:
         _reply_direct(ch, done, log, conn)
@@ -2735,7 +2752,7 @@ def _locked(e: BaseException) -> bool:
 
 
 def _ingest_held(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, channel: str,
-                 log=_log, alive=None) -> list[tuple[Inbound, Routed]]:
+                 log=_log, alive=None, transport=None) -> list[tuple[Inbound, Routed]]:
     """받은 배치를 적재. 잠기면 같은 배치를 메모리에 쥔 채 기다렸다 다시 적재함 (잠김이 풀릴 때까지).
     다시 받기로 되살릴 수 없음: Slack 소켓은 꺼낸 이벤트를 다시 주지 않고, Telegram 은 다시 주더라도 앞 회차에 커밋된
     말은 이미 받은 것으로 건너뛰어 그 회신이 사라짐. 그래서 커밋된 말의 결과(done)도 다음 시도에 넘김.
@@ -2746,7 +2763,7 @@ def _ingest_held(conn: sqlite3.Connection, items: list[Inbound], cursor: str | N
     delay = 0.5
     while True:
         try:
-            return ingest(conn, items, cursor, channel, time.time(), done)
+            return ingest(conn, items, cursor, channel, time.time(), done, transport=transport)
         except sqlite3.OperationalError as e:
             if not _locked(e):
                 raise
@@ -2851,6 +2868,7 @@ def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> 
             live = agents.LiveSessionSnapshot()
             with incident.Timer("listen-manage", conn) as tm, timing.capture() as timings:
                 tm.timings = timings
+                _check_transport(conn, ch)
                 manage(conn, ch, now, state, live=live)
                 tm.stage("manage")
                 settings_watch(conn, ch, state)
@@ -2859,6 +2877,7 @@ def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> 
                            sync_reactions, rotate_token, bug_flush):
                     if stop.is_set():
                         break
+                    _check_transport(conn, ch)
                     if fn in (watch, account_watch, remote_flush):
                         fn(conn, ch, now, live=live)
                     elif lane and fn in (flush_peer, flush_relay):
@@ -2997,11 +3016,13 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
                 _log(t("relay 선로 오류: {err}", err=e))
         now = time.time()
         live = agents.LiveSessionSnapshot()
+        _check_transport(conn, ch)
         manage(conn, ch, now, ManageState(), live=live)
         watch(conn, ch, now, live=live, once=True)
         account_watch(conn, ch, now, live=live)
         remote_flush(conn, ch, now, live=live)
         flush_outbound(conn, ch, now)
+        _check_transport(conn, ch)
         flush_peer(conn, ch, now, lane=lane)
         flush_relay(conn, ch, now, lane=lane)
         flush_net(conn, ch, now)

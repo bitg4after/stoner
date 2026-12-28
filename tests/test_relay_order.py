@@ -39,8 +39,9 @@ class Window:
         return "D:1"
 
     def send_buttons(self, ref, text, buttons):
-        self.pc.cards += [(self.name, v) for row in buttons for _, v in row if v.startswith("pa:")]
-        return f"D:{len(self.pc.cards)}"
+        notice = f"{ref}:{len(self.pc.cards) + 1}"
+        self.pc.cards += [(self.name, v, notice) for row in buttons for _, v in row if v.startswith("pa:")]
+        return notice
 
     def edit_message(self, ref, ext, text, buttons=None):
         pass
@@ -99,14 +100,14 @@ class PC:
     def press(self, card, kind):
         if self.conn.in_transaction:
             return
-        name, data = card
+        name, data, notice = card
         ref = data.partition(":")[2]
         channel = "slack" if self.window == "shared" else name
-        m = Inbound(channel=channel, external_id=f"cb-{uuid.UUID(int=self.w.rnd.getrandbits(128))}", thread_ref="D", author_id=UB,
-                    author_name="", text=f"{kind}:{ref}", reply_to_ext="D:1", forwarded=False, private=True, callback_id="D:x")
-        if self.window != "shared":
-            self.pressed.setdefault(ref, peer.APPROVE if kind == peer.APPROVE else peer.DECLINE)
+        m = Inbound(channel=channel, external_id=f"cb-{uuid.UUID(int=self.w.rnd.getrandbits(128))}", thread_ref=notice.split(":")[0], author_id=UB,
+                    author_name="", text=f"{kind}:{ref}", reply_to_ext=notice, forwarded=False, private=True, callback_id="D:x")
         done = ingress.ingest(self.conn, [m], None, channel, time.time())
+        if self.window != "shared" and done and done[0][1].edit:
+            self.pressed.setdefault(ref, peer.APPROVE if kind == peer.APPROVE else peer.DECLINE)
         if kind == peer.BLOCK:
             self.w.mp.setattr(ingress, "lane_for", lambda *_: self.relay)
             ingress._reply_direct(self.relay if self.window == "shared" else Window(name, self), done, QUIET, self.conn)
@@ -665,8 +666,9 @@ class World:
                     self.press_shared(f"pm:{hold}:a", final=True)
             for pc in self.pcs:
                 for ref, in pc.conn.execute("SELECT external_id FROM inbound WHERE peer = 1 AND status = 'held'").fetchall():
-                    if (pc.window, f"pa:{ref}") in pc.cards and ref not in pc.pressed:
-                        pc.press((pc.window, f"pa:{ref}"), peer.APPROVE)
+                    card = next((c for c in reversed(pc.cards) if c[:2] == (pc.window, f"pa:{ref}")), None)
+                    if card and ref not in pc.pressed:
+                        pc.press(card, peer.APPROVE)
         for text in self.sent:
             row = self.row(text)
             if not row:

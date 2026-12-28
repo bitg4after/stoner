@@ -27,12 +27,12 @@ class Main:
 
     def reply(self, ref, text, reply_to, footer=None, files=()):
         self.posts.append((text, []))
-        return f"DMAIN:{len(self.posts)}"
+        return f"{ref.split(':')[0]}:{len(self.posts)}"
 
     def send_buttons(self, ref, text, buttons):
         self.refs.append(ref)
         self.posts.append((text, [v for row in buttons for _, v in row]))
-        return f"DMAIN:{len(self.posts)}"
+        return f"{ref.split(':')[0]}:{len(self.posts)}"
 
     def edit_message(self, ref, ext, text, buttons=None):
         self.edits.append((ext, text))
@@ -89,9 +89,10 @@ class PC:
 
     def press(self, kind):
         """주 채널에 마지막으로 올라온 그 종류의 버튼."""
-        data = next(v for _, values in reversed(self.main.posts) for v in values if v.startswith(kind + ":"))
+        index, data = next((i, v) for i, (_, values) in reversed(list(enumerate(self.main.posts, 1)))
+                           for v in values if v.startswith(kind + ":"))
         m = Inbound(channel="slack", external_id=f"cb-{uuid.uuid4()}", thread_ref="DMAIN", author_id=self.user, author_name="",
-                    text=data, reply_to_ext="DMAIN:1", forwarded=False, private=True, callback_id="DMAIN:x")
+                    text=data, reply_to_ext=f"DMAIN:{index}", forwarded=False, private=True, callback_id="DMAIN:x")
         ingress._reply_direct(self.main, ingress.ingest(self.conn, [m], None, "slack", time.time()), QUIET, self.conn)
 
     def approve(self):
@@ -649,9 +650,10 @@ def telegram(pc):
     pc.main.name = "telegram"
 
     def press(kind):
-        data = next(v for _, values in reversed(pc.main.posts) for v in values if v.startswith(kind + ":"))
+        index, data = next((i, v) for i, (_, values) in reversed(list(enumerate(pc.main.posts, 1)))
+                           for v in values if v.startswith(kind + ":"))
         m = Inbound(channel="telegram", external_id=f"cb-{uuid.uuid4()}", thread_ref="7", author_id="7", author_name="", text=data,
-                    reply_to_ext="7:1", forwarded=False, private=True, callback_id="7:x")
+                    reply_to_ext=f"7:{index}", forwarded=False, private=True, callback_id="7:x")
         return ingress.ingest(pc.conn, [m], None, "telegram", time.time())[0][1]
     return press
 
@@ -676,8 +678,15 @@ def test_waiting_card_is_posted_again_in_the_new_window(net, pcs):  # noqa: F811
     a, b = pcs
     mid = a.say(UB, "창구를 바꿈")
     b.turn()
+    first = b.main
     press = telegram(b)
     b.turn(), b.turn()
+    b.main, current = first, b.main
+    for kind in (peer.APPROVE, peer.DECLINE, peer.BLOCK):
+        b.press(kind)
+        assert b.conn.execute("SELECT approved_at FROM relay_message WHERE direction='in'").fetchone() == (None,)
+        assert b.inbound()[0][0] == "held"
+    b.main = current
     assert len([p for p in b.main.posts if "창구를 바꿈" in p[0]]) == 1
     press(peer.APPROVE)
     b.turn(), b.turn()
@@ -1012,3 +1021,34 @@ def test_openssl_style_signature_over_raw_bytes():
     assert json.loads(raw) == {"text": "가"}
     Ed25519PublicKey.from_public_bytes(relay_trust.public(keys)[0]).verify(
         base64.urlsafe_b64decode(out["sig"] + "=="), b"stoner-relay/1 message\n" + raw)
+
+
+def test_mode_changed_during_receive_preserves_cursor(pcs, monkeypatch):
+    _, b = pcs
+    relay_only(b)
+    ch = slack_relay.SlackRelay(b.net.url, b.token)
+    def receive(cursor, timeout):
+        with b.conn:
+            store.set_setting(b.conn, "slack_mode", "app")
+        return [], "changed"
+    monkeypatch.setattr(ch, "receive", receive)
+    with pytest.raises(ChannelError):
+        ingress.step(b.conn, ch, 0, log=QUIET)
+    assert ingress.get_cursor(b.conn, "slack") is None
+
+
+def test_mode_changed_keeps_pending_outbound(pcs, monkeypatch):
+    from stoner import quicksend
+    _, b = pcs
+    relay_only(b)
+    ch = slack_relay.SlackRelay(b.net.url, b.token)
+    posts = []
+    monkeypatch.setattr(ch, "reply", lambda *args, **kwargs: posts.append("posted") or "D:4")
+    with b.conn:
+        store.set_setting(b.conn, "slack_mode", "app")
+        mailbox.send(b.conn, kind="event", sender="s-1", to_type="channel", to_value="slack", body="note", now=time.time())
+    with pytest.raises(ChannelError):
+        ingress.flush_outbound(b.conn, ch, time.time())
+    with pytest.raises(ChannelError):
+        quicksend.QuickSend(b.conn, ch)._send(time.monotonic() + 1)
+    assert not posts and len(list(ingress.outbound_due(b.conn, "slack", time.time()))) == 1

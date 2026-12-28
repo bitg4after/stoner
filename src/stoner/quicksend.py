@@ -46,6 +46,7 @@ class QuickSend:
         version = self.conn.execute("PRAGMA data_version").fetchone()[0]
         if version == self.version:
             return False
+        ingress._check_transport(self.conn, self.ch)
         self.version = version
         failed = False
         if self._new_ask():
