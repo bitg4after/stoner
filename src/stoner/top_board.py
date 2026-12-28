@@ -10,7 +10,7 @@ session and response lists already show. The operator-only question text is adde
 import re
 from dataclasses import dataclass
 
-from stoner import account, answers, assignment, goals, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
+from stoner import account, answers, assignment, goals, ingress, lanes, mailbox, store, sync, tags, tasks, top_web_data as web, waittab
 
 BACKLOG, WORK, MINE, REVIEW, DONE = COLUMNS = ("backlog", "work", "mine", "review", "done")
 UNREAD = 600  # a message that is not read for longer than this needs the user again
@@ -162,7 +162,7 @@ def snapshot(conn, now, responses) -> dict:
         rows, info, waits = held.get(sid, []), live.get(sid) or _named(conn, sid), asks.get(sid, [])
         chores = [chore(row) for row in rows if row.task.id in own]
         links = prs.get(sid, [])
-        # An answered prompt keeps its wait until the tool ends. Allowed: it runs. Refused with Esc: the agent stopped there.
+        # An answered prompt keeps its wait until the tool ends. An answer alone does not prove activity. Refused with Esc: the agent stopped there.
         done = None if waits else waittab.answered(conn, sid) or waittab.refused(conn, sid)
         answered, refused = (done["at"], done["refused"]) if done else (None, False)
         lane, began = lanes.view_state(conn, sid, now) if not done else lanes.IDLE if refused else lanes.RUNNING, answered or info.get("prompt")
@@ -214,8 +214,15 @@ def snapshot(conn, now, responses) -> dict:
             if status == "stopped" and not sent["read"] and now - sent["at"] < UNREAD:
                 made.update(status="unread", since=sent["at"])
         if answered and status in ("running", "stopped"):
-            silent = now - answered >= UNREAD and (info.get("seen") or 0) <= answered + UNREAD / 10
-            made["answered"] = "refused" if refused else "silent" if silent else "given"
+            seen = info.get("seen") or 0
+            if refused:
+                made["answered"] = "refused"
+            elif now - answered >= UNREAD and seen <= answered + UNREAD / 10:
+                made.update(status="waiting", answered="silent")
+            elif seen <= answered:
+                made.update(status="waiting", answered="pending")
+            else:
+                made["answered"] = "given"
         if made["status"] == "stopped" and rows and rows[0].stopped and rows[0].stopped.merged:
             made["merged"] = rows[0].stopped.merged  # its work looks finished, and only the mark is missing
         if made["status"] == "stopped" and refused:
@@ -297,6 +304,7 @@ def snapshot(conn, now, responses) -> dict:
             (1 if made["column"] == MINE else -1), made["id"])),
         "goals": [web._text(group["name"]) for group in groups],
         "ownActions": len(own),
+        "assignmentOptions": {"models": ingress.WORKER_MODELS, "efforts": ingress.LAUNCH_EFFORTS["codex"]},
     }
 
 

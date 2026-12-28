@@ -705,7 +705,7 @@ def settings_section(conn, page: str | None = None) -> Section:
                             ((shown + ("" if approved else note)) if shown else t("없음"), "badge"),
                             (t("바꾸기: stoner config set {key} '[\"~/폴더\"]' (터미널 승인) · 이 폴더에서 띄운 작업 세션은 확인창 없이 실행",
                                key=ingress.WORKER_BYPASS), "muted")], "setting", "page:"))
-    relay = store.get_setting(conn, "slack_mode", "") == "relay"
+    relay = store.get_setting(conn, "slack_mode", "") == "relay" or store.get_setting(conn, "relay_link", "") == "on"
     items.append(cell_item([(t("사람 간 메시지"), "accent"),
                             (peer.label(peer.cached(conn)) if relay else peer.t("relay 모드에서만"), "badge"),
                             (t("Enter 로 열기 · 다른 사람이 stoner 로 보내는 메시지를 누구에게 받을지"), "muted")],
@@ -908,6 +908,20 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
             "이 태그의 열린 할 일 없음 — t 로 태그 바꾸기" if tag_filter else
             "이 상태 할 일 없음 — f 로 거르기 바꾸기" if state_filter else
             "열린 할 일 없음\ndispatcher 나 세션에 일을 맡기면 여기에 보임").split("\n")]
+    from stoner import news
+    if not tag_filter and not state_filter and news.enabled(conn):
+        rows = news.inbox(conn)
+        ko = i18n.lang() == "ko"
+        labels = {"urgent": "긴급", "work": "업무", "ignore": "무시", "pending": "요약 전", "failed": "요약 못 함"}
+        counts = news.counts(conn)
+        total, ignored = sum(counts.values()), counts.get("ignore", 0)
+        title = f"소식함 전체 {total} · 무시 {ignored}" if ko else f"News · Total {total} · Ignored {ignored}"
+        if total > len(rows):
+            title += f" · 최근 {len(rows)}건" if ko else f" · Latest {len(rows)}"
+        items.append(Item(title, bold=True))
+        for row in rows:
+            label = labels[row["category"]] if ko else row["category"]
+            items.append(Item(f"{label} · {row['url']}", sub=row["summary"]))
     shown = tasks.t("최근 완료") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
     waiting = sum(r.shown_state == "waiting-user" for r in open_rows)
     return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else "")

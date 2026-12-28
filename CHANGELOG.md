@@ -6,6 +6,24 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- On the board, open an unassigned task to see its position in the full backlog group, even during a search. Open other cards that share a goal in the same pane.
+- Choose a model and reasoning effort when requesting an agent from the board backlog. Leave either choice to the dispatcher.
+- Use your own Slack app (or Telegram) together with the shared relay: your chat, reports and permission prompts stay in your own app, and requests from other people come over the relay. Turn it on with `stoner channel link relay <code> --server <url>`, or with `stoner channel split` if you used the relay only (undo: `--undo`). Off by default ([guide](docs/guide/slack.md#your-own-app-together-with-the-relay)).
+- Messages between people can be signed and checked on the receiving PC (`stoner peer fingerprint`, `stoner peer verify`; needs `stoner[relay-sign]`), approved in your own app instead of the shared one (`stoner peer approval local`), and sent to one of a person's agents (`stoner send --to user:<Slack ID>/<agent>`, `stoner peer agent add`). `stoner peer status` shows how a message is going. Needs an updated relay; MySQL relays run `mysql_schema.sql` again first ([guide](docs/guide/slack.md#checking-the-sender-and-agent-addresses)).
+
+### Fixed
+
+- On the web board, an answered permission card now says it is waiting for activity until the session records some, and on touch screens the last answered card stays for 8 seconds.
+- Receiving could keep failing with `400 bad_cursor` after switching from your own Slack app to the relay.
+- A line starting with ``` was missing from the [Send] preview and from the approval post of the relay, although it was delivered. Text to approve is now shown letter by letter.
+- The end of a long message was cut off in the [Send] preview, and up to a few hundred characters of an approved request did not reach the dispatcher.
+
+### Changed
+
+- `stoner channel link slack` on a PC that uses its own Slack app no longer switches to the relay at once. It asks whether to use both or to switch, and with `--yes` it stops without changing anything.
+
 ## [0.2.31] - 2026-12-26
 
 ### Fixed

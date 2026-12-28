@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+### 추가
+
+- 보드에서 미배정 할 일을 열면 검색 중에도 백로그의 같은 묶음 전체에서 몇 번째인지 보입니다. 목표가 같은 다른 카드도 이 창에서 열 수 있습니다.
+- 보드 백로그에서 배정을 요청할 때 모델과 추론 강도를 고를 수 있습니다. 비워 둔 항목은 디스패처가 정합니다.
+- 개인 Slack 앱(또는 Telegram)과 공유 relay 를 함께 쓸 수 있음. 나와의 대화·보고·권한 확인은 개인 앱, 다른 사람의 요청은 relay 로 받음. 켜기: `stoner channel link relay <코드> --server <주소>`, relay 만 쓰고 있었다면 `stoner channel split` (되돌리기 `--undo`). 기본은 꺼짐 ([안내](docs/guide/slack.ko.md#개인-앱과-relay-를-함께-쓰기)).
+- 사람 간 메시지에 서명하고 받는 PC 에서 확인할 수 있음 (`stoner peer fingerprint`·`stoner peer verify`, `stoner[relay-sign]` 필요). 승인을 공유 앱 대신 개인 앱에서 할 수 있고(`stoner peer approval local`), 상대의 에이전트 하나를 골라 보낼 수 있음(`stoner send --to user:<Slack ID>/<에이전트>`, `stoner peer agent add`). 처리 상태는 `stoner peer status`. relay 도 새 버전이어야 하고, MySQL 을 쓰는 relay 는 `mysql_schema.sql` 을 먼저 다시 실행 ([안내](docs/guide/slack.ko.md#보낸-사람-확인과-에이전트-주소)).
+
+### 수정
+
+- 웹 보드에서 답한 권한 카드는 세션 활동이 기록될 때까지 '다음 활동 대기'로 표시하고, 터치 화면에서는 마지막으로 답한 카드를 8초 동안 남깁니다.
+- 개인 앱에서 relay 로 바꾼 뒤 받기가 `400 bad_cursor` 로 계속 실패할 수 있던 문제.
+- ``` 로 시작하는 줄이 [보내기] 미리보기와 relay 의 승인 글에는 안 보이고 상대에게는 전달되던 문제. 승인받을 본문은 이제 글자 그대로 표시.
+- 긴 글이면 [보내기] 미리보기에서 끝부분이 잘려 보이고, 승인한 요청의 끝 몇백 자가 dispatcher 에 전달되지 않던 문제.
+
+### 변경
+
+- 개인 앱을 쓰는 PC 에서 `stoner channel link slack` 을 실행하면 바로 relay 로 바뀌지 않고, 함께 쓸지 바꿀지 먼저 물음. 물을 수 없으면(`--yes`) 바꾸지 않고 멈춤.
+
 ## [0.2.31] - 2026-12-26
 
 ### 수정

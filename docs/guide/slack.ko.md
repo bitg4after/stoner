@@ -74,6 +74,53 @@ stoner send "리뷰 부탁" --to user:<이름|Slack ID>  # 보내기 (받는 사
 
 받는 쪽에서는 Slack DM 알림으로 오고, dispatcher 에는 "전달된 참고 정보" 로 들어감 (받는 사람의 지시로 취급하지 않음)
 
+## 개인 앱과 relay 를 함께 쓰기
+
+나와의 대화·보고·권한 확인은 개인 Slack 앱(또는 Telegram)에서 하고, 다른 사람의 요청만 공유 relay 로 받음.
+
+| 지금 | 할 일 |
+|---|---|
+| 개인 앱이나 Telegram 을 씀 | Slack 에서 `/stoner-link` → 답장 명령의 `link slack` 을 `link relay` 로 바꿔 실행 → `stoner listen --restart` |
+| relay 만 씀 | `stoner channel split` (개인 앱 토큰을 묻고 listen 을 다시 띄움) → 새 봇에게 DM 한 번 |
+
+- 공유 앱에 쓴 내 말은 지시로 받지 않고 "개인 대화 채널로 보내 달라" 고만 답함
+- 다른 사람에게 보내기 전 [보내기] 확인은 개인 앱에 뜸. 받은 요청의 [승인] 은 지금처럼 공유 앱에서 누름
+- relay 가 끊겨도 개인 앱은 계속 받고, 다시 붙으면 밀린 요청을 이어서 받음 (relay 는 하루 동안 보관)
+- 되돌리기: `stoner channel split --undo`. 더하기만 했으면 `stoner config set relay_link off` 뒤 `stoner listen --restart`
+- 확인·승인을 기다리는 사람 간 메시지가 있으면 `split` 은 멈춤 → 버튼을 누른 뒤 다시 실행
+
+## 보낸 사람 확인과 에이전트 주소
+
+relay 서버와 PC 가 모두 이 기능이 있는 버전이어야 함.
+
+**지문 대조** — 메시지에 서명하고, 받는 PC 가 보낸 사람과 본문을 확인함.
+
+```bash
+uv pip install 'stoner[relay-sign]'      # 서명에 필요한 패키지 (선택 설치). 뒤에 stoner listen --restart
+stoner peer fingerprint                  # 내 지문. 상대에게 직접 보냄 (본인 Slack 계정 DM·전화)
+stoner peer verify <Slack ID> <지문>     # 상대에게 직접 받은 지문을 대조 → 그 뒤로 '키 확인' 으로 보임
+stoner peer keys                         # 고정한 상대 키 보기
+stoner peer untrust <Slack ID>           # 상대가 키를 잃어버렸을 때 폐기
+```
+
+- 대조하지 않아도 주고받을 수 있지만 `⚠ 키 확인 안 됨` 으로 보임. 한 번 서명한 상대의 글이 서명 없이 오거나 키가 바뀌면 받지 않고 알림
+- 공유 앱의 봇이 보여 준 지문은 쓰지 말 것. 상대에게 직접 받을 것
+- PC 를 바꾸면 `stoner peer fingerprint --replace` 로 새 키를 올리고, 상대마다 다시 대조함
+
+**내 PC 에서 승인** — `stoner peer approval local`. 받은 요청의 본문과 [승인] 이 공유 앱 대신 개인 앱·Telegram 에 뜸 (relay 를 함께 쓸 때만). 되돌리기: `stoner peer approval relay`. PC 가 꺼져 있으면 버튼이 늦게 뜨고, 24시간 안에 받지 못하면 자동 거절. 요청은 처음 받은 PC 에서만 승인됨 — PC 를 바꾸면 새 PC 에서 같은 명령을 실행해 기다리던 요청을 옮길 것
+
+**에이전트 주소** — 한 사람의 여러 에이전트 중 하나를 골라 보냄.
+
+```bash
+stoner peer agent add reviewer --description "코드 리뷰"      # 내 dispatcher 가 받고, 이름은 분배에 참고
+stoner send "리뷰 부탁" --to user:<Slack ID>/reviewer
+stoner peer status <메시지 번호>                              # 상대 쪽 처리 상태
+```
+
+상태 `accepted` 는 상대가 승인했다는 뜻일 뿐, 상대 PC 가 글을 받았거나 일을 했다는 보장이 아님 → 결과는 답장으로 확인할 것
+
+stoner 를 거치지 않고 직접 받는 에이전트는 `--direct --out <토큰 파일>`. 이 에이전트에는 stoner 의 도구 제한이 적용되지 않으니 승인할 때 내용을 확인할 것 ([규격](../spec/relay-v1.md#에이전트-메시지))
+
 ## 끄기 · 연결 정리 · 다른 PC
 
 - **받기 끄기:** `stoner install-listen --uninstall` (다시 켜기: `stoner install-listen --channel slack`)
@@ -106,4 +153,4 @@ stoner send "리뷰 부탁" --to user:<이름|Slack ID>  # 보내기 (받는 사
   | 받는 방식 | relay 가 받고, 이 PC 는 자기 대기열만 롱폴링 | 이 PC 가 Slack 에 직접 연결 (Socket Mode) |
   | 이 PC 의 비밀값 | 기기 토큰 하나 (키체인, Slack 토큰 없음) | 봇·앱 토큰 (키체인) |
   | 설정 | `/stoner-link` → 답장 명령 실행 | `stoner channel setup slack --mode app` (토큰은 화면에 안 보이게 입력) → `/stoner-link` 답장의 user_id 로 `stoner config set slack_allowed_users <user_id>` → `stoner install-listen --channel slack` |
-  | 사람 간 메시지 | 됨 | 안 됨 |
+  | 사람 간 메시지 | 됨 | [relay 를 함께 쓰면](#개인-앱과-relay-를-함께-쓰기) 됨 |

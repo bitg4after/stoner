@@ -21,8 +21,9 @@ import urllib.parse
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from stoner.channels import ChannelError, Inbound
+from stoner.channels import ChannelError, Inbound, literal
 from stoner.channels.slack import app as slack_mod
+from stoner.relay import messages
 from stoner.relay.db import Database
 
 ITEM_TTL = 24 * 3600         # 대기열 보관 기간
@@ -45,6 +46,7 @@ DEVICE_BUTTON = re.compile(r"dv:([0-9a-f]{16})")  # 새 기기 알림의 [이 �
 DEVICE_IDLE_TTL = 30 * 86400  # 이보다 오래 안 쓴 기기 토큰은 폐기
 POSTED_TTL = 7 * 86400       # relay 가 대신 올린 글의 주인 기록 보관 (수정·반응·버튼 누름 판정)
 ROTATE_GRACE = 300            # 회전 뒤 옛 토큰이 더 통하는 시간 (다른 스레드의 진행 중 요청용)
+MESSAGE_PATH = re.compile(r"/v1/messages/([^/]{1,64})(/state)?")
 PEER_BLOCKS = ("deleted", "guest", "external")
 AUTH_BLOCK_DEFAULT = "deleted"  # 이 종류 계정의 기기 토큰은 인증 때 폐기 (STONER_RELAY_AUTH_BLOCK)
 # 요청 제한 "횟수/초,…" (STONER_RELAY_RATE_<종류> 로 바꿈, 빈 값이면 제한 없음). send_to 는 보낸 사람·받는 사람 쌍 단위
@@ -173,6 +175,12 @@ def _hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _item_data(m: Inbound) -> str:
+    """대기열·보류에 저장할 모양. relay 는 에이전트 메시지에만 넣음 (옛 버전 서버로 되돌려도 저장한 보류를 읽을 수 있게)."""
+    return json.dumps({k: v for k, v in asdict(m).items() if k != "channel" and not (k == "relay" and v is None)},
+                      ensure_ascii=False)
+
+
 def normalize_code(code: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", code.upper())
 
@@ -189,6 +197,7 @@ class Relay:
         self.auth_block, self.account_ttl = auth_block, account_ttl
         self.rates = {**{k: parse_rate(v) for k, v in RATE_DEFAULTS.items()}, **(rates or {})}
         self.hold_max = hold_max
+        self._posting: dict[str, int] = {}  # 받는 사람별 Slack 게시 중인 보류 건수
         self.limiter = RateLimiter(clock)
         self._polls: dict[str, list[dict]] = {}  # 기기 id → 진행 중인 /v1/inbox (오래된 것부터)
         self.device_ttl, self.rotate_grace = device_ttl, rotate_grace
@@ -204,6 +213,7 @@ class Relay:
         self._bot_user: str | None = None
         self._team: str = ""
         self._hinted: dict[str, float] = {}
+        self.messages = messages.Messages(self)
         with self.lock:  # 기기 id 가 생기기 전에 연결한 기기
             for (h,) in self.db.execute("SELECT token_hash FROM device WHERE id IS NULL").fetchall():
                 self.db.execute("UPDATE device SET id = ? WHERE token_hash = ?", (secrets.token_hex(8), h))
@@ -265,6 +275,9 @@ class Relay:
         if hold := HOLD_BUTTON.fullmatch(m.text):
             self.answer_hold(m.author_id, hold.group(1), hold.group(2), m.home_ref or "")
             return
+        if msg := messages.BUTTON.fullmatch(m.text):
+            self.messages.answer(m.author_id, msg.group(1), msg.group(2))
+            return
         if dv := DEVICE_BUTTON.fullmatch(m.text):
             self.revoke_button(m.author_id, dv.group(1), m.reply_to_ext)
             return
@@ -300,17 +313,20 @@ class Relay:
 
     def enqueue(self, user_id: str, m: Inbound, channel: str) -> None:
         """대기열에 넣고 보내기를 허용할 대화를 기록. DM 은 대화 전체, 공유 채널은 그 사람이 멘션한 스레드만."""
-        data = {k: v for k, v in asdict(m).items() if k != "channel"}
-        thread_ts = m.thread_ref.partition(":")[2] if m.thread_ref.partition(":")[0] == channel else ""
         with self.cond:
-            if _is_dm(channel):
-                self.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (user_id, channel))
-            elif thread_ts and not m.callback_id:
-                self.db.execute("INSERT OR IGNORE INTO conversation_thread (user_id, channel_id, thread_ts) VALUES (?, ?, ?)",
-                                (user_id, channel, thread_ts))
-            self.db.execute("INSERT OR IGNORE INTO item (user_id, external_id, data, created_at) VALUES (?, ?, ?, ?)",
-                            (user_id, m.external_id, json.dumps(data, ensure_ascii=False), self.clock()))
+            self.put_item(user_id, m, channel)
             self.cond.notify_all()
+
+    def put_item(self, user_id: str, m: Inbound, channel: str, device: str | None = None) -> None:
+        """enqueue 의 쓰기. device: 그 기기만 받을 항목 (messages.device_key). lock 안에서."""
+        thread_ts = m.thread_ref.partition(":")[2] if m.thread_ref.partition(":")[0] == channel else ""
+        if _is_dm(channel):
+            self.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (user_id, channel))
+        elif thread_ts and not m.callback_id:
+            self.db.execute("INSERT OR IGNORE INTO conversation_thread (user_id, channel_id, thread_ts) VALUES (?, ?, ?)",
+                            (user_id, channel, thread_ts))
+        self.db.execute("INSERT OR IGNORE INTO item (user_id, external_id, data, created_at) VALUES (?, ?, ?, ?)",
+                        (messages.device_key(user_id, device) if device else user_id, m.external_id, _item_data(m), self.clock()))
 
     # ---------- link·인증 ----------
 
@@ -365,19 +381,22 @@ class Relay:
         h, now = _hash(token), self.clock()
         with self.lock:
             self.db.execute("DELETE FROM device WHERE COALESCE(last_seen, created_at) < ?", (now - self.device_ttl,))
-            row = self.db.execute("SELECT token_hash, user_id, id, last_ip FROM device "
-                                  "WHERE token_hash = ? OR (old_hash = ? AND old_until >= ?)", (h, h, now)).fetchone()
+            row = self.db.execute(f"SELECT token_hash, user_id, id, last_ip FROM device WHERE {messages.LIVE_TOKEN}", (h, h, now)).fetchone()
             if not row:
                 return None
             key, user_id, device_id, last_ip = row
             self.db.execute("UPDATE device SET last_seen = ?, last_ip = ? WHERE token_hash = ?", (now, ip or last_ip, key))
         if ip and last_ip and ip != last_ip:
             log(f"device {device_id} of {user_id}: address changed {last_ip} → {ip}")
+        return None if self.account_blocked(user_id) else (user_id, device_id)
+
+    def account_blocked(self, user_id: str) -> bool:
+        """막을 계정이면 토큰을 폐기하고 True (기기·에이전트 토큰 인증 공용)."""
         account = self._account(user_id, soft=True)
         if self.auth_block and account and (kind := blocked_kind(self.auth_block, account, self._team_soft())):
             self._drop_user(user_id, kind)
-            return None
-        return user_id, device_id
+            return True
+        return False
 
     def account_changed(self, account: dict) -> None:
         """Slack user_change 이벤트. 캐시를 바로 바꾸고, 막을 계정이면 1시간 캐시를 기다리지 않고 기기를 폐기."""
@@ -389,11 +408,12 @@ class Relay:
             self._drop_user(uid, kind)
 
     def _drop_user(self, user_id: str, why: str) -> None:
-        """비활성화 등으로 막힌 계정: 기기 토큰 전부 폐기, 대기열·보류 메시지 정리."""
-        with self.cond:
+        """비활성화 등으로 막힌 계정: 기기·에이전트 토큰 전부 폐기, 대기열·보류 메시지 정리."""
+        with self.cond, self.db.tx():
             n = self.db.execute("DELETE FROM device WHERE user_id = ?", (user_id,)).rowcount
-            self.db.execute("DELETE FROM item WHERE user_id = ?", (user_id,))
+            self.db.execute("DELETE FROM item WHERE user_id = ? OR user_id LIKE ?", (user_id, messages.device_key(user_id, "%")))
             self.db.execute("DELETE FROM hold WHERE user_id = ? OR sender = ?", (user_id, user_id))
+            self.messages.drop_user(user_id)
             self.cond.notify_all()
         if n:
             log(f"account {user_id} blocked ({why}): revoked {n} device(s)")
@@ -411,9 +431,9 @@ class Relay:
         return {"devices": [{"id": i, "name": n, "created_at": c, "last_seen": s, "last_ip": ip, "current": i == current}
                             for i, n, c, s, ip in rows]}
 
-    def revoke(self, user_id: str, current: str, device_id, all_others: bool = False) -> dict:
-        """본인 기기만 지움. 남의 기기 id 는 없는 것과 같게 404."""
-        with self.lock:
+    def revoke(self, user_id: str, current: str, device_id, all_others: bool = False, who: messages.Caller | None = None) -> dict:
+        """본인 기기만 지움. 남의 기기 id 는 없는 것과 같게 404. 그 기기가 열어 둔 조회는 바로 끝남 (_poll). who: 토큰으로 온 요청이면 꼭 넘길 것."""
+        with self.messages.acting(who):
             if all_others:
                 n = self.db.execute("DELETE FROM device WHERE user_id = ? AND id <> ?", (user_id, current)).rowcount
             elif isinstance(device_id, str) and device_id:
@@ -422,24 +442,26 @@ class Relay:
                     raise RelayError(404, "device_unknown", "no device of this user by that id")
             else:
                 raise RelayError(400, "bad_request", "id or all_others required")
+            self.cond.notify_all()
         return {"revoked": n}
 
     def revoke_button(self, presser: str, device_id: str, button_ext: str | None) -> None:
         """새 기기 알림의 [이 기기 끊기]. 기기 주인이 누른 것만 처리."""
-        with self.lock:
+        with self.cond:
             n = self.db.execute("DELETE FROM device WHERE user_id = ? AND id = ?", (presser, device_id)).rowcount
+            self.cond.notify_all()
         if n and button_ext:
             try:
                 self.slack.update(button_ext, "🔌 이 기기 연결을 끊음 (그 기기의 토큰은 더 이상 안 통함)")
             except ChannelError as e:
                 log(f"slack update failed: {e}")
 
-    def rotate(self, user_id: str, current: str) -> dict:
+    def rotate(self, who: messages.Caller) -> dict:
         """새 토큰 발급. 옛 토큰은 rotate_grace 동안만 더 통함."""
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
-        with self.lock:
+        with self.messages.acting(who):
             self.db.execute("UPDATE device SET old_hash = token_hash, old_until = ?, token_hash = ? WHERE user_id = ? AND id = ?",
-                            (self.clock() + self.rotate_grace, _hash(token), user_id, current))
+                            (self.clock() + self.rotate_grace, _hash(token), who.user, who.device))
         return {"token": token}
 
     def me(self, user_id: str) -> dict:
@@ -453,14 +475,41 @@ class Relay:
     def throttle(self, kind: str, key: str) -> None:
         self.limiter.hit(f"{kind}:{key}", self.rates.get(kind, ()))
 
-    def inbox(self, user_id: str, cursor: str, timeout: float, device: str = "") -> dict:
-        """기기 하나가 INBOX_PER_DEVICE 넘게 동시에 기다리면 가장 오래된 것을 빈 응답으로 끝냄 (토큰 하나로 스레드를 다 잡지 않게)."""
+    def inbox(self, user_id: str, cursor: str, timeout: float, device: str = "", who: messages.Caller | None = None) -> dict:
+        """기기 하나가 INBOX_PER_DEVICE 넘게 동시에 기다리면 가장 오래된 것을 빈 응답으로 끝냄 (토큰 하나로 스레드를 다 잡지 않게).
+        who: 토큰으로 온 요청이면 꼭 넘길 것 — 기다리는 사이에 끊긴 기기에는 안 줌."""
+        self.expire_holds()
+        self.messages.expire()
+
+        def fetch(after):
+            # 한 기기에만 줄 글(messages.device_key)은 승인을 기다리는 동안 남김 — 정해지거나 만료되면 messages 가 지움
+            self.db.execute("DELETE FROM item WHERE created_at < ? AND user_id NOT LIKE ?",
+                            (self.clock() - self.item_ttl, messages.device_key("%", "%")))
+            rows = self.db.execute("SELECT seq, data FROM item WHERE user_id IN (?, ?) AND seq > ? ORDER BY seq LIMIT 100",
+                                   (user_id, messages.device_key(user_id, device), after)).fetchall()
+            items = [{**json.loads(d), "seq": s} for s, d in rows]
+            return ([i for i in items if self.messages.claim(i, device)], rows[-1][0] if rows else after)
+        return self._poll(cursor, timeout, device, "item", fetch, who)
+
+    def agent_inbox(self, who: messages.Caller, cursor: str, timeout: float) -> dict:
+        """에이전트 자기 대기열 (/v1/inbox 와 같은 규칙)."""
+        self.messages.expire()
+        address = messages.address(who.user, who.agent)
+
+        def fetch(after):
+            rows = self.db.execute("SELECT seq, data FROM agent_item WHERE address = ? AND seq > ? ORDER BY seq LIMIT 100",
+                                   (address, after)).fetchall()
+            return [{**json.loads(d), "seq": s} for s, d in rows], rows[-1][0] if rows else after
+        return self._poll(cursor, timeout, address, "agent_item", fetch, who)
+
+    def _poll(self, cursor: str, timeout: float, device: str, table: str, fetch, who: messages.Caller | None) -> dict:
+        """롱폴링 공용. fetch(커서) → (줄 항목, 새 커서). 이 기기에 안 주는 항목만 있으면 커서를 넘기고 계속 기다림.
+        꺼낼 때마다 같은 잠금 안에서 who 의 토큰이 살아 있는지 봄 (폐기됐으면 401)."""
         try:
             after = int(cursor or 0)
         except ValueError:
             raise RelayError(400, "bad_cursor", "cursor must be an integer") from None
         deadline = time.monotonic() + max(0.0, min(timeout, MAX_POLL))
-        self.expire_holds()
         me = {"cancel": False}
         with self.cond:
             polls = self._polls.setdefault(device, [])
@@ -469,15 +518,18 @@ class Relay:
                 polls.pop(0)["cancel"] = True
                 self.cond.notify_all()
             try:
-                if after > self.db.top_seq():
+                if after > self.db.top_seq(table):
                     after = 0  # 서버 DB 를 새로 만들어 번호가 다시 시작됨 → 처음부터
                 while True:
-                    self.db.execute("DELETE FROM item WHERE created_at < ?", (self.clock() - self.item_ttl,))
-                    rows = [] if me["cancel"] else self.db.execute(
-                        "SELECT seq, data FROM item WHERE user_id = ? AND seq > ? ORDER BY seq LIMIT 100",
-                        (user_id, after)).fetchall()
+                    items = []
+                    if who:
+                        self.messages.connected(who)
+                    if not me["cancel"]:
+                        items, after = fetch(after)
                     remaining = deadline - time.monotonic()
-                    if rows or remaining <= 0 or me["cancel"]:
+                    if items or remaining <= 0 or me["cancel"]:
+                        self.messages.fetched([i for it in items if (i := (it.get("relay") or {}).get("id") or
+                                                                      (it.get("id") if table == "agent_item" else None))])
                         break
                     self.cond.wait(remaining)
             finally:
@@ -485,8 +537,7 @@ class Relay:
                     polls.remove(me)
                 if not polls:
                     self._polls.pop(device, None)
-        items = [{**json.loads(d), "seq": s} for s, d in rows]
-        return {"items": items, "cursor": str(rows[-1][0] if rows else after)}
+        return {"items": items, "cursor": str(after)}
 
     # ---------- 보내기 대행 ----------
 
@@ -643,46 +694,75 @@ class Relay:
             email = None
         return {"user_id": uid, "name": name, **({"email": email} if email else {})}
 
-    def send(self, user_id: str, to: str, text: str, footer: str | None) -> dict:
+    def gate(self, user_id: str, rid: str) -> None:
+        """이 사람에게 지금 보내도 되는지 (/v1/send·/v1/messages 공용). 안 되면 RelayError."""
+        if rid == user_id:
+            raise RelayError(400, "bad_request", "cannot send to yourself")
+        self.throttle("send_to", f"{user_id}>{rid}")
+        with self.lock:
+            self.check_hold_limit(rid)
+        if self.peer_policy and not self.peer_policy.allows(user_id, self._account(user_id), self._own_team()):
+            raise RelayError(403, "not_allowed", "blocked by the relay peer policy")
+        if not self._recipient_allows(rid, user_id):
+            raise RelayError(403, "not_allowed", "the recipient does not accept messages from you")
+
+    def check_hold_limit(self, rid: str) -> None:
+        """lock 안에서 확인. Slack 호출 중 다른 요청이 들어올 수 있어 저장 직전에도 확인함."""
+        held = self.db.execute("SELECT COUNT(*) FROM hold WHERE user_id = ?", (rid,)).fetchone()[0] + self.messages.held(rid)
+        if held + self._posting.get(rid, 0) >= self.hold_max:
+            raise RelayError(429, "rate_limited", "the recipient has too many messages waiting for approval",
+                             retry_after=int(self.item_ttl))
+
+    def may_send(self, user_id: str, rid: str) -> bool:
+        """정책만 봄 (횟수를 세지 않음). 목록·공개키를 보여 줄지 정할 때."""
+        with self.lock:
+            linked = self.db.execute("SELECT 1 FROM member WHERE user_id = ? AND linked_at IS NOT NULL", (rid,)).fetchone()
+        return bool(linked) and self._recipient_allows(rid, user_id) and (
+            not self.peer_policy or self.peer_policy.allows(user_id, self._account(user_id), self._own_team()))
+
+    def send(self, who: messages.Caller, to: str, text: str, footer: str | None) -> dict:
         """받는 사람(to) 정책과 서버 정책(있으면)을 둘 다 통과한 경우에만 (docs/spec/relay-v1.md#사람-간-메시지)."""
         if not to or not isinstance(text, str) or not text.strip():
             raise RelayError(400, "bad_request", "to and text required")
         if len(text) > SEND_TEXT_MAX:
             raise RelayError(400, "bad_request", f"text over {SEND_TEXT_MAX} characters")
+        user_id = who.user
         self.throttle("send", user_id)
         target = self.resolve_user(to)
         if not target:
             raise RelayError(404, "user_unknown", "no linked user by that name or ID")
         rid, _ = target
-        if rid == user_id:
-            raise RelayError(400, "bad_request", "cannot send to yourself")
-        self.throttle("send_to", f"{user_id}>{rid}")
-        with self.lock:
-            held = self.db.execute("SELECT COUNT(*) FROM hold WHERE user_id = ?", (rid,)).fetchone()[0]
-        if held >= self.hold_max:
-            raise RelayError(429, "rate_limited", "the recipient has too many messages waiting for approval",
-                             retry_after=int(self.item_ttl))
-        if self.peer_policy and not self.peer_policy.allows(user_id, self._account(user_id), self._own_team()):
-            raise RelayError(403, "not_allowed", "blocked by the relay peer policy")
-        if not self._recipient_allows(rid, user_id):
-            raise RelayError(403, "not_allowed", "the recipient does not accept messages from you")
-        dm = self._dm(rid)
+        self.gate(user_id, rid)
         sender_name = self.slack.user_name(user_id)
+        if local := self._send_local(who, rid, text, sender_name):
+            return local
+        dm = self._dm(rid)
         try:  # 사칭을 알아보기 쉽게 이메일도 (users:read.email 스코프가 있을 때만 옴)
             email = (self._account(user_id).get("profile") or {}).get("email")
         except RelayError:
             email = None
-        who = f"{user_id}, {email}" if email else user_id
-        # 본문은 마크다운 → mrkdwn 변환을 거치므로 <@ID> 멘션 대신 이름·ID 를 글자로 씀
-        ext, ts = self._slack(self.slack.post, dm, f"📨 {sender_name} ({who}) 이 stoner 로 보냄\n{text}", None, footer)
-        item = Inbound(channel="slack", external_id=ext, thread_ref=ext, author_id=user_id, author_name=sender_name,
-                       text=text, reply_to_ext=None, forwarded=False, private=True, home_ref=dm, peer=True, approved=True)
-        hold_id = secrets.token_hex(8)
+        shown = f"{user_id}, {email}" if email else user_id
+        if local := self._send_local(who, rid, text, sender_name):  # Slack 을 부르는 사이에 바꿈
+            return local
+        # 상한을 넘긴 요청의 본문이 Slack 에 올라가지 않도록 게시 전에 한 자리 확보
         with self.lock:
-            self.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (rid, dm))
-            self.db.execute("INSERT INTO hold (id, user_id, sender, data, created_at) VALUES (?, ?, ?, ?, ?)",
-                            (hold_id, rid, user_id, json.dumps({k: v for k, v in asdict(item).items() if k != "channel"},
-                                                               ensure_ascii=False), self.clock()))
+            self.check_hold_limit(rid)
+            self._posting[rid] = self._posting.get(rid, 0) + 1
+        try:
+            # 머리는 마크다운 → mrkdwn 변환을 거치므로 <@ID> 멘션 대신 이름·ID 를 글자로 씀. 본문은 보고 승인할 글이라 글자 그대로
+            ext, ts = self._slack(self.slack.post, dm, f"📨 {sender_name} ({shown}) 이 stoner 로 보냄\n{literal(text)}", None, footer)
+            item = Inbound(channel="slack", external_id=ext, thread_ref=ext, author_id=user_id, author_name=sender_name,
+                           text=text, reply_to_ext=None, forwarded=False, private=True, home_ref=dm, peer=True, approved=True)
+            hold_id = secrets.token_hex(8)
+            with self.messages.acting(who):
+                self.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (rid, dm))
+                self.db.execute("INSERT INTO hold (id, user_id, sender, data, created_at) VALUES (?, ?, ?, ?, ?)",
+                                (hold_id, rid, user_id, _item_data(item), self.clock()))
+        finally:
+            with self.lock:
+                self._posting[rid] -= 1
+                if not self._posting[rid]:
+                    del self._posting[rid]
         buttons = [[("✅ 승인 → 내 dispatcher", f"pq:{hold_id}:a"), ("✖ 거절", f"pq:{hold_id}:r"),
                     ("⛔ 차단", f"pq:{hold_id}:b")]]
         button_ext = self._slack(self.slack.post_buttons, dm, f"승인 전에는 어느 에이전트 세션에도 전달하지 않음 · "
@@ -690,6 +770,17 @@ class Relay:
         with self.lock:
             self.db.execute("UPDATE hold SET button_ext = ? WHERE id = ?", (button_ext, hold_id))
         return {"external_id": ext, "user_id": rid}
+
+    def _send_local(self, who: messages.Caller, rid: str, text: str, name: str) -> dict | None:
+        """받는 사람이 자기 PC 에서 승인하면 Slack 에 본문을 올리지 않고 그 기기로. 아니면 None."""
+        with self.messages.acting(who):
+            if not self.allows_now(rid, who.user):
+                raise RelayError(403, "not_allowed", "the recipient does not accept messages from you")
+            row = self.messages.hold_local(who.user, rid, text, name)
+        if not row:
+            return None
+        self.messages.held_notice(who, row, text)
+        return {"external_id": f"m:{row['id']}", "user_id": rid}
 
     def _dm(self, user_id: str) -> str:
         with self.lock:
@@ -705,25 +796,33 @@ class Relay:
 
     def answer_hold(self, presser: str, hold_id: str, choice: str, channel: str) -> None:
         """보류한 사람 간 메시지의 버튼. 받는 사람 본인이 누른 것만 처리 (보낸 사람·다른 사람은 무시).
-        a: 그 사람 대기열에 넣음 (approved) / r: 버림 / b: 버리고 받는 사람 정책으로 막음. 보낸 사람에게는 전달 여부만 알림."""
+        a: 그 사람 대기열에 넣음 (approved) / r: 버림 / b: 버리고 받는 사람 정책으로 막음. 보낸 사람에게는 전달 여부만 알림.
+        본문을 올린 뒤 승인 위치가 local 로 바뀌었으면 a 는 여기서 확정하지 않고 그 PC 로 넘김 (기기마다 따로 전달되지 않게)."""
         with self.lock:
             row = self.db.execute("SELECT user_id, sender, data, button_ext FROM hold WHERE id = ?", (hold_id,)).fetchone()
-            if not row or row[0] != presser:
-                return
-            self.db.execute("DELETE FROM hold WHERE id = ?", (hold_id,))
+        if not row or row[0] != presser:
+            return
         rid, sender, data, button_ext = row
         item = json.loads(data)
-        name = item.get("author_name") or sender
-        if choice == "a":
-            m = Inbound(channel="slack", **item)
-            self.enqueue(rid, m, m.home_ref or channel)
+        name, text, moved = item.get("author_name") or sender, item.get("text") or "", None
+        if choice == "b":  # 먼저 막음 → 여기서 멈춰도 메시지는 그대로 남아 다시 누를 수 있음
+            self.peer(rid, {"deny_add": [sender], "allow_remove": [sender]})
+        with self.cond, self.db.tx():
+            if not self.db.execute("DELETE FROM hold WHERE id = ?", (hold_id,)).rowcount:
+                return
+            if choice == "a" and not (moved := self.messages.hold_local(sender, rid, text, name)):
+                m = Inbound(channel="slack", **item)
+                self.put_item(rid, m, m.home_ref or channel)
+                self.cond.notify_all()
+        if moved:
+            self.messages.held_notice(messages.Caller(sender), moved, text)
+            done = messages.MOVED
+        elif choice == "a":
             done = f"✅ 승인함 → 내 dispatcher 로 전달 ({name})"
-            self._tell_sender(sender, rid, item.get("text") or "", approved=True)
+            self._tell_sender(sender, rid, text, approved=True)
         else:
-            if choice == "b":
-                self.peer(rid, {"deny_add": [sender], "allow_remove": [sender]})
             done = f"⛔ {name} 차단함 (blacklist 에 넣음)" if choice == "b" else "✖ 거절함"
-            self._tell_sender(sender, rid, item.get("text") or "")
+            self._tell_sender(sender, rid, text)
         if button_ext:
             try:
                 self.slack.update(button_ext, done)
@@ -793,12 +892,14 @@ class Relay:
     def _recipient_allows(self, rid: str, sender: str) -> bool:
         """받는 사람 정책. blacklist(기본): deny 목록에 없으면 허용 / whitelist: allow 목록에 있어야 허용."""
         with self.lock:
-            row = self.db.execute("SELECT mode FROM peer_mode WHERE user_id = ?", (rid,)).fetchone()
-            if (row[0] if row else "blacklist") == "whitelist":
-                return bool(self.db.execute("SELECT 1 FROM allow WHERE user_id = ? AND allowed_user = ?",
-                                            (rid, sender)).fetchone())
-            return not self.db.execute("SELECT 1 FROM deny WHERE user_id = ? AND denied_user = ?",
-                                       (rid, sender)).fetchone()
+            return self.allows_now(rid, sender)
+
+    def allows_now(self, rid: str, sender: str) -> bool:
+        """_recipient_allows 와 같음. lock 안에서."""
+        row = self.db.execute("SELECT mode FROM peer_mode WHERE user_id = ?", (rid,)).fetchone()
+        if (row[0] if row else "blacklist") == "whitelist":
+            return bool(self.db.execute("SELECT 1 FROM allow WHERE user_id = ? AND allowed_user = ?", (rid, sender)).fetchone())
+        return not self.db.execute("SELECT 1 FROM deny WHERE user_id = ? AND denied_user = ?", (rid, sender)).fetchone()
 
     def _resolve_refs(self, refs) -> list[str]:
         if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
@@ -816,17 +917,18 @@ class Relay:
                                f"WHERE a.user_id = ? ORDER BY a.{column}", (user_id,)).fetchall()
         return [{"user_id": u, "name": n or u} for u, n in rows]
 
-    def allow(self, user_id: str, add: list, remove: list) -> dict:
+    def allow(self, user_id: str, add: list, remove: list, who: messages.Caller | None = None) -> dict:
         """whitelist 목록 고치기 (옛 클라이언트용 경로, /v1/peer 의 allow_add·allow_remove 와 같음)."""
-        return {"users": self.peer(user_id, {"allow_add": list(add), "allow_remove": list(remove)})["allow"]}
+        return {"users": self.peer(user_id, {"allow_add": list(add), "allow_remove": list(remove)}, who)["allow"]}
 
-    def peer(self, user_id: str, change: dict) -> dict:
-        """받는 사람 정책 보기·고치기. change: mode?, allow_add·allow_remove·deny_add·deny_remove? (이름|ID 목록)."""
+    def peer(self, user_id: str, change: dict, who: messages.Caller | None = None) -> dict:
+        """받는 사람 정책 보기·고치기. change: mode?, allow_add·allow_remove·deny_add·deny_remove? (이름|ID 목록).
+        who: 토큰으로 온 요청이면 꼭 넘길 것 (버튼으로 막을 때는 없음)."""
         mode = change.get("mode")
         if mode is not None and mode not in RECIPIENT_MODES:
             raise RelayError(400, "bad_request", f"mode: {' | '.join(RECIPIENT_MODES)}")
         ops = {k: self._resolve_refs(change.get(k) or []) for k in ("allow_add", "allow_remove", "deny_add", "deny_remove")}
-        with self.lock:
+        with self.messages.acting(who):
             if mode:
                 self.db.execute("INSERT INTO peer_mode (user_id, mode) VALUES (?, ?) ON CONFLICT(user_id) "
                                 "DO UPDATE SET mode = excluded.mode", (user_id, mode))
@@ -892,7 +994,11 @@ class Handler(BaseHTTPRequestHandler):
         if n > limit:
             raise RelayError(413, "too_large", f"body over {limit} bytes")
         self._read = True
-        return self.rfile.read(n)
+        body = self.rfile.read(n)
+        if self._who:  # 본문을 천천히 보내는 사이에 폐기된 토큰
+            with self.relay.lock:
+                self.relay.messages.connected(self._who)
+        return body
 
     def _drain(self) -> None:
         """본문을 읽기 전에 끝난 요청(인증 실패 등)의 남은 본문을 처리. 그대로 두면 keep-alive 연결에서 다음 요청 줄
@@ -917,15 +1023,25 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError(400, "bad_request", "JSON object required")
         return data
 
-    def _user(self) -> str:
+    def _caller(self) -> messages.Caller:
         auth = self.headers.get("Authorization") or ""
         # 앞단 프록시가 붙인 마지막 X-Forwarded-For 가 실제 접속 주소. 기록·로그용이라 위조돼도 그 요청자 자신의 기록만 틀어짐
         ip = (self.headers.get("X-Forwarded-For") or "").rpartition(",")[2].strip() or self.client_address[0]
-        found = self.relay.auth(auth[7:].strip() if auth.lower().startswith("bearer ") else None, ip[:64])
-        if not found:
-            raise RelayError(401, "unauthorized", "missing or invalid device token")
-        user, self._device = found
-        return user
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else None
+        if found := self.relay.auth(token, ip[:64]):
+            self._who = messages.Caller(found[0], None, found[1], _hash(token))
+            return self._who
+        if found := self.relay.messages.auth(token):
+            self._who = messages.Caller(*found, token=_hash(token))
+            return self._who
+        raise RelayError(401, "unauthorized", "missing or invalid token")
+
+    def _user(self) -> str:
+        """기기 토큰만. 에이전트 토큰은 자기 메시지·키·상태 경로 말고는 모두 403."""
+        who = self._caller()
+        if who.agent:
+            raise RelayError(403, "forbidden_agent", "not available to an agent token")
+        return who.user
 
     def _trusted(self, ip: str) -> bool:
         try:
@@ -969,7 +1085,7 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         url = urllib.parse.urlsplit(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
-        self._read = False
+        self._read, self._who = False, None
         try:
             result = self._route(method, url.path, q)
         except RelayError as e:
@@ -1002,20 +1118,47 @@ class Handler(BaseHTTPRequestHandler):
             case "GET", "/v1/me":
                 return r.me(self._user())
             case "GET", "/v1/devices":
-                return r.devices(self._user(), self._device)
+                return r.devices(self._user(), self._who.device)
             case "POST", "/v1/devices/revoke":
                 user = self._user()
                 d = self._json()
-                return r.revoke(user, self._device, d.get("id"), d.get("all_others") is True)
+                return r.revoke(user, self._who.device, d.get("id"), d.get("all_others") is True, self._who)
             case "POST", "/v1/rotate":
-                return r.rotate(self._user(), self._device)
+                who = self._caller()
+                return r.messages.rotate(who) if who.agent else r.rotate(who)
+            case "GET", "/v1/agents":
+                who = self._caller()
+                r.throttle("write", who.user)
+                return r.messages.agents(who, q.get("user"))
+            case "POST", "/v1/agents":
+                self._user()
+                d = self._json()
+                return r.messages.add_agent(self._who, d.get("name"), d.get("kind"), d.get("description"))
+            case "POST", "/v1/agents/revoke":
+                self._user()
+                return r.messages.revoke_agent(self._who, self._json().get("name"))
+            case "GET", "/v1/keys":
+                who = self._caller()
+                r.throttle("write", who.user)
+                return r.messages.get_key(who, q.get("user"), q.get("agent"))
+            case "POST", "/v1/keys":
+                who = self._caller()
+                d = self._json()
+                return r.messages.put_key(who, d.get("sign"), d.get("seal"))
+            case "POST", "/v1/approval":
+                self._user()
+                return r.messages.approval(self._who, self._json().get("place"))
+            case "POST", "/v1/messages":
+                who = self._caller()
+                return r.messages.send(who, self._json())
+            case "GET", "/v1/agent/inbox":
+                who = self._caller()
+                if not who.agent:
+                    raise RelayError(403, "forbidden_device", "agent token required")
+                return r.agent_inbox(who, q.get("cursor", "0"), self._timeout(q))
             case "GET", "/v1/inbox":
                 user = self._user()
-                try:
-                    timeout = float(q.get("timeout", 0))
-                except ValueError:
-                    raise RelayError(400, "bad_request", "timeout must be a number") from None
-                return r.inbox(user, q.get("cursor", "0"), timeout, self._device)
+                return r.inbox(user, q.get("cursor", "0"), self._timeout(q), self._who.device, self._who)
             case "POST", "/v1/reply":
                 user = self._user()
                 r.throttle("write", user)
@@ -1047,9 +1190,9 @@ class Handler(BaseHTTPRequestHandler):
                 return r.upload(user, q.get("thread_ref", ""), q.get("filename", ""), self._body(FILE_MAX),
                                 q.get("reply_to_ext") or None)
             case "POST", "/v1/send":
-                user = self._user()
+                self._user()
                 d = self._json()
-                return r.send(user, d.get("to"), d.get("text"), d.get("footer"))
+                return r.send(self._who, d.get("to"), d.get("text"), d.get("footer"))
             case "GET", "/v1/resolve":
                 r.throttle("write", self._user())
                 return r.lookup(q.get("to"))
@@ -1057,7 +1200,7 @@ class Handler(BaseHTTPRequestHandler):
                 return r.peer(self._user(), {})
             case "POST", "/v1/peer":
                 user = self._user()
-                return r.peer(user, self._json())
+                return r.peer(user, self._json(), self._who)
             case "GET", "/v1/allow":
                 return r.allow(self._user(), [], [])
             case "POST", "/v1/allow":
@@ -1066,14 +1209,29 @@ class Handler(BaseHTTPRequestHandler):
                 add, remove = d.get("add") or [], d.get("remove") or []
                 if not isinstance(add, list) or not isinstance(remove, list):
                     raise RelayError(400, "bad_request", "add and remove must be lists")
-                return r.allow(user, add, remove)
+                return r.allow(user, add, remove, self._who)
             case "POST", "/slack/events":
                 return self._slack_events()
             case "POST", "/slack/commands":
                 return self._slack_commands()
             case "POST", "/slack/interactive":
                 return self._slack_interactive()
+        if found := MESSAGE_PATH.fullmatch(path):
+            if method == "GET" and not found.group(2):
+                return r.messages.state(self._caller(), found.group(1))
+            if method == "POST" and found.group(2):
+                who = self._caller()
+                r.throttle("write", who.user)
+                d = self._json()
+                return r.messages.set_state(who, found.group(1), d.get("state"), d.get("round"))
         raise RelayError(404, "not_found", f"{method} {path}")
+
+    @staticmethod
+    def _timeout(q: dict) -> float:
+        try:
+            return float(q.get("timeout", 0))
+        except ValueError:
+            raise RelayError(400, "bad_request", "timeout must be a number") from None
 
     def _signed_body(self) -> bytes:
         if not self.signing_secret:

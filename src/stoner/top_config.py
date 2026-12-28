@@ -69,6 +69,7 @@ GROUPS = (
                                       "assignment_failover", "assignment_resume_sec", "account_status_sec",
                                       "login_warn_hours")),
     ("channel", "채널·알림", ("telegram_allowed_users", "slack_allowed_users", "slack_mode", "slack_relay_url",
+                          "relay_link", "relay_allowed_users",
                           "slack_relay_remote", "slack_codex_approval_notices", "slack_relay_guard", "attach_dirs",
                           "incident_notify", "reminders_list", "reminders_title")),
     ("remote", "원격 응답·실행", ("remote_answer", "remote_remind_sec", "remote_answer_ttl_sec", "remote_approval_hours", "remote_hook_wait_sec", "remote_away",

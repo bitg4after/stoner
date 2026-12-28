@@ -174,6 +174,11 @@ def parse_action(payload: dict) -> Inbound | None:
     )
 
 
+def button_fits(text: str) -> bool:
+    """버튼 글 하나에 잘리지 않고 들어가는지. '&' 가 '&amp;' 가 되는 등 서식 변환으로 늘어난 뒤의 길이로 잼."""
+    return len(render(text)) <= SECTION_LIMIT
+
+
 def button_blocks(text: str, buttons: list[list[tuple[str, str]]]) -> list[dict]:
     """본문 section + 버튼 줄마다 actions 블록. 버튼 글자는 75자, 값은 2000자가 Slack 상한."""
     blocks: list[dict] = [{"type": "section", "text": {"type": "mrkdwn", "text": render(text)[:SECTION_LIMIT] or " "}}]
@@ -467,6 +472,7 @@ class SlackApp:
     """커서: DM 채널별 마지막으로 받은 ts (JSON). 다시 연결하면 conversations.history 로 그 뒤 DM 을 보충.
     채널 @멘션과 DM 안의 스레드 답글은 보충하지 않음 (channels:history 권한·스레드별 조회가 필요)."""
     name = NAME
+    button_fits = staticmethod(button_fits)
 
     def __init__(self, bot: SlackWeb, app: SlackWeb, connect=WebSocket.connect):
         self.web = bot

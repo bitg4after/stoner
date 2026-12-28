@@ -18,15 +18,17 @@ const boardMoves = (() => {
         merge: "곧 디스패처에게 머지를 요청합니다.", assign: "곧 디스패처에게 배정을 요청합니다."},
       sending: "보내는 중입니다.", asked: {merge: "디스패처에게 머지를 요청했습니다. 승인은 지금처럼 따로 합니다.", assign: "디스패처에게 배정을 요청했습니다."},
       failed: {closed: "보내기 전에 창이 닫혀 옮기지 않았습니다.", asleep: "창이 쉬는 동안 시간이 지나 옮기지 않았습니다.", changed: "그사이 카드가 바뀌어 옮기지 않았습니다.", conflict: "그사이 할 일이 바뀌어 옮기지 않았습니다.", offline: "연결이 끊겨 갔는지 알 수 없습니다.", dispatcher: "디스패처를 찾을 수 없어 요청하지 못했습니다.", other: "옮기지 못했습니다."},
+      tooLong: "배정 요청이 인용 표시를 포함해 4000자를 넘습니다. 메모나 줄바꿈을 줄여 주세요.",
+      noteLabel: "추가 메모", model: "모델", effort: "추론 강도", auto: "디스패처에게 맡기기",
       ask: {finish: "무엇을 끝낼까요?", merge: "어느 PR을 머지해 달라고 할까요?", assign: "더 전할 말이 있나요? (선택)"},
       note: {finish: "할 일만 끝냅니다. 에이전트는 멈추지 않습니다.", merge: "디스패처에게 요청만 보냅니다. 머지 승인은 지금처럼 승인 대화에서 합니다.",
-        assign: "디스패처가 에이전트를 골라 맡깁니다. push, PR, 머지 승인은 들어 있지 않습니다."},
+        assign: "배정 요청만 보냅니다. 기본 모델 외에는 원래 채널에서 모델 확인이 필요할 수 있습니다. push, PR, 머지 승인은 들어 있지 않습니다."},
       partly: n => `할 일 ${n}개는 끝냈습니다.`, left: {changed: title => `${title}: 그사이 카드가 바뀌어 옮기지 않음`, asleep: title => `${title}: 창이 쉬는 동안이라 옮기지 않음`}, changed: "보고 있던 사이에 이 카드가 바뀌었습니다. 아무것도 하지 않았습니다.",
       order: (n, all) => `이 묶음 ${all}개 중 ${n}번째입니다.`, to: {top: "맨 위로", up: "위로", down: "아래로", bottom: "맨 아래로"}, follows: "디스패처가 보는 할 일 목록과 정기 보고도 이 순서를 따릅니다. 자동으로 맡기지는 않습니다.", place: n => `${n}번째로 옮기기`,
       placed: (n, all) => `${all}개 중 ${n}번째로 옮겼습니다.`, unplaced: "순서를 바꾸지 못했습니다.",
       did: {finish: title => `${title}: 할 일을 끝냄`, again: title => `${title}: 백로그에 다시 둠`, merge: title => `${title}: 머지를 요청함`, assign: title => `${title}: 배정을 요청함`},
       merge: list => `[보드] PR 머지 요청\n${list}\n\n이 메시지는 머지 승인이 아닙니다. 지금 절차대로 승인 대화를 열어 주세요.`,
-      assign: (task, more) => `[보드] 배정 요청: 할 일 #${task}번을 에이전트에게 맡겨 주세요.${more && `\n\n전할 말: ${more}`}\n\n이 메시지에는 push, PR, 머지 승인이 들어 있지 않습니다.`,
+      assign: (task, more) => `[보드] 배정 요청: 할 일 #${task}번을 에이전트에게 맡겨 주세요.${more && `\n\n${more}`}\n\n이 메시지에는 push, PR, 머지 승인이 들어 있지 않습니다.`,
     },
     en: {
       move: "Move", of: title => `Move ${title}`, where: "Where should it go?", undo: "Undo", cancel: "Cancel", retry: "Try again", close: "Close",
@@ -38,15 +40,17 @@ const boardMoves = (() => {
         merge: "Asking the dispatcher for the merge.", assign: "Asking the dispatcher for an agent."},
       sending: "Sending…", asked: {merge: "The dispatcher was asked for the merge. The approval is separate, as always.", assign: "The dispatcher was asked for an agent."},
       failed: {closed: "The page was closed first, so it was not moved.", asleep: "The page was asleep meanwhile, so it was not moved.", changed: "The card changed meanwhile, so it was not moved.", conflict: "The task changed meanwhile, so it was not moved.", offline: "The connection broke. It is unknown whether this arrived.", dispatcher: "There is no dispatcher to ask.", other: "It could not be moved."},
+      tooLong: "The request exceeds 4000 characters including quote marks. Shorten the note or remove line breaks.",
+      noteLabel: "Additional note", model: "Model", effort: "Effort", auto: "Let the dispatcher choose",
       ask: {finish: "What is finished?", merge: "Which pull requests?", assign: "Anything to add? (optional)"},
       note: {finish: "Only the task is finished. The agent is not stopped.", merge: "This only asks the dispatcher. The merge is approved separately, as always.",
-        assign: "The dispatcher picks an agent. This does not approve a push, a pull request or a merge."},
+        assign: "An alternate model may need confirmation in the original channel. This does not approve a push, a pull request or a merge."},
       partly: n => `${n} task${n > 1 ? "s were" : " was"} finished.`, left: {changed: title => `${title}: the card changed meanwhile, so it was not moved`, asleep: title => `${title}: the page was asleep, so it was not moved`}, changed: "This card changed while you were looking at it. Nothing was done.",
       order: (n, all) => `It is number ${n} of ${all} in its group.`, to: {top: "To the top", up: "Up", down: "Down", bottom: "To the bottom"}, follows: "The task list and the reports of the dispatcher follow this order. Nothing is handed out by itself.", place: n => `Make it number ${n}`,
       placed: (n, all) => `Now number ${n} of ${all}.`, unplaced: "The order could not be changed.",
       did: {finish: title => `${title}: task finished`, again: title => `${title}: back in the backlog`, merge: title => `${title}: merge requested`, assign: title => `${title}: agent requested`},
       merge: list => `[Board] Merge request\n${list}\n\nThis message does not approve the merge. Please open the usual approval.`,
-      assign: (task, more) => `[Board] Please hand out task #${task} to an agent.${more && `\n\nTo add: ${more}`}\n\nThis message does not approve a push, a pull request or a merge.`,
+      assign: (task, more) => `[Board] Please hand out task #${task} to an agent.${more && `\n\n${more}`}\n\nThis message does not approve a push, a pull request or a merge.`,
     },
   };
   const text = () => labels[language];
@@ -101,7 +105,9 @@ const boardMoves = (() => {
     }
     const {target} = await read("/api/dispatcher");
     if (!target) throw "dispatcher";
-    const body = kind === "merge" ? text().merge(move.prs.map(([pr, href]) => `- ${pr} ${href}`).join("\n")) : text().assign(move.tasks[0], move.more);  // no title: an agent wrote it, and this is the word of the user
+    // A reload can restore this move before the first poll sets the dashboard language.
+    const say = labels[move.lang] || text();
+    const body = kind === "merge" ? say.merge(move.prs.map(([pr, href]) => `- ${pr} ${href}`).join("\n")) : say.assign(move.tasks[0], move.more);  // no title: an agent wrote it, and this is the word of the user
     return [["/api/dispatcher", {target, topic: null, focus: null, body}, crypto.randomUUID()]];
   }
   const ready = move => {
@@ -191,7 +197,7 @@ const boardMoves = (() => {
   const NOTE = "stoner-board-moves";
   addEventListener("beforeunload", () => { going = Date.now(); });
   addEventListener("pagehide", () => {
-    const left = [...moves].filter(([, {state}]) => state === "wait").map(([id, {kind, from, to, tasks, prs, more}]) => [id, {kind, from, to, tasks, prs, more, at: Date.now()}]);
+    const left = [...moves].filter(([, {state}]) => state === "wait").map(([id, {kind, from, to, tasks, prs, more, lang}]) => [id, {kind, from, to, tasks, prs, more, lang, at: Date.now()}]);
     try { if (left.length) localStorage.setItem(NOTE, JSON.stringify([...JSON.parse(localStorage.getItem(NOTE) || "[]"), ...left])); } catch { /* no storage: the card is where it was */ }
   });
   addEventListener("pageshow", event => {  // "Back" can bring the same page again
@@ -338,6 +344,29 @@ const boardMoves = (() => {
     dialog("", title(text().of(seen.title)), make("p", {role: "status"}, text().changed), button("cancel", text().close, () => box.close()));
     return null;
   }
+  function preferences(say) {
+    const {models, efforts} = hooks.options();
+    const option = value => make("option", {value}, value);
+    const field = (name, choices) => {
+      const id = "board-move-" + name;
+      return make("div", {class: "row"}, make("label", {for: id}, say[name]),
+        make("select", {id, name}, make("option", {value: ""}, say.auto), choices));
+    };
+    return [
+      field("model", Object.entries(models).map(([label, ids]) => make("optgroup", {label}, ids.map(option)))),
+      field("effort", efforts.map(option)),
+    ];
+  }
+  // Keep the choices with the user's note so undo, retry and reload share the same request.
+  function assignmentNote(form, say) {
+    const {model, effort, more} = form.elements;
+    const lines = [];
+    if (model.value) lines.push(`${say.model}: ${model.value}`);
+    if (effort.value) lines.push(`${say.effort}: ${effort.value}`);
+    const note = more.value.trim();
+    if (note) lines.push(say.noteLabel + ":", ...note.split(/\r\n?|\n|\u2028|\u2029/).map(line => "> " + line));
+    return lines.join("\n");
+  }
   function go(seen, to) {
     box?.close();
     const card = now(seen), {kind} = card ? rule(card, to) : {};
@@ -345,22 +374,30 @@ const boardMoves = (() => {
     if (kind === "undo") return undo(card.id);
     const several = kind === "finish" && held(card).length > 1;
     if (kind === "again" || kind === "finish" && !several) return hold(card, kind, to);
-    const say = text(), check = (name, value, on, ...label) => make("label", {}, make("input", {type: "checkbox", name, value, checked: on}), ...label);
+    const lang = language, say = labels[lang], check = (name, value, on, ...label) => make("label", {}, make("input", {type: "checkbox", name, value, checked: on}), ...label);
     const choice = kind === "merge" ? card.prs.map(([pr, href], i) => check("pr", String(i), card.prs.length === 1, pr, make("a", {href, target: "_blank", rel: "noopener noreferrer"}, "GitHub ↗"))) :
       kind === "finish" ? [{task: card.task, title: card.title}, ...card.more].map(item => check("task", String(item.task), false, `#${item.task} ${item.title}`)) :
       make("textarea", {name: "more", rows: "3", maxlength: "2000", "aria-labelledby": "board-move-ask"});
     const ok = make("button", {type: "submit", class: "main"}, say.can[kind]);
-    const form = make("form", {method: "dialog"}, make("p", {id: "board-move-ask"}, say.ask[kind]), choice, make("p", {class: "note"}, say.note[kind]),
+    const warning = kind === "assign" && make("div", {role: "alert"});
+    const form = make("form", {method: "dialog"}, make("p", {id: "board-move-ask"}, say.ask[kind]), choice,
+      kind === "assign" && preferences(say), make("p", {class: "note"}, say.note[kind]), warning,
       make("div", {class: "row"}, ok, button("cancel", say.cancel, () => box.close())));
     const picked = name => [...form.querySelectorAll(`[name="${name}"]:checked`)].map(el => Number(el.value));
     const check1 = () => { ok.disabled = kind !== "assign" && !form.querySelector(":checked"); };
+    if (warning) form.addEventListener("input", () => { warning.textContent = ""; });
     form.addEventListener("change", check1);
     check1();
     form.addEventListener("submit", event => {
       event.preventDefault();
-      const more = kind === "merge" ? {prs: picked("pr").map(i => card.prs[i])} : kind === "finish" ? {tasks: picked("task")} : {more: form.elements.more.value.trim()};
+      const more = kind === "merge" ? {prs: picked("pr").map(i => card.prs[i])} : kind === "finish" ? {tasks: picked("task")} : {more: assignmentNote(form, say)};
+      // Match Python len(body) and mailbox.BODY_LIMIT after quoting and adding the request text.
+      if (kind === "assign" && [...say.assign(card.task, more.more)].length > 4000) {
+        warning.textContent = say.tooLong;
+        return;
+      }
       box.close();
-      if (now(card)) hold(card, kind, to, more);
+      if (now(card)) hold(card, kind, to, {...more, lang});
     });
     dialog(card.id, title(say.of(card.title)), form);
   }
@@ -490,7 +527,7 @@ const boardMoves = (() => {
   }
   // After a reload the card says what it said before. What was on its way goes out once more: nobody heard whether it arrived.
   const store = () => [...moves].filter(([, {state, why}]) => state !== "sent" && (state !== "failed" || ["offline", "asleep"].includes(why)))
-    .map(([id, {kind, from, to, at, card, tasks, done, prs, more, posts, tried, why, lands, state}]) => [id, {kind, from, to, at, tasks, done, prs, more, posts, tried, why: state === "failed" ? why : "",
+    .map(([id, {kind, from, to, at, card, tasks, done, prs, more, lang, posts, tried, why, lands, state}]) => [id, {kind, from, to, at, tasks, done, prs, more, lang, posts, tried, why: state === "failed" ? why : "",
       lands, state: state === "sending" ? "left" : state, card: {id, title: card.title}}]);
   function restore(list) {
     for (const [id, move] of list) if (Date.now() - move.at < 864e5) moves.set(id, move);

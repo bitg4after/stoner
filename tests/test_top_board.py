@@ -616,3 +616,36 @@ def test_an_approval_marks_the_work_of_the_session_that_asked(seeded):
     with conn:  # which of its tasks a dispatcher asks for is not known
         conn.execute("INSERT INTO session_role(session_id, role, assigned_at) VALUES('web-sid', 'dispatcher', ?)", (now,))
     assert tasks.approval_since(conn, "web-sid", now) is None
+
+
+
+def test_board_assignment_options_follow_worker_profiles(seeded):
+    from stoner import ingress
+
+    conn, _ = seeded
+    options = top_board.snapshot(conn, time.time(), [])["assignmentOptions"]
+    assert options["models"] == ingress.WORKER_MODELS
+    assert all(set(options["efforts"]) == set(levels) for levels in ingress.LAUNCH_EFFORTS.values())
+
+@pytest.mark.parametrize("age,offset,answer,status,result", [
+    (1, -1, "y", "waiting", "pending"),
+    (599, 0, "y", "waiting", "pending"),
+    (600, 0, "y", "waiting", "silent"),
+    (599, 1, "y", "running", "given"),
+    (600, 60, "y", "waiting", "silent"),
+    (600, 61, "y", "running", "given"),
+    (1, 0, "n", "stopped", "refused"),
+])
+def test_answer_feedback_requires_later_activity(seeded, age, offset, answer, status, result):
+    from tests.test_top_board_answers import _ask
+
+    conn, _ = seeded
+    now = time.time()
+    at = now - age
+    _ask(conn, "a", "a-1", 1000)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done', answer=?, answered_at=? WHERE token='a-1'", (answer, at))
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=? WHERE session_id='a'", (now - 1200, at + offset))
+    card = next(c for c in top_board.snapshot(conn, now, [])["cards"] if c["id"] == "session:a")
+    assert (card["column"], card["status"], card["answered"]) == (WORK, status, result)
+    assert "requests" not in card

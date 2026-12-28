@@ -1628,7 +1628,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
         return None  # 이 기능을 안 쓰는 환경: /run 으로 시작하는 평소 말은 그대로 dispatcher 로
     if not cmd or live or (arg and word not in ("again", "cancel", "stop", "off", "help")):
         m.text = REDACTED  # 코드일 수 있는 글은 받은 글 기록에 남기지 않음
-    if m.peer or (m.channel == "slack" and store.get_setting(conn, "slack_mode", "") == "relay"):
+    if m.peer or ingress.relay_channel(conn, m.channel):
         return _refuse(t("직접 입력한 글만 받음 (전달·버튼·다른 사람의 메시지는 안 됨)"), m)
     if button:
         return _press(conn, m, cfg, why, in_chat, text, now)

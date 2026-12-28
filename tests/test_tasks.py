@@ -633,6 +633,7 @@ def legacy_handoff(conn):
         mailbox.ack(conn, mid, WORK, NOW - 200, "completed")
         conn.execute("UPDATE task SET owner = ?, state = 'working', updated_at = ?, done_at = NULL",
                      (launch, handoff_at))
+        conn.execute("DROP INDEX IF EXISTS idx_handoff_ack")  # the old schema had no such index
         conn.execute("ALTER TABLE message DROP COLUMN state_ack_at")
         conn.execute("ALTER TABLE task DROP COLUMN manual_state_at")
         conn.execute("ALTER TABLE task DROP COLUMN title_origin")
@@ -781,6 +782,7 @@ def test_board_migrates_ack_and_title_provenance_and_indexes_replies(conn):
     handoff(conn, source, subject="Legacy explicit title")
     with conn:
         conn.execute("DROP INDEX idx_message_reply_at")
+        conn.execute("DROP INDEX IF EXISTS idx_handoff_ack")  # the old schema had no such index
         conn.execute("ALTER TABLE message DROP COLUMN state_ack_at")
         conn.execute("ALTER TABLE task DROP COLUMN manual_state_at")
         conn.execute("ALTER TABLE task DROP COLUMN title_origin")
