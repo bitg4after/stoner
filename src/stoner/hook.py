@@ -407,6 +407,10 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             launch_id = os.environ.get("STONER_LAUNCH_ID")
             if launch_id and payload.get("cwd") and payload.get("source", "startup") == "startup":
                 store.claim_codex_launch(conn, launch_id, session_id, payload["cwd"], now)
+            if payload.get("source") == "resume" and os.environ.get("STONER_DISPATCH_RESUME"):
+                from stoner import dispatcher_resume
+                if not dispatcher_resume.claim(conn, session_id, payload.get("cwd"), now):
+                    context.append(dispatcher_resume.t("재개 인증 실패 — CLI 배정 표시가 비활성화됩니다."))
             context.append(shared.text("hook.codex_session", session_id=session_id))
         elif agent == "claude" and event == "SessionStart" and payload.get("cwd"):
             from stoner import lease_failover

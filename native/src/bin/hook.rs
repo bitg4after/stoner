@@ -397,8 +397,11 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     if agent == "claude" && event == "SessionStart" {
         return Err(Fail::Delegate); // Python records the agent PID and start time together.
     }
-    if agent == "codex" && event == "SessionStart" && db::env_nonempty("STONER_LAUNCH_ID").is_some() {
-        return Err(Fail::Delegate); // Python binds the reserved launch ID before delivering messages.
+    if agent == "codex"
+        && event == "SessionStart"
+        && (db::env_nonempty("STONER_LAUNCH_ID").is_some() || db::env_nonempty("STONER_DISPATCH_RESUME").is_some())
+    {
+        return Err(Fail::Delegate); // Python binds a reserved launch or checks a managed resume before delivery.
     }
     let codex_stop = agent == "codex" && event == "Stop";
     let home = PPath::parse(&py::home());

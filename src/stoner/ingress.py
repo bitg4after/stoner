@@ -1683,7 +1683,7 @@ def _launch_env() -> dict[str, str]:
     from stoner import adapters
     return adapters.fix_cmux_socket(
         {k: v for k, v in os.environ.items()
-         if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE", "CODEX_")) and k not in ("STONER_NO_RECORD", LAUNCH_ID_ENV)})
+         if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE", "CODEX_")) and k not in ("STONER_NO_RECORD", LAUNCH_ID_ENV, "STONER_DISPATCH_RESUME")})
 
 
 # 도구가 켜져 있는지 묻는 읽기 명령 (꺼져 있으면 0 이 아닌 값으로 끝남). None: 스스로 켜지거나(tmux) 물어볼 명령을 확인하지 못함(orca) → 설치됐는지만 봄

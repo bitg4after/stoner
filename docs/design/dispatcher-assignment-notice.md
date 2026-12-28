@@ -48,3 +48,16 @@ The `direct user request` header mark and the same-turn start list use the same 
 - [x] Rust parity: `native/src/mailbox.rs` (`assignment_mark`, render), the native `stoner-mcp` inbox and native send. `tests/test_native_compare.py` seeds verified and unverified dispatcher messages, compares the `message_unverified_sender` rows, and asserts that the mark is present and absent so the match cannot come from both sides showing nothing.
 - [x] Pin the mark for a dispatcher that continued into a new session (`continued_in`), using the old and the new ID, and the `/clear` case before the continuation is recorded (`test_continued_dispatcher_session_keeps_mark`, `test_clear_without_continuation_record_fails_closed`).
 - `ask`/`reply` kinds from the dispatcher stay reference. Revisit if Codex also stalls on those.
+
+## 동일 ID로 Codex dispatcher 재개 · Resuming the current Codex dispatcher
+
+1. 사용자가 기존 Codex 실행기에서 작업을 저장하고 정상 종료한다. 단순 대기나 Stop으로는 부족하다. 같은 프로세스에 다른 대화가 남아 있으면 재개가 차단된다. 다른 대화를 강제 종료하지 않는다.
+2. 직접 연 터미널에서 **원래 작업 폴더**로 이동해 `stoner role show`로 dispatcher ID를 확인하고 `stoner resume-dispatcher`를 실행한다. 화면의 대화 ID, 폴더, 실행 파일이 맞을 때만 표시된 숫자를 입력한다. 기존 역할과 대화를 그대로 사용한다. 종료된 세션의 역할이 이미 바뀌었다면 중단한다.
+3. 재개한 대화에서 `stoner send --from <dispatcher-ID> --kind handoff --to session:<worker-ID> "작업 내용"`으로 기존 작업자 한 명에게 일반 배정을 보낸다. 작업자 inbox의 **dispatcher 작업 배정** 표시를 확인한다. 수신과 실제 착수는 별개다. 이전 메시지는 바뀌지 않는다.
+4. 같은 프로세스의 하위 작업을 포함해 writer가 여러 개이거나 확인이 불가능하면 배정하지 않는다. 하위 작업이 끝난 뒤 다시 시도한다. 세션이 종료되거나 dispatcher 역할이 바뀌면 인증이 해제된다. 예약 실패나 인증 실패 시 자동으로 다른 대화를 열거나 역할을 옮기지 않는다.
+
+이 경로는 macOS Apple Silicon의 기본 홈과 Homebrew 경로에 npm으로 설치한 로컬 Codex 0.180.0 구조를 대상으로 한다. **기존 터미널의 권한 질문을 Telegram으로 보내지 않는다.** Telegram 승인 전용 App Server, MCP 발신 인증, 승인 범위, 역할 이전, 재배정, follow-up, 신규 작업자 실행과는 독립적이다. 공유 App Server에 사후 권한을 부여하지 않는다.
+
+In a personal terminal, after a clean exit of the old process, use the original directory and check `stoner role show`. Run `stoner resume-dispatcher` and confirm the displayed thread ID, directory and native executable. The command accepts no caller-selected ID. It replaces itself with local Codex via exec, preserving the reserved PID and process start time. Only a matching resume hook can consume the time-limited reservation. There is no general launch alias. The plain CLI handoff above checks the active role and process again in the message transaction. Session end or a role change revokes the binding.
+
+Supported layout is Apple Silicon macOS with the default Codex home and the npm install under /opt/homebrew. Codex [0.180.0 writer coordination](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/rollout/src/writer_lock.rs) covers local writers sharing that home. Stoner checks the native executable, same account, ancestry, one open thread writer and a conflicting shared lock probe. A shared process, active subagents, missing hooks or inconclusive observations can prevent assignment. This cannot guarantee exclusion across remote clients or different homes. It does not forward terminal approvals to Telegram, grant MCP identity, authorize scoped actions, transfer ownership or guarantee worker pickup.

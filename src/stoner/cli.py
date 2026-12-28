@@ -968,6 +968,13 @@ def cmd_send(args: argparse.Namespace) -> None:
                     conn.execute("BEGIN IMMEDIATE")
                 plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr)
                 _refuse_if(plan, failed)
+            if (not verified and kind == "handoff" and r.to_type == "session" and not changes_owner
+                    and not args.scope and not args.ref and not args.ask and args.goal_orchestrator is None
+                    and os.environ.get("STONER_DISPATCH_RESUME")):
+                from stoner import dispatcher_resume
+                verified = dispatcher_resume.verified(conn, sender, r.to_value)
+                if not verified:
+                    raise ValueError(dispatcher_resume.t("재개 세션을 확인할 수 없어 배정하지 않았습니다. 하위 작업이 끝난 뒤 다시 시도하세요."))
             ask_notes: list[str] = []
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=now, subject=args.subject, ticket_key=args.ticket, refs=args.ref,
@@ -1783,6 +1790,7 @@ def _main() -> None:
     listen_p.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
     listen_p.add_argument("--once", action="store_true", help=t("한 회차만 (기다리지 않음)"))
     listen_p.add_argument("--restart", action="store_true", help=t("상시 실행 중인 listen 을 다시 띄움 (업데이트 반영)"))
+    sub.add_parser("resume-dispatcher", help="Resume a stopped local Codex dispatcher in this terminal")
     role_p = sub.add_parser("role", help=t("세션 역할 보기·맡기·내려놓기 (dispatcher)"))
     role_p.add_argument("action", nargs="?", choices=["show", "set", "unset"], default="show")
     role_p.add_argument("role", nargs="?", metavar="dispatcher|goal-orchestrator|goal:NAME", default="dispatcher")
@@ -2198,7 +2206,13 @@ def _main() -> None:
                 print(note + "\n", file=sys.stderr)
         finally:
             conn.close()
-    if args.command == "codex-telegram":
+    if args.command == "resume-dispatcher":
+        from stoner import dispatcher_resume
+        try:
+            dispatcher_resume.run(store.connect())
+        except (ValueError, OSError) as e:
+            raise SystemExit(str(e))
+    elif args.command == "codex-telegram":
         from stoner import codex_telegram
         codex_telegram.main(args)
     elif args.command == "scan":
