@@ -248,3 +248,14 @@ def test_resume_detail_preserves_target_and_goal(db, monkeypatch):
         db.execute("DELETE FROM session_role WHERE role='dispatcher'")
     assert not resume.verified(db, SID, OTHER)
     assert "Codex · dispatcher" not in detail()
+
+
+@pytest.mark.parametrize("cols", [29, 31, 35, 36])
+def test_narrow_dispatcher_id_keeps_full_target(db, cols):
+    from stoner import top
+
+    _, lines = top.detail(db, "session", SID, 10, "/r", cols=cols)
+    parts = lines[:(len(SID) + cols - 1) // cols]
+    assert all(isinstance(item, top.Item) and item.kind == "session" and item.ref == SID for item in parts)
+    assert all(top.width(item.text) <= cols for item in parts)
+    assert "".join(item.text for item in parts) == SID

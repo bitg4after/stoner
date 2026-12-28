@@ -1810,10 +1810,9 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         identity = t("세션 ID      {ref}", ref=ref)
         directory = t("시작 위치     {cwd}", cwd=cwd or "-")
         # Keep the complete comparison values visible before terminal confirmation.
-        if dispatcher and cols and width(identity) > cols:
-            identity = ref
+        id_lines = memo.wrap(ref, cols) if dispatcher and cols and width(identity) > cols else [identity]
         lines = [
-            Item(identity, "session", ref),
+            *(Item(part, "session", ref) for part in id_lines),
             t("제목          {title}", title=title or "-"),
             t("에이전트      {agent} {version}  ({env})  pid {pid}", agent=agent, version=version or "?",
               env=env or "-", pid=pid or "-"),
