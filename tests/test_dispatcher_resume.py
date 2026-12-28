@@ -216,3 +216,35 @@ def test_native_hook_delegates_resume_binding(native_dir, tmp_path):
     result = subprocess.run([native_dir / "stoner-hook", "codex"], input=json.dumps(event), text=True,
                             capture_output=True, env=env, timeout=8)
     assert "delegated" in result.stdout
+
+
+def test_resume_detail_preserves_target_and_goal(db, monkeypatch):
+    from stoner import goals, top
+
+    monkeypatch.setenv("STONER_LANG", "en")
+    with db:
+        goals.add(db, "demo", "Keep me", "2030-01-01", ["first", "second"], 1)
+        goals.check(db, "demo", 1, "already done", 2)
+        db.execute("INSERT INTO session_role VALUES ('goal:demo',?,3,NULL)", (SID,))
+
+    def snapshot():
+        return [db.execute("SELECT * FROM " + table).fetchall() for table in ("goal", "goal_key_result", "session_role")]
+
+    def detail():
+        lines = top.detail(db, "session", SID, 10, "/r", cols=39)[1]
+        return [line.text if isinstance(line, top.Item) else line for line in lines]
+
+    original = snapshot()
+    stopped = detail()
+    assert SID in stopped and os.getcwd() in "".join(stopped)
+    assert "stoner resume-dispatcher" in stopped
+    start(db, monkeypatch)
+    assert claim(db)
+    assert "Resume recorded" in " ".join(detail())
+    assert "stoner resume-dispatcher" not in detail()
+    assert snapshot() == original
+    assert resume.verified(db, SID, OTHER)
+    with db:
+        db.execute("DELETE FROM session_role WHERE role='dispatcher'")
+    assert not resume.verified(db, SID, OTHER)
+    assert "Codex · dispatcher" not in detail()

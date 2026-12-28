@@ -3192,3 +3192,60 @@ def test_top_ends_when_its_terminal_is_gone_even_if_the_parent_ignores_hangups(t
         if pid:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+@pytest.mark.parametrize("cols", [39, 61, 111])
+def test_dispatcher_resume_detail(db, monkeypatch, lang, cols):
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    sid = "sess-1"
+
+    def screen():
+        _, lines = top.detail(conn, "session", sid, time.time(), "/r", cols=cols)
+        return [line.text if isinstance(line, top.Item) else line for line in lines]
+
+    conn.execute("INSERT INTO session_role VALUES ('dispatcher', ?, 3, NULL)", (sid,))
+    assert not any("resume-dispatcher" in s for s in screen())  # Claude
+    conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id=?", (sid,))
+    before = conn.total_changes
+    live = screen()
+    assert conn.total_changes == before
+    assert any(("종료 후" if lang == "ko" else "after exit") in s for s in live)
+    assert "stoner resume-dispatcher" in live
+    conn.execute("UPDATE agent_session SET ended_at=4 WHERE session_id=?", (sid,))
+    stopped = screen()
+    start = stopped.index("Codex · dispatcher")
+    end = stopped.index("", start)
+    guide = stopped[start:end]
+    assert all(top.width(line) <= cols for line in guide)
+    assert "stoner resume-dispatcher" in guide
+    text = " ".join(guide)
+    for token in ("Goal", "CLI", "Telegram", "App Server", "직접 확인" if lang == "ko" else "confirm"):
+        assert token in text
+    conn.execute("UPDATE agent_session SET continued_in='next' WHERE session_id=?", (sid,))
+    assert "Codex · dispatcher" not in screen()
+    conn.execute("UPDATE agent_session SET continued_in=NULL WHERE session_id=?", (sid,))
+    conn.execute("DELETE FROM session_role WHERE role='dispatcher'")
+    assert "Codex · dispatcher" not in screen()
+
+
+def test_dispatcher_resume_record_is_not_authority(db, monkeypatch):
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", "en")
+    conn.execute("INSERT INTO session_role VALUES ('dispatcher','sess-1',3,NULL)")
+    conn.execute("UPDATE agent_session SET agent='codex', pid=71, pid_start_id='start' WHERE session_id='sess-1'")
+    conn.execute("INSERT INTO dispatcher_resume VALUES ('sess-1',3,'/r/DP-1-x',71,'start','hidden',10,1)")
+
+    def guide():
+        _, lines = top.detail(conn, "open_session", "sess-1", time.time(), "/r")
+        return "\n".join(line.text if isinstance(line, top.Item) else line for line in lines)
+
+    assert "Resume recorded" in guide() and "checked on each send" in guide()
+    assert "hidden" not in guide()
+    for field, value in (("pid", 72), ("start_id", "changed"), ("cwd", "/other"), ("assigned_at", 4), ("claimed", 0)):
+        conn.execute("SAVEPOINT mismatch")
+        conn.execute(f"UPDATE dispatcher_resume SET {field}=?", (value,))
+        assert "Resume recorded" not in guide()
+        conn.execute("ROLLBACK TO mismatch")
+        conn.execute("RELEASE mismatch")
