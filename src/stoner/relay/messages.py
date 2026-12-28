@@ -402,6 +402,7 @@ class Messages:
 
     def _hold(self, row: dict, name: str) -> None:
         """보류로 저장. 내 PC 에서 승인하는 메시지면 그 기기의 대기열에도. lock·tx 안에서."""
+        self.r.check_hold_limit(row["to_user"])
         if not self.db.execute(f"INSERT OR IGNORE INTO agent_message ({', '.join(ROW)}) VALUES ({', '.join('?' * len(ROW))})",
                                tuple(row[k] for k in ROW)).rowcount:
             raise self._error(409, "id_conflict", "the same id is being sent")

@@ -197,6 +197,7 @@ class Relay:
         self.auth_block, self.account_ttl = auth_block, account_ttl
         self.rates = {**{k: parse_rate(v) for k, v in RATE_DEFAULTS.items()}, **(rates or {})}
         self.hold_max = hold_max
+        self._posting: dict[str, int] = {}  # 받는 사람별 Slack 게시 중인 보류 건수
         self.limiter = RateLimiter(clock)
         self._polls: dict[str, list[dict]] = {}  # 기기 id → 진행 중인 /v1/inbox (오래된 것부터)
         self.device_ttl, self.rotate_grace = device_ttl, rotate_grace
@@ -699,14 +700,18 @@ class Relay:
             raise RelayError(400, "bad_request", "cannot send to yourself")
         self.throttle("send_to", f"{user_id}>{rid}")
         with self.lock:
-            held = self.db.execute("SELECT COUNT(*) FROM hold WHERE user_id = ?", (rid,)).fetchone()[0] + self.messages.held(rid)
-        if held >= self.hold_max:
-            raise RelayError(429, "rate_limited", "the recipient has too many messages waiting for approval",
-                             retry_after=int(self.item_ttl))
+            self.check_hold_limit(rid)
         if self.peer_policy and not self.peer_policy.allows(user_id, self._account(user_id), self._own_team()):
             raise RelayError(403, "not_allowed", "blocked by the relay peer policy")
         if not self._recipient_allows(rid, user_id):
             raise RelayError(403, "not_allowed", "the recipient does not accept messages from you")
+
+    def check_hold_limit(self, rid: str) -> None:
+        """lock 안에서 확인. Slack 호출 중 다른 요청이 들어올 수 있어 저장 직전에도 확인함."""
+        held = self.db.execute("SELECT COUNT(*) FROM hold WHERE user_id = ?", (rid,)).fetchone()[0] + self.messages.held(rid)
+        if held + self._posting.get(rid, 0) >= self.hold_max:
+            raise RelayError(429, "rate_limited", "the recipient has too many messages waiting for approval",
+                             retry_after=int(self.item_ttl))
 
     def may_send(self, user_id: str, rid: str) -> bool:
         """정책만 봄 (횟수를 세지 않음). 목록·공개키를 보여 줄지 정할 때."""
@@ -739,15 +744,25 @@ class Relay:
         shown = f"{user_id}, {email}" if email else user_id
         if local := self._send_local(who, rid, text, sender_name):  # Slack 을 부르는 사이에 바꿈
             return local
-        # 머리는 마크다운 → mrkdwn 변환을 거치므로 <@ID> 멘션 대신 이름·ID 를 글자로 씀. 본문은 보고 승인할 글이라 글자 그대로
-        ext, ts = self._slack(self.slack.post, dm, f"📨 {sender_name} ({shown}) 이 stoner 로 보냄\n{literal(text)}", None, footer)
-        item = Inbound(channel="slack", external_id=ext, thread_ref=ext, author_id=user_id, author_name=sender_name,
-                       text=text, reply_to_ext=None, forwarded=False, private=True, home_ref=dm, peer=True, approved=True)
-        hold_id = secrets.token_hex(8)
-        with self.messages.acting(who):
-            self.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (rid, dm))
-            self.db.execute("INSERT INTO hold (id, user_id, sender, data, created_at) VALUES (?, ?, ?, ?, ?)",
-                            (hold_id, rid, user_id, _item_data(item), self.clock()))
+        # 상한을 넘긴 요청의 본문이 Slack 에 올라가지 않도록 게시 전에 한 자리 확보
+        with self.lock:
+            self.check_hold_limit(rid)
+            self._posting[rid] = self._posting.get(rid, 0) + 1
+        try:
+            # 머리는 마크다운 → mrkdwn 변환을 거치므로 <@ID> 멘션 대신 이름·ID 를 글자로 씀. 본문은 보고 승인할 글이라 글자 그대로
+            ext, ts = self._slack(self.slack.post, dm, f"📨 {sender_name} ({shown}) 이 stoner 로 보냄\n{literal(text)}", None, footer)
+            item = Inbound(channel="slack", external_id=ext, thread_ref=ext, author_id=user_id, author_name=sender_name,
+                           text=text, reply_to_ext=None, forwarded=False, private=True, home_ref=dm, peer=True, approved=True)
+            hold_id = secrets.token_hex(8)
+            with self.messages.acting(who):
+                self.db.execute("INSERT OR IGNORE INTO conversation (user_id, channel_id) VALUES (?, ?)", (rid, dm))
+                self.db.execute("INSERT INTO hold (id, user_id, sender, data, created_at) VALUES (?, ?, ?, ?, ?)",
+                                (hold_id, rid, user_id, _item_data(item), self.clock()))
+        finally:
+            with self.lock:
+                self._posting[rid] -= 1
+                if not self._posting[rid]:
+                    del self._posting[rid]
         buttons = [[("✅ 승인 → 내 dispatcher", f"pq:{hold_id}:a"), ("✖ 거절", f"pq:{hold_id}:r"),
                     ("⛔ 차단", f"pq:{hold_id}:b")]]
         button_ext = self._slack(self.slack.post_buttons, dm, f"승인 전에는 어느 에이전트 세션에도 전달하지 않음 · "

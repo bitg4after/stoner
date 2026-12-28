@@ -265,6 +265,34 @@ def test_waiting_messages_are_capped_across_both_paths(net):
     assert net.http("POST", "/v1/messages", ta, msg())[0] == net.http("POST", "/v1/send", ta, {"to": UB, "text": "둘"})[0] == 429
 
 
+@pytest.mark.parametrize("path,place", [("/v1/messages", "relay"), ("/v1/send", "relay"), ("/v1/send", "local")])
+def test_last_approval_slot_taken_while_looking_up_sender(net, monkeypatch, path, place):
+    ta, tb = net.link(UA), net.link(UB)
+    net.relay.hold_max = 1
+    net.ok("POST", "/v1/approval", tb, {"place": place})
+    during(monkeypatch, net, "user_name", lambda: net.ok("POST", "/v1/messages", ta, msg()))
+    assert net.http("POST", path, ta, msg(text="대기 초과"))[0] == 429
+    assert all("대기 초과" not in text for _, text, _ in net.slack.posts)
+    assert rows(net) == [("held",)]
+
+
+def test_pending_slack_post_reserves_one_slot_and_releases_it_on_error(net, monkeypatch):
+    from stoner.channels import ChannelError
+    ta, _ = net.link(UA), net.link(UB)
+    net.relay.hold_max = 1
+    status = []
+
+    def fail(*args, **kw):
+        status.append(net.http("POST", "/v1/messages", ta, msg())[0])
+        raise ChannelError("down")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(net.slack, "post", fail)
+        assert net.http("POST", "/v1/send", ta, msg())[0] == 502
+    assert status == [429]
+    net.ok("POST", "/v1/messages", ta, msg())
+
+
 def test_no_answer_becomes_declined_and_unread_becomes_failed(net):
     ta, tb = net.link(UA), net.link(UB)
     unanswered, unread = msg(), msg()
