@@ -16,6 +16,16 @@ from pathlib import Path
 from stoner import adapters, agents, classify, goals, guard_exception, i18n, lanes, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, model_policy, updates, usage, waittab
 
 _EN = {
+    "저장하고 정상 종료 후 재개하세요.": "Save first. Resume after exit only.",
+    "대기나 Stop만으로는 전환되지 않습니다.": "Waiting or Stop alone is insufficient.",
+    "재개 기록 있음 · 배정 시마다 다시 검증": "Resume recorded. Identity is checked on each send.",
+    "같은 대화를 재개합니다. Goal은 변경하지 않습니다.": "Resume the same conversation. Goals stay unchanged.",
+    "Mac 터미널에서 시작 위치로 이동한 뒤 실행하세요.": "In a Mac terminal, go to the original working directory and run",
+    "세션 ID와 경로를 직접 확인한 뒤 승인하세요.": "Check the session ID and paths, then confirm in person.",
+    "기존 작업자에게 보내는 일반 CLI 배정만 검증합니다.": "Only plain CLI assignments to existing workers are checked.",
+    "MCP 발신 인증·권한 위임 미지원": "No MCP identity or permission grants.",
+    "Telegram 권한 승인 미지원": "No Telegram approvals here.",
+    "Telegram 승인은 별도 App Server 실행에서만 지원합니다.": "Telegram approvals require a separate App Server run.",
     "R 리포트": "R Report", "R/Esc 닫기": "R/Esc Close", "Tab 일간·주간": "Tab Day/Week",
     "[ 이전": "[ Previous", "] 현재": "] Current", "리포트": "Report",
     "리포트를 읽을 수 없음": "Could not read the report",
@@ -1725,6 +1735,25 @@ def _unit_detail(conn, ref: str, now: float, root: str, expanded: frozenset = fr
     return t("작업 {ref}", ref=name), lines
 
 
+def _dispatcher_guide(conn, sid, ended, cols: int) -> list:
+    """Display only. A recorded resume does not authenticate the current process."""
+    rows = []
+    if ended is None and conn.execute(
+            "SELECT 1 FROM dispatcher_resume d JOIN session_role r USING(session_id, assigned_at) "
+            "JOIN agent_session s USING(session_id, pid) WHERE r.role='dispatcher' AND d.session_id=? "
+            "AND d.claimed=1 AND d.start_id=s.pid_start_id AND d.cwd=s.start_cwd", (sid,)).fetchone():
+        rows.append(t("재개 기록 있음 · 배정 시마다 다시 검증"))
+    else:
+        if ended is None:
+            rows.extend([t("저장하고 정상 종료 후 재개하세요."), t("대기나 Stop만으로는 전환되지 않습니다.")])
+        rows.extend([t("같은 대화를 재개합니다. Goal은 변경하지 않습니다."),
+                     t("Mac 터미널에서 시작 위치로 이동한 뒤 실행하세요."),
+                     "stoner role show", "stoner resume-dispatcher", t("세션 ID와 경로를 직접 확인한 뒤 승인하세요.")])
+    rows.extend([t("기존 작업자에게 보내는 일반 CLI 배정만 검증합니다."), t("MCP 발신 인증·권한 위임 미지원"),
+                 t("Telegram 권한 승인 미지원"), t("Telegram 승인은 별도 App Server 실행에서만 지원합니다.")])
+    return ["", heading("Codex · dispatcher"), *(line for row in rows for line in memo.wrap(row, cols))]
+
+
 def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None = None,
            expanded: frozenset = frozenset(), cmux: dict | None = None, cols: int = 0,
            orca: dict | None = None) -> tuple[str, list]:
@@ -1776,18 +1805,27 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
             place = t("위치          herdr·Orca·cmux 밖 세션")
         wait = None if ended or continued else conn.execute(
             "SELECT reason, since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (ref,)).fetchone()
+        dispatcher = agent == "codex" and not continued and conn.execute(
+            "SELECT 1 FROM session_role WHERE role='dispatcher' AND session_id=?", (ref,)).fetchone()
+        identity = t("세션 ID      {ref}", ref=ref)
+        directory = t("시작 위치     {cwd}", cwd=cwd or "-")
+        # Keep the complete comparison values visible before terminal confirmation.
+        if dispatcher and cols and width(identity) > cols:
+            identity = ref
         lines = [
-            Item(t("세션 ID      {ref}", ref=ref), "session", ref),
+            Item(identity, "session", ref),
             t("제목          {title}", title=title or "-"),
             t("에이전트      {agent} {version}  ({env})  pid {pid}", agent=agent, version=version or "?",
               env=env or "-", pid=pid or "-"),
-            t("시작 위치     {cwd}", cwd=cwd or "-"),
+            *(memo.wrap(directory, cols) if dispatcher else [directory]),
             t("시작 · 마지막 {started} · {seen}  (마지막 프롬프트 {prompt})", started=report.ago(started, now),
               seen=report.ago(seen, now), prompt=report.ago(prompt, now)),
             t("상태          {state}", state=t("종료") if ended else t("활성")),
             place,
             *(wait_detail(conn, ref, _wait_label(*wait, now), wait[0], now, cols) if wait else []),
         ]
+        if dispatcher:
+            lines += _dispatcher_guide(conn, ref, ended, cols)
         _, leads = goals.role_summary(conn)
         if name := leads.get(ref):
             lines.insert(2, Item("◆ " + t("목표 담당") + " #" + name + "  →", "goal", name, bold=True))

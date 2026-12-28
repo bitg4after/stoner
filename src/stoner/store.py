@@ -441,6 +441,20 @@ CREATE TABLE IF NOT EXISTS session_role (
     assigned_at     REAL NOT NULL,
     spawned_at      REAL
 );
+-- A resumed dispatcher never becomes a generic launch alias. A role change revokes its binding.
+CREATE TABLE IF NOT EXISTS dispatcher_resume (
+    session_id TEXT PRIMARY KEY, assigned_at REAL NOT NULL, cwd TEXT NOT NULL,
+    pid INTEGER NOT NULL, start_id TEXT NOT NULL, digest TEXT NOT NULL,
+    expires_at REAL NOT NULL, claimed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TRIGGER IF NOT EXISTS dispatcher_resume_drop AFTER DELETE ON session_role WHEN OLD.role='dispatcher'
+BEGIN DELETE FROM dispatcher_resume WHERE session_id=OLD.session_id; END;
+CREATE TRIGGER IF NOT EXISTS dispatcher_resume_change AFTER UPDATE OF session_id,assigned_at ON session_role
+WHEN OLD.role='dispatcher'
+BEGIN DELETE FROM dispatcher_resume WHERE session_id=OLD.session_id; END;
+CREATE TRIGGER IF NOT EXISTS dispatcher_resume_end AFTER UPDATE OF ended_at ON agent_session
+WHEN NEW.ended_at IS NOT NULL
+BEGIN DELETE FROM dispatcher_resume WHERE session_id=OLD.session_id; END;
 -- 채널 대화 ↔ 세션 직접 연결. 연결된 대화의 말은 dispatcher 대신 그 세션으로
 CREATE TABLE IF NOT EXISTS channel_link (
     channel         TEXT NOT NULL,

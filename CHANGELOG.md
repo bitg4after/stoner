@@ -8,6 +8,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
+- [Resume a stopped local Codex dispatcher](docs/design/dispatcher-assignment-notice.md) in a personal macOS terminal with `stoner resume-dispatcher`. The same thread can send ordinary CLI assignments after verification. Terminal permissions stay local.
+- The TUI explains how to resume the same dispatcher thread and which permissions still need the terminal.
+- Periodic dispatcher reports keep every new work link, even during quiet periods, and skip unnecessary reminders when nothing changes.
 - On the board, open an unassigned task to see its position in the full backlog group, even during a search. Open other cards that share a goal in the same pane.
 - Choose a model and reasoning effort when requesting an agent from the board backlog. Leave either choice to the dispatcher.
 - Use your own Slack app (or Telegram) together with the shared relay: your chat, reports and permission prompts stay in your own app, and requests from other people come over the relay. Turn it on with `stoner channel link relay <code> --server <url>`, or with `stoner channel split` if you used the relay only (undo: `--undo`). Off by default ([guide](docs/guide/slack.md#your-own-app-together-with-the-relay)).
@@ -15,6 +18,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- Reposting a local approval card invalidates its old buttons. The listener pauses receiving and sending through a Slack connection whose mode has changed.
 - On the web board, an answered permission card now says it is waiting for activity until the session records some, and on touch screens the last answered card stays for 8 seconds.
 - Receiving could keep failing with `400 bad_cursor` after switching from your own Slack app to the relay.
 - A line starting with ``` was missing from the [Send] preview and from the approval post of the relay, although it was delivered. Text to approve is now shown letter by letter.
