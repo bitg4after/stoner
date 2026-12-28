@@ -1,6 +1,7 @@
 """relay 에이전트 메시지 서버 (docs/spec/relay-v1.md#에이전트-메시지): 주소·토큰·상태·공개키·승인 위치.
 서버를 이 프로세스 안에 띄우고 Slack 은 기록만 하는 가짜로, 시계는 손으로 움직임."""
 import base64
+import contextlib
 import json
 import threading
 import time
@@ -939,6 +940,33 @@ def test_request_stored_before_the_server_stopped_is_finished_by_the_retry(net, 
         net.relay.messages.answer(UB, b.split(":")[1], "a")
     assert rows(net) == [("accepted",)] and len(net.inbox(tb)) == (place == "relay")
     assert net.ok("POST", "/v1/messages", ta, m)["state"] == "accepted"
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_retry_after_uncertain_commit_posts_once(net, monkeypatch, committed):
+    ta, tb, m = net.link(UA), net.link(UB), msg()
+    real_tx = net.relay.db.tx
+
+    @contextlib.contextmanager
+    def interrupted():
+        with real_tx():
+            yield
+            if not rows(net):
+                return
+            if not committed:
+                raise ConnectionError
+        raise ConnectionError
+
+    with monkeypatch.context() as mp:
+        mp.setattr(net.relay.db, "tx", interrupted)
+        with pytest.raises(ConnectionError):
+            net.relay.messages.send(signed_in(net, ta), m)
+    assert len(rows(net)) == int(committed)
+    for _ in range(2):
+        assert net.ok("POST", "/v1/messages", ta, m)["state"] == "held"
+    assert sum(b.startswith("pm:") and b.endswith(":a") for _, _, buttons in net.slack.posts for b in buttons) == 1
+    net.press(UB, "a")
+    assert len(net.inbox(tb)) == 1
 
 
 def test_same_request_during_the_post_is_not_told_it_was_stored(net, monkeypatch):

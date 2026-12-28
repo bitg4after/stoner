@@ -362,34 +362,35 @@ class Messages:
             if hops > HOPS_MAX:
                 raise self._error(409, "loop_limit", f"more than {HOPS_MAX} replies in a row")
         name = self.r.slack.user_name(who.user)
-        with self.acting(who):
-            # 위에서 확인한 뒤(정책 조회·이름 찾기는 Slack 을 부름) 바뀌었을 수 있는 것은 넣으면서 다시 봄
-            if not self.r.allows_now(m["to"], who.user):
-                raise self._error(403, "not_allowed", "the recipient does not accept messages from you")
-            found = self._agent(m["to"], m["to_agent"]) if m["to_agent"] else ("", False)
-            if not found:
-                raise self._error(404, "agent_unknown", "no such agent")
-            if not old:
-                row = self._new_row(who, m, digest, hops, found[1])
-                self._hold(row, name)
-            else:  # 저장한 뒤 승인 글을 올리기 전에 서버가 멈췄던 것 → 이어서 함
-                row = self._row("id = ?", (m["id"],))
-                if not row or not self._unposted(row) or row["id"] in self._asking:  # 올리다 실패하면 지우므로 아직 저장됐다고 답하지 않음
-                    raise self._error(503, "try_again", "the same id is being sent")
-                if not row["to_direct"]:
-                    self._to_pc(row, name)
+        # 저장 직후 커밋 응답이 끊겨도 이 요청이 등록한 게시 표시만 해제함
+        with contextlib.ExitStack() as posting:
+            with self.acting(who):
+                # 위에서 확인한 뒤(정책 조회·이름 찾기는 Slack 을 부름) 바뀌었을 수 있는 것은 넣으면서 다시 봄
+                if not self.r.allows_now(m["to"], who.user):
+                    raise self._error(403, "not_allowed", "the recipient does not accept messages from you")
+                found = self._agent(m["to"], m["to_agent"]) if m["to_agent"] else ("", False)
+                if not found:
+                    raise self._error(404, "agent_unknown", "no such agent")
+                if not old:
+                    row = self._new_row(who, m, digest, hops, found[1])
+                    self._hold(row, name)
+                else:  # 저장한 뒤 승인 글을 올리기 전에 서버가 멈췄던 것 → 이어서 함
+                    row = self._row("id = ?", (m["id"],))
+                    if not row or not self._unposted(row) or row["id"] in self._asking:  # 올리다 실패하면 지우므로 아직 저장됐다고 답하지 않음
+                        raise self._error(503, "try_again", "the same id is being sent")
+                    if not row["to_direct"]:
+                        self._to_pc(row, name)
+                if row["place"] == "relay":
+                    self._asking.add(row["id"])
+                    posting.callback(self._asking.discard, row["id"])
             if row["place"] == "relay":
-                self._asking.add(row["id"])
-        if row["place"] == "relay":
-            try:
-                self._ask_owner(row, m["text"])
-            except Exception:  # 못 올렸으면 없던 일로 (같은 id 로 다시 보낼 수 있게). 그사이 답이 정해졌으면 그대로 둠
-                with self.r.lock:
-                    if self.db.execute("DELETE FROM agent_message WHERE id = ? AND state = 'held' AND place = 'relay'",
-                                       (row["id"],)).rowcount:
-                        raise
-            finally:
-                self._asking.discard(row["id"])
+                try:
+                    self._ask_owner(row, m["text"])
+                except Exception:  # 못 올렸으면 없던 일로 (같은 id 로 다시 보낼 수 있게). 그사이 답이 정해졌으면 그대로 둠
+                    with self.r.lock:
+                        if self.db.execute("DELETE FROM agent_message WHERE id = ? AND state = 'held' AND place = 'relay'",
+                                           (row["id"],)).rowcount:
+                            raise
         self.held_notice(who, row, m["text"])
         with self.r.lock:
             return {"id": row["id"], "state": self._row("id = ?", (row["id"],))["state"]}
