@@ -402,3 +402,21 @@ def test_quiet_dispatcher_reports_new_work_once(db, monkeypatch):
         autonomy.remind(db, 32401)
     rows = db.execute("SELECT body FROM message").fetchall()
     assert len(rows) == 1 and rows[0][0].count("note one") == 1
+
+
+def test_full_report_keeps_each_work_link(db, monkeypatch):
+    dispatcher(db)
+    with db:
+        store.set_setting(db, "autonomy.dispatcher", "high")
+        autonomy.remind(db, 1)
+    queue(db, 30)
+    monkeypatch.setattr(news, "classify", lambda command, items: {
+        str(i): {"category": "work", "summary": "a" * 175} for i in range(1, 31)})
+    with db:
+        autonomy.remind(db, 10801)
+    with db:
+        autonomy.remind(db, 21601)
+    reports = db.execute("SELECT body FROM message").fetchall()
+    assert len(reports) == 1
+    assert {line.split(" · ")[-1] for line in reports[0][0].splitlines() if "https://" in line} == {
+        f"https://example.org/{i}" for i in range(30)}

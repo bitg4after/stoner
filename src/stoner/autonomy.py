@@ -314,6 +314,7 @@ def remind(conn, now):
                              "AND created_at>? AND created_at<=?", (sid, f"[decision {role}] ", since, now)).fetchone()[0]
         order = role == "dispatcher" and tasks.hand_out_line(conn, tasks.board(conn, now, include_reply=False)[0])
         mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
+                     body_limit=None if summary else mailbox.BODY_LIMIT,
                      body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요. 보고 첫머리에 [정기 보고]를 붙이세요."
                      + (f"\n{order}\n맡길 일은 이 순서로 보고하세요. 자동 배정이 아니라 사용자가 보드에서 정한 순서입니다." if order else "")
                      + ("\n" + summary if summary else ""))
