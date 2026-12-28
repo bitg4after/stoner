@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.32] - 2026-12-29
+
 ### Added
 
 - [Resume a stopped local Codex dispatcher](docs/design/dispatcher-assignment-notice.md) in a personal macOS terminal with `stoner resume-dispatcher`. The same thread can send ordinary CLI assignments after verification. Terminal permissions stay local.

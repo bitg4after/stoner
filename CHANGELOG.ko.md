@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.2.32] - 2026-12-29
+
 ### 추가
 
 - macOS의 사용자 터미널에서 `stoner resume-dispatcher`로 [종료한 Codex dispatcher의 대화를 재개](docs/design/dispatcher-assignment-notice.md)할 수 있습니다. 확인을 거쳐 같은 ID로 일반 CLI 작업을 배정합니다. 권한 확인은 터미널에 남습니다.
