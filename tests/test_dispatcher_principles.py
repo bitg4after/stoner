@@ -265,3 +265,13 @@ def test_principles_reduce_needless_approvals(conn, monkeypatch, lang, section, 
     _, prompt, _ = ingress.dispatcher_start(conn)
     rule = next(line for line in prompt.splitlines() if line.startswith("5. "))
     assert rule5 in rule and "[APPROVED]" in rule and ("merge" in rule)
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_work_sessions_get_file_editing_guidance(monkeypatch, lang):
+    from pathlib import Path
+
+    monkeypatch.setenv("STONER_LANG", lang)
+    skill = Path(__file__).resolve().parents[1] / "skills/stoner/SKILL.md"
+    for guide in (ingress.default_principles(), skill.read_text()):
+        assert "Edit/Write" in guide and "heredoc" in guide

@@ -123,6 +123,8 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 
 ## 메시지
 
+작업 세션에서 파일을 만들거나 수정할 때는 가능하면 Edit/Write 도구를 사용한다. heredoc으로 쓴 문서의 예시와 실제 실행 명령은 구분되지만, 셸 치환이나 인터프리터에 전달하는 코드는 실행될 수 있다. 확인 요청이 뜨면 표시된 명령과 사유를 점검하고 기존 승인 절차를 따른다.
+
 MCP 서버(`stoner`)가 등록돼 있으면 `status`·`who`·`send`·`inbox`·`ack` 도구를 써도 됨 (CLI 와 같은 기능). handoff 대상은 `who` 로 찾음.
 
 Codex 는 받은편지함과 ACK에 MCP `inbox`·`ack`를 쓰고, 내부 세션과 dispatcher에게는 `routine`의 `send` 작업으로 회신함. `routine`의 `session`에 내 세션 ID를 넣고 `arguments`에는 기존 발송 인자(`body`·`reply_to` 또는 `to`)를 넣음. 신규 setup의 Codex 등록에 동의하면 세 도구의 호출별 확인을 생략하며, 기존 설치는 기존 승인 설정을 따름. 외부 회신은 기존 `send`와 사용자 승인 흐름을 사용. 질문·확인 요청은 터미널에만 쓰지 말고 dispatcher에게 회신.
