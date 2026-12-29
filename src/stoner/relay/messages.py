@@ -357,14 +357,18 @@ class Messages:
         if not known:
             raise self._error(404, "user_unknown", "no linked user by that ID")
         self.r.throttle("send", who.user)  # 에이전트를 여럿 만들어도 늘지 않게 주인 단위로
-        if not old:  # 이미 저장한 것은 상한에 들어 있음
-            self.r.gate(who.user, m["to"])
         hops = 0
+        own_agent = bool(who.agent and not m["to_agent"])
         if m["reply_to"] and not old:
-            parent, _ = self._mine(who, m["reply_to"])
+            parent, role = self._mine(who, m["reply_to"])
+            if not who.agent and m["kind"] == "reply" and role == "to":
+                own_agent = (parent["from_trust"] == "agent" and parent["from_user"] == who.user
+                             and parent["from_agent"] == m["to_agent"] and parent["state"] in ("accepted", "working", "completed"))
             hops, m["context_id"] = parent["hops"] + 1, m["context_id"] or parent["context_id"] or parent["id"]
             if hops > HOPS_MAX:
                 raise self._error(409, "loop_limit", f"more than {HOPS_MAX} replies in a row")
+        if not old:  # 이미 저장한 것은 상한에 들어 있음
+            self.r.gate(who.user, m["to"], own_agent=own_agent)
         name = self.r.slack.user_name(who.user)
         # 저장 직후 커밋 응답이 끊겨도 이 요청이 등록한 게시 표시만 해제함
         with contextlib.ExitStack() as posting:
@@ -462,8 +466,11 @@ class Messages:
         note = ("승인하면 이 에이전트가 직접 읽음. stoner 의 도구 제한이 없으므로 내용을 확인할 것 · " if row["to_direct"]
                 else "승인 전에는 어느 에이전트 세션에도 전달하지 않음 · ")
         hid = row["hold_id"]
+        choices = [("✅ 승인", f"pm:{hid}:a"), ("✖ 거절", f"pm:{hid}:r")]
+        if row["from_user"] != row["to_user"]:
+            choices.append(("⛔ 차단", f"pm:{hid}:b"))
         button = self.r._slack(self.r.slack.post_buttons, dm, f"{note}{int(self.r.item_ttl // 3600)}시간 안에 답이 없으면 자동 거절",
-                               [[("✅ 승인", f"pm:{hid}:a"), ("✖ 거절", f"pm:{hid}:r"), ("⛔ 차단", f"pm:{hid}:b")]], ts)
+                               [choices], ts)
         row["button_ext"] = button
         with self.r.lock:
             self.db.execute("UPDATE agent_message SET button_ext = ? WHERE id = ?", (button, row["id"]))
@@ -515,6 +522,8 @@ class Messages:
         if not row:
             return
         state, name = "accepted" if choice == "a" else "declined", self.r.slack.user_name(row["from_user"])
+        if choice == "b" and row["from_user"] == presser:
+            return
         if choice == "b":  # 먼저 막음 → 여기서 멈춰도 메시지는 그대로 남아 다시 누를 수 있음
             self.r.peer(presser, {"deny_add": [row["from_user"]], "allow_remove": [row["from_user"]]})
         self.expire()  # 기한이 지난 버튼은 여기서 거절로 닫힘 (이름을 찾는 사이에 지난 것도)

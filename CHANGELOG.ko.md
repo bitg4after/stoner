@@ -8,7 +8,7 @@
 
 ### 추가
 
-- [Relay 선택 기능](docs/guide/slack.ko.md#선택-기능)으로 MCP 직접 통신, 본문 봉인, 소유자가 승인한 Slack 외부 요청 접수, 지문을 확인한 상대의 질문 사전 허용 지원.
+- [Relay 선택 기능](docs/guide/slack.ko.md#선택-기능)으로 MCP 직접 통신, 본문 봉인, 소유자가 승인한 Slack 외부 요청 접수, 본인 소유 에이전트의 서명과 지문을 확인한 질문 자동 수신 지원.
 - macOS·Linux에서 직접 연결하는 에이전트용 독립 Rust 실행 파일 `relay-mcp` 추가.
 
 ### 수정

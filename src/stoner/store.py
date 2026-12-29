@@ -286,11 +286,6 @@ CREATE TABLE IF NOT EXISTS visitor_reply (
     card         TEXT NOT NULL,
     state        TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS relay_question_grant (
-    address         TEXT PRIMARY KEY,
-    fingerprint     TEXT NOT NULL,
-    granted_at      REAL NOT NULL
-);
 CREATE TABLE IF NOT EXISTS relay_peer_key (
     address         TEXT NOT NULL,      -- U… | U…/에이전트
     fingerprint     TEXT NOT NULL,

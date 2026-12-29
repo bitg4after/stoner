@@ -9,8 +9,6 @@ from stoner import i18n, relay_trust, store
 from stoner.channels import ChannelError
 
 _EN = {
-    "지문을 확인한 상대의 새 질문만 사전 허용. 답장은 별도 확인": "Allow new questions from a verified sender. Replies still need confirmation",
-    "이 PC 승인과 상대 지문 확인 필요": "Local approval and a verified peer key required",
     "사람 간 메시지의 키 대조·에이전트 주소·승인 위치 (relay)":
         "messages between people: key checks, agent addresses, where to approve (relay)",
     "내 키 지문 보기 (상대에게 직접 보냄)": "show my key fingerprint (send it to them directly)",
@@ -79,9 +77,6 @@ def add_parser(sub) -> None:
     u = s.add_parser("untrust", help=t("상대의 키를 폐기 (새 지문을 대조할 때까지 안 받음)"))
     u.add_argument("address", metavar="ID[/AGENT]")
     s.add_parser("keys", help=t("고정한 상대 키 보기"))
-    q = s.add_parser("questions", help=t("지문을 확인한 상대의 새 질문만 사전 허용. 답장은 별도 확인"))
-    q.add_argument("address", metavar="ID[/AGENT]")
-    q.add_argument("action", choices=["allow", "revoke"])
     ap = s.add_parser("approval", help=t("받은 요청을 승인하는 곳 보기·바꾸기"))
     ap.add_argument("place", nargs="?", choices=["relay", "local"])
     st = s.add_parser("status", help=t("보낸·받은 메시지의 처리 상태"))
@@ -125,13 +120,8 @@ def _run(conn, args) -> None:
         if not rows:
             print(t("고정한 키 없음"))
         return
-    if args.peer_cmd in ("verify", "untrust", "questions") and not ADDRESS_RE.fullmatch(args.address):
+    if args.peer_cmd in ("verify", "untrust") and not ADDRESS_RE.fullmatch(args.address):
         raise SystemExit(t("주소는 Slack ID 또는 Slack ID/에이전트 이름: {addr}", addr=args.address))
-    if args.peer_cmd == "questions":
-        if not relay_trust.questions(conn, args.address, args.action == "allow", now):
-            raise SystemExit(t("이 PC 승인과 상대 지문 확인 필요"))
-        print(f"{args.address} question: {args.action}")
-        return
     if args.peer_cmd == "untrust":  # relay 없이도 됨 (relay 가 뚫렸을 때 쓰는 명령)
         print(t("폐기함: {addr} 의 키 {n}개 — 새 지문을 대조할 때까지 이 상대의 글을 받지 않음", addr=args.address,
                 n=relay_trust.untrust(conn, args.address, now)))

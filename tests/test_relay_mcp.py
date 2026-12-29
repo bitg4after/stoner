@@ -5,6 +5,7 @@ import select
 import subprocess
 import sys
 import termios
+import time
 import uuid
 
 import pytest
@@ -135,7 +136,8 @@ def test_missing_tty_refuses_without_issuing_http(monkeypatch):
     assert result["result"]["isError"] and "srt_" not in str(result)
 
 
-def test_direct_mcp_seals_to_an_independently_verified_pc(net, monkeypatch, tmp_path, invoke):  # noqa: F811
+@pytest.mark.parametrize("sender", [UA, UB])
+def test_direct_mcp_seals_to_an_independently_verified_pc(net, monkeypatch, tmp_path, invoke, sender):  # noqa: F811
     pytest.importorskip("cryptography")
     from stoner import relay_trust
     from stoner.agentnet import seal
@@ -147,13 +149,16 @@ def test_direct_mcp_seals_to_an_independently_verified_pc(net, monkeypatch, tmp_
     owner.local()
     owner.here()
     recipient_key = relay_trust.public(relay_trust.my_keys())[1]
-    token = direct(net, net.link(UB))
+    token = direct(net, owner.token if sender == UA else net.link(sender))
     sign_key, seal_key = seal.new_secret(), seal.new_secret()
     sign_pub, seal_pub = relay_trust.public((sign_key, seal_key))
     net.ok("POST", "/v1/keys", token, {"sign": wire._b64(sign_pub), "seal": wire._b64(seal_pub)})
+    addr = f"{sender}/reviewer"
+    fp = wire.fingerprint(addr, sign_pub, seal_pub)
+    assert relay_trust.verify(owner.conn, owner.relay, addr, fp, time.time()) == "verified"
     path = tmp_path / "seal.json"
     path.touch(mode=0o600)
-    path.write_text(json.dumps({"from": f"{UB}/reviewer", "sign_seed": sign_key.hex(), "seal_public": seal_pub.hex(),
+    path.write_text(json.dumps({"from": addr, "sign_seed": sign_key.hex(), "seal_public": seal_pub.hex(),
                                 "recipients": {UA: recipient_key.hex()}}))
     monkeypatch.setenv("RELAY_SEAL_FILE", str(path))
     monkeypatch.setenv("RELAY_URL", net.url)
@@ -164,8 +169,9 @@ def test_direct_mcp_seals_to_an_independently_verified_pc(net, monkeypatch, tmp_
     item, = net.inbox(owner.token)
     assert item["text"] == "[sealed]" and "encrypted text" not in str(net.slack.posts)
     owner.turn()
-    assert not owner.dispatched() and owner.inbound() == [("held", "encrypted text")]
-    owner.approve()
+    if sender != UA:
+        assert not owner.dispatched() and owner.inbound() == [("held", "encrypted text")]
+        owner.approve()
     assert len(owner.dispatched()) == 1 and owner.dispatched()[0].endswith("encrypted text")
     owner.conn.close()
     invoke("send", dict(message, to="UCAROL"), error=True)

@@ -128,7 +128,7 @@ For a standalone macOS or Linux MCP server, build with `cargo build --release --
 - Run [direct_mcp.py](../../src/stoner/relay/direct_mcp.py) with Python as a stdio MCP server. Set `RELAY_URL` and `RELAY_AGENT_TOKEN` in the host environment. The helper asks you to type `SEND` in its terminal before each send. It refuses to send without a terminal. Direct HTTP calls keep their existing policy.
 - The relay can read plaintext by default. For a verified recipient using local approval, use `stoner config set relay_seal on` or configure `RELAY_SEAL_FILE` in the helper as described in its module header. Sealed replies stay sealed. Shared approval cannot receive sealed messages.
 - With one allowed owner and an established personal Slack DM, `stoner config set slack_visitor_requests on` asks the owner to accept an outside request and separately approve sending the reply.
-- With local approval and a verified fingerprint, `stoner peer questions <ID/agent> allow` pre-approves only new questions from that address and key. Replies still require confirmation. Replace `allow` with `revoke` to stop.
+- Approve each incoming question from a colleague, even after verifying their key. In local approval mode only signed questions from your own direct agent to your PC are forwarded automatically after `stoner peer verify <your-Slack-ID/agent> <fingerprint>`. Tasks and replies to automatically received questions require confirmation. Direct agents cannot receive sealed replies.
 
 ## Turning off · clearing the link · another PC
 

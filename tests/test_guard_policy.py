@@ -285,14 +285,6 @@ def test_preview_and_hook_use_the_same_rules(sessions):
                 assert out["permissionDecision"] == d.verdict and d.reason in out["permissionDecisionReason"]
 
 
-@pytest.mark.parametrize("action", ["allow", "revoke"])
-def test_question_grant_requires_confirmation_in_marked_session(sessions, action):
-    command = f"stoner peer questions UALICE {action}"
-    assert _verdict("marked", command) == guard.ASK
-    assert policy().evaluate(command, "/repo", "marked").verdict == guard.ASK
-    assert _verdict("plain", command) is None
-
-
 def test_table_allow_is_not_an_auto_approval(sessions):
     """표의 allow(반대 없음)와 읽기 전용 빠른 경로의 allow(자동 승인)는 다름. 표시 없는 세션에서도 언급은 hook 출력 없음
     (사용자 권한 확인을 건너뛰지 않음). 자동 승인은 빠른 경로(readonly)만."""
@@ -536,12 +528,6 @@ def native(sandbox):
 def test_native_hook_matches_python_for_marked_sessions(native, command):
     run, work = native
     assert run("marked", command) == _verdict("marked", command, str(work))
-
-
-@pytest.mark.parametrize("action", ["allow", "revoke"])
-def test_native_question_grant_requires_confirmation(native, action):
-    run, _ = native
-    assert run("marked", f"stoner peer questions UALICE {action}") == guard.ASK
 
 
 SENSITIVE = ["cat notes.txt", "cat ../h/app/data/db.sqlite"]

@@ -205,8 +205,6 @@ def rows(conn, addr: str | None = None) -> list[tuple]:
 
 
 def _set(conn, addr: str, fp: str, state: str, now: float) -> None:
-    if state != "verified":
-        conn.execute("DELETE FROM relay_question_grant WHERE address = ? AND fingerprint = ?", (addr, fp))
     conn.execute("UPDATE relay_peer_key SET state = ?, changed_at = ? WHERE address = ? AND fingerprint = ?", (state, now, addr, fp))
 
 
@@ -251,32 +249,24 @@ def verify(conn, ch, addr: str, given: str, now: float) -> str:
 def untrust(conn, addr: str, now: float) -> int:
     """이 상대의 지금까지 키를 모두 폐기 (다시 안 받음). 새 지문을 대조하면 새 키로만 풀림."""
     with conn:
-        conn.execute("DELETE FROM relay_question_grant WHERE address = ?", (addr,))
         return conn.execute("UPDATE relay_peer_key SET state = 'revoked', changed_at = ? WHERE address = ? AND state != 'revoked'",
                             (now, addr)).rowcount
 
 
-def questions(conn, addr: str, allow: bool, now: float) -> bool:
-    """수신 허용은 검증한 지문에 한정. 다른 키에 승계하지 않음."""
-    with conn:
-        if not allow:
-            conn.execute("DELETE FROM relay_question_grant WHERE address = ?", (addr,))
-            return True
-        conn.execute("BEGIN IMMEDIATE")
-        if not local_approval(conn):
-            return False
-        return conn.execute("INSERT OR REPLACE INTO relay_question_grant SELECT address, fingerprint, ? FROM relay_peer_key "
-                            "WHERE address = ? AND state = 'verified'", (now, addr)).rowcount == 1
-
-
-def _allowed_question(conn, ref: str) -> bool:
-    return local_approval(conn) and conn.execute(
-        "SELECT 1 FROM relay_message r JOIN relay_question_grant g ON g.address = r.address AND g.fingerprint = r.key_fp "
-        "JOIN relay_peer_key k ON k.address = g.address AND k.fingerprint = g.fingerprint AND k.state = 'verified' "
+def _own_question(conn, ref: str) -> bool:
+    """본인 PC에서 검증한 본인 소유 에이전트의 서명된 질문만 자동 수신."""
+    from stoner import ingress
+    owners = ingress.allowed_users(conn, ingress.LANE)
+    if not local_approval(conn) or len(owners) != 1:
+        return False
+    owner, = owners
+    return conn.execute(
+        "SELECT 1 FROM relay_message r JOIN relay_peer_key k ON k.address = r.address AND k.fingerprint = r.key_fp "
         "JOIN inbound i ON i.external_id = r.ref AND i.channel = 'relay' AND i.status = 'held' AND i.peer = 1 "
         "WHERE r.direction = 'in' AND r.ref = ? AND r.route = 'local' AND r.kind = 'question' AND r.refused IS NULL "
-        "AND r.relay_id IS NOT NULL AND r.round IS NOT NULL AND r.card IS NULL AND r.created_at > g.granted_at",
-        (ref,)).fetchone() is not None
+        "AND r.relay_id IS NOT NULL AND r.round IS NOT NULL AND r.card IS NULL AND k.state = 'verified' "
+        "AND i.author_id = ? AND instr(r.address, '/') > 0",
+        (ref, owner)).fetchone() is not None
 
 
 # ---------- 받기 ----------
@@ -516,14 +506,14 @@ def _permanent(e: ChannelError) -> bool:
 
 def _settle(conn, ch, relay, now: float, log) -> None:
     """주 채널에서 승인할 글: 사용자가 [승인] 을 누른 것은 relay 에서 이 PC 의 승인으로 확정한 뒤 전달하고 (거뒀거나 만료됐거나 다른 PC 로
-    옮겨 간 글, 두 번 전달을 막음), 키가 폐기되거나 기한이 지난 글은 닫음. relay 의 답만으로는 승인되지 않음 — 누른 기록이 있어야 함."""
+    옮겨 간 글, 두 번 전달을 막음), 키가 폐기되거나 기한이 지난 글은 닫음. 본인 소유 에이전트의 검증된 질문 외에는 승인 버튼 기록 필요."""
     from stoner import ingress, peer
     for ref, relay_id, round_, approved_at, card_thread, card in conn.execute(
             "SELECT r.ref, r.relay_id, r.round, r.approved_at, r.card_thread, r.card FROM relay_message r JOIN inbound i ON i.external_id = r.ref "
             "AND i.peer = 1 WHERE r.direction = 'in' AND r.route = 'local' AND i.status = ? ORDER BY r.created_at", (peer.HELD,)).fetchall():
         gone = _redelivered(conn, ref)
         why = t("다시 배달됨 → 새로 올라온 승인 글에서 처리") if gone else stale(conn, ref, now)
-        if not why and not approved_at and not _allowed_question(conn, ref):
+        if not why and not approved_at and not _own_question(conn, ref):
             continue
         if not why and relay_id:
             if now < _retry_at.get(ref, 0):
@@ -543,8 +533,8 @@ def _settle(conn, ch, relay, now: float, log) -> None:
             if not why and (gone := _redelivered(conn, ref)):
                 why = t("다시 배달됨 → 새로 올라온 승인 글에서 처리")
             why = why or stale(conn, ref, now)
-            if not why and not approved_at and not _allowed_question(conn, ref):
-                # relay 응답을 기다리는 동안 허용을 거둔 경우 다시 개인 앱에서 승인받음.
+            if not why and not approved_at and not _own_question(conn, ref):
+                # relay 응답을 기다리는 동안 소유자 설정이 바뀐 경우 다시 개인 앱에서 승인받음.
                 continue
             if why:
                 text = close(conn, ref, why)
@@ -566,12 +556,13 @@ def _shared(ch) -> bool:
 
 def _notify(conn, ch, now: float) -> None:
     from stoner import ingress, peer
+    owners = ingress.allowed_users(conn, ingress.LANE)
     thread, card = ingress.default_thread(conn, ch.name), None
     if not thread or not getattr(ch, "send_buttons", None):
         return
     # 승인 글을 올린 뒤 대화 창구를 바꿨으면(card_thread 가 다름) 지금 창구에 다시 올림 — 옛 창구의 버튼은 더 받지 않음
     waiting = conn.execute(
-        "SELECT r.ref, r.sender, r.to_agent, r.kind, r.refused, i.text, i.author_name FROM relay_message r "
+        "SELECT r.ref, r.sender, r.to_agent, r.kind, r.refused, i.text, i.author_name, i.author_id FROM relay_message r "
         "JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 WHERE r.direction = 'in' "
         "AND ((r.notified_at IS NULL AND r.refused IS NOT NULL) OR (i.status = ? AND r.route = 'local' AND r.approved_at IS NULL "
         "AND COALESCE(r.card_thread, '') <> ?)) ORDER BY r.created_at", (peer.HELD, thread)).fetchall()
@@ -585,7 +576,7 @@ def _notify(conn, ch, now: float) -> None:
             ch.reply(thread, t("📥 이 PC 에서 승인할 요청 {n}건이 있음. 지금 대화 창구가 공유 relay 뿐이라 본문과 버튼을 올리지 않음 → "
                                "개인 앱이나 Telegram 을 연결하면 그쪽에 승인 글이 뜸", n=len(kept)), None)
             _shared_told.update(kept)
-    for ref, sender, to_agent, kind, refused, text, name in waiting:
+    for ref, sender, to_agent, kind, refused, text, name, uid in waiting:
         if refused:
             told = conn.execute("SELECT 1 FROM relay_message WHERE direction = 'in' AND sender = ? AND refused = ? AND notified_at > ?",
                                 (sender, refused, now - NOTICE_SEC)).fetchone()
@@ -599,7 +590,7 @@ def _notify(conn, ch, now: float) -> None:
             head += [f"{t('종류')}: {t(kind)}"] if kind else []
             # 안 보고 승인하면 승인이 뜻이 없음 → 본문을 보임 (토큰 모양은 가림)
             card = ingress.post_confirm(ch, thread, "\n".join(head), channels.redact(text), t("(위 글이 받은 메시지 전체)"),
-                                        peer.hold_notice(sender, ref)[1])
+                                        peer.hold_notice(sender, ref, can_block=uid not in owners)[1])
         with conn:
             conn.execute("UPDATE relay_message SET notified_at = ?, card_thread = ?, card = ? WHERE direction = 'in' AND ref = ?",
                          (now, thread, None if refused else card, ref))
