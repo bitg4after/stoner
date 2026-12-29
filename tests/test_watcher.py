@@ -397,7 +397,8 @@ def test_source_that_left_discovery_starts_over(monkeypatch):
     assert failures["jira"][0] == 1 and not messages(store.connect())
 
 
-@pytest.mark.parametrize("case", ["on", "off", "thread", "dm", "error", "missing", "parent", "default", "many"])
+@pytest.mark.parametrize("case", ["on", "off", "thread", "dm", "error", "missing", "parent", "default", "many",
+                                  "mpim", "unknown_group", "group_channel", "flagged_mpim"])
 def test_slack_mention_context_is_local_links_only(monkeypatch, case):
     from stoner.channels import ChannelError
 
@@ -407,8 +408,10 @@ def test_slack_mention_context_is_local_links_only(monkeypatch, case):
         monkeypatch.setenv("STONER_WATCH_SLACK_CONTEXT", "off" if case == "off" else "on")
     monkeypatch.setattr(keychain, "get", lambda _: None)
     old = {"account": "T:U", "start": NOW, "until": NOW, "seen": {}, "threads": {}}
-    channel = "D1" if case == "dm" else "C1"
+    channel = "D1" if case == "dm" else "G1" if case in ("mpim", "unknown_group", "group_channel") else "C1"
     mention = {"channel": {"id": channel}, "user": "A", "ts": f"{NOW+2}.000001", "text": "<@U> secret"}
+    if case in ("mpim", "flagged_mpim", "group_channel"):
+        mention["channel"]["is_mpim"] = case != "group_channel"
     if case == "thread":
         mention["permalink"] = "https://example.org/?thread_ts=123"
     history = []
@@ -423,7 +426,7 @@ def test_slack_mention_context_is_local_links_only(monkeypatch, case):
             return {"messages": {"matches": matches if params["query"].startswith("<@U>") else []}}
         assert method == "conversations.history"
         history.append(params)
-        assert params["channel"] == "C1" and params["limit"] <= 15
+        assert params["channel"] == channel and params["limit"] <= 15
         assert NOW <= float(params["oldest"]) and float(params["latest"]) <= NOW + 5
         if case == "error":
             raise ChannelError("secret")
@@ -436,6 +439,6 @@ def test_slack_mention_context_is_local_links_only(monkeypatch, case):
     assert len(lines) == (2 if case == "many" else 1) and "secret" not in repr((lines, state))
     prefix = f"https://example.slack.com/archives/{channel}/p"
     assert f"{prefix}{NOW+2}000001" in lines[0]
-    assert all((f"{prefix}{NOW+i}000001" in lines[0]) == (case in ("on", "many")) for i in (1, 3))
+    assert all((f"{prefix}{NOW+i}000001" in lines[0]) == (case in ("on", "many", "group_channel")) for i in (1, 3))
     assert watcher.slack(state, NOW + 6)[1] == []
-    assert len(history) == int(case in ("on", "error", "missing", "parent", "many"))
+    assert len(history) == int(case in ("on", "error", "missing", "parent", "many", "group_channel"))

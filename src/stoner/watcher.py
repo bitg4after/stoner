@@ -346,7 +346,9 @@ def slack(old, now, *, digest=False):
             lines.append((key if dm else url, url, f"{kind} · {text[:2000]}", dm))
         else:
             suffix = ""
-            if (context and kind == "mention" and not dm and channel.startswith(("C", "G"))
+            # G identifiers may also refer to group DMs. Require explicit channel evidence there.
+            mpim = msg.get("channel", {}).get("is_mpim", not channel.startswith("C"))
+            if (context and kind == "mention" and not dm and mpim is False and channel.startswith(("C", "G"))
                     and not msg.get("thread_ts") and not msg.get("reply_count")
                     and "thread_ts=" not in (msg.get("permalink") or "")):
                 context = False  # at most one additional history request per poll
