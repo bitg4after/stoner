@@ -1,4 +1,10 @@
 import json
+import os
+import pty
+import select
+import subprocess
+import sys
+import termios
 import uuid
 
 import pytest
@@ -7,13 +13,87 @@ from stoner.relay import direct_mcp as relay_mcp
 from tests.test_relay_agents import UA, UB, direct, net  # noqa: F401
 
 
-def invoke(name, args):
-    result = relay_mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})["result"]
-    assert not result.get("isError")
-    return json.loads(result["content"][0]["text"])
+@pytest.fixture
+def rust_binary():
+    if not (path := os.environ.get("RELAY_MCP_BIN")):
+        pytest.skip("set RELAY_MCP_BIN to the standalone Rust binary")
+    return path
 
 
-def test_direct_mcp_inbox_and_confirmation(net, monkeypatch):  # noqa: F811
+def test_rust_protocol_and_missing_terminal(rust_binary, net):  # noqa: F811
+    net.link(UA)
+    token = direct(net, net.link(UB))
+    env = {"RELAY_URL": net.url, "RELAY_AGENT_TOKEN": token, "PATH": ""}
+    msg = {"id": str(uuid.uuid4()), "to": UA, "kind": "question", "text": "안녕"}
+    requests = [{"jsonrpc": "2.0", "id": i, "method": method}
+                for i, method in enumerate(["initialize", "ping", "tools/list", "unknown"])]
+    requests.append({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    before = len(net.slack.posts)
+    for args in (msg, dict(msg, approved=True)):
+        requests.append({"jsonrpc": "2.0", "id": len(requests), "method": "tools/call",
+                         "params": {"name": "send", "arguments": args}})
+    lines = "".join(json.dumps(req) + "\n" for req in requests)
+    result = subprocess.run([rust_binary], input=lines, capture_output=True, text=True, env=env,
+                            timeout=5, check=True, start_new_session=True)
+    assert token not in result.stdout + result.stderr
+    responses = [json.loads(line) for line in result.stdout.splitlines()]
+    assert responses[:4] == [relay_mcp.handle(req) for req in requests[:4]]
+    assert len(responses) == 6 and all(r["result"]["isError"] for r in responses[4:])
+    assert len(net.slack.posts) == before
+
+
+@pytest.fixture(params=["python", "rust"])
+def invoke(request, monkeypatch):
+    # Start on first call, after the test has set up its temporary relay and keys.
+    process = None
+    if request.param == "rust":
+        binary = request.getfixturevalue("rust_binary")
+        master, slave = pty.openpty()
+        attr = termios.tcgetattr(slave)
+        attr[3] &= ~termios.ECHO
+        termios.tcsetattr(slave, termios.TCSANOW, attr)
+
+    def call(name, args, *, approve=True, error=False):
+        nonlocal process
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+        if request.param == "python":
+            monkeypatch.setattr(relay_mcp, "confirm", lambda preview: approve and preview == args)
+            result = relay_mcp.handle(req)["result"]
+        else:
+            if process is None:
+                # Give the child a controlling terminal separate from the MCP pipes.
+                setup = ("import os, sys, fcntl, termios; "
+                         "fcntl.ioctl(int(sys.argv[1]), termios.TIOCSCTTY, 0); os.execv(sys.argv[2], sys.argv[2:])")
+                process = subprocess.Popen([sys.executable, "-c", setup, str(slave), binary], start_new_session=True,
+                                           pass_fds=(slave,), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            process.stdin.write(json.dumps(req).encode() + b"\n")
+            process.stdin.flush()
+            if name == "send":
+                prompt = b""
+                while b"Type SEND to confirm:" not in prompt:
+                    assert select.select([master], [], [], 5)[0], prompt
+                    prompt += os.read(master, 4096)
+                assert args["id"].encode() in prompt
+                os.write(master, b"SEND\n" if approve else b"cancel\n")
+            assert select.select([process.stdout], [], [], 5)[0]
+            result = json.loads(process.stdout.readline())["result"]
+        assert bool(result.get("isError")) == error
+        if error:
+            return
+        return json.loads(result["content"][0]["text"])
+
+    yield call
+    if request.param == "rust":
+        try:
+            if process:
+                process.stdin.close()
+                assert process.wait(timeout=5) == 0
+        finally:
+            os.close(slave)
+            os.close(master)
+
+
+def test_direct_mcp_inbox_and_confirmation(net, monkeypatch, invoke):  # noqa: F811
     owner = net.link(UA)
     monkeypatch.setenv("RELAY_URL", net.url)
     monkeypatch.setenv("RELAY_AGENT_TOKEN", direct(net, net.link(UB)))
@@ -23,10 +103,8 @@ def test_direct_mcp_inbox_and_confirmation(net, monkeypatch):  # noqa: F811
     net.press(UB, "a")
     assert invoke("inbox", {})["items"][0]["text"] == "hello"
     reply = {"id": str(uuid.uuid4()), "to": UA, "kind": "reply", "reply_to": mid, "text": "안녕"}
-    monkeypatch.setattr(relay_mcp, "confirm", lambda args: False)
     count = len(net.slack.posts)
-    assert invoke("send", reply) == {"sent": False} and len(net.slack.posts) == count
-    monkeypatch.setattr(relay_mcp, "confirm", lambda args: args == reply)
+    assert invoke("send", reply, approve=False) == {"sent": False} and len(net.slack.posts) == count
     assert invoke("send", reply)["state"] == "held"
     assert invoke("send", reply)["state"] == "held"
     assert not net.inbox(owner)
@@ -57,7 +135,7 @@ def test_missing_tty_refuses_without_issuing_http(monkeypatch):
     assert result["result"]["isError"] and "srt_" not in str(result)
 
 
-def test_direct_mcp_seals_to_an_independently_verified_pc(net, monkeypatch, tmp_path):  # noqa: F811
+def test_direct_mcp_seals_to_an_independently_verified_pc(net, monkeypatch, tmp_path, invoke):  # noqa: F811
     pytest.importorskip("cryptography")
     from stoner import relay_trust
     from stoner.agentnet import seal
@@ -80,7 +158,6 @@ def test_direct_mcp_seals_to_an_independently_verified_pc(net, monkeypatch, tmp_
     monkeypatch.setenv("RELAY_SEAL_FILE", str(path))
     monkeypatch.setenv("RELAY_URL", net.url)
     monkeypatch.setenv("RELAY_AGENT_TOKEN", token)
-    monkeypatch.setattr(relay_mcp, "confirm", lambda args: True)
     message = {"to": UA, "id": str(uuid.uuid4()), "kind": "question", "text": "encrypted text"}
     assert invoke("send", message)["state"] == "held"
     assert invoke("send", message)["state"] == "held"
@@ -91,5 +168,4 @@ def test_direct_mcp_seals_to_an_independently_verified_pc(net, monkeypatch, tmp_
     owner.approve()
     assert len(owner.dispatched()) == 1 and owner.dispatched()[0].endswith("encrypted text")
     owner.conn.close()
-    with pytest.raises(KeyError):
-        relay_mcp.call("send", dict(message, to="UCAROL"))
+    invoke("send", dict(message, to="UCAROL"), error=True)

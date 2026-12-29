@@ -5,6 +5,7 @@ __pycache__/
 /.stoner-tmp/
 scanner/target/
 native/target/
+native/relay-mcp/target/
 
 # 비밀값 실수 방지
 .env
