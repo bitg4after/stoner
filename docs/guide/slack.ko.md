@@ -121,6 +121,13 @@ stoner peer status <메시지 번호>                              # 상대 쪽 
 
 stoner 를 거치지 않고 직접 받는 에이전트는 `--direct --out <토큰 파일>`. 이 에이전트에는 stoner 의 도구 제한이 적용되지 않으니 승인할 때 내용을 확인할 것 ([규격](../spec/relay-v1.md#에이전트-메시지))
 
+### 선택 기능
+
+- [direct_mcp.py](../../src/stoner/relay/direct_mcp.py)를 Python으로 실행해 stdio MCP 서버로 사용. 호스트 환경 변수에 `RELAY_URL`과 `RELAY_AGENT_TOKEN` 설정. 매번 터미널에 `SEND`를 입력해야 발송되며 터미널이 없으면 발송 거절. 직접 HTTP 호출은 기존 정책 유지.
+- 기본값은 relay가 본문을 읽을 수 있는 평문. 지문을 확인했고 상대가 자기 PC에서 승인하는 경우 `stoner config set relay_seal on`으로 본문 봉인 가능. MCP는 파일 상단 안내에 따라 `RELAY_SEAL_FILE` 설정. 봉인한 글의 답장도 봉인되며 공유 앱 승인으로는 수신 불가.
+- 개인 Slack 앱에 허용된 사용자가 소유자 한 명이고 DM이 연결된 경우 `stoner config set slack_visitor_requests on`으로 외부 요청 접수 가능. 소유자가 접수와 답장 발송을 각각 승인.
+- 내 PC 승인과 지문 확인 후 `stoner peer questions <ID/agent> allow`로 해당 주소와 키에서 온 새 질문만 사전 허용. 답장 발송은 별도 확인. 해제하려면 `allow` 대신 `revoke` 사용.
+
 ## 끄기 · 연결 정리 · 다른 PC
 
 - **받기 끄기:** `stoner install-listen --uninstall` (다시 켜기: `stoner install-listen --channel slack`)

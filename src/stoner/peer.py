@@ -19,6 +19,7 @@ APPROVED_HEADER = (
 SENT_NOTICE = "📨 {to} 에게 보냄 — 받는 사람이 [승인] 을 눌러야 그 사람 dispatcher 로 감 (24시간 안에 답이 없으면 자동 거절)"
 
 _EN = {
+    "[질문 수신만 사전 허용. 답장 발송은 별도 확인]": "[Only incoming questions pre-approved. Confirm before sending a reply]",
     "📨 {name} 의 요청 — 승인 전에는 어느 에이전트 세션에도 전달하지 않음":
         "📨 Request from {name} — not passed to any agent session until you approve",
     "✅ 승인 → dispatcher": "✅ Approve → dispatcher",
@@ -107,13 +108,17 @@ def legacy_approved_body(name: str, uid: str, text: str, body: str) -> bool:
     return False
 
 
-def deliver_approved(conn, channel: str, name: str, uid: str, text: str, now: float, dispatcher: str) -> str:
+def deliver_approved(conn, channel: str, name: str, uid: str, text: str, now: float, dispatcher: str,
+                     *, question_only: bool = False) -> str:
     """사용자가 승인한 다른 사람의 요청을 dispatcher 우편함으로. 원문 작성자가 사용자가 아님을 머리에 붙임."""
+    if question_only:
+        text = t("[질문 수신만 사전 허용. 답장 발송은 별도 확인]") + "\n" + text
     body = t(APPROVED_HEADER, name=one_line(name), uid=uid) + "\n" + text
     msg_id = mailbox.send(conn, kind="handoff", sender=mailbox.EXTERNAL_PREFIX + channel, to_type="role",
                           to_value=dispatcher, body=body, now=now, priority="wake", external_ok=True,
                           body_limit=len(body))  # 승인 화면에서 본 본문이 머리줄 길이만큼 잘리지 않게
-    guard.mark_message(conn, msg_id, uid)
+    # 주소 자체를 세션에 부여하면 answers()가 발송 확인까지 생략함.
+    guard.mark_message(conn, msg_id, "question:" + uid if question_only else uid)
     return msg_id
 
 
@@ -123,7 +128,8 @@ def approve(conn, ref: str, now: float, dispatcher: str) -> str:
     channel, uid, name, text = conn.execute("SELECT channel, author_id, author_name, text FROM inbound "
                                             "WHERE external_id = ? AND status = ? AND peer = 1", (ref, HELD)).fetchone()
     h = relay_trust.held(conn, ref)
-    msg_id = deliver_approved(conn, channel, name or uid, h["address"] if h else uid, relay_trust.context(conn, ref) + text, now, dispatcher)
+    msg_id = deliver_approved(conn, channel, name or uid, h["address"] if h else uid, relay_trust.context(conn, ref) + text, now, dispatcher,
+                              question_only=bool(h and h["route"] == "local" and h["approved_at"] is None))
     conn.execute("UPDATE inbound SET status = 'routed', message_id = ? WHERE channel = ? AND external_id = ?", (msg_id, channel, ref))
     return t("✅ 승인함 → dispatcher #{id}", id=msg_id)
 

@@ -1052,3 +1052,109 @@ def test_mode_changed_keeps_pending_outbound(pcs, monkeypatch):
     with pytest.raises(ChannelError):
         quicksend.QuickSend(b.conn, ch)._send(time.monotonic() + 1)
     assert not posts and len(list(ingress.outbound_due(b.conn, "slack", time.time()))) == 1
+
+
+def test_only_verified_new_questions_can_skip_the_receipt_card(pcs):
+    a, b = pcs
+    a.say(UB, "old")
+    b.turn()
+    assert not relay_trust.questions(b.conn, UA, True, time.time())
+    assert verify(b, a) == "verified"
+    assert not relay_trust.questions(a.conn, UB, True, time.time())
+    assert relay_trust.questions(b.conn, UA, True, time.time())
+    a.say(UB, "ask")
+    a.say(UB, "change", kind="handoff")
+    b.turn()
+    assert b.inbound() == [("held", "old"), ("routed", "ask"), ("held", "change")]
+    body, = b.dispatched()
+    assert "질문 수신만 사전 허용" in body
+    ref, = b.conn.execute("SELECT id FROM message WHERE sender = 'external:relay'").fetchone()
+    with b.conn:
+        b.conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('s-b', ?, 0)", (UA,))
+        mailbox.send(b.conn, kind="reply", sender="s-b", to_type="user", to_value=UA, body="answer", now=time.time(), reply_to=ref)
+    b.turn()
+    assert any(peer.SEND + ":" in button for _, buttons in b.main.posts for button in buttons)
+    assert relay_trust.questions(b.conn, UA, False, time.time())
+    a.say(UB, "after revoke")
+    b.turn()
+    assert b.inbound()[-1] == ("held", "after revoke")
+    assert guard._STONER_SELF.search("stoner peer questions UALICE allow")
+
+
+def test_revoking_while_accepting_a_question_requires_manual_confirmation(pcs, monkeypatch):
+    a, b = pcs
+    assert verify(b, a) == "verified"
+    assert relay_trust.questions(b.conn, UA, True, time.time())
+    a.say(UB, "ask")
+    send = b.relay.set_message_state
+
+    def revoke(*args):
+        relay_trust.questions(b.conn, UA, False, time.time())
+        return send(*args)
+
+    monkeypatch.setattr(b.relay, "set_message_state", revoke)
+    b.turn()
+    assert not b.dispatched()
+    assert b.inbound() == [("held", "ask")]
+    b.approve()
+    assert len(b.dispatched()) == 1
+
+
+def test_sealed_message_only_opens_locally_after_signature_check(net, pcs, monkeypatch):  # noqa: F811
+    a, b = pcs
+    with a.conn:
+        store.set_setting(a.conn, "relay_seal", "on")
+    hidden = "친구에게만 보일 본문"
+    sent = []
+    monkeypatch.setattr(a.relay, "send_peer", lambda *args: sent.append(args))
+    a.say(UB, hidden)
+    assert not b.turn() and not sent
+    assert verify(a, b) == "verified"
+    mid = a.say(UB, hidden)
+    relay_id = relay_trust.known_id(a.conn, mid)
+    request = net.inbox(b.relay._token)[0]
+    inner = json.loads(base64.urlsafe_b64decode(request["relay"]["payload"] + "=="))
+    assert "sealed" in inner and "text" not in inner
+    assert hidden not in json.dumps(request, ensure_ascii=False) and hidden not in str(net.slack.posts)
+    assert not sent and a.relay.message(relay_id)["state"] == "held"
+    b.turn()
+    assert b.inbound() == [("held", hidden)] and not b.dispatched()
+    b.approve()
+    assert b.dispatched()[0].endswith(hidden)
+
+
+def test_sealed_message_cannot_fall_back_to_plaintext(pcs, monkeypatch):
+    a, b = pcs
+    assert verify(a, b) == "verified"
+    with a.conn:
+        store.set_setting(a.conn, "relay_seal", "on")
+
+    def old(*_):
+        raise slack_relay.RelayError("relay: HTTP 404", 404, "not_found")
+
+    monkeypatch.setattr(a.relay, "send_message", old)
+    monkeypatch.setattr(a.relay, "send_peer", lambda *args: pytest.fail("plaintext fallback"))
+    mid = a.say(UB, "private")
+    assert a.conn.execute("SELECT status FROM outbound WHERE message_id = ?", (mid,)).fetchone() == ("failed",)
+
+
+def test_reply_to_a_sealed_question_requires_confirmation_and_remains_sealed(net, pcs):  # noqa: F811
+    a, b = pcs
+    a.local()
+    assert verify(a, b) == verify(b, a) == "verified"
+    with a.conn:
+        store.set_setting(a.conn, "relay_seal", "on")
+    a.say(UB, "ask")
+    b.turn()
+    b.approve()
+    ref, = b.conn.execute("SELECT id FROM message WHERE sender = 'external:relay'").fetchone()
+    with b.conn:
+        b.conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('s-b', ?, 0)", (UA,))
+        mailbox.send(b.conn, kind="reply", sender="s-b", to_type="user", to_value=UA, body="confidential", now=time.time(), reply_to=ref)
+    b.turn()
+    assert not net.inbox(a.token)
+    b.press(peer.SEND)
+    b.turn()
+    assert net.inbox(a.token)[0]["text"] == "[sealed]"
+    a.turn()
+    assert a.inbound() == [("held", "confidential")]

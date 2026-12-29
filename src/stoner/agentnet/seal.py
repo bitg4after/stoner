@@ -19,9 +19,9 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from stoner.agentnet import NetError
+from stoner.relay.wire import SEAL_V1, _key, seal as seal
 
 VERSION = "agentnet/0"
-SEAL_V1 = 1
 SIG_DOMAIN = b"agentnet/0 envelope\n"
 _RAW = serialization.Encoding.Raw, serialization.PublicFormat.Raw
 KINDS = ("event", "handoff", "reply")
@@ -140,19 +140,6 @@ def verify(env: dict, sig_pub: bytes, now: float | None = None, block_ts: int | 
             raise NetError("봉투 created_at 이 게시 블록보다 미래")
     if env.get("kind") not in KINDS:
         raise NetError(f"kind: {env.get('kind')!r}")
-
-
-def _key(shared: bytes, eph_pub: bytes, recip_pub: bytes) -> bytes:
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph_pub + recip_pub,
-                info=b"agentnet/0 seal v1").derive(shared)
-
-
-def seal(env: dict, recip_pub: bytes) -> bytes:
-    plain = json.dumps(env, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    eph = X25519PrivateKey.generate()
-    eph_pub = eph.public_key().public_bytes(*_RAW)
-    key = _key(eph.exchange(X25519PublicKey.from_public_bytes(recip_pub)), eph_pub, recip_pub)
-    return bytes([SEAL_V1]) + eph_pub + ChaCha20Poly1305(key).encrypt(b"\0" * 12, plain, b"agentnet/0 seal" + recip_pub)
 
 
 PART_MAX = 15000  # Mailbox INLINE_MAX(16384) 보다 작게

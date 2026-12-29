@@ -170,6 +170,45 @@ def test_listen_receives_both_and_one_failure_does_not_stop_the_other(server, mi
     assert [b.splitlines()[-1] for b in bodies(conn, "external:relay")] == ["요청 하나", "요청 둘", "요청 셋"]
 
 
+@pytest.mark.parametrize("failure", [
+    {"ok": False, "error": "ratelimited"},
+    {"ok": True, "messages": [], "has_more": True},
+    {"ok": True, "messages": [], "response_metadata": {"next_cursor": "older"}},
+])
+def test_personal_history_retries_all_pages_while_relay_keeps_receiving(server, mine, both, monkeypatch, failure):  # noqa: F811
+    conn, main, lane = both
+    talk(conn, mine, main, "연결 전")
+    before = ingress.get_cursor(conn, "slack")
+    missed = dm(UA, "놓친 첫 글", "1700000002.000100")
+    latest = dm(UA, "놓친 다음 글", "1700000003.000100")
+    handle = mine.handle
+    unavailable = True
+
+    def paged(method, params, auth):
+        if method != "conversations.history":
+            return handle(method, params, auth)
+        if not params.get("cursor"):
+            return {"ok": True, "messages": [latest], "response_metadata": {"next_cursor": "older"}}
+        if unavailable:
+            return failure
+        return {"ok": True, "messages": [missed], "response_metadata": {"next_cursor": ""}}
+
+    monkeypatch.setattr(mine, "handle", paged)
+    mine.sock.drop()
+    assert not ingress.step(conn, main, 0.5, **QUIET)
+    assert ingress.get_cursor(conn, "slack") == before
+    request(server, server.link(UB), "중간 요청", "env-gap")
+    _drain(conn, lane, 1)
+    relay_cursor = ingress.get_cursor(conn, "relay")
+    unavailable = False
+    mine.sock.push_event(latest, "Ev-latest")
+    _drain(conn, main, 2)
+    assert bodies(conn, "external:slack") == ["연결 전", "놓친 첫 글", "놓친 다음 글"]
+    assert [body.splitlines()[-1] for body in bodies(conn, "external:relay")] == ["중간 요청"]
+    assert json.loads(ingress.get_cursor(conn, "slack")) == {f"D{UA}": latest["ts"]}
+    assert ingress.get_cursor(conn, "relay") == relay_cursor
+
+
 def test_a_broken_lane_thread_keeps_trying(both, monkeypatch):
     stop, seen = threading.Event(), []
 
@@ -566,3 +605,45 @@ def test_lane_status_and_no_lane_by_default(server, env):  # noqa: F811
     slack_cli.devices(None, False)
     del vault[slack_relay.KEYCHAIN_RELAY]
     assert not slack_cli.lane_status(conn)[0]
+
+
+@pytest.mark.parametrize("decision", ["send", "cancel", "decline", "disabled"])
+def test_personal_app_never_replies_to_a_visitor_without_both_approvals(mine, both, decision):
+    conn, main, _ = both
+    talk(conn, mine, main)
+    if decision != "disabled":
+        with conn:
+            store.set_setting(conn, "slack_visitor_requests", "on")
+    mine.sock.push_event(dm(UB, "외부 질문", "1700000200.000120"), "E-visitor")
+    (item, result), = wait_for(lambda: ingress.step(conn, main, 1, **QUIET))
+    assert not bodies(conn, "external:visitor")
+    if decision == "disabled":
+        assert result.status == "rejected"
+        return
+    assert result.status == "visitor_held"
+    assert ingress.default_thread(conn, "slack") == f"D{UA}"
+    ingress.flush_outbound(conn, main, time.time(), **QUIET)
+    ref, card = conn.execute("SELECT ref, card FROM visitor_request").fetchone()
+    assert card.startswith(f"D{UA}:")
+    _press_mine(conn, mine, main, f"D{UA}:123.4", "visitor:accept:" + ref, "bad-card")
+    assert not bodies(conn, "external:visitor")
+    action = "decline" if decision == "decline" else "accept"
+    _press_mine(conn, mine, main, card, f"visitor:{action}:{ref}", "decide")
+    if action == "decline":
+        assert not bodies(conn, "external:visitor")
+        return
+    mid, = conn.execute("SELECT id FROM message WHERE sender='external:visitor'").fetchone()
+    assert mailbox.reply_target(conn, mid)[:2] == ("channel", "visitor")
+    with conn:
+        reply = mailbox.send(conn, sender="s", to_type="channel", to_value="visitor", kind="reply", body="세부 답변",
+                             now=time.time(), reply_to=mid)
+    ingress.flush_outbound(conn, main, time.time(), **QUIET)
+    card, = conn.execute("SELECT card FROM visitor_reply WHERE message_id=?", (reply,)).fetchone()
+    assert card.startswith(f"D{UA}:")
+    assert not [m for m in mine.methods("chat.postMessage") if m["channel"] == f"D{UB}"]
+    _press_mine(conn, mine, main, card, f"visitor:{decision}:{reply}", "reply")
+    ingress.flush_outbound(conn, main, time.time(), **QUIET)
+    _press_mine(conn, mine, main, card, f"visitor:send:{reply}", "replay")
+    ingress.flush_outbound(conn, main, time.time(), **QUIET)
+    posts = [m for m in mine.methods("chat.postMessage") if m["channel"] == f"D{UB}"]
+    assert [p["text"] for p in posts] == (["세부 답변"] if decision == "send" else [])

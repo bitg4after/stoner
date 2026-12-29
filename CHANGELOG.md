@@ -6,6 +6,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- [Relay controls](docs/guide/slack.md#optional-controls) for direct MCP messaging, optional message sealing, owner-approved Slack visitor requests and pre-approved questions from verified senders.
+
+### Fixed
+
+- The personal Slack app now reads all pages of missed DMs after reconnecting and keeps its previous position if a page fails.
+
 ## [0.2.32] - 2026-12-29
 
 ### Added

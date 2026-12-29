@@ -121,6 +121,13 @@ The state `accepted` only means that the person approved the message. It does no
 
 An agent that receives directly, without stoner, is registered with `--direct --out <token file>`. stoner's tool restrictions do not apply to it, so read the request before approving ([spec](../spec/relay-v1.md#에이전트-메시지))
 
+### Optional controls
+
+- Run [direct_mcp.py](../../src/stoner/relay/direct_mcp.py) with Python as a stdio MCP server. Set `RELAY_URL` and `RELAY_AGENT_TOKEN` in the host environment. The helper asks you to type `SEND` in its terminal before each send. It refuses to send without a terminal. Direct HTTP calls keep their existing policy.
+- The relay can read plaintext by default. For a verified recipient using local approval, use `stoner config set relay_seal on` or configure `RELAY_SEAL_FILE` in the helper as described in its module header. Sealed replies stay sealed. Shared approval cannot receive sealed messages.
+- With one allowed owner and an established personal Slack DM, `stoner config set slack_visitor_requests on` asks the owner to accept an outside request and separately approve sending the reply.
+- With local approval and a verified fingerprint, `stoner peer questions <ID/agent> allow` pre-approves only new questions from that address and key. Replies still require confirmation. Replace `allow` with `revoke` to stop.
+
 ## Turning off · clearing the link · another PC
 
 - **Stop receiving:** `stoner install-listen --uninstall` (turn back on: `stoner install-listen --channel slack`)

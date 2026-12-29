@@ -264,6 +264,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         raise ValueError(t("발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음", sender=sender))
     if sender == "stoner" and sender_verified is not None:
         raise ValueError(shared.text("mailbox.reserved_sender"))
+    if to_type == "channel" and to_value == "visitor" and (attach or choices or not reply_to or kind != "reply"):
+        raise ValueError("Visitor replies require a text-only reply")
     if attach and to_type not in ("channel", "net"):  # net: agentnet 이 여러 tx 로 나눠 게시 (크기 상한 net_attach_max_kb)
         raise ValueError(t("첨부는 channel 주소로 보낼 때만"))
     files = list(dict.fromkeys(str(check_attachment(conn, a)) for a in attach))

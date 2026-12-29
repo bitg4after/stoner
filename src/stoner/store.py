@@ -272,6 +272,25 @@ CREATE INDEX IF NOT EXISTS idx_inbound_message ON inbound(message_id);
 CREATE INDEX IF NOT EXISTS idx_inbound_reply_ext ON inbound(channel, reply_to_ext) WHERE reply_to_ext IS NOT NULL;
 -- 채널로 보낸 stoner 메시지 (to channel:<채널>)
 -- relay 에이전트 메시지 (relay_trust.py, docs/spec/relay-v1.md#서명과-키-확인). 상대의 고정한 공개키
+CREATE TABLE IF NOT EXISTS visitor_request (
+    ref          TEXT PRIMARY KEY,
+    owner        TEXT NOT NULL,
+    home         TEXT NOT NULL,
+    destination  TEXT NOT NULL,
+    card         TEXT
+);
+CREATE TABLE IF NOT EXISTS visitor_reply (
+    message_id   TEXT PRIMARY KEY,
+    ref          TEXT NOT NULL,
+    body         TEXT NOT NULL,
+    card         TEXT NOT NULL,
+    state        TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS relay_question_grant (
+    address         TEXT PRIMARY KEY,
+    fingerprint     TEXT NOT NULL,
+    granted_at      REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS relay_peer_key (
     address         TEXT NOT NULL,      -- U… | U…/에이전트
     fingerprint     TEXT NOT NULL,
@@ -870,6 +889,7 @@ MIGRATIONS = [("message", "batch_until", "REAL"), ("watchdog", "attempt_at", "RE
               # origin 을 붙인 때의 본문 해시 (memo.body_hash). 다른 경로가 본문을 바꾸면 달라져 사람 근거가 사라짐
               ("memo", "origin_hash", "TEXT"), ("reminder_create", "list_name", "TEXT NOT NULL DEFAULT ''"),
               ("inbound", "peer", "INTEGER NOT NULL DEFAULT 0"),
+              ("relay_message", "sealed", "INTEGER NOT NULL DEFAULT 0"),
               # Do not backfill from the pre-review dispatcher_handoff_id, which did not verify the original task link.
               ("assignment", "verified_dispatcher_handoff_id", "TEXT"),
               # 할 일이 waiting-user 인 동안 lease 를 멈춘 시각 (assignment.sync). 멈춘 동안 lease_until_active_tick 은 NULL

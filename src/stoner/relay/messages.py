@@ -295,6 +295,10 @@ class Messages:
             raise bad("to: a Slack user ID")
         if m["kind"] not in KINDS:
             raise bad(f"kind: {' | '.join(KINDS)}")
+        if signed and "sealed" in body:
+            if m["text"] is not None or not isinstance(body["sealed"], str) or not 0 < len(body["sealed"]) <= 36000:
+                raise bad("expected a sealed body without plaintext")
+            m["text"], m["sealed"] = "[sealed]", True
         if not isinstance(m["text"], str) or not m["text"].strip() or len(m["text"]) > TEXT_MAX:
             raise bad(f"text required, up to {TEXT_MAX} characters")
         if any(m[k] is not None and not (isinstance(m[k], str) and NAME_RE.fullmatch(m[k])) for k in ("to_agent", "from_agent")):
@@ -431,6 +435,8 @@ class Messages:
         """보류로 넣을 줄. 승인 위치·기기는 지금 설정으로 정함 → lock 안에서."""
         now = self.r.clock()
         place, device = ("relay", None) if direct else self._place(m["to"])
+        if m.get("sealed") and place != "local":
+            raise self._error(403, "local_required", "sealed messages require local approval")
         return {"id": m["id"], "digest": digest, "from_user": who.user, "from_agent": m["from_agent"],
                "from_trust": "agent" if who.agent else "claimed" if m["from_agent"] else "person",
                "to_user": m["to"], "to_agent": m["to_agent"], "to_direct": int(direct), "kind": m["kind"],
