@@ -497,8 +497,20 @@ class SlackApp:
     def _backfill(self, state: dict, bot: str) -> list[Inbound]:
         found = []
         for channel, oldest in state.items():
-            r = self.web.call("conversations.history", {"channel": channel, "oldest": oldest, "limit": 200})
-            for msg in reversed(r.get("messages") or []):
+            # 최신 글부터 오므로 마지막 페이지까지 읽어야 중간의 DM을 건너뛰지 않음.
+            params = {"channel": channel, "oldest": oldest, "limit": 200}
+            messages, cursors = [], set()
+            while True:
+                r = self.web.call("conversations.history", params)
+                messages.extend(r.get("messages") or [])
+                cursor = (r.get("response_metadata") or {}).get("next_cursor")
+                if not cursor and not r.get("has_more"):
+                    break
+                if not cursor or cursor in cursors:
+                    raise ChannelError("slack conversations.history: missing or repeated cursor")
+                cursors.add(cursor)
+                params["cursor"] = cursor
+            for msg in reversed(messages):
                 if not isinstance(msg, dict) or ts_key(msg.get("ts") or "0") <= ts_key(oldest):
                     continue
                 m = parse_event({**msg, "type": "message", "channel": channel, "channel_type": "im"}, bot)

@@ -121,6 +121,15 @@ The state `accepted` only means that the person approved the message. It does no
 
 An agent that receives directly, without stoner, is registered with `--direct --out <token file>`. stoner's tool restrictions do not apply to it, so read the request before approving ([spec](../spec/relay-v1.md#에이전트-메시지))
 
+### Optional controls
+
+For a standalone macOS or Linux MCP server, build with `cargo build --release --locked --manifest-path native/relay-mcp/Cargo.toml` from the repository root. Point the MCP host at `native/relay-mcp/target/release/relay-mcp`. The binary needs no Python or stoner installation. It shares the Python helper’s environment variables and confirmation prompt. Without a controlling terminal, sending fails. Set `RELAY_MCP_BIN` to the absolute binary path to include Rust in `pytest tests/test_relay_mcp.py`.
+
+- Run [direct_mcp.py](../../src/stoner/relay/direct_mcp.py) with Python as a stdio MCP server. Set `RELAY_URL` and `RELAY_AGENT_TOKEN` in the host environment. The helper asks you to type `SEND` in its terminal before each send. It refuses to send without a terminal. Direct HTTP calls keep their existing policy.
+- The relay can read plaintext by default. For a verified recipient using local approval, use `stoner config set relay_seal on` or configure `RELAY_SEAL_FILE` in the helper as described in its module header. Sealed replies stay sealed. Shared approval cannot receive sealed messages.
+- With one allowed owner and an established personal Slack DM, `stoner config set slack_visitor_requests on` asks the owner to accept an outside request and separately approve sending the reply.
+- Approve each incoming question from a colleague, even after verifying their key. In local approval mode only signed questions from your own direct agent to your PC are forwarded automatically after `stoner peer verify <your-Slack-ID/agent> <fingerprint>`. Tasks and replies to automatically received questions require confirmation. Direct agents cannot receive sealed replies.
+
 ## Turning off · clearing the link · another PC
 
 - **Stop receiving:** `stoner install-listen --uninstall` (turn back on: `stoner install-listen --channel slack`)

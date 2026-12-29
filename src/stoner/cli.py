@@ -1267,6 +1267,8 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "slack_mode": "Slack 채널 모드 app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)",
                "slack_relay_url": "Slack relay 서버 주소",
                "relay_link": "on 이면 개인 앱·Telegram 과 함께 relay 로 다른 사람 요청도 받음 (켜기: stoner channel link relay, 기본 off)",
+               "relay_seal": "on 이면 지문을 대조한 상대에게만 본문 봉인 후 보냄 (기본 off)",
+               "slack_visitor_requests": "on 이면 개인 앱의 외부 요청을 보류하고 소유자에게 승인 요청 (기본 off)",
                "relay_allowed_users": "relay_link 로 연결한 내 Slack user_id (stoner channel link relay 가 채움)",
                "relay_approval": "local 이면 받은 요청을 개인 앱·Telegram 에서 승인 (바꾸기: stoner peer approval relay|local, 기본 relay)",
                "slack_relay_remote": "on 이면 relay 모드에서도 권한 확인 버튼·입력 대기 답장·직접 연결을 처리 (기본 off)",
@@ -1586,8 +1588,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                               + _why_suffix())
             elif args.key == "reminders_title" and args.value not in ("body", "id"):
                 raise SystemExit("reminders_title: body | id")
-            elif args.key == "relay_link" and args.value not in ("off", "on"):
-                raise SystemExit("relay_link: off | on")
+            elif args.key in ("relay_link", "relay_seal", "slack_visitor_requests") and args.value not in ("off", "on"):
+                raise SystemExit(f"{args.key}: off | on")
             elif args.key == "relay_link" and args.value == "on" and slack_lane_conflict(conn):
                 raise SystemExit(t("주 채널이 이미 relay 라 함께 쓸 수 없음 → 개인 앱으로 나누기: stoner channel split"))
             elif args.key == "relay_approval":  # relay 와 이 PC 를 함께 바꿔야 함

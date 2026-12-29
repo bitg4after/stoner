@@ -588,8 +588,8 @@ def test_sender_disconnected_while_sending_sends_nothing(net, monkeypatch, who):
     token, dev = direct(net, ta) if who == "agent" else ta, device(net, ta)
     real = net.relay.gate
 
-    def gate(*args):
-        real(*args)
+    def gate(*args, **kwargs):
+        real(*args, **kwargs)
         net.relay.messages.revoke_agent(signed_in(net, ta), "reviewer") if who == "agent" else net.relay.revoke(UA, "", dev)
     monkeypatch.setattr(net.relay, "gate", gate)
     assert net.http("POST", "/v1/messages", token, msg())[0] == 401 and rows(net) == [] and net.inbox(tb) == []

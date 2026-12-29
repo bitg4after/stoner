@@ -694,9 +694,9 @@ class Relay:
             email = None
         return {"user_id": uid, "name": name, **({"email": email} if email else {})}
 
-    def gate(self, user_id: str, rid: str) -> None:
+    def gate(self, user_id: str, rid: str, *, own_agent: bool = False) -> None:
         """이 사람에게 지금 보내도 되는지 (/v1/send·/v1/messages 공용). 안 되면 RelayError."""
-        if rid == user_id:
+        if rid == user_id and not own_agent:
             raise RelayError(400, "bad_request", "cannot send to yourself")
         self.throttle("send_to", f"{user_id}>{rid}")
         with self.lock:

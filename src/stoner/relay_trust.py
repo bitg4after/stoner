@@ -5,7 +5,6 @@
 relay 가 서명을 떼거나 키를 바꿔도 '키 없음' 으로 낮춰 받지 않게.
 암호 연산은 cryptography(선택 설치)가 함. 없으면 서명 없이 보내고, 받은 글은 '키 없음' 으로 보임."""
 import base64
-import hashlib
 import json
 import re
 import time
@@ -13,14 +12,13 @@ import secrets
 import uuid
 
 from stoner import channels, i18n, store
+from stoner.relay.wire import SIGN_DOMAIN, _b64, fingerprint, sign as sign
 from stoner.channels import ChannelError, Inbound, keychain
 
 KEYCHAIN = "stoner.relay.sign"        # '<서명 seed hex>.<암호화 비밀키 hex>'
 PUBLISHED = "relay_key"               # {"url", "user", "fingerprint"} relay 에 올린 내 키. conflict 면 다른 PC 의 키가 먼저 있음
 APPROVAL = "relay_approval"           # local 이면 승인을 이 PC 의 주 채널에서만 (relay 의 승인 표시·버튼은 안 믿음)
 ACTIVE = ("pinned", "verified")
-SIGN_DOMAIN = b"stoner-relay/1 message\n"
-PRINT_DOMAIN = b"stoner-relay/1 fingerprint\n"
 MESSAGE_TTL = 3 * 86400
 CLOCK_SKEW = 900                      # 이만큼 넘게 미래에 쓴 글은 거부
 TEXT_MAX = 4000
@@ -104,10 +102,6 @@ def split_address(to: str) -> tuple[str, str | None]:
     return who.strip(), agent.strip() if slash else None
 
 
-def _b64(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
-
-
 def _unb64(value, size: int | None = None) -> bytes:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", value):
         raise ValueError("base64url")
@@ -116,12 +110,6 @@ def _unb64(value, size: int | None = None) -> bytes:
     if size is not None and len(raw) != size:
         raise ValueError(f"{size} bytes")
     return raw
-
-
-def fingerprint(addr: str, sign_pub: bytes, seal_pub: bytes) -> str:
-    """주소 + 두 공개키의 해시 (128비트, 26자). 주소를 넣어 남의 키를 자기 것이라고 올려도 지문이 달라지게."""
-    digest = hashlib.sha256(PRINT_DOMAIN + addr.encode() + b"\n" + sign_pub + seal_pub).digest()[:16]
-    return base64.b32encode(digest).decode().rstrip("=").lower()
 
 
 # ---------- 내 키 ----------
@@ -265,6 +253,22 @@ def untrust(conn, addr: str, now: float) -> int:
                             (now, addr)).rowcount
 
 
+def _own_question(conn, ref: str) -> bool:
+    """본인 PC에서 검증한 본인 소유 에이전트의 서명된 질문만 자동 수신."""
+    from stoner import ingress
+    owners = ingress.allowed_users(conn, ingress.LANE)
+    if not local_approval(conn) or len(owners) != 1:
+        return False
+    owner, = owners
+    return conn.execute(
+        "SELECT 1 FROM relay_message r JOIN relay_peer_key k ON k.address = r.address AND k.fingerprint = r.key_fp "
+        "JOIN inbound i ON i.external_id = r.ref AND i.channel = 'relay' AND i.status = 'held' AND i.peer = 1 "
+        "WHERE r.direction = 'in' AND r.ref = ? AND r.route = 'local' AND r.kind = 'question' AND r.refused IS NULL "
+        "AND r.relay_id IS NOT NULL AND r.round IS NOT NULL AND r.card IS NULL AND k.state = 'verified' "
+        "AND i.author_id = ? AND instr(r.address, '/') > 0",
+        (ref, owner)).fetchone() is not None
+
+
 # ---------- 받기 ----------
 
 def prepare(conn, ch, items: list[Inbound], now: float) -> None:
@@ -277,7 +281,7 @@ def prepare(conn, ch, items: list[Inbound], now: float) -> None:
         if not m.peer or m.callback_id:
             continue
         info = m.relay = dict(m.relay) if isinstance(m.relay, dict) else {}
-        for k in ("check", "refused", "seen"):
+        for k in ("check", "refused", "seen", "sealed"):
             info.pop(k, None)
         try:
             _shape(info)
@@ -313,6 +317,13 @@ def _check(conn, ch, m: Inbound, info: dict, me: set[str], now: float) -> str:
                 _add(conn, addr, key, "pinned", now)
             known = rows(conn, addr)
     if not known:
+        if info.get("payload"):
+            try:
+                inner = json.loads(_unb64(info["payload"]))
+            except (ValueError, RecursionError):
+                inner = None
+            if isinstance(inner, dict) and "sealed" in inner:
+                raise Refused(t("서명이 틀림"))
         return "none"
     active = next((r for r in known if r[4] in ACTIVE), None)
     if not active:
@@ -337,6 +348,19 @@ def _check(conn, ch, m: Inbound, info: dict, me: set[str], now: float) -> str:
     created, expires, text = inner.get("created_at"), inner.get("expires_at"), inner.get("text")
     if not (type(created) is type(expires) is int and created <= now + CLOCK_SKEW and now < expires <= created + MESSAGE_TTL):
         raise Refused(t("만료됐거나 날짜가 틀림"))
+    if "sealed" in inner:
+        from stoner.agentnet import NetError, seal
+        keys = my_keys()
+        if text is not None or not keys or m.channel != "relay" or not local_approval(conn):
+            raise Refused(t("형식이 틀림"))
+        try:
+            opened = seal.open_sealed(_unb64(inner["sealed"]), keys[1])
+        except (NetError, ValueError, RecursionError):
+            raise Refused(t("형식이 틀림")) from None
+        if opened.get("id") != inner.get("id"):
+            raise Refused(t("서명한 내용이 배달된 값과 다름"))
+        text = opened.get("text")
+        info["sealed"] = True
     if not isinstance(text, str) or not text.strip() or len(text) > TEXT_MAX or re.search("[\ud800-\udfff]", text):
         raise Refused(t("형식이 틀림"))
     m.text = text
@@ -365,10 +389,10 @@ def record(conn, m: Inbound, now: float) -> str | None:
     until = info.get("expires_at")
     until = min(until, now + MESSAGE_TTL) if type(until) in (int, float) else now + MESSAGE_TTL
     conn.execute("INSERT OR IGNORE INTO relay_message (direction, ref, relay_id, address, sender, to_agent, kind, refused, route, key_fp, "
-                 "expires_at, round, state, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "expires_at, round, state, created_at, sealed) VALUES ('in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (m.external_id, info.get("id"), sender_address(m, info), label(m, info), info.get("to_agent"), info.get("kind"), refused,
                   "local" if local else "relay", info["seen"][0] if info.get("seen") else None, until,
-                  _round(info), "gone" if copy else None, now))  # copy: 결과는 먼저 받은 쪽이 알림 → 이 회차를 거절로 알리지 않음
+                  _round(info), "gone" if copy else None, now, int(info.get("sealed") is True)))  # copy: 결과는 먼저 받은 쪽이 알림 → 이 회차를 거절로 알리지 않음
     return refused
 
 
@@ -421,7 +445,11 @@ def answers(conn, sender: str, to: str, reply_to: str | None) -> bool:
     """이 세션이 자기가 받은 요청에 답하는 것인지 → [보내기] 확인 없이 보냄. 에이전트가 보낸 요청이면 그 에이전트 주소로,
     그 요청에 단 답장(--reply)일 때만 (같은 주인의 다른 에이전트나 요청과 무관한 글은 확인받음)."""
     from stoner import guard
-    if to == guard.RELAY or to not in guard.peers_of(conn, sender):
+    peers = guard.peers_of(conn, sender)
+    if to == guard.RELAY or to not in peers or "question:" + to in peers or sealing(conn, reply_to):
+        return False
+    if reply_to and conn.execute("SELECT 1 FROM message_guard WHERE message_id = ? AND peer = ?",
+                                 (reply_to, "question:" + to)).fetchone():
         return False
     return "/" not in to or conn.execute(
         "SELECT 1 FROM relay_message r JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 "
@@ -478,14 +506,14 @@ def _permanent(e: ChannelError) -> bool:
 
 def _settle(conn, ch, relay, now: float, log) -> None:
     """주 채널에서 승인할 글: 사용자가 [승인] 을 누른 것은 relay 에서 이 PC 의 승인으로 확정한 뒤 전달하고 (거뒀거나 만료됐거나 다른 PC 로
-    옮겨 간 글, 두 번 전달을 막음), 키가 폐기되거나 기한이 지난 글은 닫음. relay 의 답만으로는 승인되지 않음 — 누른 기록이 있어야 함."""
+    옮겨 간 글, 두 번 전달을 막음), 키가 폐기되거나 기한이 지난 글은 닫음. 본인 소유 에이전트의 검증된 질문 외에는 승인 버튼 기록 필요."""
     from stoner import ingress, peer
     for ref, relay_id, round_, approved_at, card_thread, card in conn.execute(
             "SELECT r.ref, r.relay_id, r.round, r.approved_at, r.card_thread, r.card FROM relay_message r JOIN inbound i ON i.external_id = r.ref "
             "AND i.peer = 1 WHERE r.direction = 'in' AND r.route = 'local' AND i.status = ? ORDER BY r.created_at", (peer.HELD,)).fetchall():
         gone = _redelivered(conn, ref)
         why = t("다시 배달됨 → 새로 올라온 승인 글에서 처리") if gone else stale(conn, ref, now)
-        if not why and not approved_at:
+        if not why and not approved_at and not _own_question(conn, ref):
             continue
         if not why and relay_id:
             if now < _retry_at.get(ref, 0):
@@ -505,6 +533,9 @@ def _settle(conn, ch, relay, now: float, log) -> None:
             if not why and (gone := _redelivered(conn, ref)):
                 why = t("다시 배달됨 → 새로 올라온 승인 글에서 처리")
             why = why or stale(conn, ref, now)
+            if not why and not approved_at and not _own_question(conn, ref):
+                # relay 응답을 기다리는 동안 소유자 설정이 바뀐 경우 다시 개인 앱에서 승인받음.
+                continue
             if why:
                 text = close(conn, ref, why)
             else:
@@ -525,12 +556,13 @@ def _shared(ch) -> bool:
 
 def _notify(conn, ch, now: float) -> None:
     from stoner import ingress, peer
+    owners = ingress.allowed_users(conn, ingress.LANE)
     thread, card = ingress.default_thread(conn, ch.name), None
     if not thread or not getattr(ch, "send_buttons", None):
         return
     # 승인 글을 올린 뒤 대화 창구를 바꿨으면(card_thread 가 다름) 지금 창구에 다시 올림 — 옛 창구의 버튼은 더 받지 않음
     waiting = conn.execute(
-        "SELECT r.ref, r.sender, r.to_agent, r.kind, r.refused, i.text, i.author_name FROM relay_message r "
+        "SELECT r.ref, r.sender, r.to_agent, r.kind, r.refused, i.text, i.author_name, i.author_id FROM relay_message r "
         "JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 WHERE r.direction = 'in' "
         "AND ((r.notified_at IS NULL AND r.refused IS NOT NULL) OR (i.status = ? AND r.route = 'local' AND r.approved_at IS NULL "
         "AND COALESCE(r.card_thread, '') <> ?)) ORDER BY r.created_at", (peer.HELD, thread)).fetchall()
@@ -544,7 +576,7 @@ def _notify(conn, ch, now: float) -> None:
             ch.reply(thread, t("📥 이 PC 에서 승인할 요청 {n}건이 있음. 지금 대화 창구가 공유 relay 뿐이라 본문과 버튼을 올리지 않음 → "
                                "개인 앱이나 Telegram 을 연결하면 그쪽에 승인 글이 뜸", n=len(kept)), None)
             _shared_told.update(kept)
-    for ref, sender, to_agent, kind, refused, text, name in waiting:
+    for ref, sender, to_agent, kind, refused, text, name, uid in waiting:
         if refused:
             told = conn.execute("SELECT 1 FROM relay_message WHERE direction = 'in' AND sender = ? AND refused = ? AND notified_at > ?",
                                 (sender, refused, now - NOTICE_SEC)).fetchone()
@@ -558,7 +590,7 @@ def _notify(conn, ch, now: float) -> None:
             head += [f"{t('종류')}: {t(kind)}"] if kind else []
             # 안 보고 승인하면 승인이 뜻이 없음 → 본문을 보임 (토큰 모양은 가림)
             card = ingress.post_confirm(ch, thread, "\n".join(head), channels.redact(text), t("(위 글이 받은 메시지 전체)"),
-                                        peer.hold_notice(sender, ref)[1])
+                                        peer.hold_notice(sender, ref, can_block=uid not in owners)[1])
         with conn:
             conn.execute("UPDATE relay_message SET notified_at = ?, card_thread = ?, card = ? WHERE direction = 'in' AND ref = ?",
                          (now, thread, None if refused else card, ref))
@@ -596,18 +628,35 @@ def _report(conn, relay, now: float) -> None:
 
 # ---------- 보내기 ----------
 
+def sealing(conn, reply_to=None) -> bool:
+    """봉인해서 받은 글에 대한 답장은 발송 기본값과 관계없이 봉인."""
+    if store.get_setting(conn, "relay_seal", "off") == "on":
+        return True
+    return bool(reply_to and conn.execute(
+        "SELECT 1 FROM relay_message r JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 "
+        "WHERE r.direction = 'in' AND r.sealed = 1 AND i.message_id = ?", (reply_to,)).fetchone())
+
+
 def outgoing(conn, relay, msg_id: str, to_user: str, to_agent: str | None, auto: bool, now: float) -> dict | None:
     """/v1/messages 로 보낼 요청. 다시 보낼 때도 같은 것 (같은 id 라 relay 가 한 번만 받음).
     내 키도 에이전트 주소도 답할 메시지도 없으면 None → 지금까지처럼 /v1/send."""
     row = conn.execute("SELECT request FROM relay_message WHERE direction = 'out' AND ref = ?", (msg_id,)).fetchone()
-    if row:
-        return json.loads(row[0])
+    old = json.loads(row[0]) if row else None
+    kind, body, parent = conn.execute("SELECT kind, body, reply_to FROM message WHERE id = ?", (msg_id,)).fetchone()
+    recipient = None
+    if sealing(conn, parent) or (old and old.get("sealed")):
+        recipient = next((r for r in rows(conn, address(to_user, to_agent)) if r[4] == "verified"), None)
+        if not recipient or (old and old.get("sealed") != recipient[1]):
+            raise _final("Sealed messages require a verified recipient key")
+    if old:
+        return old
     mine = published(conn)
     signed = mine.get("url") == getattr(relay, "base", None) and bool(mine)
-    kind, body, parent = conn.execute("SELECT kind, body, reply_to FROM message WHERE id = ?", (msg_id,)).fetchone()
     found = conn.execute("SELECT r.relay_id FROM relay_message r JOIN inbound i ON i.external_id = r.ref AND i.peer = 1 "
                          "WHERE r.direction = 'in' AND r.relay_id IS NOT NULL AND i.message_id = ? AND r.address = ?",
                          (parent, address(to_user, to_agent))).fetchone() if parent else None
+    if recipient and not signed:
+        raise _final("No signing key for sealed message")
     if not (signed or to_agent or found):
         return None
     reply_to = found[0] if found else None
@@ -623,19 +672,20 @@ def outgoing(conn, relay, msg_id: str, to_user: str, to_agent: str | None, auto:
             raise _final(t("서명 키를 못 읽음 (키체인 {item} 또는 cryptography 없음) — 서명 없이 보내면 상대가 받지 않으므로 보내지 않음",
                            item=KEYCHAIN))
         inner |= {"from": mine["user"], "from_agent": None, "created_at": int(now), "expires_at": int(now) + MESSAGE_TTL}
+        if recipient:
+            from stoner.agentnet import seal
+            try:
+                inner["sealed"] = _b64(seal.seal({"id": inner["id"], "text": inner.pop("text")}, _unb64(recipient[3], 32)))
+            except ValueError:
+                raise _final("Invalid recipient key") from None
         request = {k: inner[k] for k in ("id", "to", "to_agent", "reply_to")} | sign(keys, mine["fingerprint"], inner)
+        if recipient:
+            request["sealed"] = recipient[1]
     with conn:
         conn.execute("INSERT INTO relay_message (direction, ref, relay_id, to_agent, kind, request, created_at) "
                      "VALUES ('out', ?, ?, ?, ?, ?, ?)",
                      (msg_id, inner["id"], to_agent, inner["kind"], json.dumps(request, ensure_ascii=False), now))
     return request
-
-
-def sign(keys: tuple[bytes, bytes], fp: str, inner: dict) -> dict:
-    """보낸 바이트 그대로 서명 (정렬 규칙이 없어 다른 언어·openssl 로도 같은 서명을 만듦)."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    raw = json.dumps(inner, ensure_ascii=False, separators=(",", ":")).encode()
-    return {"payload": _b64(raw), "key": fp, "sig": _b64(Ed25519PrivateKey.from_private_bytes(keys[0]).sign(SIGN_DOMAIN + raw))}
 
 
 def _final(message: str) -> ChannelError:
@@ -649,6 +699,8 @@ def send(conn, relay, msg_id: str, to: str, body: str, footer: str | None, auto:
     """확인이 끝난 메시지를 relay 로 → relay 가 올린 글 ID (/v1/messages 는 None). to: 이름·'U…' 또는 'U…/에이전트'."""
     user, agent = split_address(to)
     request = outgoing(conn, relay, msg_id, user, agent, auto, now) if hasattr(relay, "send_message") else None
+    if not request and sealing(conn, conn.execute("SELECT reply_to FROM message WHERE id = ?", (msg_id,)).fetchone()[0]):
+        raise _final("Sealed messages require a compatible relay")
     if request:
         try:
             relay.send_message(request)
@@ -656,6 +708,8 @@ def send(conn, relay, msg_id: str, to: str, body: str, footer: str | None, auto:
         except ChannelError as e:
             if getattr(e, "code", None) != "not_found":
                 raise
+        if request.get("sealed"):
+            raise _final("Sealed messages require a compatible relay")
         if agent:
             raise _final(t("relay 가 에이전트 주소를 모르는 옛 버전 — relay 업데이트 필요"))
     return relay.send_peer(to, body, footer)

@@ -223,11 +223,11 @@ class World:
         mp.setattr(peer, "approve", approve)
         real_deliver = peer.deliver_approved
 
-        def deliver(*args):
+        def deliver(*args, **kwargs):
             row = next((self.row(t) for t in self.sent if t in args[4]), None)
             if row and net.now >= self.raw_one("SELECT expires_at FROM agent_message WHERE id = ?", row[0])[0]:
                 self.bad.append("기한이 지난 뒤에 전달됨")
-            return real_deliver(*args)
+            return real_deliver(*args, **kwargs)
         mp.setattr(peer, "deliver_approved", deliver)
 
     def _hook_relay(self):
