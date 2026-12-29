@@ -18,9 +18,9 @@ from tests.test_assignment_fencing_cli import run, trust_dispatcher
 def test_failed_codex_launch_stays_failed_after_the_reservation_is_purged(conn, monkeypatch, tmp_path):  # noqa: F811
     src, mid = launch(conn, monkeypatch, tmp_path, "codex")
     later = NOW + store.CODEX_LAUNCH_TTL + 1  # the reservation ran out unclaimed: the launch failed
-    with conn:  # an unrelated Codex launch afterwards purges every expired reservation row
+    with conn:  # an unrelated launch keeps this expired row for the next screen check (3dc1c16); older versions purged it
         store.reserve_codex_launch(conn, "unrelated-launch", str(tmp_path), later)
-    assert conn.execute("SELECT COUNT(*) FROM codex_launch WHERE launch_id != 'unrelated-launch'").fetchone()[0] == 0
+        conn.execute("DELETE FROM codex_launch WHERE launch_id != 'unrelated-launch'")
     other = handoff(conn, src, to=OTHER, now=later)
     assert task_of(conn, mid) is None and owned(conn, other) == [(OTHER, other)]
 

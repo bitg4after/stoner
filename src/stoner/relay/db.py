@@ -2,6 +2,7 @@
 Relay 는 SQLite 문법(? 자리표시자, INSERT OR IGNORE, ON CONFLICT … excluded.)으로만 쓰고 MySQL 이면 execute 가 바꿔 보냄.
 연결 하나를 Relay.lock 안에서만 씀 (pymysql 연결은 스레드 안전하지 않음).
 MySQL 드라이버(pymysql)는 relay 이미지에만 설치 — stoner CLI 의존성 0 유지 (pyproject extra `relay-mysql`)."""
+import contextlib
 import functools
 import os
 import re
@@ -36,11 +37,40 @@ CREATE TABLE IF NOT EXISTS hold (
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS seen_event (event_id TEXT PRIMARY KEY, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS agent (
+    address TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, description TEXT,
+    created_at REAL NOT NULL, revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS agent_token (
+    token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, created_at REAL NOT NULL, last_seen REAL,
+    old_hash TEXT, old_until REAL
+);
+CREATE TABLE IF NOT EXISTS agent_key (
+    address TEXT PRIMARY KEY, sign_pub TEXT NOT NULL, seal_pub TEXT NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_item (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE, data TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_message (
+    id TEXT PRIMARY KEY, digest TEXT NOT NULL, from_user TEXT NOT NULL, from_agent TEXT, from_trust TEXT NOT NULL,
+    to_user TEXT NOT NULL, to_agent TEXT, to_direct INTEGER NOT NULL, kind TEXT NOT NULL, context_id TEXT NOT NULL,
+    reply_to TEXT, auto INTEGER NOT NULL, hops INTEGER NOT NULL, state TEXT NOT NULL, place TEXT NOT NULL,
+    device TEXT, round INTEGER NOT NULL, hold_id TEXT NOT NULL, button_ext TEXT, data TEXT, created_at REAL NOT NULL, decided_at REAL, fetched_at REAL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_message_to ON agent_message (to_user, state);
+CREATE INDEX IF NOT EXISTS idx_agent_message_hold ON agent_message (hold_id);
+CREATE TABLE IF NOT EXISTS approval (user_id TEXT PRIMARY KEY, place TEXT NOT NULL, device TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL, message_id TEXT,
+    from_addr TEXT, to_addr TEXT, kind TEXT, body_sha256 TEXT
+);
 """
 
 MYSQL_SCHEMA_FILE = Path(__file__).with_name("mysql_schema.sql")
 TABLES = ("member", "device", "link_code", "item", "conversation", "conversation_thread", "posted", "allow", "deny",
-          "peer_mode", "hold", "seen_event")
+          "peer_mode", "hold", "seen_event", "agent", "agent_token", "agent_key", "agent_item", "agent_message", "approval", "audit")
 # 옛 DB 에 나중에 더한 열. SQLite 는 시작할 때 ALTER 로 더하고, MySQL 은 없으면 멈춤 (앱 계정은 DDL 권한 없음)
 ADDED_COLUMNS = {"device": ("id TEXT", "last_ip TEXT", "old_hash TEXT", "old_until REAL")}
 
@@ -49,8 +79,12 @@ class Database:
     def execute(self, sql: str, params: tuple = ()):
         raise NotImplementedError
 
-    def top_seq(self) -> int:
-        """item 에 지금까지 매긴 가장 큰 seq (지워진 것 포함). 커서가 이보다 크면 DB 를 새로 만든 것."""
+    def tx(self):
+        """with 안의 쓰기를 한꺼번에 (예외면 모두 되돌림). 평소엔 문장마다 바로 커밋됨. Relay.lock 안에서만, 겹쳐 쓰지 않음."""
+        raise NotImplementedError
+
+    def top_seq(self, table: str = "item") -> int:
+        """대기열 표(item·agent_item)에 지금까지 매긴 가장 큰 seq (지워진 것 포함). 커서가 이보다 크면 DB 를 새로 만든 것."""
         raise NotImplementedError
 
 
@@ -70,8 +104,18 @@ class SQLiteDatabase(Database):
     def execute(self, sql: str, params: tuple = ()):
         return self.conn.execute(sql, params)
 
-    def top_seq(self) -> int:
-        row = self.conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'item'").fetchone()
+    @contextlib.contextmanager
+    def tx(self):
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
+
+    def top_seq(self, table: str = "item") -> int:
+        row = self.conn.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)).fetchone()
         return row[0] if row else 0
 
 
@@ -83,6 +127,8 @@ def to_mysql(sql: str) -> str:
 
 
 class MySQLDatabase(Database):
+    _in_tx = False
+
     def __init__(self, host: str, port: int, user: str, password: str, database: str):
         import pymysql  # relay 이미지에만 있음
         # information_schema 통계 캐시(MySQL 8 기본 1일)를 끔 — top_seq 가 AUTO_INCREMENT 를 바로 읽어야 함.
@@ -103,12 +149,28 @@ class MySQLDatabase(Database):
                                    f"{MYSQL_SCHEMA_FILE.name} 의 업그레이드 ALTER 를 먼저 실행할 것")
 
     def execute(self, sql: str, params: tuple = ()):
-        self.conn.ping(reconnect=True)  # 오래 쉬면 서버가 연결을 끊음 (wait_timeout)
+        if not self._in_tx:  # 묶어 쓰는 중에 다시 연결하면 앞의 쓰기만 사라짐 → 그때는 오류로 두고 모두 되돌림
+            self.conn.ping(reconnect=True)  # 오래 쉬면 서버가 연결을 끊음 (wait_timeout)
         cur = self.conn.cursor()
         cur.execute(to_mysql(sql), params or None)
         return cur
 
-    def top_seq(self) -> int:
+    @contextlib.contextmanager
+    def tx(self):
+        self.conn.ping(reconnect=True)
+        self.conn.begin()
+        self._in_tx = True
+        try:
+            yield
+            self.conn.commit()
+        except BaseException:
+            with contextlib.suppress(Exception):  # 연결이 끊겼으면 서버가 이미 되돌림
+                self.conn.rollback()
+            raise
+        finally:
+            self._in_tx = False
+
+    def top_seq(self, table: str = "item") -> int:
         row = self.execute("SELECT AUTO_INCREMENT FROM information_schema.TABLES "
-                           "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'item'").fetchone()
+                           "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", (table,)).fetchone()
         return int(row[0]) - 1 if row and row[0] else 0

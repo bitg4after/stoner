@@ -82,6 +82,25 @@ def test_work_that_nobody_has_opens_beside_the_board(board):
     expect(_card(page, key).locator(".open")).to_be_focused()
 
 
+def test_unassigned_work_shows_its_group_position_and_related_cards_once(board):
+    page, expect, conn, ids = board
+    now = time.time()
+    with conn:
+        for goal in ("shop", "orders"):
+            goals.add(conn, goal, "Private outcome", "2099-01-31", ["Private result"], now)
+            for task in ("new", "a"):
+                tags.add_task(conn, ids[task], [goal], now, "manual")
+    _refresh(page)
+    _card(page, f"task:{ids['new']}").locator(".open").click()
+    about = page.locator("#board-pane .about")
+    expect(about.locator("dd")).to_contain_text(["1 of 1"])
+    expect(about.get_by_role("button", name="New work")).to_have_count(0)
+    expect(about.get_by_role("button", name="Work of b")).to_have_count(0)
+    about.get_by_role("button", name="Work of a").click()
+    expect(_card(page, "session:a")).to_have_class(re.compile(r"\bon\b"))
+    _here(page)
+
+
 def test_finished_work_shows_the_chat_of_that_work_and_takes_no_message(board):
     page, expect, conn, ids = board
     pane, now = page.locator("#board-pane"), time.time()

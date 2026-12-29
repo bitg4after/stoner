@@ -8,6 +8,19 @@ import zlib
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS watch_news (
+    id INTEGER PRIMARY KEY,
+    event_key TEXT NOT NULL UNIQUE,
+    is_dm INTEGER NOT NULL DEFAULT 0,
+    url TEXT NOT NULL,
+    content TEXT NOT NULL,
+    received REAL NOT NULL,
+    category TEXT,
+    summary TEXT,
+    classified REAL
+);
+CREATE INDEX IF NOT EXISTS watch_news_received ON watch_news(received, id);
+CREATE INDEX IF NOT EXISTS watch_news_category ON watch_news(category, id);
 CREATE TABLE IF NOT EXISTS watcher_state (
     source TEXT PRIMARY KEY,
     snapshot TEXT NOT NULL
@@ -258,6 +271,46 @@ CREATE INDEX IF NOT EXISTS idx_inbound_message ON inbound(message_id);
 -- 계보의 채널 답장 가지 (stoner 가 보낸 글 outbound.external_id ← 사용자가 채널에서 단 답장)
 CREATE INDEX IF NOT EXISTS idx_inbound_reply_ext ON inbound(channel, reply_to_ext) WHERE reply_to_ext IS NOT NULL;
 -- 채널로 보낸 stoner 메시지 (to channel:<채널>)
+-- relay 에이전트 메시지 (relay_trust.py, docs/spec/relay-v1.md#서명과-키-확인). 상대의 고정한 공개키
+CREATE TABLE IF NOT EXISTS relay_peer_key (
+    address         TEXT NOT NULL,      -- U… | U…/에이전트
+    fingerprint     TEXT NOT NULL,
+    sign_pub        TEXT NOT NULL,
+    seal_pub        TEXT NOT NULL,
+    state           TEXT NOT NULL,      -- pinned | verified | blocked | replaced | revoked
+    first_seen      REAL NOT NULL,
+    changed_at      REAL NOT NULL,
+    PRIMARY KEY (address, fingerprint)
+);
+-- 이미 받은 서명한 글 (보낸 키, 서명 안의 id). 글이 만료될 때까지 보관
+CREATE TABLE IF NOT EXISTS relay_seen (
+    fingerprint     TEXT NOT NULL,
+    message_id      TEXT NOT NULL,
+    expires_at      REAL NOT NULL,
+    PRIMARY KEY (fingerprint, message_id)
+);
+CREATE TABLE IF NOT EXISTS relay_message (
+    direction       TEXT NOT NULL,      -- in | out
+    ref             TEXT NOT NULL,      -- in: inbound.external_id, out: message.id
+    relay_id        TEXT,
+    address         TEXT,               -- in: 회신할 주소 U… | U…/에이전트
+    sender          TEXT,               -- in: 화면에 보일 보낸 쪽과 확인 수준
+    to_agent        TEXT,
+    kind            TEXT,
+    refused         TEXT,               -- in: 받지 않은 이유
+    route           TEXT,               -- in: 받을 때 정한 승인 위치 relay | local. 설정을 바꿔도 이 글은 그대로
+    key_fp          TEXT,               -- in: 서명을 확인한 키의 지문 (없으면 서명 없이 받음)
+    expires_at      REAL,               -- in: 이 시각이 지나면 승인 안 됨
+    round           INTEGER,            -- in: local — 배달 회차. 다른 PC 에 다녀오면 새 회차로 다시 옴 (ref 도 다름)
+    approved_at     REAL,               -- in: local — 사용자가 [승인] 을 누른 때 (relay 확인 전)
+    card_thread     TEXT,               -- in: 주 채널에 올린 승인 글
+    card            TEXT,
+    request         TEXT,               -- out: 보낸 요청 JSON (다시 보낼 때 같은 것)
+    state           TEXT,               -- in: relay 에 알린 상태
+    notified_at     REAL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (direction, ref)
+);
 CREATE TABLE IF NOT EXISTS outbound (
     message_id      TEXT PRIMARY KEY,
     channel         TEXT NOT NULL,
@@ -388,6 +441,20 @@ CREATE TABLE IF NOT EXISTS session_role (
     assigned_at     REAL NOT NULL,
     spawned_at      REAL
 );
+-- A resumed dispatcher never becomes a generic launch alias. A role change revokes its binding.
+CREATE TABLE IF NOT EXISTS dispatcher_resume (
+    session_id TEXT PRIMARY KEY, assigned_at REAL NOT NULL, cwd TEXT NOT NULL,
+    pid INTEGER NOT NULL, start_id TEXT NOT NULL, digest TEXT NOT NULL,
+    expires_at REAL NOT NULL, claimed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TRIGGER IF NOT EXISTS dispatcher_resume_drop AFTER DELETE ON session_role WHEN OLD.role='dispatcher'
+BEGIN DELETE FROM dispatcher_resume WHERE session_id=OLD.session_id; END;
+CREATE TRIGGER IF NOT EXISTS dispatcher_resume_change AFTER UPDATE OF session_id,assigned_at ON session_role
+WHEN OLD.role='dispatcher'
+BEGIN DELETE FROM dispatcher_resume WHERE session_id=OLD.session_id; END;
+CREATE TRIGGER IF NOT EXISTS dispatcher_resume_end AFTER UPDATE OF ended_at ON agent_session
+WHEN NEW.ended_at IS NOT NULL
+BEGIN DELETE FROM dispatcher_resume WHERE session_id=OLD.session_id; END;
 -- 채널 대화 ↔ 세션 직접 연결. 연결된 대화의 말은 dispatcher 대신 그 세션으로
 CREATE TABLE IF NOT EXISTS channel_link (
     channel         TEXT NOT NULL,
@@ -752,7 +819,7 @@ CREATE TABLE IF NOT EXISTS engine_event (
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
-MIGRATIONS = [("message", "batch_until", "REAL"),
+MIGRATIONS = [("message", "batch_until", "REAL"), ("watchdog", "attempt_at", "REAL"),
               ("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_base", "INTEGER NOT NULL DEFAULT 0"),
               ("agent_session", "waiter_token", "TEXT"), ("pull_request", "title", "TEXT"),
               ("agent_session", "title", "TEXT"), ("agent_session", "continued_in", "TEXT"),
@@ -816,9 +883,12 @@ MIGRATIONS = [("message", "batch_until", "REAL"),
               ("agent_session", "work_at", "REAL")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
-POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
+POST_MIGRATION = (
+    "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_handoff_ack ON message(state_ack_at) WHERE kind='handoff' AND state_ack_at IS NOT NULL",
+)
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
-SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS) + POST_MIGRATION).encode()) & 0x7FFFFFFF
+SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS) + repr(POST_MIGRATION)).encode()) & 0x7FFFFFFF
 
 
 def _owner() -> str:
@@ -1084,7 +1154,8 @@ def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connecti
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
                 if (table, column) == ("inbound", "peer"):
                     _backfill_inbound_peer(conn)
-        conn.execute(POST_MIGRATION)
+        for statement in POST_MIGRATION:
+            conn.execute(statement)
         _backfill_launch_expiry(conn)
         _backfill_assignments(conn)
         _restore_engine_receipts(conn)

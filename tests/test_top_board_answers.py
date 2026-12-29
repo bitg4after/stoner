@@ -857,7 +857,7 @@ def test_an_enter_held_since_before_never_sends_text(dispatcher_page, seeded, de
     expect(card).to_contain_text("You answered: blue")
 
 
-def test_the_last_answer_sends_the_agents_back_to_work_in_front_of_the_user(dispatcher_page, seeded, delivered):
+def test_the_last_answer_moves_to_work_without_claiming_progress(dispatcher_page, seeded, delivered):
     page, expect = dispatcher_page
     conn, _ = seeded
     for n, sid in enumerate("ab"):
@@ -871,11 +871,11 @@ def test_the_last_answer_sends_the_agents_back_to_work_in_front_of_the_user(disp
     _button(_card(page, "session:a"), "Allow").click()
     first = _card(page, "session:a", "mine")
     expect(first).to_contain_text("You answered: Allow")
-    expect(first).to_contain_text("Working again")
+    expect(first).to_contain_text("Waiting for activity")
     expect(working).to_have_text(str(before + 1))
     expect(page.locator("#board .clear")).to_have_count(0)
     _button(_card(page, "session:b"), "Allow").click()
-    expect(page.locator("#board .clear")).to_contain_text("All answered. 2 agents are working.")
+    expect(page.locator("#board .clear")).to_have_text("All answered.")
     expect(page.locator("#board .clear")).to_be_in_viewport()
     expect(working).to_have_text(str(before + 2))
     # The copies travel above the board. Once they took up room in it, and every column was cut short on the way.
@@ -1518,7 +1518,7 @@ def test_silence_after_an_answer_is_said_without_another_button(browser_api, see
         card = _board(browser_api, **key)[1]["session:a"]
         assert card["column"] == "work" and "requests" not in card
         return card["answered"]
-    assert card(now - 300, now - 300) == "given"
+    assert card(now - 300, now - 300) == "pending"
     assert card(now - 700, now - 700) == "silent"
     assert card(now - 700, now - 30) == "given"  # it has done something since
 
@@ -1553,15 +1553,18 @@ def test_an_answered_prompt_does_not_come_back_as_a_question(dispatcher_page, se
     page.wait_for_timeout(QUIET)
     _button(_card(page, "session:a"), answer).click()
     expect(_card(page, "session:a", "mine")).to_contain_text("You answered: " + answer)
-    expect(_card(page, "session:a", "mine")).to_contain_text("Working again" if answer == "Allow" else "Stopped")
+    expect(_card(page, "session:a", "mine")).to_contain_text("Waiting for activity" if answer == "Allow" else "Stopped")
     _refresh(page)
     assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id='a'").fetchone() == (None,)
     expect(page).to_have_title("stoner top")
     expect(page.locator("#board .clear")).to_be_visible()
     card = _card(page, "session:a", "work")
     expect(card).to_be_visible(timeout=5000)
-    expect(card).to_contain_text("It is doing what you answered." if answer == "Allow" else "It stopped because you denied it.")
-    expect(card.locator(".live" if answer == "Allow" else ".halt")).to_be_visible()
+    expect(card).to_contain_text("Answer sent. Waiting for activity." if answer == "Allow" else "It stopped because you denied it.")
+    if answer == "Allow":
+        expect(card.locator(".live")).to_have_count(0)
+    else:
+        expect(card.locator(".halt")).to_be_visible()
 
 
 @pytest.mark.parametrize("how", ["expired", "refused"])
@@ -1750,6 +1753,21 @@ TOUCH = pytest.mark.parametrize("dispatcher_page", [{"has_touch": True}], indire
 def _many(conn, count=9):
     for n in range(count):
         _ask(conn, f"s{n}", f"t{n}", 500 - n, kind="choice", summary=f"Which one for {n}?", options=[f"Yes {n}", f"No {n}"])
+
+
+@TOUCH
+@pytest.mark.parametrize("answer", ["Allow", "Deny"])
+def test_last_touch_answer_stays_readable(dispatcher_page, seeded, delivered, answer):
+    page, expect = dispatcher_page
+    _ask(seeded[0], "a", "a-1")
+    _open(page, 390, 844)
+    page.wait_for_timeout(QUIET)
+    card = _card(page, "session:a", "mine")
+    _button(card, answer).tap()
+    expect(card).to_contain_text("You answered: " + answer)
+    page.wait_for_timeout(5000)
+    expect(card.locator(".said")).to_be_in_viewport()
+    expect(card).to_have_count(0, timeout=5000)
 
 
 @TOUCH

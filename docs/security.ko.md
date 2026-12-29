@@ -101,7 +101,7 @@ stoner config set trusted_roots '["~/stoner", "~/stoner-wt"]'   # 또는 쉼표
 
 문답 검색은 같은 브라우저 키를 확인한다. 검색어를 주소나 쓰기 재시도 기록에 남기지 않는다. 메시지와 메모의 문답 링크는 위치만 가리킨다. **메모로 저장**을 확정한 글은 일반 메모를 볼 수 있는 사람에게도 보인다. 편집기에 표시된 내용을 검토하고 민감한 부분을 빼고 저장한다. 메모는 승인이나 발신자 확인의 근거가 되지 않는다.
 
-Slack relay 모드에서는 권한 버튼·답장 입력이 기본 꺼짐(`slack_relay_remote`) — 장악된 relay 가 위조할 수 있어서. 그리고 relay 로 온 사용자 본인 메시지에도 guard 표시가 붙음(`slack_relay_guard`).
+Slack relay 모드에서는 권한 버튼·답장 입력이 기본 꺼짐(`slack_relay_remote`) — 장악된 relay 가 위조할 수 있어서. 그리고 relay 로 온 사용자 본인 메시지에도 guard 표시가 붙음(`slack_relay_guard`). 개인 앱이나 Telegram 과 relay 를 함께 쓰면(`relay_link`) relay 로 온 본인 메시지·명령·권한 버튼은 아예 처리하지 않음.
 
 ## 승인 메모
 

@@ -72,3 +72,19 @@ def test_no_beat_file_or_dead_listen_is_skipped(env, monkeypatch):
     monkeypatch.setattr(store, "_alive", lambda p: False)
     assert listen_stall.check(conn, NOW, 0, lambda text: None) == "skip"  # 내려간 건 launchd 몫
     assert not runs
+
+
+def test_standalone_watchdog_reports_only_news_stall_without_restart(env):
+    from stoner import watcher
+
+    conn, killed, runs = env
+    with conn:
+        store.set_setting(conn, "news_digest", "on")
+    watcher._report(["slack"], {}, {"slack"}, NOW - 3700)
+    assert listen_stall.check(conn, NOW, 0, pytest.fail) == "skip"
+    assert not conn.execute("SELECT 1 FROM message").fetchone()
+    _beat(NOW)
+    for now in (NOW, NOW + 60):
+        assert listen_stall.check(conn, now, 0, pytest.fail) == "ok"
+    assert conn.execute("SELECT subject,to_value FROM message").fetchall() == [("watch · news stalled", "dispatcher")]
+    assert not runs and not killed

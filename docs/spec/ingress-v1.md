@@ -42,7 +42,7 @@ dispatcher 세션 (Claude 면 rewake 로 깨어남)
 |---|---|---|
 | `role` | `dispatcher` | 역할을 맡은 세션. 맡은 세션이 정해지면 `session:<id>` 로 바뀌어 기존 전달 규칙을 탐. 아직 없으면 어떤 세션에도 전달 안 됨 |
 | `channel` | `telegram` · `slack` | 사용자에게 채널로 보낼 메시지. 세션에는 전달 안 되고 `stoner listen` 이 보냄 |
-| `user` | `<Slack ID\|이메일\|이름>` | 다른 사람의 stoner 로 보내는 사람 간 메시지. Slack relay 모드의 `stoner listen` 이 relay 로 받는 사람을 확정하고 사용자 DM 미리보기(실제 Slack ID·이메일 표시)에서 [보내기] 확인을 받은 뒤 그 ID 로 보냄 ([relay v1](relay-v1.md#사람-간-메시지)). 표시 이름은 본인이 바꿀 수 있어 ID·이메일 권장. 다른 채널이면 보내지 않고 실패로 남김 |
+| `user` | `<Slack ID\|이메일\|이름>` | 다른 사람의 stoner 로 보내는 사람 간 메시지. Slack relay 모드(또는 [`relay_link`](relay-v1.md#주-채널과-함께-받기-relay_link))의 `stoner listen` 이 relay 로 받는 사람을 확정하고 사용자 DM 미리보기(실제 Slack ID·이메일 표시)에서 [보내기] 확인을 받은 뒤 그 ID 로 보냄 ([relay v1](relay-v1.md#사람-간-메시지)). 표시 이름은 본인이 바꿀 수 있어 ID·이메일 권장. 다른 채널이면 보내지 않고 실패로 남김 |
 
 - 역할 주소 해석은 보낼 때 1회(`mailbox.send`: 맡은 세션이 있으면 바로 `session`), 이후는 `stoner listen` 이 맡음
 - Rust 구현(hook·wait·mcp)은 수신 판정을 바꾸지 않음. `role`·`channel`·`user` 는 어느 세션에도 맞지 않으므로 Python 판정과 결과가 같음 (Rust MCP `send` 는 이 주소를 Python 에 넘김)
@@ -98,7 +98,7 @@ cmux에서 띄운 Codex 디스패처의 기동 화면에 `Hooks need review`가 
 - 안내문 11번: 보낸 메시지가 어디까지 갔는지는 명령으로 봄 (`stoner log --msg`·`--delivery`·`--file listen`, `stoner net status`, `stoner query` — [기록 조회](message-v1.md#기록-조회)). `~/.stoner` 의 DB·로그·설정 파일은 직접 열지 않음 (guard 가 거부하고 명령을 안내)
 - 안내문 마지막 단락(원칙 파일 줄 다음)은 늘 시작 순서: ① `stoner memo --by-kind` 로 열린 메모를 종류별로(`[APPROVED]`·`[PENDING]`·`[DONE]`, 한글 안내문에서도 머리표는 영어. 만료·근거 없는 승인은 다시 물음. 승인은 `--kind approved --source <사용자 채널 메시지 ID> --until <기한>` 으로만 남음) ② `stoner inbox --all --since 24h` 로 최근 24시간, `handoff/submitted` 로 남은 `external:` 요청 처리 → 그다음 `stoner inbox`. 일반 규칙이 아닌 지금 시스템 맥락·승인 범위는 원칙 파일 대신 메모·inbox 로 이어받음
 
-**민감 설정 변경 알림**: `stoner listen` 은 시작할 때 `*_allowed_users`·`dispatcher_command`·`remote_away`·`attach_dirs`·`summarizer`·`slack_webhook`·`slack_relay_url`·`slack_relay_remote`·`slack_relay_guard` 값(그리고 `dispatcher_cwd`·`dispatcher_principles`·`update_channel`·자리 비움 설정)을 기억하고, 매 회차 달라졌으면 채널에 `⚠️ 설정 변경: <키> (이전 → 이후)` 를 한 번 알림 (값은 80자까지). CLI 를 거치지 않고 DB 를 직접 고친 경우도 잡음. 같은 사용자 권한의 세션이 고치는 것을 막지는 못하고 사용자가 알게 함. listen 이 꺼져 있던 동안의 변경은 다음 시작 값으로 기억만 함
+**민감 설정 변경 알림**: `stoner listen` 은 시작할 때 `*_allowed_users`·`dispatcher_command`·`remote_away`·`attach_dirs`·`summarizer`·`slack_webhook`·`slack_relay_url`·`slack_relay_remote`·`slack_relay_guard`·`relay_link` 값(그리고 `dispatcher_cwd`·`dispatcher_principles`·`update_channel`·자리 비움 설정)을 기억하고, 매 회차 달라졌으면 채널에 `⚠️ 설정 변경: <키> (이전 → 이후)` 를 한 번 알림 (값은 80자까지). CLI 를 거치지 않고 DB 를 직접 고친 경우도 잡음. 같은 사용자 권한의 세션이 고치는 것을 막지는 못하고 사용자가 알게 함. listen 이 꺼져 있던 동안의 변경은 다음 시작 값으로 기억만 함
 
 `stoner listen` 은 DB 폴더의 `listen.lock`(flock)을 잡고 돎. 이미 잡혀 있으면 바로 끝남 (`--once` 도 같음). 프로세스가 죽으면 저절로 풀림.
 
@@ -399,10 +399,12 @@ stoner config set attach_dirs '<폴더>:<폴더>'      # 첨부 허용 폴더 �
 stoner send "요약" --to channel:telegram --ask <token>   # dispatcher: 넘겨받은 질문의 실제 내용·버튼을 이 글 아래에
 stoner remote answer <token> <답> --ref <id>     # dispatcher: 사용자 글 답을 질문·입력 대기에 (권한 확인 안 됨)
 stoner channel link slack <코드> [--server URL]   # relay 연결 한 번으로 끝 (Slack /stoner-link 답장 명령 그대로)
+stoner channel link relay <코드> [--server URL]   # 주 채널은 그대로 두고 다른 사람 요청만 relay 로 함께 받기
+stoner channel split [--undo]                     # relay 하나로 받던 것을 개인 앱 + relay 로 나눔 (되돌리기)
 stoner channel setup slack [--mode app|relay] [--server URL]   # 기본은 안내만. --mode app: 내 Slack 앱 토큰 (고급)
 stoner channel peers slack [--mode blacklist|whitelist] [--allow …] [--block …] [--remove …]  # 사람 간 메시지 받기 정책 (relay, 기본 전체 허용, 인자 없으면 보기)
 stoner config set slack_allowed_users U0123456    # app 모드 허용 사용자
-stoner send "리뷰 부탁" --to user:bob              # 사람 간 메시지 (Slack relay 모드)
+stoner send "리뷰 부탁" --to user:bob              # 사람 간 메시지 (Slack relay 모드 또는 relay_link)
 ```
 
 `stoner doctor` 는 선택 항목에 `Slack 채널` 줄(모드·토큰·relay 연결)을 보여 줌. 모드를 정하지 않았으면 키체인을 읽지 않음.

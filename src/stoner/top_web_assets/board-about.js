@@ -11,7 +11,7 @@ const boardAbout = (() => {
 
   // card: what the board holds of it. row: its line in the task list, once it was read. cards: all of the board.
   // hooks: show(id) opens another card here, leave(view, id) goes to a page, name(card) and place(card) say what another card is.
-  function view(card, row, cards, {show, leave, name, place, alone}) {
+  function view(card, row, cards, {show, leave, name, place, alone, backlogGroup}) {
     const say = text(), facts = [], parts = [];
     const list = (title, items) => items.length && parts.push(make("h3", {}, title), make("ul", {}, items));
     const link = (key, label, go) => button("about:" + key, label, go, {class: "link"});
@@ -25,6 +25,10 @@ const boardAbout = (() => {
       facts.push(make("dt", {}, at && first ? say.added : label), make("dd", {}, at ? at.toLocaleString(language, {month: "long", day: "numeric", hour: "numeric", minute: "2-digit"}) : value));
       if (at) first = false;
     }
+    if (card.status === "unassigned") {
+      const group = backlogGroup(card.id), index = group.indexOf(card.id);
+      if (index >= 0) facts.push(make("dt", {}, say.order), make("dd", {}, say.position(index + 1, group.length)));
+    }
     if (card.results) facts.push(make("dt", {}, say.results), make("dd", {}, say.count(card.results)));
     if (card.due) facts.push(make("dt", {}, say.due), make("dd", {}, card.due));
     if (facts.length) parts.push(make("dl", {}, facts));
@@ -32,6 +36,9 @@ const boardAbout = (() => {
     list(say.links, links.map(([label, href]) => make("li", {}, make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "about:" + href}, label + " ↗"))));
     list(say.more, (card.more || []).map(item => make("li", {}, `#${item.task} ${item.title}`)));
     if (card.status === "goal") list(say.cards, cards.filter(other => other.id !== card.id && other.goals.includes(card.goals[0])).map(open));
+    if (card.status === "unassigned" && card.goals.length) {
+      list(say.related, cards.filter(other => other.id !== card.id && other.goals.some(goal => card.goals.includes(goal))).map(open));
+    }
     // The one way out of the board, and it says where it leads.
     if (card.status === "goal") parts.push(link("page", say.goals, () => leave("sessions")));
     else if (card.task) parts.push(link("page", say.list, () => leave("tasks", String(card.task))));

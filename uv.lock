@@ -990,7 +990,7 @@ wheels = [
 
 [[package]]
 name = "stoner"
-version = "0.2.31"
+version = "0.2.32"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -1000,6 +1000,9 @@ agentnet = [
 ]
 relay-mysql = [
     { name = "pymysql" },
+]
+relay-sign = [
+    { name = "cryptography" },
 ]
 
 [package.dev-dependencies]
@@ -1011,10 +1014,11 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "cryptography", marker = "extra == 'agentnet'", specifier = ">=43" },
+    { name = "cryptography", marker = "extra == 'relay-sign'", specifier = ">=43" },
     { name = "eth-account", marker = "extra == 'agentnet'", specifier = ">=0.13" },
     { name = "pymysql", marker = "extra == 'relay-mysql'", specifier = ">=1.1" },
 ]
-provides-extras = ["relay-mysql", "agentnet"]
+provides-extras = ["relay-mysql", "agentnet", "relay-sign"]
 
 [package.metadata.requires-dev]
 dev = [

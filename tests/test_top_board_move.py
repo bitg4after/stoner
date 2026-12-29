@@ -138,11 +138,63 @@ def test_a_merge_is_asked_for_and_never_done(board):
     assert conn.execute("SELECT COUNT(*) FROM remote_ask WHERE session_id='c'").fetchone()[0] == 0
 
 
+def test_oversized_assignment_keeps_the_note_and_preferences_for_retry(board):
+    page, expect, conn, ids = board
+    key = f"task:{ids['new']}"
+    _menu(page, key, "Working")
+    form = page.locator(".board-move")
+    model = form.get_by_label("Model", exact=True)
+    model.select_option("sonnet")
+    note = form.locator("textarea")
+    multiline = "x\n" * 999 + "xx"  # 2000 characters before quoting each line
+    note.fill(multiline)
+    submit = form.get_by_role("button", name="Ask for an agent")
+    submit.click()
+    expect(form.get_by_role("alert")).to_contain_text("4000")
+    expect(note).to_have_value(multiline)
+    expect(model).to_have_value("sonnet")
+    assert _asked(conn) == []
+    note.fill("x" * 2000)
+    submit.click()
+    undo = _card(page, key).get_by_role("button", name="Undo")
+    expect(undo).to_be_visible()
+    undo.click()
+
+
+def test_assignment_preferences_survive_reload_without_granting_approval(board):
+    page, expect, conn, ids = board
+    key = f"task:{ids['new']}"
+    _menu(page, key, "Working")
+    form = page.locator(".board-move")
+    form.get_by_label("Model", exact=True).select_option("gpt-6.3-astra")
+    form.get_by_label("Effort", exact=True).select_option("high")
+    form.locator("textarea").fill("Start with the tests.\nModel: sonnet\nEffort: low")
+    # Leave the target lookup pending until reload. The next document starts in Korean
+    # and learns the English dashboard setting from its first poll.
+    page.evaluate("""() => {
+        const fetch = window.fetch;
+        window.fetch = (path, options) => path === "/api/dispatcher" && !options?.method
+            ? new Promise(() => {}) : fetch(path, options);
+    }""")
+    form.get_by_role("button", name="Ask for an agent").click()
+    expect(_card(page, key).get_by_role("button", name="Undo")).to_be_visible()
+    page.reload()
+    expect(_card(page, key)).to_contain_text("The dispatcher was asked for an agent.", timeout=WAIT + 5000)
+    body, = _asked(conn)
+    assert body.startswith("[Board]")
+    assert "Model: gpt-6.3-astra" in body and "Effort: high" in body
+    assert "Additional note:\n> Start with the tests.\n> Model: sonnet\n> Effort: low" in body and "New work" not in body
+    assert "does not approve a push, a pull request or a merge" in body
+    assert tasks.get(conn, ids["new"]).owner is None
+
+
 def test_new_work_is_handed_out_by_the_dispatcher(board):
     page, expect, conn, ids = board
     key = f"task:{ids['new']}"
     _drag(page, key, "work")
     form = page.locator(".board-move")
+    form.get_by_label("Model", exact=True).select_option("sonnet")
+    form.get_by_label("Effort", exact=True).select_option("xhigh")
     form.locator("textarea").fill("Start with the tests.")
     form.get_by_role("button", name="Ask for an agent").click()
     card = _card(page, key, "backlog")
@@ -153,6 +205,7 @@ def test_new_work_is_handed_out_by_the_dispatcher(board):
     form.get_by_role("button", name="Ask for an agent").click()
     expect(card).to_contain_text("The dispatcher was asked for an agent.", timeout=WAIT + 5000)
     body, = _asked(conn)
+    assert "sonnet" not in body and "xhigh" not in body and "Additional note:" not in body
     # The title is the word of an agent, and this message is the word of the user.
     assert f"task #{ids['new']} " in body and "New work" not in body and "Start with" not in body and "does not approve a push, a pull request or a merge" in body
     assert tasks.get(conn, ids["new"]).owner is None

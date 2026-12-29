@@ -177,9 +177,9 @@ const board = (() => {
         detail && make("p", {class: "now"}, detail),
         shown?.says && make("p", {class: "says"}, shown.says),
         !shown && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]),
-        // The answer has done its work: the agent goes on, and the card says so before it leaves. It stays as tall as it was.
+        // Keep the receipt separate from the latest session status.
         last && make("p", {class: last.sent ? "said ok" : "said", role: "status", tabindex: "-1", "data-key": "state:" + card.id}, last.text,
-          rested(card) && {running: make("span", {class: "live"}, words.back), stopped: make("span", {class: "halt"}, words.status.stopped)}[data.cards.find(({id}) => id === card.id)?.status]));
+          rested(card) && {waiting: make("span", {}, " · " + words.awaiting), running: make("span", {class: "live"}, words.back), stopped: make("span", {class: "halt"}, words.status.stopped)}[data.cards.find(({id}) => id === card.id)?.status]));
       if (tall.has(card.id)) el.style.minHeight = tall.get(card.id) + "px";
       if (row && open !== card.id && !answers.unconnected(row)) {
         const box = answers.controls(row, card, {cut, asked: says, open: () => visit(card.id)});
@@ -219,6 +219,9 @@ const board = (() => {
   }
 
   // [name, cards, how many to show at first]. Order inside a column comes from the server.
+  function backlogGroup(id, seen = false) {
+    return groups("backlog", (seen ? inView : cardsOf)("backlog")).map(([, cards]) => cards.map(card => card.id)).find(ids => ids.includes(id)) || [];
+  }
   function groups(column, cards) {
     const all = grouped(column, cards);  // what was looked for does not stay behind "Show 2"
     return find.on() ? all.map(([name, items, first]) => [name, items, Math.max(first, LIMIT)]) : all;
@@ -568,7 +571,7 @@ const board = (() => {
   // reading with the mouse at rest, another agent's button came under it.
   function leaving() {
     const idle = Date.now() - moved, ids = [...said.keys()], body = root.querySelector(".column.mine .body");
-    if (calm(cardsOf("mine"))) return idle >= 1500 ? ids : [];
+    if (calm(cardsOf("mine"))) return idle >= (touch ? 8000 : 1500) ? ids : [];
     const at = document.activeElement, typing = at.matches("textarea, input") && at.value && at.closest(".column.mine");
     const aims = pointer && document.elementFromPoint(...pointer)?.closest(".column.mine") || at.matches(":focus-visible") && at.closest(".column.mine");
     const stays = body && !side.covers() && (touch || typing || aims);  // a finger does not show where it aims
@@ -716,7 +719,7 @@ const board = (() => {
     about.classList.toggle("beside", talks);
     if (about.hidden) return about.replaceChildren();
     const key = about.contains(document.activeElement) && document.activeElement.dataset.key;
-    const fresh = make("div", {}, boardAbout.view(shown, row, data.cards, {show, leave, name, alone, place: card => words.columns[card.column]}));
+    const fresh = make("div", {}, boardAbout.view(shown, row, data.cards, {show, leave, name, alone, backlogGroup, place: card => words.columns[card.column]}));
     if (about.innerHTML === fresh.innerHTML) return;
     about.replaceChildren(...fresh.childNodes);
     if (key) about.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({preventScroll: true});
@@ -867,6 +870,7 @@ const board = (() => {
     for (const id of tall.keys()) if (now.get(id) !== "mine" && !kept(id)) tall.delete(id);
   }
   moves.start(root, {
+    options: () => data.assignmentOptions,
     find: id => data?.cards.find(card => card.id === id), name: column => text().columns[column],
     note: (line, kind = "move") => {
       note(line, kind);
@@ -874,7 +878,7 @@ const board = (() => {
     },
     // The cards that a card of the backlog is put in order with.
     // seen: without those that a search hides.
-    group: (id, seen = false) => groups("backlog", (seen ? inView : cardsOf)("backlog")).map(([, cards]) => cards.map(card => card.id)).find(ids => ids.includes(id)) || [],
+    group: backlogGroup,
     // id: a card that was just moved here, or taken back. What hides it opens, and a keyboard goes on from the card.
     changed(id = null, sent = false, keys = ["undo:", "card:"]) {
       if (!raw) return;

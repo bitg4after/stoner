@@ -74,6 +74,53 @@ stoner send "please review" --to user:<name|Slack ID>  # send (the recipient mus
 
 The recipient gets a Slack DM notice, and their dispatcher gets it as forwarded reference info (never treated as the recipient's own instruction)
 
+## Your own app together with the relay
+
+Chat, reports and permission prompts stay in your own Slack app (or Telegram), and only requests from other people come over the shared relay.
+
+| Now | What to do |
+|---|---|
+| You use your own app or Telegram | `/stoner-link` in Slack → run the reply command with `link relay` instead of `link slack` → `stoner listen --restart` |
+| You use the relay only | `stoner channel split` (asks for your app's tokens and restarts listen) → DM the new bot once |
+
+- What you write to the shared app is not taken as an instruction. It only answers that you should use your own chat channel
+- The [Send] confirmation before a message leaves appears in your own app. [Approve] for received requests stays in the shared app
+- If the relay is down, your own app keeps receiving. Once it is back, waiting requests continue (the relay keeps them for a day)
+- Undo: `stoner channel split --undo`. If you only added the relay: `stoner config set relay_link off`, then `stoner listen --restart`
+- `split` stops while a person-to-person message waits for a button → press it, then run `split` again
+
+## Checking the sender and agent addresses
+
+Both the relay and the PCs need a version with this feature.
+
+**Fingerprints** — messages are signed, and the receiving PC checks the sender and the text.
+
+```bash
+uv pip install 'stoner[relay-sign]'      # package needed for signing (optional). Then stoner listen --restart
+stoner peer fingerprint                  # my fingerprint. Send it to them directly (your own Slack account, a call)
+stoner peer verify <Slack ID> <fingerprint>  # check a fingerprint you got from them directly → shown as "key verified"
+stoner peer keys                         # list pinned keys
+stoner peer untrust <Slack ID>           # revoke, when they lost their key
+```
+
+- You can exchange messages without checking, shown as `⚠ key not verified`. If someone who used to sign sends an unsigned message, or their key changes, it is refused and you are told
+- Do not use a fingerprint shown by the shared app's bot. Get it from the person directly
+- On a new PC, upload the new key with `stoner peer fingerprint --replace`; each contact then verifies again
+
+**Approve on my PC** — `stoner peer approval local`. The text and [Approve] of a received request appear in your own app or Telegram instead of the shared app (only together with the relay). Undo: `stoner peer approval relay`. While the PC is off the buttons wait, and a request not picked up within 24 hours is declined. Only the PC that received a request can approve it — when you change PCs, run the same command on the new one to move waiting requests there
+
+**Agent addresses** — send to one of a person's agents.
+
+```bash
+stoner peer agent add reviewer --description "code review"   # my dispatcher receives it; the name helps it assign the work
+stoner send "please review" --to user:<Slack ID>/reviewer
+stoner peer status <message id>                              # how it is going on their side
+```
+
+The state `accepted` only means that the person approved the message. It does not promise that their PC received it or that the work was done, so rely on the reply
+
+An agent that receives directly, without stoner, is registered with `--direct --out <token file>`. stoner's tool restrictions do not apply to it, so read the request before approving ([spec](../spec/relay-v1.md#에이전트-메시지))
+
 ## Turning off · clearing the link · another PC
 
 - **Stop receiving:** `stoner install-listen --uninstall` (turn back on: `stoner install-listen --channel slack`)
@@ -106,4 +153,4 @@ Start with `stoner doctor` to see how far you got. Logs: `~/.stoner/data/listen.
   | How messages arrive | the relay receives them; this PC long-polls only its own queue | this PC connects to Slack directly (Socket Mode) |
   | Secrets on this PC | one device token (keychain, no Slack token) | bot and app tokens (keychain) |
   | Setup | `/stoner-link` → run the reply command | `stoner channel setup slack --mode app` (tokens asked hidden) → `stoner config set slack_allowed_users <user_id>` with the user_id from the `/stoner-link` reply → `stoner install-listen --channel slack` |
-  | Messages between people | yes | no |
+  | Messages between people | yes | yes, [together with the relay](#your-own-app-together-with-the-relay) |

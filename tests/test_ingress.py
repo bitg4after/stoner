@@ -2851,6 +2851,7 @@ def goal_lead(conn, disp, monkeypatch):
         goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
         goals.register_orchestrator(conn, "demo", "old", 20)
         autonomy.remind(conn, now - 11000)
+        goals.check(conn, "demo", 1, "검증", now - 200)
         autonomy.remind(conn, now - 100)
     return now
 

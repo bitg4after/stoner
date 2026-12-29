@@ -101,7 +101,7 @@ A browser with that key can also read the messages between sessions on this comp
 
 Q&A search requires the same browser key. Search terms stay out of URLs and the write retry cache. Links in messages and memos identify a conversation. Anyone with access to ordinary memos can read the excerpt you choose to save, so remove sensitive details in the editor first. Saving a memo grants no permissions and does not verify a sender.
 
-In Slack relay mode, permission buttons and typed replies are off by default (`slack_relay_remote`), because a compromised relay could forge them, and your own relayed messages get the guard mark too (`slack_relay_guard`).
+In Slack relay mode, permission buttons and typed replies are off by default (`slack_relay_remote`), because a compromised relay could forge them, and your own relayed messages get the guard mark too (`slack_relay_guard`). When the relay is used together with your own Slack app or Telegram (`relay_link`), your own messages, commands and permission buttons that arrive over the relay are not processed at all.
 
 ## Approved memos
 

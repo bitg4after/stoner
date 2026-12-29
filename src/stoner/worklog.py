@@ -707,15 +707,19 @@ def _lines(value, limit: int) -> list[str]:
     return [str(v).strip() for v in value if str(v).strip()][:limit] if isinstance(value, list) else []
 
 
-def _ask(prompt: str, command: str, timeout: int) -> dict | None:
+def run_summarizer(prompt: str, command: str, timeout: int, *, cwd=None) -> str:
     try:
         # 요약용 에이전트 실행도 hook 을 타므로, 세션으로 기록되지 않게 표시해서 넘김 (hook.main 이 봄)
         env = {**os.environ, "STONER_NO_RECORD": "1"}
         args, shell = command_args(command, command)
-        r = subprocess.run(args, shell=shell, input=prompt, capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run(args, shell=shell, input=prompt, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
     except (subprocess.TimeoutExpired, OSError):
-        return None
-    match = re.search(r"\{.*\}", r.stdout, re.S) if r.returncode == 0 else None
+        return ""
+    return r.stdout if r.returncode == 0 else ""
+
+
+def _ask(prompt: str, command: str, timeout: int) -> dict | None:
+    match = re.search(r"\{.*\}", run_summarizer(prompt, command, timeout), re.S)
     try:
         result = json.loads(match.group(0)) if match else None
     except ValueError:
