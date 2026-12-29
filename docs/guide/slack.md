@@ -61,6 +61,12 @@ Do not paste the link code or device token into an agent chat. Run the command i
 - **Risky work is confirmed first.** Deletes, pushes, merges, Jira changes, anything that costs money and external publishing are asked about in the thread first and only go ahead if you approve in a reply
 - Replies are short to read on a phone. Files such as reports arrive as attachments in the same thread
 
+## Context for personal mentions
+
+If you already use the local Slack watcher, set `STONER_WATCH_SLACK_CONTEXT=on` in the listener environment to add links to the previous and next messages around a standalone channel mention. This is off by default. The watcher uses the existing personal user token and sends only links to the dispatcher.
+
+Each poll checks at most one new mention with one [history request](https://docs.slack.dev/reference/methods/conversations.history/), limited to 15 messages within five minutes on either side and after watching began. DMs, group DMs, unclassified G-prefixed conversations and known threads are excluded. If the message is missing, access is restricted or Slack throttles the request, the original mention still arrives.
+
 ## Messages between people
 
 In relay mode you can send a message to another person's stoner.

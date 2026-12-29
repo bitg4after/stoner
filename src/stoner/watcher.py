@@ -268,6 +268,32 @@ def _search(web, query):
         page += 1
 
 
+def _mention_context(web, channel, ts, url, start, now):
+    """Only link neighbours of a visible, standalone hit. Never forward their text."""
+    from stoner.channels import ChannelError
+
+    try:
+        rows = web.call("conversations.history", {
+            "channel": channel, "oldest": str(max(start, float(ts) - 300)),
+            "latest": str(min(now, float(ts) + 300)), "limit": 15,
+        }, timeout=5)["messages"]
+        for i, item in enumerate(rows):  # newest first
+            if item.get("ts") != ts:
+                continue
+            if item.get("reply_count") or item.get("thread_ts"):
+                break
+            links = []
+            for label, idx in (("before", i + 1), ("after", i - 1)):
+                if 0 <= idx < len(rows):
+                    neighbour = rows[idx].get("ts", "")
+                    if re.fullmatch(r"[0-9]+[.][0-9]+", neighbour) and start < float(neighbour) <= now:
+                        links.append(f" · {label} {url.rsplit('/', 1)[0]}/p{neighbour.replace('.', '')}")
+            return "".join(links)
+    except (ChannelError, AttributeError, KeyError, TypeError, ValueError):
+        pass  # a failed optional read must never suppress the mention
+    return ""
+
+
 def slack(old, now, *, digest=False):
     from datetime import date
     from urllib.parse import parse_qs, urlsplit
@@ -287,9 +313,10 @@ def slack(old, now, *, digest=False):
     seen = {k: ts for k, ts in old["seen"].items() if ts >= now - 7 * DAY}
     lines = []
     bot = None
+    context = os.getenv("STONER_WATCH_SLACK_CONTEXT") == "on"
 
     def record(channel, msg, kind, cutoff):
-        nonlocal bot
+        nonlocal bot, context
         ts = msg["ts"]
         key = f"{channel}:{ts}"
         if msg.get("user") == uid or key in seen or not cutoff < float(ts) <= now:
@@ -318,7 +345,15 @@ def slack(old, now, *, digest=False):
         if digest and kind != "mention":
             lines.append((key if dm else url, url, f"{kind} · {text[:2000]}", dm))
         else:
-            lines.append(f"{kind} · {url}")
+            suffix = ""
+            # G identifiers may also refer to group DMs. Require explicit channel evidence there.
+            mpim = msg.get("channel", {}).get("is_mpim", not channel.startswith("C"))
+            if (context and kind == "mention" and not dm and mpim is False and channel.startswith(("C", "G"))
+                    and not msg.get("thread_ts") and not msg.get("reply_count")
+                    and "thread_ts=" not in (msg.get("permalink") or "")):
+                context = False  # at most one additional history request per poll
+                suffix = _mention_context(web, channel, ts, url, old["start"], now)
+            lines.append(f"{kind} · {url}{suffix}")
 
     for query, kind in (("to:me", "DM"), (f"<@{uid}>", "mention")):
         for msg in _search(web, f"{query} after:{after}"):

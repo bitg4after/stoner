@@ -10,6 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - [Relay controls](docs/guide/slack.md#optional-controls) for direct MCP messaging, optional message sealing, owner-approved Slack visitor requests and automatic receipt of signed questions from your own verified direct agents.
 - A standalone Rust `relay-mcp` binary for direct agents on macOS and Linux.
+- Add optional links to nearby messages for standalone Slack mentions (#353).
 
 ### Changed
 
