@@ -106,13 +106,13 @@ def test_the_owners_not_run_releases_a_hold_another_caller_marked_unknown(legacy
         assert other is not None
         return "not_run"
 
-    _per_command(monkeypatch, calls, {"/fixture/codex": "not_run", "/fixture/cmux": cmux_slow_then_not_run,
-                                      "herdr": "ok"})
-    with conn:
-        results = adapters.push(conn, start, herdr={QUEUE: {"pane_id": "p1", "agent_status": "idle"}})
-    assert [c[0] for c in calls] == ["/fixture/codex", "/fixture/cmux", "herdr"]
-    assert results == [(QUEUE, "notice delivered")]
-    assert conn.execute("SELECT message_id, adapter FROM delivery").fetchall() == [(mid, "herdr-prompt")]
+    _per_command(monkeypatch, calls, {"/fixture/codex": "not_run", "/fixture/cmux": cmux_slow_then_not_run})
+    adapters.push(conn, start, herdr={})
+    assert [c[0] for c in calls] == ["/fixture/codex", "/fixture/cmux"]
+    assert not ec.DbLedger(conn).held(QUEUE, start + ec.FALLBACK_LEASE + 2)
+    _per_command(monkeypatch, calls, {"/fixture/codex": "ok", "/fixture/cmux": "ok"})
+    adapters.push(conn, start + ec.FALLBACK_LEASE + 2, herdr={})
+    assert conn.execute("SELECT message_id, adapter FROM delivery").fetchall() == [(mid, "codex-queue")]
 
 
 # ---------- 3. an unknown hold notifies once a dispatcher exists ----------

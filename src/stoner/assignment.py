@@ -58,6 +58,7 @@ next process migrates to its own schema) or restore the pre-upgrade backup. Eith
 binary recreates the table and backfills the same rows.
 """
 import sqlite3
+import time
 
 _EN = {
     "할 일 #{id} 은 이제 epoch {epoch} ({owner}) 배정 — 이 세션의 쓰기는 반영하지 않음":
@@ -623,6 +624,9 @@ def heartbeat(conn: sqlite3.Connection, task_id: int, epoch: int, session_id: st
             raise Stale(task_id, last[0], last[1], me)
         if last[3] is not None:
             raise ValueError(t("할 일 #{id} epoch {epoch} 은 이미 끝남", id=task_id, epoch=epoch))
+        # Only an explicit, fenced heartbeat counts as progress on this task. Hook renewals stay lease-only.
+        conn.execute("UPDATE task SET updated_at=MAX(updated_at, ?) WHERE id=? AND state='working'",
+                     (time.time(), task_id))
         if _expired(conn, task_id, epoch):
             from stoner import lease_failover
             conn.execute("UPDATE assignment SET lease_until_active_tick = ? WHERE task_id = ? AND epoch = ?",

@@ -2247,6 +2247,13 @@ def nudge(conn, sid: str, count: int) -> str:
     notice = adapters.herdr_notice(sid, count)
     row = conn.execute("SELECT pid, agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     in_herdr = store.session_in_herdr(conn, sid)
+    if row and row[1] in ("codex", "claude"):
+        info = adapters.herdr_agents().get(sid)
+        if in_herdr or info is not None:
+            if row[1] == "claude":
+                return "none"
+            outcome = adapters.wake_herdr_codex(conn, sid, info, time.time())
+            return "codex-queue" if outcome == "ok" else "none"
     if in_herdr and not watchdog.terminal_on(conn):
         return "none"
     surface = None if in_herdr else adapters.cmux_surface_of(row[0] if row else None)
@@ -2270,6 +2277,8 @@ def nudge(conn, sid: str, count: int) -> str:
                     and not any(mark in screen for mark in remote.DIALOG_MARKS) and not remote.dialog_shown(screen) \
                     and watchdog.cmux_paste(viewer, notice):
                 return "cmux-input"
+    if not row or row[1] in ("codex", "claude"):
+        return "none"
     info = adapters.herdr_agents().get(sid)
     if info and info.get("pane_id") and info.get("agent_status") in ("idle", "done"):
         ok = run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None

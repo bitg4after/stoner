@@ -180,6 +180,68 @@ def test_native_mcp_inbox_matches(conn, native_dir, tmp_path, sender, starts):
     assert (line is not None and f"#{mid}" in line) if starts else line is None, out
 
 
+@pytest.mark.parametrize("agent,worker", [("claude", "w1"), ("codex", "x1")])
+@pytest.mark.parametrize("native", [False, True])
+def test_goal_request_to_result(conn, tmp_path, request, monkeypatch, agent, worker, native):
+    """같은 인계의 Hook → MCP 착수·진행 → 보고 누락 → 결과 회신·완료. 단말과 채널 연결 없음."""
+    import os
+    import subprocess
+
+    from stoner import autonomy, goals, tasks
+    from tests.test_native_compare import base_env
+
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {})
+    monkeypatch.setattr(adapters, "push", lambda *args, **kw: [])
+    binaries = request.getfixturevalue("native_dir") if native else None
+
+    def inject(event):
+        payload = {"session_id": worker, "hook_event_name": event, "cwd": str(tmp_path), "prompt": "check"}
+        if not native:
+            return hook.handle(agent, payload, time.time()) or ""
+        env = base_env(tmp_path, STONER_DB=os.environ["STONER_DB"], STONER_NO_REPORT_NUDGE="1")
+        return subprocess.run([str(binaries / "stoner-hook"), agent], input=json.dumps(payload), cwd=tmp_path,
+                              capture_output=True, text=True, check=True, timeout=15, env=env).stdout
+
+    def call(name, **args):
+        args["session"] = worker
+        if native:
+            return native_mcp(binaries, tmp_path, (name, args))[0]
+        return mcp_server.call(name, args)
+
+    now = time.time()
+    with conn:
+        goals.add(conn, "ship", "ship", "2099-12-31", ["check"], now - 12000)
+        goals.register_orchestrator(conn, "ship", worker, now - 11000)
+        mid = mailbox.send(conn, sender="disp", sender_verified=True, kind="handoff", to_type="session",
+                           to_value=worker, body="test request", now=now - 11000)
+        autonomy.remind(conn, now - 10900)
+    assert mid in inject("UserPromptSubmit")
+    assert any(mid in line and "dispatcher assignment" in line for line in call("inbox").splitlines())
+    for state in ("accepted", "working"):
+        assert state in call("ack", id=mid, state=state)
+    call("routine", operation="send", arguments={"reply_to": mid, "body": "[progress] checking"})
+    assert tasks.get(conn, mid).note == "[progress] checking"
+    with conn:
+        autonomy.remind(conn, time.time())
+    report, = [m.id for m in mailbox.pending_for(conn, worker, time.time())
+               if m.body.startswith(autonomy._report_head("goal:ship"))]
+    assert report in inject("PostToolUse")
+    for _ in range(2):
+        watchdog._progress_reminders(conn, time.time() + 1801, 1800, set())
+    for sid in (worker, "disp"):
+        assert len([m for m in mailbox.pending_for(conn, sid, time.time() + 1802)
+                    if m.reply_to == report and m.sender == "stoner"]) == 1
+    call("routine", operation="send", arguments={"reply_to": mid, "body": "[정기 보고] checked"})
+    assert "completed" in call("ack", id=mid, state="completed")
+    task = tasks.get(conn, mid)
+    assert task.state == "done" and task.note == "[정기 보고] checked"
+    results = [m.body for m in mailbox.claim_pending(conn, "disp", time.time() + 1802, "hook-inject")
+               if m.sender == worker and m.reply_to == mid]
+    assert results == ["[progress] checking", "[정기 보고] checked"]
+    assert not mailbox.claim_pending(conn, "disp", time.time() + 1803, "mcp")
+
+
 # ---------- 깨우기 알림: 최초(codex queue) · 반복(watchdog) ----------
 
 CASES = {

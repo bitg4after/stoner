@@ -348,7 +348,8 @@ def _seed(conn, sid, agent, tmp_path, *, waiting=False):
 def test_shadow_wake_matches_what_push_sends(legacy, monkeypatch, route):
     conn, calls, tmp_path = legacy
     sid = "77777777-0000-4000-8000-000000000007"
-    mid = _seed(conn, sid, "codex", tmp_path, waiting=route == "codex-queue")
+    agent = "gemini" if route == "herdr-prompt" else "codex"
+    mid = _seed(conn, sid, agent, tmp_path, waiting=route == "codex-queue")
     monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "SURF-1" if route == "cmux-message" else None)
     herdr = {sid: {"pane_id": "p1", "agent_status": "idle"}} if route == "herdr-prompt" else {}
     now = time.time()

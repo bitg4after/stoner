@@ -1117,18 +1117,19 @@ def test_dispatcher_templates_are_valid_shell(tool):
     assert "{cwd}" not in ingress.DISPATCHER_TEMPLATES[tool] or "'/a b/c'" in cmd  # terminal 은 {script} 가 cd 함
 
 
-def test_nudge_in_herdr_uses_the_current_pane(conn, monkeypatch):
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_nudge_in_herdr_preserves_composer_without_waiter(conn, monkeypatch, agent):
     from stoner import adapters, proc
 
     with conn:
-        store.insert_session(conn, "disp", "codex", None, ["herdr"], "/tmp", 7, 1)
+        store.insert_session(conn, "disp", agent, None, ["herdr"], "/tmp", 7, 1)
     monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: pytest.fail("must not target the old cmux"))
     monkeypatch.setattr(adapters, "herdr_agents", lambda: {"disp": {"agent_status": "done", "pane_id": "w31:p1"}})
     calls = []
     monkeypatch.setattr(proc, "run", lambda cmd, **kwargs: calls.append(cmd) or "ok")
 
-    assert ingress.nudge(conn, "disp", 1) == "herdr"
-    assert [cmd[:4] for cmd in calls] == [["herdr", "agent", "prompt", "w31:p1"]]
+    assert ingress.nudge(conn, "disp", 1) == "none"
+    assert not calls
 
 
 def test_nudge_targets_cmux_tab_of_dispatcher_process_not_recorded_surface(conn, monkeypatch):
