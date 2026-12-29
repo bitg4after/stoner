@@ -942,6 +942,18 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, answer=answer, stopped=stopped, active_at=last)
 
 
+def goal_rows(conn, now: float):
+    """Yield the same effective states as the board, for open goal-linked tasks only."""
+    marks = ",".join("?" for _ in OPEN_STATES)
+    rows = conn.execute(
+        _VIEW_SQL + f"WHERE t.state IN ({marks}) AND EXISTS ("
+        "SELECT 1 FROM task_tag tt JOIN goal g ON g.name=tt.tag "
+        "WHERE tt.task_id=t.id AND tt.removed_at IS NULL AND g.state='open')", OPEN_STATES)
+    quiet_after = stale_sec(conn)
+    for record in rows:
+        yield _view_row(conn, record, now, quiet_after, include_reply=False)
+
+
 def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply: bool = True) -> Row | None:
     from stoner import tags as tag_mod
     record = conn.execute(_VIEW_SQL + "WHERE t.id = ?", (task_id,)).fetchone()

@@ -483,10 +483,11 @@ def rename_tag(conn, old: str, new: str, now: float, by: str | None = None) -> t
     return merge_tag(conn, old, name, now)
 
 
-def show(conn, name: str, root: str, now: float) -> str:
+def show(conn, name: str, root: str, now: float, *, task_states: dict | None = None) -> str:
     """태그 하나: 정의 상태·설명 전체, 붙은 할 일, 붙은 작업."""
     from stoner import report
-    seed(conn)
+    if task_states is None:
+        seed(conn)
     name = clean(name)
     row = conn.execute("SELECT description, decided_via, created_at, retired_at, merged_into FROM tag_def WHERE name = ?",
                        (name,)).fetchone()
@@ -502,9 +503,9 @@ def show(conn, name: str, root: str, now: float) -> str:
     tasks_ = conn.execute("SELECT k.id, k.title, k.state FROM task_tag g JOIN task k ON k.id = g.task_id "
                           "WHERE g.tag = ? AND g.removed_at IS NULL ORDER BY k.id", (name,)).fetchall()
     if tasks_:
-        out.append(t("할 일") + ": " + " · ".join(f"#{i} {title} ({state})" for i, title, state in tasks_))
+        out.append(t("할 일") + ": " + " · ".join(f"#{i} {title} ({(task_states or {}).get(i, state)})" for i, title, state in tasks_))
     units = sorted(u.removeprefix("untracked:").removeprefix(root.rstrip("/") + "/")
-                   for u, names in by_unit(conn).items() if name in names)
+                   for u, names in (read_by_unit(conn) if task_states is not None else by_unit(conn)).items() if name in names)
     if units:
         out.append(t("작업") + ": " + ", ".join(units))
     return "\n".join(out)

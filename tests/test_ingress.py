@@ -2824,7 +2824,7 @@ def test_goal_launch_requires_verification_and_rolls_back_on_spawn_error(conn, d
 
     with conn:
         goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
-    with pytest.raises(ValueError, match="verified"):
+    with pytest.raises(ValueError, match="verified.*stoner role show"):
         ingress.handoff_new(conn, "disp", "", "일", 50, goal_orchestrator="demo", sender_verified=False)
     assert not disp[1]
 
@@ -2936,6 +2936,8 @@ def test_reassign_goal_orchestrator_refusals(conn, goal_lead, monkeypatch, capsy
     before = conn.execute("SELECT id, expires_at FROM message ORDER BY id").fetchall()
     ok, out = _send_goal(monkeypatch, capsys, mcp, **args)
     assert not ok, out
+    if case in ("unverified", "not-dispatcher"):
+        assert "stoner role show" in out
     assert {"dead": "not running", "dispatcher": "cannot be a goal orchestrator", "other-goal": "already leads goal:second",
             "event": "handoff", "ticket": "session:<id>", "unverified": "verified dispatcher",
             "not-dispatcher": "verified dispatcher", "unknown": "f" * 12, "no-goal": "none"}[case] in out

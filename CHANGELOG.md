@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Top and MCP goal views distinguish lead availability, tasks marked working and online workers. Viewing a suggested lead leaves assignments unchanged. (#453)
+
 ## [0.2.32] - 2026-12-29
 
 ### Added
