@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Add optional links to nearby messages for standalone Slack mentions (#353).
+
 ## [0.2.32] - 2026-12-29
 
 ### Added

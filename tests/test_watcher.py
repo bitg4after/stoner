@@ -395,3 +395,47 @@ def test_source_that_left_discovery_starts_over(monkeypatch):
     _rounds(failures, 12000, 1, ("local",))
     _rounds(failures, 16000, 1, ("local", "jira"))
     assert failures["jira"][0] == 1 and not messages(store.connect())
+
+
+@pytest.mark.parametrize("case", ["on", "off", "thread", "dm", "error", "missing", "parent", "default", "many"])
+def test_slack_mention_context_is_local_links_only(monkeypatch, case):
+    from stoner.channels import ChannelError
+
+    if case == "default":
+        monkeypatch.delenv("STONER_WATCH_SLACK_CONTEXT", raising=False)
+    else:
+        monkeypatch.setenv("STONER_WATCH_SLACK_CONTEXT", "off" if case == "off" else "on")
+    monkeypatch.setattr(keychain, "get", lambda _: None)
+    old = {"account": "T:U", "start": NOW, "until": NOW, "seen": {}, "threads": {}}
+    channel = "D1" if case == "dm" else "C1"
+    mention = {"channel": {"id": channel}, "user": "A", "ts": f"{NOW+2}.000001", "text": "<@U> secret"}
+    if case == "thread":
+        mention["permalink"] = "https://example.org/?thread_ts=123"
+    history = []
+
+    def call(self, method, params=None, **kwargs):
+        if method == "auth.test":
+            return {"user_id": "U", "team_id": "T", "url": "https://example.slack.com/"}
+        if method == "search.messages":
+            matches = [mention]
+            if case == "many":
+                matches.append({**mention, "ts": f"{NOW+4}.000001"})
+            return {"messages": {"matches": matches if params["query"].startswith("<@U>") else []}}
+        assert method == "conversations.history"
+        history.append(params)
+        assert params["channel"] == "C1" and params["limit"] <= 15
+        assert NOW <= float(params["oldest"]) and float(params["latest"]) <= NOW + 5
+        if case == "error":
+            raise ChannelError("secret")
+        return {"messages": [{"ts": f"{NOW+i}.000001", "text": "secret", "reply_count": int(case == "parent")}
+                             for i in (3, 2, 1)
+                             if i != 2 or case != "missing"]}
+
+    monkeypatch.setattr(SlackWeb, "call", call)
+    state, lines = watcher.slack(old, NOW + 5)
+    assert len(lines) == (2 if case == "many" else 1) and "secret" not in repr((lines, state))
+    prefix = f"https://example.slack.com/archives/{channel}/p"
+    assert f"{prefix}{NOW+2}000001" in lines[0]
+    assert all((f"{prefix}{NOW+i}000001" in lines[0]) == (case in ("on", "many")) for i in (1, 3))
+    assert watcher.slack(state, NOW + 6)[1] == []
+    assert len(history) == int(case in ("on", "error", "missing", "parent", "many"))
