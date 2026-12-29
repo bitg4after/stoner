@@ -87,7 +87,11 @@ def call(name: str, args: dict) -> str:
         # stoner 가 띄운 Codex 작업 세션: SessionStart hook 이 안 돌면(hook 검토 대기 등) 예약 ID 가 실제 ID 와 안 이어져
         # 넘긴 handoff 가 inbox 에 안 보임 → 첫 도구 호출에서 이음 (hook.py 와 같은 조건: 예약된 ID·같은 폴더·유효 기간 안)
         launch, sid = os.environ.get("STONER_LAUNCH_ID"), _session(args)
-        if launch and sid and launch != sid:
+        # A goal lookup must not claim a launch, change an assignment or deliver a handoff.
+        operation = args.get("operation") if name == "routine" else name
+        fields = args.get("arguments", {}) if name == "routine" else args
+        looking_up_goal = operation == "goal" and isinstance(fields, dict) and (fields.get("action") or "list") in ("list", "show")
+        if launch and sid and launch != sid and not looking_up_goal:
             with conn:
                 if not store.session_exists(conn, sid) and conn.execute(
                         "SELECT 1 FROM codex_launch WHERE launch_id = ?", (launch,)).fetchone():

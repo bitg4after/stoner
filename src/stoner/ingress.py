@@ -2102,7 +2102,9 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     if bypass and (not sender_verified or not path.is_dir() or not inside):
         raise ValueError(t("--bypass 는 확인된 dispatcher 가 작업 폴더 안에서 띄울 때만 쓸 수 있음"))
     if goal_orchestrator is not None and (not sender_verified or not inside):
-        raise ValueError("goal_orchestrator requires a verified dispatcher and a trusted work root")
+        from stoner import goals
+        hint = goals.dispatcher_hint(False) if not sender_verified else "Choose a directory under the trusted work root."
+        raise ValueError("goal_orchestrator requires a verified dispatcher and a trusted work root · " + hint)
     if not path.is_dir() or not (inside or str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=" · ".join(map(str, roots)), cwd=path),
                           path, profile)

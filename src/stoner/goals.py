@@ -13,6 +13,17 @@ from datetime import datetime
 from stoner import i18n, tags
 
 t = i18n.translator({
+    "진행 중 {working} · 접속 작업자 {workers}": "Working {working} · Online workers {workers}",
+    "목표 담당 미배정": "Goal lead unassigned",
+    "목표 담당 미접속": "Goal lead offline",
+    "목표 담당 접속": "Goal lead online",
+    "담당 후보 {sid}": "Possible lead {sid}",
+    "열린 할 일 {n} · 진행 중 {working} · 접속 작업자 {workers}":
+        "Open tasks {n} · Working {working} · Online workers {workers}",
+    "stoner role show로 dispatcher를 확인한 후 해당 세션에서 다시 요청하세요.":
+        "Check the dispatcher with stoner role show and retry from that session.",
+    "발신 세션을 검증하지 못했습니다.": "Sender session could not be verified.",
+    "현재 dispatcher가 아닙니다.": "The sender is not the current dispatcher.",
     "{n}일 지남": "{n}d overdue",
     "목표 이름 필요": "goal name required",
     "바라는 상태 필요": "desired state required",
@@ -116,13 +127,18 @@ def resting_lead(conn, sid: str, task_id: int) -> bool:
         "WHERE r.session_id = ? LIMIT 1", (task_id, sid)).fetchone() is not None
 
 
+def dispatcher_hint(verified: bool) -> str:
+    why = t("발신 세션을 검증하지 못했습니다.") if not verified else t("현재 dispatcher가 아닙니다.")
+    return why + " " + t("stoner role show로 dispatcher를 확인한 후 해당 세션에서 다시 요청하세요.")
+
+
 def orchestrator_target(conn, sender: str, kind: str, to_type: str, to_value: str | None, verified: bool) -> str:
     """이미 떠 있는 세션을 담당자로 지정할 때의 확인. 받는 세션의 지금 전체 ID. 프로세스 목록을 읽으므로 쓰기 잠금 밖에서 부른다."""
     from stoner import ingress, mailbox, store
     if kind != "handoff" or to_type != "session":
         raise ValueError("goal_orchestrator requires a handoff to new or session:<id>")
     if not verified or not ingress.is_active_dispatcher(conn, sender):
-        raise ValueError("goal_orchestrator requires a verified dispatcher")
+        raise ValueError("goal_orchestrator requires a verified dispatcher · " + dispatcher_hint(verified))
     sid = store.resolve_session(conn, mailbox.session_target(conn, to_value or ""))
     if ingress.is_active_dispatcher(conn, sid):
         raise ValueError("the dispatcher cannot be a goal orchestrator")
@@ -213,7 +229,7 @@ def role_summary(conn) -> tuple[int, dict[str, str]]:
     return len(rows), {sid: name for name, sid in rows if sid}
 
 
-def session_groups(conn, live, now: float) -> list[dict]:
+def session_groups(conn, live, now: float, *, include_registered=False) -> list[dict]:
     """Open goals for Top. Only an explicit role identifies a lead, even on a pathless session."""
     from stoner import tasks
     groups = {}
@@ -225,18 +241,32 @@ def session_groups(conn, live, now: float) -> list[dict]:
     ):
         groups[name] = {
             "name": name, "due": datetime.fromtimestamp(due).date().isoformat(), "done": done, "total": total,
+            **({"registered": owner, "task_states": {}, "working_owners": set()} if include_registered else {}),
             "owner": owner if owner in live else None,
             "status": "live" if owner in live else "offline" if owner else "unassigned",
-            "workers": [],
+            "workers": [], "open_tasks": 0, "working_tasks": 0,
         }
-    if not groups or not live:
+    if not groups:
         return list(groups.values())
 
     # A removed task tag or an old assignment must not come back via the original handoff.
-    marks = ",".join("?" for _ in tasks.OPEN_STATES)
-    linked = set(conn.execute(
-        "SELECT g.name, k.owner FROM goal g JOIN task_tag t ON t.tag=g.name JOIN task k ON k.id=t.task_id "
-        f"WHERE g.state='open' AND t.removed_at IS NULL AND k.state IN ({marks})", tasks.OPEN_STATES))
+    linked = set()
+    task_tags = tags.by_task(conn)
+    for row in tasks.goal_rows(conn, now):
+        for name in task_tags.get(row.task.id, ()):
+            group = groups.get(name)
+            if not group:
+                continue
+            if include_registered:
+                group["task_states"][row.task.id] = row.shown_state
+                if row.shown_state == "working":
+                    group["working_owners"].add(row.task.owner)
+            if row.task.state in tasks.OPEN_STATES:
+                group["open_tasks"] += 1
+                group["working_tasks"] += int(row.shown_state == "working")
+                linked.add((name, row.task.owner))
+    if not live:
+        return list(groups.values())
     # A lead can delegate directly without creating a dispatcher task. Use the
     # current role and a matching handoff tag together, never the message title.
     # Match idx_message_addr for live recipients without scanning the full mailbox.
@@ -260,6 +290,41 @@ def session_groups(conn, live, now: float) -> list[dict]:
     for group in groups.values():
         group["workers"].sort(key=lambda sid: (-live[sid]["seen"], sid))
     return list(groups.values())
+
+
+def ownership(conn, now: float) -> dict[str, dict]:
+    """Use the same process snapshot rules as Top, without syncing session records."""
+    from stoner import agents, store
+    processes = agents.live_sessions()
+    ids = store.live_ids(conn, processes)
+    live = {sid: {"seen": seen} for sid, agent, ended, pid, seen in conn.execute(
+        "SELECT session_id, agent, ended_at, pid, last_seen_at FROM agent_session WHERE continued_in IS NULL"
+    ) if store.is_live(processes, ids, agent, sid, ended, pid)}
+    return {group["name"]: group for group in session_groups(conn, live, now, include_registered=True)}
+
+
+def task_counts(group: dict, *, compact=False) -> str:
+    if compact:
+        return t("진행 중 {working} · 접속 작업자 {workers}", working=group["working_tasks"], workers=len(group["workers"]))
+    return t("열린 할 일 {n} · 진행 중 {working} · 접속 작업자 {workers}",
+             n=group["open_tasks"], working=group["working_tasks"], workers=len(group["workers"]))
+
+
+def ownership_line(conn, group: dict) -> str:
+    """Only suggest live, unassigned workers on a current working task. Never change a role."""
+    status = {"live": "목표 담당 접속", "offline": "목표 담당 미접속", "unassigned": "목표 담당 미배정"}
+    label = t(status[group["status"]])
+    if group["status"] != "unassigned":
+        label += " " + group["registered"]
+    parts = [label, task_counts(group)]
+    if not group["owner"] and group["workers"] and group["working_tasks"]:
+        for sid in group["workers"]:
+            if (sid in group["working_owners"]
+                    and not conn.execute("SELECT 1 FROM session_guard WHERE session_id=?", (sid,)).fetchone()
+                    and orchestrator_goal(conn, sid) in (None, group["name"])):
+                parts.append(t("담당 후보 {sid}", sid=sid))
+                break
+    return " · ".join(parts)
 
 
 def workload(conn, name: str, units: list[str], since: float | None = None, until: float | None = None) -> dict:
@@ -314,13 +379,15 @@ def _due_text(due_at: float | None, now: float) -> str:
     return f"D-{days}" if days > 0 else ("D-day" if days == 0 else t("{n}일 지남", n=-days))
 
 
-def render(conn, goal: dict, now: float, work: dict | None = None) -> list[str]:
+def render(conn, goal: dict, now: float, work: dict | None = None, *, group=None) -> list[str]:
     done = sum(1 for k in goal["krs"] if k["done_at"])
     head = t("목표 #{name} · 핵심 결과 {done}/{total} · {due}", name=goal["name"], done=done, total=len(goal["krs"]),
              due=_due_text(goal["due_at"], now))
     if goal["state"] != "open":
         head += f" · {t(STATE_LABEL[goal['state']])}"
     out = [head, "  " + t("바라는 상태: {text}", text=goal["desired_state"])]
+    if group:
+        out.insert(1, "  " + ownership_line(conn, group))
     for k in goal["krs"]:
         mark = "✓" if k["done_at"] else "·"
         line = f"  {mark} {k['seq']}. {k['text']}"
@@ -371,12 +438,13 @@ def block(conn, now: float, since: float | None = None, until: float | None = No
 
 def listing(conn, now: float) -> str:
     """`stoner goal`: 열린 목표 전체 + 닫힌 목표 이름 한 줄씩"""
-    by_tag = _units_by_tag(conn)
+    by_tag = _units_by_tag(conn, tags.read_by_unit(conn))
+    groups = ownership(conn, now)
     out: list[str] = []
     for name in names(conn):
         if out:
             out.append("")
-        out += render(conn, get(conn, name), now, workload(conn, name, by_tag.get(name, [])))
+        out += render(conn, get(conn, name), now, workload(conn, name, by_tag.get(name, [])), group=groups.get(name))
     closed = [g for g in (get(conn, n) for n in names(conn, None)) if g["state"] != "open"]
     if closed:
         out += [""] * bool(out) + [f"#{g['name']}  {t(STATE_LABEL[g['state']])} · {g['desired_state']}" for g in closed]
@@ -387,8 +455,9 @@ def show(conn, name: str, root: str, now: float) -> str:
     """목표 하나: 블록 + 핵심 결과 근거 전체 + 묶인 할 일·작업 (태그 show 와 같은 목록)"""
     from stoner import autonomy
     goal = _require(conn, name)
-    by_tag = _units_by_tag(conn)
-    out = render(conn, goal, now, workload(conn, goal["name"], by_tag.get(goal["name"], [])))
+    by_tag = _units_by_tag(conn, tags.read_by_unit(conn))
+    group = ownership(conn, now).get(goal["name"])
+    out = render(conn, goal, now, workload(conn, goal["name"], by_tag.get(goal["name"], [])), group=group)
     role = "goal:" + goal["name"]
     for sid, owned in autonomy._owners(conn):
         if owned == role and autonomy.policy(conn, role)[0] == "high" and conn.execute(
@@ -401,7 +470,8 @@ def show(conn, name: str, root: str, now: float) -> str:
     for k in goal["krs"]:
         if k["done_at"] and "\n" in (k["evidence"] or ""):
             out.append(f"  {k['seq']}. " + t("근거: {text}", text=k["evidence"].strip()))
-    tag_lines = tags.show(conn, goal["name"], root, now).splitlines()[2:]  # 첫 두 줄(정의·설명)은 빼고 할 일·작업만
+    tag_lines = tags.show(conn, goal["name"], root, now, task_states=group["task_states"] if group else {})
+    tag_lines = tag_lines.splitlines()[2:]  # 첫 두 줄(정의·설명)은 빼고 할 일·작업만
     return "\n".join(out + tag_lines)
 
 
