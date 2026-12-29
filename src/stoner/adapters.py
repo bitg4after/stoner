@@ -50,6 +50,8 @@ _EN = {
     "작업을 시작하지 않았을 수 있음. 시작하라고 다시 보내거나 다른 세션에 맡길 것.":
         "[stoner auto-notice — the working session accepted the handoff and then ended its turn with no reply or completion] "
         "It may not have started the work. Tell it again to start, or hand the work to another session.",
+    "Codex 깨우기 요청 → hook 수신 대기": "Codex wake requested → awaiting hook delivery",
+    "Codex 입력 보호 → hook 수신 대기": "Codex input protected → awaiting hook delivery",
     "herdr 밖 세션 → 대기": "session outside herdr → waiting",
     "작업 중 → 턴 끝에 codex queue 로 전달": "busy → delivered via codex queue at turn end",
     "[stoner 자동 전달 — 작업 세션이 회신 대신 터미널에 질문을 남기고 턴을 끝냄] 답은 이 메시지에 --reply\n\n{question}":
@@ -547,6 +549,37 @@ def codex_queue_outcome(session_id: str, text: str, cwd: str | None = None) -> s
     return run_outcome(args, timeout=30)
 
 
+def wake_herdr_codex(conn, sid: str, info: dict | None, now: float, ids=None) -> str:
+    """Herdr idle/done은 초안이 없다는 증명이 아님. Stop 한 번에 큐 알림 한 번만 요청함.
+
+    큐 접수는 본문 수신이 아니므로 delivery는 hook 또는 inbox가 직접 가져갈 때만 기록함.
+    """
+    from stoner import watchdog
+    if not info or not info.get("pane_id") or info.get("agent_status") not in ("idle", "done"):
+        return "wait"
+    if not watchdog.terminal_on(conn) or watchdog.codex_approval_wait(conn, sid):
+        return "wait"
+    pending = [m for m in mailbox.pending_for(conn, sid, now)
+               if mailbox.wake_eligible(m) and (ids is None or m.id in ids)]
+    if not pending:
+        return "wait"
+    # push·watchdog·dispatcher 재촉이 겹쳐도 한 곳만 대기자를 가져감. 외부 명령 중 쓰기 잠금 금지.
+    with conn:
+        row = conn.execute(
+            "UPDATE agent_session SET waiter_token = NULL WHERE session_id = ? AND agent = 'codex' "
+            "AND ended_at IS NULL AND waiter_token = ? AND waiter_until > ? RETURNING start_cwd, waiter_until",
+            (sid, CODEX_WAITER, now)).fetchone()
+    if not row:
+        return "wait"
+    result = codex_queue_outcome(sid, pending_notice(conn, sid, pending), row[0])
+    if result == "not_run":
+        # 프롬프트 입력·종료가 waiter_until도 지웠으면 옛 대기자를 되살리지 않음.
+        with conn:
+            conn.execute("UPDATE agent_session SET waiter_token = ? WHERE session_id = ? AND ended_at IS NULL "
+                         "AND waiter_token IS NULL AND waiter_until = ?", (CODEX_WAITER, sid, row[1]))
+    return result
+
+
 def cmux_message_outcome(surface: str, notice: str) -> str:
     exe = cmux_cli()
     if not exe:
@@ -608,30 +641,31 @@ IDLE_ACCEPT_NOTICE = ("[stoner 자동 알림 — 작업 세션이 handoff 를 ac
                       "작업을 시작하지 않았을 수 있음. 시작하라고 다시 보내거나 다른 세션에 맡길 것.")
 
 
-def notify_idle_accept(conn: sqlite3.Connection, session_id: str, now: float) -> str | None:
-    """이번 턴에 handoff 를 accepted 로 맡고 회신·완료 없이 턴을 끝냄 → 그 handoff 의 발신자에게 회신으로 알림 (#244).
-    Codex 가 수락 ack 만 남기고 쉬면 넘긴 쪽은 일이 진행 중인 줄 알고 기다림. 판정: 상태가 아직 accepted(working·완료 아님),
-    수락이 이번 턴(마지막 프롬프트 뒤), 이번 턴에 발신자에게 보낸 메시지 없음. (작업 위치 기록은 cwd 만으로도 찍혀서 안 씀)
-    같은 handoff 로는 한 번만. 보낸 메시지 ID 또는 None."""
-    since = conn.execute("SELECT last_prompt_at FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
-    since = (since[0] if since else None) or 0
-    row = conn.execute(
-        "SELECT id, sender FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ? "
-        "AND state = 'accepted' AND state_ack_at >= ? AND sender NOT LIKE 'external:%' "
-        "AND (expires_at IS NULL OR expires_at > ?) ORDER BY state_ack_at DESC LIMIT 1",
-        (session_id, since, now)).fetchone()
-    if not row:
-        return None
-    handoff, sender = row[0], store.resolve_session(conn, row[1])
-    # 이번 턴에 발신자에게 이미 보냈거나(회신·질문 자동 전달) 이 handoff 로 이미 알렸으면 보내지 않음
-    if conn.execute("SELECT 1 FROM message WHERE sender = ? AND to_type = 'session' AND to_value = ? "
-                    "AND (created_at >= ? OR (reply_to = ? AND (body LIKE '[stoner 자동 알림 — %' "
-                    "OR body LIKE '[stoner auto-notice — %')))",
-                    (session_id, sender, since, handoff)).fetchone():
-        return None
-    with conn:
-        return mailbox.send(conn, kind="reply", sender=session_id, to_type="session", to_value=sender, now=now,
-                            reply_to=handoff, body=t(IDLE_ACCEPT_NOTICE))
+def notify_idle_accept(conn: sqlite3.Connection, session_id: str, now: float) -> None:
+    """이번 턴에 수락하고 회신 없이 남은 인계마다 발신자에게 한 번씩 알림."""
+    from stoner import assignment
+
+    rows = conn.execute(
+        "SELECT m.id, m.sender FROM message m JOIN agent_session s ON s.session_id = m.to_value "
+        "WHERE m.kind = 'handoff' AND m.to_type = 'session' AND m.to_value = ? "
+        "AND m.state = 'accepted' AND m.state_ack_at >= COALESCE(s.last_prompt_at, 0) "
+        "AND m.sender NOT LIKE 'external:%' AND (m.expires_at IS NULL OR m.expires_at > ?)",
+        (session_id, now)).fetchall()
+    for handoff, sender in rows:
+        with conn:
+            # 겹친 Stop이나 수락 직후 도착한 회신도 인계별로 확인
+            assignment.begin(conn)
+            if not conn.execute(
+                "SELECT 1 FROM message WHERE id = ? AND state = 'accepted' AND NOT EXISTS "
+                "(SELECT 1 FROM message WHERE reply_to = ? AND sender = ?)",
+                (handoff, handoff, session_id)).fetchone():
+                continue
+            try:
+                mailbox.send(conn, kind="reply", sender=session_id, to_type="session",
+                             to_value=store.resolve_session(conn, sender), now=now,
+                             reply_to=handoff, body=t(IDLE_ACCEPT_NOTICE))
+            except assignment.Held:
+                continue  # 재배정된 인계는 기존 회신 보류 절차에 맡김
 
 
 def codex_turn_end(conn: sqlite3.Connection, session_id: str, payload: dict, now: float) -> None:
@@ -662,15 +696,19 @@ class Route(NamedTuple):
 def wake_route(session_id: str, agent: str, pid, waiter, until, prompted, now: float, herdr,
                *, queue: bool = True, in_herdr: bool = False) -> Route:
     """push 가 이 세션을 깨울 방식. push 와 explain(M8) 이 같이 부름 — 판정은 여기 한 곳.
-    Claude uses rewake. A recorded Herdr session uses its current pane from the live agent list.
+    Herdr의 Codex는 입력창 대신 Stop 대기자가 있는 경우에만 큐로 깨움.
     Other sessions use the queue or the existing PID and terminal discovery.
     queue=False: codex queue 가 실패해 다음 방식으로 넘어갈 때. herdr: 목록 dict 또는 필요할 때만 부를 함수.
     기록된 cmux_surface 칸은 믿지 않음 (cmux_surface_of 참고)."""
     if agent == "claude":
         return Route("claude-rewake", True)
-    if in_herdr:
-        panes = herdr() if callable(herdr) else herdr
+    panes = herdr() if callable(herdr) else herdr
+    if in_herdr or (agent == "codex" and session_id in panes):
         available = bool((panes.get(session_id) or {}).get("pane_id"))
+        if agent == "codex":
+            resting = available and panes[session_id].get("agent_status") in ("idle", "done")
+            use_queue = resting and queue and codex_waiting(agent, waiter, until, now)
+            return Route("codex-queue" if use_queue else None, available)
         return Route("herdr-prompt" if available else None, available)
     if (queue and codex_waiting(agent, waiter, until, now)) or codex_busy(agent, waiter, until, prompted, now):
         # 쉬는 Codex: pid 는 대화들이 같이 쓰는 데몬이라 살아 있는지·어느 터미널인지 안 봄
@@ -680,7 +718,6 @@ def wake_route(session_id: str, agent: str, pid, waiter, until, prompted, now: f
     surface = cmux_surface_of(pid)
     if surface:
         return Route("cmux-message", True, surface)
-    panes = herdr() if callable(herdr) else herdr
     return Route("herdr-prompt" if session_id in panes else None, True)
 
 
@@ -780,6 +817,8 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, hol
             continue
         agents_of[sid] = agent
         in_herdr = store.session_in_herdr(conn, sid)
+        if agent == "codex" and not in_herdr:
+            in_herdr = sid in herdr_list()
         route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list, in_herdr=in_herdr)
         idle_queue = route.transport == "codex-queue" and not codex_busy(agent, waiter, until, prompted, now)
         if in_herdr or idle_queue:
@@ -787,6 +826,11 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, hol
                 results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
                 continue
         if in_herdr and not watchdog.terminal_on(conn):
+            continue
+        if in_herdr and agent == "codex":
+            result = wake_herdr_codex(conn, sid, herdr_list().get(sid), now, {m.id for m in pending})
+            results.append((sid, t("Codex 깨우기 요청 → hook 수신 대기" if result == "ok"
+                                   else "Codex 입력 보호 → hook 수신 대기")))
             continue
         if idle_queue:
             # Queue acceptance does not start a turn in every interactive Codex tab.

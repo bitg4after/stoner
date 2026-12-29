@@ -83,26 +83,21 @@ def test_push_preserves_the_explicit_handoff_until_ack(conn, monkeypatch, outcom
     assert mailbox.pending_for(conn, PASSIVE, time.time()) == []
 
 
-def test_disconnected_queue_falls_back_once_for_the_assigned_worker(conn, monkeypatch):
+def test_disconnected_queue_keeps_the_assigned_herdr_worker_pending(conn, monkeypatch):
     with conn:
         conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES ('dispatcher', ?)", (time.time(),))
     mid = send(conn, "handoff", QUEUE, sender="dispatcher")
     panes = {sid: {"agent_status": "idle", "pane_id": f"pane-{sid}"} for sid in (PASSIVE, QUEUE)}
     calls = []
 
-    def run(argv, **kwargs):
-        calls.append(argv[:4])
-        return "ok" if argv[0] == "herdr" else None
-
-    monkeypatch.setattr(adapters, "run", run)
-    with conn:
+    monkeypatch.setattr(adapters, "codex_queue_outcome", lambda sid, *_: calls.append(sid) or "not_run")
+    monkeypatch.setattr(adapters, "run", lambda *a, **kw: pytest.fail("unexpected terminal input"))
+    for _ in range(2):
         adapters.push(conn, time.time(), panes)
-        adapters.push(conn, time.time(), panes)
-    assert calls == [["/fixture/codex", "queue", "--thread", QUEUE], ["herdr", "agent", "prompt", f"pane-{QUEUE}"]]
+    assert calls == [QUEUE, QUEUE]
     assert conn.execute("SELECT session_id, handoff_id FROM assignment").fetchall() == [(QUEUE, mid)]
-    assert conn.execute("SELECT message_id, session_id, adapter, acked_at FROM delivery").fetchall() == [
-        (mid, QUEUE, "herdr-prompt", None)
-    ]
+    assert not conn.execute("SELECT 1 FROM delivery").fetchone()
+    assert [m.id for m in mailbox.claim_pending(conn, QUEUE, time.time(), "hook-inject")] == [mid]
 
 
 def test_passive_session_can_collect_an_informational_event(conn, monkeypatch, capsys):

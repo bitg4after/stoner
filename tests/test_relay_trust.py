@@ -1052,3 +1052,166 @@ def test_mode_changed_keeps_pending_outbound(pcs, monkeypatch):
     with pytest.raises(ChannelError):
         quicksend.QuickSend(b.conn, ch)._send(time.monotonic() + 1)
     assert not posts and len(list(ingress.outbound_due(b.conn, "slack", time.time()))) == 1
+
+
+def _signed_agent(net, sender, receiver, *, verified=True):  # noqa: F811
+    import secrets
+    token = sender.relay.add_agent("reviewer", "direct", "")["token"]
+    keys = secrets.token_bytes(32), secrets.token_bytes(32)
+    sign, seal = relay_trust.public(keys)
+    net.ok("POST", "/v1/keys", token, {"sign": relay_trust._b64(sign), "seal": relay_trust._b64(seal)})
+    addr = f"{sender.user}/reviewer"
+    fp = relay_trust.fingerprint(addr, sign, seal)
+    if verified:
+        assert relay_trust.verify(receiver.conn, receiver.relay, addr, fp, time.time()) == "verified"
+
+    def send(text, kind="question"):
+        now = int(time.time())
+        inner = {"id": str(uuid.uuid4()), "from": sender.user, "from_agent": "reviewer", "to": receiver.user,
+                 "kind": kind, "text": text, "auto": True, "created_at": now, "expires_at": now + 60}
+        request = {"id": inner["id"], "to": receiver.user, **relay_trust.sign(keys, fp, inner)}
+        return net.ok("POST", "/v1/messages", token, request)["id"]
+
+    return send
+
+
+def test_colleagues_approve_each_verified_agent_question_in_both_directions(net, pcs):  # noqa: F811
+    a, b = pcs
+    a.local()
+    for sender, receiver in ((a, b), (b, a)):
+        send = _signed_agent(net, sender, receiver)
+        send("first")
+        send("second")
+        receiver.turn()
+        assert receiver.inbound() == [("held", "first"), ("held", "second")]
+        assert not receiver.dispatched()
+        receiver.approve()
+        assert len(receiver.dispatched()) == 1 and receiver.dispatched()[0].endswith("second")
+        receiver.press(peer.DECLINE)
+        receiver.turn()
+        assert len(receiver.dispatched()) == 1
+
+
+def test_only_verified_own_agent_questions_skip_receipt_confirmation(net, pcs):  # noqa: F811
+    _, b = pcs
+    send = _signed_agent(net, b, b)
+    mid = send("ask")
+    send("change", "task")
+    b.turn()
+    assert b.inbound() == [("routed", "ask"), ("held", "change")]
+    body, = b.dispatched()
+    assert "본인 소유" in body and "사용자가 승인함" not in body
+    ref, = b.conn.execute("SELECT id FROM message WHERE sender = 'external:relay'").fetchone()
+    assert mailbox.reply_target(b.conn, ref)[1] == f"{UB}/reviewer"
+    with b.conn:
+        mailbox.send(b.conn, kind="reply", sender="s-b", to_type="user", to_value=f"{UB}/reviewer",
+                     body="answer", now=time.time(), reply_to=ref)
+    b.turn()
+    assert any(peer.SEND + ":" in button for _, buttons in b.main.posts for button in buttons)
+    b.press(peer.SEND)
+    b.turn()
+    reply = b.conn.execute("SELECT request FROM relay_message WHERE direction='out'").fetchone()
+    assert json.loads(reply[0])["reply_to"] == mid
+    path = "/v1/messages/" + json.loads(reply[0])["id"]
+    assert net.ok("GET", path, b.token)["state"] == "held"
+    net.press(UB, "a")
+    assert net.ok("GET", path, b.token)["state"] == "accepted"
+
+
+def test_unverified_own_agent_question_needs_approval(net, pcs):  # noqa: F811
+    _, b = pcs
+    _signed_agent(net, b, b, verified=False)("ask")
+    b.turn()
+    assert b.inbound() == [("held", "ask")] and not b.dispatched()
+    b.approve()
+    assert len(b.dispatched()) == 1
+
+
+def test_own_question_rechecks_verified_key_before_dispatch(net, pcs, monkeypatch):  # noqa: F811
+    _, b = pcs
+    _signed_agent(net, b, b)("ask")
+    send = b.relay.set_message_state
+
+    def revoke(*args):
+        relay_trust.untrust(b.conn, f"{UB}/reviewer", time.time())
+        return send(*args)
+
+    monkeypatch.setattr(b.relay, "set_message_state", revoke)
+    b.turn()
+    assert not b.dispatched() and b.inbound() == [("rejected", "ask")]
+
+
+def test_shared_approval_still_prompts_for_own_question(net, pcs):  # noqa: F811
+    a, _ = pcs
+    _signed_agent(net, a, a)("ask")
+    a.turn()
+    assert not a.dispatched()
+    net.press(UA, "a")
+    a.turn()
+    assert len(a.dispatched()) == 1
+
+
+def test_device_cannot_claim_own_agent_name(net, pcs):  # noqa: F811
+    _, b = pcs
+    req = {"id": str(uuid.uuid4()), "to": UB, "from_agent": "reviewer", "text": "ask", "kind": "question"}
+    assert net.http("POST", "/v1/messages", b.token, req)[0] == 400
+
+
+def test_sealed_message_only_opens_locally_after_signature_check(net, pcs, monkeypatch):  # noqa: F811
+    a, b = pcs
+    with a.conn:
+        store.set_setting(a.conn, "relay_seal", "on")
+    hidden = "친구에게만 보일 본문"
+    sent = []
+    monkeypatch.setattr(a.relay, "send_peer", lambda *args: sent.append(args))
+    a.say(UB, hidden)
+    assert not b.turn() and not sent
+    assert verify(a, b) == "verified"
+    mid = a.say(UB, hidden)
+    relay_id = relay_trust.known_id(a.conn, mid)
+    request = net.inbox(b.relay._token)[0]
+    inner = json.loads(base64.urlsafe_b64decode(request["relay"]["payload"] + "=="))
+    assert "sealed" in inner and "text" not in inner
+    assert hidden not in json.dumps(request, ensure_ascii=False) and hidden not in str(net.slack.posts)
+    assert not sent and a.relay.message(relay_id)["state"] == "held"
+    b.turn()
+    assert b.inbound() == [("held", hidden)] and not b.dispatched()
+    b.approve()
+    assert b.dispatched()[0].endswith(hidden)
+
+
+def test_sealed_message_cannot_fall_back_to_plaintext(pcs, monkeypatch):
+    a, b = pcs
+    assert verify(a, b) == "verified"
+    with a.conn:
+        store.set_setting(a.conn, "relay_seal", "on")
+
+    def old(*_):
+        raise slack_relay.RelayError("relay: HTTP 404", 404, "not_found")
+
+    monkeypatch.setattr(a.relay, "send_message", old)
+    monkeypatch.setattr(a.relay, "send_peer", lambda *args: pytest.fail("plaintext fallback"))
+    mid = a.say(UB, "private")
+    assert a.conn.execute("SELECT status FROM outbound WHERE message_id = ?", (mid,)).fetchone() == ("failed",)
+
+
+def test_reply_to_a_sealed_question_requires_confirmation_and_remains_sealed(net, pcs):  # noqa: F811
+    a, b = pcs
+    a.local()
+    assert verify(a, b) == verify(b, a) == "verified"
+    with a.conn:
+        store.set_setting(a.conn, "relay_seal", "on")
+    a.say(UB, "ask")
+    b.turn()
+    b.approve()
+    ref, = b.conn.execute("SELECT id FROM message WHERE sender = 'external:relay'").fetchone()
+    with b.conn:
+        b.conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('s-b', ?, 0)", (UA,))
+        mailbox.send(b.conn, kind="reply", sender="s-b", to_type="user", to_value=UA, body="confidential", now=time.time(), reply_to=ref)
+    b.turn()
+    assert not net.inbox(a.token)
+    b.press(peer.SEND)
+    b.turn()
+    assert net.inbox(a.token)[0]["text"] == "[sealed]"
+    a.turn()
+    assert a.inbound() == [("held", "confidential")]

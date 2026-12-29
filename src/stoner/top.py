@@ -120,7 +120,7 @@ _EN = {
     "태그        {tags}": "tags        {tags}",
     "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
     "목표 {n}": "Goals {n}", "목표 담당": "Goal lead", "작업자": "Worker",
-    "목표 #{name}": "Goal #{name}", "미배정": "Unassigned", "담당 미접속": "Lead offline",
+    "목표 #{name}": "Goal #{name}", "목표 담당 미배정": "Goal lead unassigned", "목표 담당 미접속": "Goal lead offline",
     "핵심 결과 {done}/{total} · 기한 {due}": "Key results {done}/{total} · Due {due}",
     "완료": "done", "승인": "Approval", "완료 기록": "Record", "기록": "Note", "대기 작업": "Pending",
     "완료만": "Done only", "모든 상태": "All states", "상태·종류": "State · Kind",
@@ -950,9 +950,10 @@ def _group_sessions(groups, rows):
         if owner and owner in rows:
             item = rows.pop(owner)
         else:
-            status = t("미배정") if group["status"] == "unassigned" else t("담당 미접속") if not owner else owner[:8]
+            status = t("목표 담당 미배정") if group["status"] == "unassigned" else t("목표 담당 미접속") if not owner else owner[:8]
             item = Item("◇ " + t("목표 #{name}", name=name) + " · " + status, "goal", name, bold=True)
         progress = t("핵심 결과 {done}/{total} · 기한 {due}", done=group["done"], total=group["total"], due=group["due"])
+        progress += " · " + goals.task_counts(group, compact=True)
         said, item.sub = item.sub, f"{item.sub} · {progress}" if item.sub else progress
         if item.ask:  # 이유 · 진행 · 묻는 내용. 긴 명령이 진행과 기한을 밀어내지 않게
             item.ask = item.sub + item.ask.removeprefix(said)
@@ -961,6 +962,11 @@ def _group_sessions(groups, rows):
             if sid in rows:
                 items.append(rows.pop(sid))
     return items + list(rows.values())
+
+
+def _session_seen(seen, prompt, turn_end):
+    """쉬고 있을 때는 주기적으로 갱신되는 생존 시각과 실제 마지막 활동을 구분한다."""
+    return turn_end if turn_end is not None and (prompt is None or prompt <= turn_end) else seen
 
 
 def session_work_sections(conn, now: float, root: str, session_limit: int | None, work_limit: int, *,
@@ -974,7 +980,12 @@ def session_work_sections(conn, now: float, root: str, session_limit: int | None
     # worktree 기록이 없는 세션(git 저장소 밖에서 뜬 dispatcher 등)도 살아 있으면 보여 줌
     for sid, s in report.pathless_live(conn, procs).items():
         live.setdefault(sid, {**s, "paths": [], "looked": 0})
-    names = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE ended_at IS NULL"))
+    names = {}
+    for sid, title, prompt, turn_end in conn.execute(
+            "SELECT session_id, title, last_prompt_at, turn_ended_at FROM agent_session WHERE ended_at IS NULL"):
+        names[sid] = title
+        if sid in live:
+            live[sid]["seen"] = _session_seen(live[sid]["seen"], prompt, turn_end)
     roles = dict(conn.execute("SELECT session_id, role FROM session_role WHERE role NOT GLOB 'goal:*'"))
     unit_tags = tags.read_by_unit(conn) if read_only else tags.by_unit(conn)
     path_unit = {w["path"]: u for u, ws in wts.items() for w in ws if not w["is_base"]}
@@ -1781,14 +1792,17 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         return _unit_detail(conn, ref, now, root, expanded)
     if kind == "goal":
         goal = goals.get(conn, ref)
-        return t("목표 #{name}", name=ref), goals.render(conn, goal, now) if goal else [t("기록 없음")]
+        return t("목표 #{name}", name=ref), goals.render(conn, goal, now, group=goals.ownership(conn, now).get(ref)) if goal else [t("기록 없음")]
     if kind in ("session", "open_session"):
         row = conn.execute("SELECT agent, agent_version, env_stack, start_cwd, pid, started_at, last_seen_at, "
-                           "last_prompt_at, ended_at, title, continued_in FROM agent_session WHERE session_id = ?",
+                           "last_prompt_at, ended_at, title, continued_in, turn_ended_at "
+                           "FROM agent_session WHERE session_id = ?",
                            (ref,)).fetchone()
         if not row:
             return t("세션 {ref}", ref=ref[:8]), [t("기록 없음")]
-        agent, version, env, cwd, pid, started, seen, prompt, ended, title, continued = row
+        agent, version, env, cwd, pid, started, seen, prompt, ended, title, continued, turn_end = row
+        if not ended:
+            seen = _session_seen(seen, prompt, turn_end)
         info = (herdr or {}).get(ref)
         surface = conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = ?", (ref,)).fetchone()
         surface = surface[0] if surface else None

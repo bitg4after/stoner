@@ -868,6 +868,8 @@ def test_open_goals_group_live_sessions_without_guessing_from_titles(db):
     assert "목표 담당 #launch" in rendered and "핵심 결과 1/2" in rendered and "2099-09-01" in rendered
     assert "Release schedule" in rendered
     assert "#absent" in rendered and "담당 미접속" in rendered and "#waiting" in rendered and "미배정" in rendered
+    assert "목표 담당 미배정" in rendered
+    assert "진행 중 1" in rendered and "접속 작업자 1" in rendered
     assert "#closed" not in rendered and "gone" not in rendered
     rows = [item for item in section.items if item.kind == "session"]
     assert [i.ref for i in rows] == ["lead", "child", "sess-1", "other"]
@@ -886,7 +888,8 @@ def test_open_goals_group_live_sessions_without_guessing_from_titles(db):
     with conn:
         mailbox.ack(conn, mid, "child", now + 2, "completed")
         goals.close(conn, "renamed", "done", now + 3)
-    assert "목표 담당" not in top.render_text([sessions()])
+    assert "#renamed" not in top.render_text([sessions()])
+    assert all("목표 담당" not in i.text for i in sessions().items if i.kind == "session")
     assert all("작업자" not in i.text for i in sessions().items)
 
 

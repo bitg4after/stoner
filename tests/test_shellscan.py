@@ -248,3 +248,16 @@ def test_array_assignment_and_here_string():
 def test_arithmetic_is_a_value_not_a_command():
     assert "rm" in _text("n=$(( $(rm -rf y | wc -l) + 1 ))")
     assert shellscan.executed("echo $((a / 1024))").exec_texts == []
+
+
+@pytest.mark.parametrize("text", [
+    "cat > notes.md <<'EOF'\nstoner config set color off\nEOF",
+    'stoner bug --dry-run "describe stoner listen --restart here"',
+    "python3 - <<'PY'\nprint('ok')\nPY",
+])
+def test_guard_distinguishes_issue_examples_from_following_setting_change(text):
+    # Inspect only. The interpreter's input is executable even with a quoted delimiter.
+    for check in (guard.self_protect, guard.decide):
+        assert check("Bash", {"command": text}, "/repo") is None
+        hit = check("Bash", {"command": text + "\nstoner config set color off"}, "/repo")
+        assert hit and "stoner config set" in str(hit)

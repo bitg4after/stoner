@@ -67,18 +67,18 @@ def test_an_unfinished_reservation_is_never_resent_however_long_it_waits(legacy)
 # ---------- 2. a lost response is unknown, not "no effect" ----------
 
 def test_a_lost_response_stays_unknown_and_does_not_fall_back(legacy):
-    conn, calls, outcome, _ = legacy
+    conn, calls, outcome, surfaces = legacy
     _turn_on(conn, "codex-queue")
     _handoff(conn, QUEUE)
     outcome["contract"] = "unknown"  # the queue may have accepted it, then the reply was lost (timeout, exit 1)
-    herdr = {QUEUE: {"pane_id": "p1", "agent_status": "idle"}}
+    surfaces["surface"] = "SURF-1"
     with conn:
-        adapters.push(conn, time.time(), herdr=herdr)
-    assert [c[0] for c in calls] == ["/fixture/codex"]  # no herdr in the same push
+        adapters.push(conn, time.time(), herdr={})
+    assert [c[0] for c in calls] == ["/fixture/codex"]  # no cmux in the same push
     stored = json.loads(conn.execute("SELECT receipt FROM engine_receipt").fetchone()[0])
     assert (stored["outcome"], stored["effect"]) == ("timeout", "unknown")
     with conn:
-        adapters.push(conn, time.time() + 600, herdr=herdr)
+        adapters.push(conn, time.time() + 600, herdr={})
     assert len(calls) == 1
 
 

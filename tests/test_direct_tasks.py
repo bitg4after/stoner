@@ -394,3 +394,55 @@ def test_masking_long_text_is_fast(text):
     start = time.process_time()  # 벽시계는 맥이 바쁘면 몇 배로 늘어남
     runask.mask(text)
     assert time.process_time() - start < 1
+
+
+@pytest.mark.parametrize("kind,verified,recipient,expected", [
+    ("event", True, DISP, 1), ("reply", True, DISP, 1), ("event", False, DISP, 0),
+    ("event", None, DISP, 0), ("event", True, DIRECT, 0),
+])
+def test_verified_progress_to_current_dispatcher_counts_as_direct_work(conn, kind, verified, recipient, expected):
+    with conn:
+        ingress.assign(conn, DISP, NOW - 300)
+        conn.execute("UPDATE agent_session SET work_at=NULL")
+        original = mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=DIRECT,
+                                body="Status?", now=NOW - 110)
+        mailbox.send(conn, kind=kind, sender=DIRECT, to_type="session", to_value=recipient,
+                     body="Analysis in progress", now=NOW - 100, sender_verified=verified,
+                     reply_to=original if kind == "reply" else None)
+    assert tasks.add_direct(conn, NOW) == expected
+    assert tasks.add_direct(conn, NOW + 1) == 0
+    assert conn.execute("SELECT count(*) FROM assignment").fetchone() == (0,)
+    if expected:
+        assert rows(conn) == [("릴레이 설정 정리", DIRECT, "working")]
+        assert "직접 실행" in tasks.render(conn, NOW)
+
+
+def test_session_display_uses_last_finished_turn_until_next_prompt(conn):
+    from stoner import agents, top
+
+    change(conn, "UPDATE agent_session SET turn_ended_at=?, last_seen_at=?", NOW - 600, NOW - 5)
+    change(conn, "UPDATE agent_session SET last_prompt_at=? WHERE session_id=?", NOW - 60, DISP)
+    live = agents.LiveSessions({sid: os.getpid() for sid in (DISP, DIRECT)}, {"claude"})
+    section = top.session_work_sections(conn, NOW, "/x", None, 5, processes=live, read_only=True)[0]
+    assert {i.ref: i.cells[5][0] for i in section.items} == {DIRECT: "10분 전", DISP: "방금"}
+    assert "10분 전" in str(top.detail(conn, "session", DIRECT, NOW, "/x")[1])
+    assert conn.execute("SELECT DISTINCT last_seen_at FROM agent_session").fetchall() == [(NOW - 5,)]
+
+
+@pytest.mark.parametrize("ticket,worker,verified,expected", [
+    ("ABC-1", DIRECT, True, True), ("ABC-2", DIRECT, True, False), ("ABC-1", DISP, True, False),
+    ("ABC-1", DIRECT, False, False),
+])
+def test_same_ticket_completion_only_suggests_review(conn, ticket, worker, verified, expected):
+    with conn:
+        ingress.assign(conn, DISP, NOW - 300)
+        for i, (target, key) in enumerate([(DIRECT, "ABC-1"), (worker, ticket)]):
+            mid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=target, ticket_key=key,
+                               body="work", now=NOW - 200 + i, sender_verified=verified)
+        mailbox.mark_delivered(conn, [mid], worker, "test", NOW - 100)
+        mailbox.ack(conn, mid, worker, NOW - 90, "completed")
+    before = rows(conn)
+    assert len(before) == 2
+    assert ("같은 티켓" in tasks.render(conn, NOW)) == expected
+    assert "같은 티켓" not in tasks.render(conn, NOW + 86400)
+    assert rows(conn) == before

@@ -264,6 +264,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         raise ValueError(t("발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음", sender=sender))
     if sender == "stoner" and sender_verified is not None:
         raise ValueError(shared.text("mailbox.reserved_sender"))
+    if to_type == "channel" and to_value == "visitor" and (attach or choices or not reply_to or kind != "reply"):
+        raise ValueError("Visitor replies require a text-only reply")
     if attach and to_type not in ("channel", "net"):  # net: agentnet 이 여러 tx 로 나눠 게시 (크기 상한 net_attach_max_kb)
         raise ValueError(t("첨부는 channel 주소로 보낼 때만"))
     files = list(dict.fromkeys(str(check_attachment(conn, a)) for a in attach))
@@ -323,6 +325,11 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     conn.executemany("INSERT INTO message_attachment (message_id, path) VALUES (?, ?)", [(msg_id, f) for f in files])
     if sender_verified is False:  # 메시지와 같은 트랜잭션: 다른 프로세스가 표시 붙은 채로 먼저 전달하지 않게
         conn.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", (msg_id,))
+    elif (sender_verified is True and kind in ("event", "reply") and to_type == "session"
+          and sender != to_value and to_value == _dispatcher(conn)):
+        # 직접 연 세션의 첫 진행 보고도 작업 신호. 줄 생성·제외·중복 검사는 기존 감시기에서 한다.
+        conn.execute("UPDATE agent_session SET work_at = ? WHERE session_id = ? AND work_at IS NULL "
+                     "AND last_prompt_at IS NOT NULL AND ended_at IS NULL", (now, store.resolve_session(conn, sender)))
     if scope and kind == "handoff":  # 같은 트랜잭션: 범위 줄 없이 먼저 전달되지 않게
         conn.execute("INSERT INTO handoff_scope (message_id, scope) VALUES (?, ?)", (msg_id, ",".join(scope)))
     if kind == "handoff":  # --tag 를 안 줘도 레포·PR·티켓 태그는 붙음 (손으로 준 태그가 앞, 버리지 않음)

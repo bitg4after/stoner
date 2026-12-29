@@ -23,6 +23,11 @@ APP_WAKE_ASK = ("⏰ {name} 가 메시지 {n}건 ({ids}) 을 {ago}째 안 가져
 SELF_NOTICE = "⚠️ #{id} ({kind}) 가 보낸 세션 {name} 자신에게 가서 아무에게도 배달되지 않음 — --to 로 받을 곳(예: role:dispatcher)을 정해 다시 보낼 것"
 
 _EN = {
+    "#{id} {state} 이후 {min}분간 해당 요청의 진행 기록 없음. 현재 배정과 회신 여부 확인 필요. 중복 실행·권한 확대 금지.":
+        "#{id} {state}: no progress recorded for this request for {min} minutes. Check ownership and replies. "
+        "Do not duplicate the work or extend permissions.",
+    "{role} 정기 보고 요청 #{id} 전달 후 {min}분간 보고 회신 기록 없음. 보고 여부 확인 필요.":
+        "{role}: no recorded report {min} minutes after delivery of request #{id}. Check whether it was sent.",
     "❓ 사용자에게 한 질문이 답 없이 만료됨 — 다시 물을지 정하세요 (끝난 일이면 stoner memo --done ID)": (
         "❓ questions to the user expired unanswered — decide whether to ask again (if the work is done: stoner memo --done ID)"),
     "  질문 #{id} · 보낸 때 {ago} · PENDING 메모 {memos}": "  question #{id} · sent {ago} · pending memo {memos}",
@@ -232,10 +237,12 @@ def codex_cmux_surface(conn, sid: str, pid: int | None, *, tty: str | None = Non
 
 
 def cmux_paste(surface: str, text: str) -> bool:
-    """입력창에 고정 문구를 넣고 보냄. 사용자가 쓰던 글이 있거나 확인 창이 열려 있으면 cmux 가 거절함 (--force 안 씀)."""
+    """비어 있다고 확인된 입력창에만 고정 문구 전송. 확인 이후 경합도 cmux가 거절하도록 --force는 쓰지 않음."""
     exe = adapters.cmux_cli()
-    return bool(exe) and run([exe, "paste", "--surface", surface, "--submit", "--", text], timeout=10,
-                             env=adapters._cmux_env()) is not None
+    if not exe or _cmux_input_block(exe, surface):
+        return False
+    return run([exe, "paste", "--surface", surface, "--submit", "--", text], timeout=10,
+               env=adapters._cmux_env()) is not None
 
 
 def cmux_unhibernate(surface: str) -> bool:
@@ -387,8 +394,16 @@ def wake(
                            code, at, source="watchdog", event_id=f"{s.session_id}@{now!r}" if now is not None else None)
         return tried
 
-    in_herdr = store.session_in_herdr(conn, s.session_id)
-    if s.agent == "codex" and not in_herdr:
+    info = adapters.herdr_agents().get(s.session_id) if s.agent in ("codex", "claude") else None
+    in_herdr = store.session_in_herdr(conn, s.session_id) or info is not None
+    if s.agent == "codex":
+        if in_herdr:
+            outcome = adapters.wake_herdr_codex(conn, s.session_id, info, at, ids)
+            if outcome == "wait":
+                skipped = "herdr_wait_hook"
+                return finish(skipped)
+            attempt("codex-queue", outcome == "ok", "codex queue")
+            return finish({"ok": None, "not_run": "queue_failed"}.get(outcome, "queue_unconfirmed"))
         # Codex sessions can share a daemon and have no unique terminal.
         cwd = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ?", (s.session_id,)).fetchone()
         if attempt("codex-queue",
@@ -415,8 +430,11 @@ def wake(
         if terminal_on(conn):
             pasted = surface and s.agent != "codex" and attempt("cmux-paste", cmux_paste(surface, notice), "터미널 입력")
             if not pasted and (s.agent != "codex" or not surface):
-                info = adapters.herdr_agents().get(s.session_id)
-                if info and info.get("pane_id") and info.get("agent_status") in ("idle", "done"):
+                if s.agent not in ("codex", "claude"):
+                    info = adapters.herdr_agents().get(s.session_id)
+                if info and s.agent == "claude" and info.get("agent_status") in ("idle", "done"):
+                    skipped = "herdr_wait_hook"
+                elif info and info.get("pane_id") and info.get("agent_status") in ("idle", "done"):
                     ok = run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None
                     attempt("herdr-prompt", ok, "herdr 입력")
                 elif not in_herdr and not info and not surface and (term := orca_term(s)):
@@ -477,7 +495,7 @@ def _foreground_tty(pid: int) -> str | None:
     return None
 
 
-def _codex_cmux_input_block(exe: str, surface: str) -> tuple[str, str] | None:
+def _cmux_input_block(exe: str, surface: str) -> tuple[str, str] | None:
     state = _cmux_payload(run([exe, "rpc", "surface.input_state", json.dumps({"surface_id": surface})],
                               timeout=5, env=adapters._cmux_env()), surface)
     if state.get("terminal") is not True or state.get("agent") is not True:
@@ -506,7 +524,7 @@ def _wake_codex_cmux(
     if not original_process:
         return "unavailable", "pid_mismatch"
     transports.append("cmux-input-state")
-    if block := _codex_cmux_input_block(exe, surface):
+    if block := _cmux_input_block(exe, surface):
         return block
     if not any(line.lstrip().startswith("›") for line in visible.splitlines()):
         return "unavailable", "state_unknown"
@@ -517,7 +535,7 @@ def _wake_codex_cmux(
             or not tty or codex_cmux_surface(conn, sid, pid, tty=tty) != surface
             or start_id(pid) != original_process):
         return "unavailable", "pid_mismatch"
-    if block := _codex_cmux_input_block(exe, surface):
+    if block := _cmux_input_block(exe, surface):
         return block
     if start_id(pid) != original_process:
         return "unavailable", "pid_mismatch"
@@ -742,7 +760,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                 cmux_outcome = "uncertain"
             elif (alive and adapters.codex_waiting(s.agent, s.waiter_token, s.waiter_until, now)
                     and terminal_on(conn) and "codex-queue" not in engine_contract.enabled_targets(conn)
-                    and (surface := codex_cmux_surface(conn, sid, s.pid))):
+                    and (surface := codex_cmux_surface(conn, sid, s.pid)) and sid not in adapters.herdr_agents()):
                 cmux_outcome, code = (_wake_codex_cmux(conn, sid, s.pid, mids, surface, transports)
                                       if s.pid == live_pid else ("unavailable", "pid_mismatch"))
             if cmux_outcome == "deferred":
@@ -809,6 +827,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         alerts.append(Alert(text, msgs[0][0]))
     if stall_sec > 0:
         alerts.extend(_stalled(conn, now, stall_sec, busy_sec, exclude, locate))
+        _progress_reminders(conn, now, stall_sec, exclude)
     alerts.extend(_self_addressed(conn, now))
     return alerts
 
@@ -849,6 +868,62 @@ def _self_addressed(conn, now: float) -> list[Alert]:
         if not to_dispatcher:
             alerts.append(Alert(text, mid))
     return alerts
+
+
+def _progress_reminders(conn, now, stall_sec, exclude):
+    """진행이 끊긴 인계마다 한 번만 내부 알림. 깨우기·재배정은 기존 lease 판정에 맡김."""
+    from stoner import assignment, autonomy, goals, lease_failover
+
+    # 같은 세션의 다른 hook은 진행 근거가 아님. 정기 보고는 요청을 실제로 받은 때부터 기다림.
+    due = (
+        "SELECT t.id, m.id, m.sender, m.to_value, m.state, t.updated_at FROM assignment a "
+        "JOIN task t ON t.id=a.task_id AND t.owner=a.session_id AND t.handoff_id=a.handoff_id "
+        "JOIN message m ON m.id=a.handoff_id AND m.to_value=a.session_id "
+        "LEFT JOIN watchdog w ON w.kind='progress' AND w.ref=m.id "
+        "WHERE a.ended_at IS NULL AND t.state='working' AND t.done_at IS NULL "
+        "AND m.state IN ('accepted','working') AND (m.expires_at IS NULL OR m.expires_at>?1) "
+        "AND t.updated_at>?2 AND t.updated_at<=?3 AND (w.since IS NULL OR w.since<t.updated_at) "
+        "UNION ALL SELECT NULL, m.id, m.sender, m.to_value, r.role, d.delivered_at "
+        "FROM session_role r JOIN goal g ON r.role='goal:'||g.name AND g.state='open' "
+        "JOIN message m ON m.to_type||':'||m.to_value='session:'||r.session_id "
+        "JOIN delivery d ON d.session_id=r.session_id AND d.message_id=m.id AND d.status='delivered' "
+        "WHERE m.sender='stoner' AND m.kind='event' AND instr(m.body,r.role||?4)=1 "
+        "AND m.created_at>=r.assigned_at AND m.created_at>?2 AND d.delivered_at<=?3 "
+        "AND (m.expires_at IS NULL OR m.expires_at>?1) "
+        "AND NOT EXISTS (SELECT 1 FROM watchdog w WHERE w.kind='progress' AND w.ref=m.id) "
+        "AND NOT EXISTS (SELECT 1 FROM message p WHERE p.sender=r.session_id AND p.kind='reply' "
+        "AND p.created_at>=d.delivered_at AND (p.to_type='channel' OR (p.to_type='session' AND p.to_value=?5)) "
+        "AND (p.reply_to=m.id OR instr(p.body,'[정기 보고]')=1 OR instr(p.body,'[progress] [정기 보고]')=1))")
+    args = (now, now - WINDOW, now - stall_sec, autonomy._report_head(""), _dispatcher(conn))
+    if not conn.execute(due + " LIMIT 1", args).fetchone():
+        return
+    with conn:
+        assignment.begin(conn)
+        waits = lease_failover._waits(conn, now)
+        disp = _dispatcher(conn)
+        for tid, mid, sender, sid, state, since in conn.execute(due, (*args[:4], disp)).fetchall():
+            if sid in exclude or sid in waits:
+                continue
+            if tid and (not mailbox.assignment_mark(conn, "handoff", sender, mid) or goals.resting_lead(conn, sid, tid)):
+                continue
+            recipients = {sid, disp} - {None}
+            if mailbox._guarded_send(conn, "stoner", now, reply_to=mid):
+                recipients = {s for s in recipients if not mailbox._unguardable(conn, "session", s)}
+                if not recipients:
+                    continue
+            minutes = int((now - since) // 60)
+            if tid:
+                text = t("#{id} {state} 이후 {min}분간 해당 요청의 진행 기록 없음. 현재 배정과 회신 여부 확인 필요. 중복 실행·권한 확대 금지.",
+                         id=mid, state=state, min=minutes)
+            else:
+                text = t("{role} 정기 보고 요청 #{id} 전달 후 {min}분간 보고 회신 기록 없음. 보고 여부 확인 필요.",
+                         id=mid, role=state, min=minutes)
+            conn.execute("INSERT INTO watchdog(kind,ref,since,attempts,alerted_at) VALUES ('progress',?,?,0,?) "
+                         "ON CONFLICT(kind,ref) DO UPDATE SET since=excluded.since, alerted_at=excluded.alerted_at",
+                         (mid, since, now))
+            for recipient in recipients:
+                mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=recipient,
+                             reply_to=mid, body=text, now=now)
 
 
 def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude, locate) -> list[Alert]:

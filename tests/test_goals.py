@@ -183,3 +183,75 @@ def test_registered_orchestrator_follows_rename_and_is_released_when_goal_closes
         goals.close(conn, "upgrade", "done", 13)
     assert goals.orchestrator_goal(conn, "owner") is None
     assert not conn.execute("SELECT role FROM session_role WHERE session_id = 'owner'").fetchone()
+
+
+@pytest.mark.parametrize("lead,label", [(None, "목표 담당 미배정"), ("old", "담당 미접속 old"), ("lead", "목표 담당 접속 lead")])
+def test_goal_ownership_is_read_only_in_top_and_mcp(conn, monkeypatch, lead, label):
+    from stoner import agents, tasks, top
+
+    now = time.time()
+    add(conn)
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id,agent,started_at,last_seen_at) VALUES ('lead','claude',1,1)")
+        if lead:
+            goals.register_orchestrator(conn, "rds", lead, now)
+        for state in ("working", "working", "review", "waiting-user", "done"):
+            tid = tasks.add(conn, "test", now, owner="s1", state=state)
+            tags.add_task(conn, tid, ["rds"], now, "manual")
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"s1": 1, "lead": 2}, {"claude"}))
+    monkeypatch.setattr(mcp_server, "ROOT", "/w")
+    before = conn.execute("PRAGMA data_version").fetchone()
+    conn.execute("PRAGMA query_only=ON")
+    for text in (mcp_server.call("goal", {}), mcp_server.call("goal", {"action": "show", "name": "rds"}),
+                 "\n".join(top.detail(conn, "goal", "rds", now, "/w")[1])):
+        assert label in text
+        assert "열린 할 일 4 · 진행 중 2 · 접속 작업자 1" in text
+        assert ("담당 후보 s1" in text) == (lead != "lead")
+    assert before == conn.execute("PRAGMA data_version").fetchone()
+
+@pytest.mark.parametrize("action", ["list", "show"])
+def test_goal_lookup_does_not_claim_first_codex_launch(conn, monkeypatch, action):
+    import os
+
+    add(conn)
+    with conn:
+        conn.execute("INSERT INTO codex_launch VALUES ('reserved', ?, ?)", (os.getcwd(), time.time() + 60))
+        goals.register_orchestrator(conn, "rds", "reserved", time.time())
+    monkeypatch.setenv("STONER_LAUNCH_ID", "reserved")
+    text = mcp_server.call("goal", {"action": action, "name": "rds", "session": "fresh"})
+    assert "담당 미접속 reserved" in text
+    assert not store.session_exists(conn, "fresh")
+    assert conn.execute("SELECT launch_id FROM codex_launch").fetchall() == [("reserved",)]
+    assert conn.execute("SELECT session_id FROM session_role WHERE role='goal:rds'").fetchone() == ("reserved",)
+
+
+@pytest.mark.parametrize("case", ["idle", "ended", "waiting", "completed", "continued"])
+def test_goal_counts_follow_board_and_suggest_only_working_owners(conn, monkeypatch, case):
+    from stoner import agents, tasks
+
+    now = time.time()
+    add(conn)
+    with conn:
+        tid = tasks.add(conn, "Work", now - 200, owner="s1")
+        tags.add_task(conn, tid, ["rds"], now - 200, "manual")
+        if case == "idle":
+            conn.execute("UPDATE agent_session SET last_prompt_at=?,turn_ended_at=?", (now - 300, now - 100))
+        if case == "ended":
+            conn.execute("UPDATE agent_session SET ended_at=?", (now - 100,))
+        if case == "waiting":
+            conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('s1',?,'permission')", (now - 100,))
+        if case == "completed":
+            conn.execute("INSERT INTO message(id,kind,sender,to_type,to_value,body,state,created_at,state_ack_at) "
+                         "VALUES('msg','handoff','user','session','s1','Work','completed',?,?)", (now - 200, now - 100))
+            conn.execute("UPDATE task SET handoff_id='msg' WHERE id=?", (tid,))
+        if case == "continued":
+            conn.execute("UPDATE agent_session SET continued_in='s2'")
+            conn.execute("INSERT INTO agent_session(session_id,agent,started_at,last_seen_at) VALUES ('s2','claude',1,1)")
+    live = agents.LiveSessions({} if case == "ended" else {"s1": 1}, {"claude"})
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    conn.execute("PRAGMA query_only=ON")
+    text = goals.show(conn, "rds", "/w", now)
+    assert f"열린 할 일 {int(case != 'completed')} · 진행 중 {int(case == 'continued')}" in text
+    assert ("담당 후보 s2" in text) == (case == "continued")
+    assert "담당 후보 s1" not in text
+    assert f"Work ({tasks.detail(conn, tid, now).shown_state})" in text

@@ -48,7 +48,7 @@ RELAY_LINK = "relay_link"
 # 바뀌면 listen 이 채널로 알리는 설정 (*_allowed_users 포함). 같은 사용자 권한의 세션이 DB 를 직접 고쳐 신뢰 판정·실행 명령을
 # 바꿀 수 있어서, 막지는 못해도 사용자가 알게 함 (보안 #14)
 WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "doctor_command", "slack_webhook", "slack_relay_url",
-                    RELAY_REMOTE, RELAY_GUARD, RELAY_LINK, "relay_approval")
+                    RELAY_REMOTE, RELAY_GUARD, RELAY_LINK, "relay_approval", "relay_seal", "slack_visitor_requests")
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
 # bug_repo: 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감. 폴더 목록 두 개: 권한 생략·추가 작업 루트
 WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs", "trusted_roots")
@@ -899,6 +899,10 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     이미 있으면 그대로). 세션을 끝내거나 보는 명령(/revoke·/approval)과 `/run` 은 시작하지 않음."""
     if m.channel == LANE:
         return _route_lane(conn, m, now)
+    if m.channel == "slack" and not m.peer and m.private:
+        from stoner import visitors
+        if hit := visitors.receive(conn, m, now):
+            return hit
     from stoner import approval_session
     r = _route(conn, m, now)
     cmd = COMMAND_RE.match(m.text.strip())
@@ -1235,6 +1239,12 @@ def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, 
     """channel:<채널> 주소 메시지를 채널로 보냄. 실패는 OUTBOUND_MAX_ATTEMPTS 번까지 다음 회차에 다시.
     until: 회차 사이에 부를 때 (quicksend.py). 하나라도 못 보내거나 이 시각(time.monotonic)이 지나면 나머지는 회차에 남김."""
     sent, failed = 0, False
+    if ch.name == "slack":
+        from stoner import visitors
+        try:
+            visitors.flush(conn, ch, now)
+        except ChannelError as exc:
+            log(f"visitor: {exc}")
     for msg_id, sender, body, reply_to, attempts in outbound_due(conn, ch.name, now):
         if until is not None and (failed or time.monotonic() >= until):
             break
@@ -1359,7 +1369,9 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, lane
         status, ext, err = "failed", None, None
         if prev not in (peer.APPROVED, "failed"):  # 미리보기 글은 [보내기] 뒤(재시도 포함)에만 고침
             thread_ref = preview = None
-        if not send_peer:
+        if relay_trust._shared(ch) and relay_trust.sealing(conn, reply_to):
+            err, attempts = "Sealed messages require a private confirmation channel", OUTBOUND_MAX_ATTEMPTS - 1
+        elif not send_peer:
             err, attempts = t("사람 간 메시지는 이 채널에서 못 보냄 (Slack relay 모드만)"), OUTBOUND_MAX_ATTEMPTS - 1
         elif prev in (None, "unconfirmed") and not relay_trust.answers(conn, sender, to, reply_to):  # 확인 전 → 미리보기
             thread_ref = default_thread(conn, ch.name)
@@ -2102,7 +2114,9 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     if bypass and (not sender_verified or not path.is_dir() or not inside):
         raise ValueError(t("--bypass 는 확인된 dispatcher 가 작업 폴더 안에서 띄울 때만 쓸 수 있음"))
     if goal_orchestrator is not None and (not sender_verified or not inside):
-        raise ValueError("goal_orchestrator requires a verified dispatcher and a trusted work root")
+        from stoner import goals
+        hint = goals.dispatcher_hint(False) if not sender_verified else "Choose a directory under the trusted work root."
+        raise ValueError("goal_orchestrator requires a verified dispatcher and a trusted work root · " + hint)
     if not path.is_dir() or not (inside or str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=" · ".join(map(str, roots)), cwd=path),
                           path, profile)
@@ -2247,6 +2261,13 @@ def nudge(conn, sid: str, count: int) -> str:
     notice = adapters.herdr_notice(sid, count)
     row = conn.execute("SELECT pid, agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     in_herdr = store.session_in_herdr(conn, sid)
+    if row and row[1] in ("codex", "claude"):
+        info = adapters.herdr_agents().get(sid)
+        if in_herdr or info is not None:
+            if row[1] == "claude":
+                return "none"
+            outcome = adapters.wake_herdr_codex(conn, sid, info, time.time())
+            return "codex-queue" if outcome == "ok" else "none"
     if in_herdr and not watchdog.terminal_on(conn):
         return "none"
     surface = None if in_herdr else adapters.cmux_surface_of(row[0] if row else None)
@@ -2270,6 +2291,8 @@ def nudge(conn, sid: str, count: int) -> str:
                     and not any(mark in screen for mark in remote.DIALOG_MARKS) and not remote.dialog_shown(screen) \
                     and watchdog.cmux_paste(viewer, notice):
                 return "cmux-input"
+    if not row or row[1] in ("codex", "claude"):
+        return "none"
     info = adapters.herdr_agents().get(sid)
     if info and info.get("pane_id") and info.get("agent_status") in ("idle", "done"):
         ok = run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None

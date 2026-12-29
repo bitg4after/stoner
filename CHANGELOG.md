@@ -6,6 +6,21 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- [Relay controls](docs/guide/slack.md#optional-controls) for direct MCP messaging, optional message sealing, owner-approved Slack visitor requests and automatic receipt of signed questions from your own verified direct agents.
+- A standalone Rust `relay-mcp` binary for direct agents on macOS and Linux.
+- Add optional links to nearby messages for standalone Slack mentions (#353).
+
+### Changed
+
+- Top and MCP goal views distinguish lead availability, tasks marked working and online workers. Viewing a suggested lead leaves assignments unchanged. (#453)
+
+### Fixed
+
+- The personal Slack app now reads all pages of missed DMs after reconnecting and keeps its previous position if a page fails.
+- `status --board` labels directly started tasks. A verified event or reply to the dispatcher can now trigger the existing watcher even before the first file change. The board suggests checking earlier handoffs when a later one on the same ticket to the same worker finishes within the last day. It never closes them automatically. Idle sessions in Top show their last turn end when available (#236).
+
 ## [0.2.32] - 2026-12-29
 
 ### Added

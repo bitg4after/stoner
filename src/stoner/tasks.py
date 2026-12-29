@@ -28,7 +28,9 @@ _EN = {
     "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
     "맡길 순서 (보드에서 정함)": "Hand out in this order (set on the board)", "외 {n}건": "{n} more",
     "{days}일째 대기": "waiting for {days} days",
-    "메모": "memo", "할 일": "task",
+    "메모": "memo", "할 일": "task", "직접 실행": "direct",
+    "같은 티켓의 후속 할 일 #{new} 완료 · #{old}도 이어받은 일인지 확인 후 정리":
+        "Later task #{new} on the same ticket completed · check if it covered #{old} before closing",
     "승인 대기": "awaiting approval",
     "lease 만료 (재인계 필요)": "lease expired (hand off again)",
     "정리 필요 (failover 켜기 전에 끝난 배정 — 자동 재배정 안 함: 닫거나 새 handoff 에 --supersedes)":
@@ -592,7 +594,7 @@ def _direct_title(sid: str, agent: str) -> str | None:
 
 
 def add_direct(conn: sqlite3.Connection, now: float) -> int:
-    """사용자가 직접 연 세션이 실제 작업(hook.did_work)을 시작하면 할 일 한 줄 (감시기 회차). 만든 수.
+    """사용자가 직접 연 세션이 실제 작업(도구 사용 또는 확인된 dispatcher 대상 보고)을 시작하면 할 일 한 줄 (감시기 회차). 만든 수.
     한 세션에 한 번만: 상태와 상관없이 그 세션의 줄이 있으면 안 만듦. 제목을 아직 모르면 다음 회차에."""
     from stoner import assignment
     found = [(sid, _direct_title(sid, agent)) for sid, agent in _direct_candidates(conn)]  # 대화 기록은 쓰기 잠금 밖에서 읽음
@@ -942,6 +944,18 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices, answer=answer, stopped=stopped, active_at=last)
 
 
+def goal_rows(conn, now: float):
+    """Yield the same effective states as the board, for open goal-linked tasks only."""
+    marks = ",".join("?" for _ in OPEN_STATES)
+    rows = conn.execute(
+        _VIEW_SQL + f"WHERE t.state IN ({marks}) AND EXISTS ("
+        "SELECT 1 FROM task_tag tt JOIN goal g ON g.name=tt.tag "
+        "WHERE tt.task_id=t.id AND tt.removed_at IS NULL AND g.state='open')", OPEN_STATES)
+    quiet_after = stale_sec(conn)
+    for record in rows:
+        yield _view_row(conn, record, now, quiet_after, include_reply=False)
+
+
 def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply: bool = True) -> Row | None:
     from stoner import tags as tag_mod
     record = conn.execute(_VIEW_SQL + "WHERE t.id = ?", (task_id,)).fetchone()
@@ -1092,6 +1106,21 @@ def overdue_decisions(conn, now: float, rows=None, *, include_memos=True) -> lis
             for since, kind, ref, title in sorted(waits)]
 
 
+def _follow_up_hints(conn, shown, now):
+    """같은 티켓 안의 별개 작업일 수 있으므로 정리 후보만 안내하고 상태는 건드리지 않는다."""
+    return [t("같은 티켓의 후속 할 일 #{new} 완료 · #{old}도 이어받은 일인지 확인 후 정리", new=new, old=old)
+            for old, new in conn.execute(
+                "SELECT t.id, MAX(n.id) FROM task t JOIN message h ON h.id = t.handoff_id "
+                "JOIN task n ON n.owner = t.owner AND n.state = 'done' AND n.done_at >= ? AND n.done_at >= t.updated_at "
+                "JOIN message m ON m.id = n.handoff_id AND m.state = 'completed' AND m.created_at > h.created_at "
+                "WHERE t.id IN (SELECT value FROM json_each(?)) AND t.done_at IS NULL "
+                "AND h.kind = 'handoff' AND m.kind = 'handoff' AND h.to_type = 'session' AND m.to_type = 'session' "
+                "AND h.ticket_key != '' AND h.ticket_key = m.ticket_key AND h.sender = m.sender "
+                "AND h.to_value = t.owner AND m.to_value = t.owner "
+                "AND NOT EXISTS (SELECT 1 FROM message_unverified_sender WHERE message_id IN (h.id, m.id)) "
+                "GROUP BY t.id", (now - 86400, json.dumps(list(shown))))]
+
+
 def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
     open_rows, done_rows = board(conn, now, tag)
     out = overdue_decisions(conn, now, open_rows, include_memos=not tag)
@@ -1123,13 +1152,15 @@ def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
     if not open_rows and not done_rows:
         return "\n".join(out + [t("요청 할 일 없음")])
     out.append(t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows)))
+    direct = {tid for tid, in conn.execute(f"SELECT t.id FROM task t WHERE t.done_at IS NULL AND {DIRECT_ROW}")}
+    out.extend(_follow_up_hints(conn, shown, now))
     if line := not tag and hand_out_line(conn, open_rows):
         out.append(line)
     for state in VIEW_STATES:
         group = [r for r in open_rows if r.shown_state == state]
         if group:
             out.append(f"[{t(LABELS[state])}] {len(group)}")
-            out += [f"  {_line(r, now)}" for r in group]
+            out += [f"  {_line(r, now)}" + (f" · {t('직접 실행')}" if r.task.id in direct else "") for r in group]
     if done_rows:
         out.append(f"[{t('최근 완료')}]")
         out += [f"  {DONE_MARK[r.task.state]} #{r.task.id} {r.task.title}"

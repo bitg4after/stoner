@@ -81,7 +81,8 @@ const labels = {
     sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
     resultLeft: "남음", resultDone: "끝남", noResults: "핵심 결과가 아직 없습니다.",
     goals: "목표", goalLead: "목표 담당", goalWorker: "작업자", otherSessions: "일반 세션",
-    keyResults: "핵심 결과", goalDue: "기한", overdue: days => `${days}일 지남`, offlineLead: "담당 미접속", noLead: "미배정",
+    keyResults: "핵심 결과", goalDue: "기한", overdue: days => `${days}일 지남`, offlineLead: "목표 담당 미접속", noLead: "목표 담당 미배정",
+    goalActivity: g => `열린 할 일 ${g.open_tasks} · 진행 중 ${g.working_tasks} · 접속 작업자 ${g.workers.length}`,
     workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
     moreWorkedTrees: n => `작업한 곳 ${n}개 더 보기`, lookedTrees: n => `참고한 곳 ${n}개`,
     weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "리포트 발행",
@@ -183,7 +184,8 @@ const labels = {
     sessionRole: "Role", dispatcherRole: "Dispatcher", sessionTags: "Tags",
     resultLeft: "Left", resultDone: "Done", noResults: "No key results yet.",
     goals: "Goals", goalLead: "Goal lead", goalWorker: "Worker", otherSessions: "Other sessions",
-    keyResults: "Key results", goalDue: "Due", overdue: days => `${days} day${days === 1 ? "" : "s"} overdue`, offlineLead: "Lead offline", noLead: "Unassigned",
+    keyResults: "Key results", goalDue: "Due", overdue: days => `${days} day${days === 1 ? "" : "s"} overdue`, offlineLead: "Goal lead offline", noLead: "Goal lead unassigned",
+    goalActivity: g => `Open tasks ${g.open_tasks} · Working ${g.working_tasks} · Online workers ${g.workers.length}`,
     workedTrees: "Worked in", otherRepo: "Unclassified repository",
     moreWorkedTrees: n => `Show ${n} more worktrees`, lookedTrees: n => `Viewed ${n} worktrees`,
     weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish report",
@@ -824,7 +826,7 @@ function groupSessions(state, rows, built) {
       date.className = "goal-overdue";
       date.textContent += " · " + words().overdue(late);
     }
-    line.append(results, date);
+    line.append(node("span", words().goalActivity(goal)), results, date);
     for (const sid of members) {
       items.push(entries.get(sid));
       entries.delete(sid);

@@ -156,6 +156,48 @@ def test_herdr_idle_is_believed_over_a_turn_without_an_end(conn, calls, monkeypa
     assert (row[0] if row else None) == attempts
 
 
+@pytest.mark.parametrize("status", ["idle", "done", "draft", "typing", "working", "blocked", None])
+def test_claude_herdr_watchdog_never_submits_composer(conn, calls, monkeypatch, status):
+    session(conn, "s1")
+    with conn:
+        store.set_terminal_env(conn, "s1", ["herdr"], None)
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {"s1": {"agent_status": status, "pane_id": "p"}})
+    monkeypatch.setattr(watchdog, "run", lambda *a, **kw: pytest.fail("unexpected terminal input"))
+    mid = send(conn, "s1", 100)
+    check(conn, 105)
+    assert not calls["paste"]
+    assert [m.id for m in mailbox.pending_for(conn, "s1", 106)] == [mid]
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("state", ["draft", "typing", "dialog", "running", "unknown", None, "empty"])
+def test_direct_cmux_nudge_only_submits_to_confirmed_empty_composer(monkeypatch, agent, state):
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "/cmux")
+    monkeypatch.setattr(adapters, "cmux_message", lambda *_: True)
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {})
+    monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "surface" if pid == 44 else None)
+    monkeypatch.setattr(ingress, "_viewer_pids", lambda *_: [44])
+    monkeypatch.setattr(watchdog, "screen", lambda *_: "› ")
+    writes = []
+
+    def command(args, **kwargs):
+        if args[1:3] == ["rpc", "surface.input_state"]:
+            if state is None:
+                return None
+            return json.dumps({"surface_id": "surface", "terminal": True, "agent": True,
+                               "state": "empty" if state == "running" else state, "blocks_typing": False,
+                               "lifecycle": "running" if state == "running" else "idle"})
+        writes.append(args)
+        return "ok"
+
+    monkeypatch.setattr(watchdog, "run", command)
+    with closing(store.connect()) as db, db:
+        store.insert_session(db, "test", agent, "1", "", "/tmp", 44 if agent == "codex" else None, 20.0)
+        outcome = ingress.nudge(db, "test", 1)
+    assert (outcome == "cmux-input") == (state == "empty")
+    assert len(writes) == int(state == "empty")
+
+
 def test_open_turn_with_an_unreadable_screen_is_working_until_the_stuck_limit(conn, calls):
     """화면을 못 읽는 세션(데스크톱 앱 등)의 긴 도구: 10분까지 기다리고, 그 뒤에도 '쉬는 중' 이라고 단정하지 않음."""
     session(conn, "disp")
@@ -504,8 +546,30 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
         assert len(pastes) == 1
 
 
+@pytest.mark.parametrize("status", ["idle", "blocked", None])
+def test_unclaimed_herdr_handoff_alerts_sender_once_and_stays_available(conn, calls, monkeypatch, status):
+    session(conn, "disp")
+    sid, pid = "codex-worker", os.getpid()
+    with conn:
+        store.insert_session(conn, sid, "codex", None, [], "/tmp", pid, 98)
+        adapters.codex_wait(conn, sid, 99)
+    queued = []
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {sid: {"agent_status": status, "pane_id": "p"}})
+    monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *_: queued.append(sid) or "ok")
+    monkeypatch.setattr(watchdog, "codex_cmux_surface", lambda *_: "outer")
+    monkeypatch.setattr(watchdog, "_wake_codex_cmux", lambda *_: pytest.fail("inherited surface"))
+    mid = send(conn, sid, 100)
+    live = agents.LiveSessions({sid: pid}, {"codex"})
+    for tick in (105, 110, 160, 320):
+        watchdog.check(conn, tick, live=live)
+    assert queued == ([sid] if status == "idle" else [])
+    assert [m.reply_to for m in mailbox.pending_for(conn, "disp", 321)] == [mid]
+    assert [m.id for m in mailbox.claim_pending(conn, sid, 322, "hook-inject")] == [mid]
+    assert not mailbox.claim_pending(conn, sid, 323, "mcp")
+
+
 @pytest.mark.parametrize("transport", ["herdr", "orca", "cmux"])
-def test_codex_watchdog_queue_failure_preserves_non_cmux_fallback(conn, calls, monkeypatch, transport):
+def test_codex_watchdog_queue_failure_never_types_into_herdr(conn, calls, monkeypatch, transport):
     sid = "codex-worker"
     pid = os.getpid()
     with conn:
@@ -518,6 +582,7 @@ def test_codex_watchdog_queue_failure_preserves_non_cmux_fallback(conn, calls, m
     monkeypatch.setattr(watchdog, "tty_of", lambda _: None)
     if transport == "herdr":
         monkeypatch.setattr(adapters, "herdr_agents", lambda: {sid: {"agent_status": "idle", "pane_id": "pane"}})
+        monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *_: queued.append(clock[0]) or "not_run")
         monkeypatch.setattr(watchdog, "run", lambda args, **_: prompted.append((args[:4], clock[0])) or "OK")
     elif transport == "orca":
         calls["orca"] = "TERM"
@@ -529,11 +594,12 @@ def test_codex_watchdog_queue_failure_preserves_non_cmux_fallback(conn, calls, m
         watchdog.check(conn, tick, live=agents.LiveSessions({sid: pid}, {"codex"}))
     assert queued == [105, 110]
     events = conn.execute("SELECT payload FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchall()
-    expected = {"herdr": "herdr-prompt", "orca": "orca-input", "cmux": "cmux-message"}
-    assert [json.loads(payload)["transport"] for (payload,) in events] == [["codex-queue", expected[transport]]] * 2
+    expected = {"herdr": [], "orca": ["orca-input"], "cmux": ["cmux-message"]}
+    assert [json.loads(payload)["transport"] for (payload,) in events] == [["codex-queue", *expected[transport]]] * 2
     assert not calls["paste"]
     if transport == "herdr":
-        assert prompted == [(["herdr", "agent", "prompt", "pane"], tick) for tick in (105, 110)]
+        assert not prompted
+        assert not conn.execute("SELECT 1 FROM delivery WHERE session_id=?", (sid,)).fetchone()
     elif transport == "orca":
         assert [terminal for terminal, _ in calls["orca_typed"]] == ["TERM", "TERM"]
 
@@ -730,6 +796,105 @@ def test_delivered_handoff_without_ack_or_reply_is_alerted_once(conn):
     assert check(conn, 5000.0) == []
     with conn:
         store.set_setting(conn, "watchdog_stall_sec", "0")
+
+
+def _tracked(conn, agent):
+    session(conn, "disp")
+    with conn:
+        ingress.assign(conn, "disp", 10.0)
+        store.insert_session(conn, "worker", agent, "1", "", "/tmp", None, 20.0)
+        mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="worker",
+                           body="inspect", now=100.0, sender_verified=True)
+        mailbox.mark_delivered(conn, [mid], "worker", "hook-inject", 100.0)
+    return mid
+
+
+def _notices(conn, mid):
+    return conn.execute("SELECT to_value, body FROM message WHERE sender='stoner' AND kind='event' "
+                        "AND reply_to=? ORDER BY to_value", (mid,)).fetchall()
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("state", ["accepted", "working"])
+def test_stalled_assignment_notifies_each_side_once_per_gap(conn, agent, state):
+    mid = _tracked(conn, agent)
+    with conn:
+        mailbox.ack(conn, mid, "worker", 200.0, state)
+        mailbox.send(conn, kind="event", sender="worker", to_type="session", to_value="disp", body="other", now=1998.0)
+        conn.execute("UPDATE agent_session SET last_seen_at=1999 WHERE session_id='worker'")
+    assert check(conn, 1999.0) == [] and not _notices(conn, mid)
+    for now in (2000.0, 2001.0):
+        assert check(conn, now) == []  # internal only
+    assert [sid for sid, _ in _notices(conn, mid)] == ["disp", "worker"]
+    with conn:
+        reply = mailbox.send(conn, kind="reply", sender="worker", to_type="session", to_value="disp",
+                             reply_to=mid, body="[progress] tests", now=2100.0)
+        mailbox.mark_delivered(conn, [reply], "disp", "hook-inject", 2101.0)
+    check(conn, 3899.0)
+    assert len(_notices(conn, mid)) == 2
+    check(conn, 3900.0)
+    assert len(_notices(conn, mid)) == 4
+    with conn:
+        final = mailbox.send(conn, kind="reply", sender="worker", to_type="session", to_value="disp",
+                             reply_to=mid, body="result", now=4000.0)
+        mailbox.mark_delivered(conn, [final], "disp", "hook-inject", 4001.0)
+        mailbox.ack(conn, mid, "worker", 4002.0, "completed")
+    check(conn, 7000.0)
+    assert len(_notices(conn, mid)) == 4
+
+
+@pytest.mark.parametrize("state", ["review", "waiting-user", "waiting-session", "done"])
+def test_stall_reminder_leaves_closed_and_waiting_work_alone(conn, state):
+    from stoner import tasks
+    mid = _tracked(conn, "claude")
+    with conn:
+        mailbox.ack(conn, mid, "worker", 200.0, "working")
+        tasks.update(conn, mid, 300.0, state=state)
+    check(conn, 2500.0)
+    assert not _notices(conn, mid)
+
+
+@pytest.mark.parametrize("state", ["accepted", "working"])
+def test_explicit_heartbeat_only_postpones_its_own_reminder(conn, monkeypatch, state):
+    from stoner import assignment, tasks
+    first = _tracked(conn, "codex")
+    with conn:
+        other = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="worker",
+                             body="parallel", now=150.0, sender_verified=True)
+        mailbox.mark_delivered(conn, [other], "worker", "hook-inject", 150.0)
+        for mid in (first, other):
+            mailbox.ack(conn, mid, "worker", 200.0, state)
+    monkeypatch.setattr(assignment.time, "time", lambda: 1990.0)
+    tasks.heartbeat(conn, first, 1, "worker")
+    check(conn, 2001.0)
+    assert not _notices(conn, first) and len(_notices(conn, other)) == 2
+    check(conn, 3791.0)
+    assert len(_notices(conn, first)) == 2
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("outcome", ["unrelated", "report", "replaced", "pending"])
+def test_goal_report_reminder_requires_current_owner_and_delivery(conn, agent, outcome):
+    from stoner import autonomy, goals
+    mid = _tracked(conn, agent)
+    with conn:
+        goals.add(conn, "ship", "finish", "2099-12-31", ["review"], 90.0)
+        goals.register_orchestrator(conn, "ship", "worker", 100.0)
+        mailbox.ack(conn, mid, "worker", 101.0, "working")
+        conn.execute("UPDATE agent_session SET turn_ended_at=110 WHERE session_id='worker'")
+        request = mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value="worker",
+                               body=autonomy._report_head("goal:ship") + "report", now=200.0)
+        if outcome != "pending":
+            mailbox.mark_delivered(conn, [request], "worker", "hook-inject", 300.0)
+        reply = mailbox.send(conn, kind="reply", sender="worker", to_type="session", to_value="disp",
+                             reply_to=mid, body="[정기 보고] done" if outcome == "report" else "other", now=350.0)
+        mailbox.mark_delivered(conn, [reply], "disp", "hook-inject", 351.0)
+        if outcome == "replaced":
+            conn.execute("DELETE FROM session_role WHERE role='goal:ship'")
+    for now in (2100.0, 2101.0):
+        check(conn, now)
+    assert len(_notices(conn, request)) == (2 if outcome == "unrelated" else 0)
+    assert not _notices(conn, mid)
 
 
 def test_listen_sends_one_channel_message_per_round_and_skips_dispatcher(conn, monkeypatch):

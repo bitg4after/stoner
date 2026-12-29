@@ -61,6 +61,12 @@ Do not paste the link code or device token into an agent chat. Run the command i
 - **Risky work is confirmed first.** Deletes, pushes, merges, Jira changes, anything that costs money and external publishing are asked about in the thread first and only go ahead if you approve in a reply
 - Replies are short to read on a phone. Files such as reports arrive as attachments in the same thread
 
+## Context for personal mentions
+
+If you already use the local Slack watcher, set `STONER_WATCH_SLACK_CONTEXT=on` in the listener environment to add links to the previous and next messages around a standalone channel mention. This is off by default. The watcher uses the existing personal user token and sends only links to the dispatcher.
+
+Each poll checks at most one new mention with one [history request](https://docs.slack.dev/reference/methods/conversations.history/), limited to 15 messages within five minutes on either side and after watching began. DMs, group DMs, unclassified G-prefixed conversations and known threads are excluded. If the message is missing, access is restricted or Slack throttles the request, the original mention still arrives.
+
 ## Messages between people
 
 In relay mode you can send a message to another person's stoner.
@@ -120,6 +126,15 @@ stoner peer status <message id>                              # how it is going o
 The state `accepted` only means that the person approved the message. It does not promise that their PC received it or that the work was done, so rely on the reply
 
 An agent that receives directly, without stoner, is registered with `--direct --out <token file>`. stoner's tool restrictions do not apply to it, so read the request before approving ([spec](../spec/relay-v1.md#에이전트-메시지))
+
+### Optional controls
+
+For a standalone macOS or Linux MCP server, build with `cargo build --release --locked --manifest-path native/relay-mcp/Cargo.toml` from the repository root. Point the MCP host at `native/relay-mcp/target/release/relay-mcp`. The binary needs no Python or stoner installation. It shares the Python helper’s environment variables and confirmation prompt. Without a controlling terminal, sending fails. Set `RELAY_MCP_BIN` to the absolute binary path to include Rust in `pytest tests/test_relay_mcp.py`.
+
+- Run [direct_mcp.py](../../src/stoner/relay/direct_mcp.py) with Python as a stdio MCP server. Set `RELAY_URL` and `RELAY_AGENT_TOKEN` in the host environment. The helper asks you to type `SEND` in its terminal before each send. It refuses to send without a terminal. Direct HTTP calls keep their existing policy.
+- The relay can read plaintext by default. For a verified recipient using local approval, use `stoner config set relay_seal on` or configure `RELAY_SEAL_FILE` in the helper as described in its module header. Sealed replies stay sealed. Shared approval cannot receive sealed messages.
+- With one allowed owner and an established personal Slack DM, `stoner config set slack_visitor_requests on` asks the owner to accept an outside request and separately approve sending the reply.
+- Approve each incoming question from a colleague, even after verifying their key. In local approval mode only signed questions from your own direct agent to your PC are forwarded automatically after `stoner peer verify <your-Slack-ID/agent> <fingerprint>`. Tasks and replies to automatically received questions require confirmation. Direct agents cannot receive sealed replies.
 
 ## Turning off · clearing the link · another PC
 

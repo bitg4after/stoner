@@ -506,7 +506,7 @@ def test_goal_session_groups_are_read_only_and_keep_private_goal_text_out(browse
     absent, active = data["goals"]
     assert absent["status"] == "offline" and not absent["owner"]
     assert active == {"name": "handbook", "owner": "lead", "status": "live", "workers": ["web-sid"],
-                      "done": 1, "total": 2, "due": "2099-06-09"}
+                      "done": 1, "total": 2, "due": "2099-06-09", "open_tasks": 1, "working_tasks": 1}
     leader, worker = data["rows"]
     assert "Goal lead" in leader["filters"] and leader["tone"] == "warn" and leader["session"]["role"] == "goal:handbook"
     assert "Goal worker" in worker["filters"] and worker["session"]["role"] == ""
@@ -574,8 +574,9 @@ def test_goal_shortcut_groups_and_filters_sessions_without_changing_recipient(br
     expect(groups.first).to_contain_text("#handbook")
     expect(groups.first).to_contain_text("1/2")
     expect(groups.first).to_contain_text("2099-12-01")
-    expect(groups.nth(1)).to_contain_text("Lead offline")
-    expect(groups.nth(2)).to_contain_text("Unassigned")
+    expect(groups.first).to_contain_text("Open tasks 1 · Working 1 · Online workers 1")
+    expect(groups.nth(1)).to_contain_text("Goal lead offline")
+    expect(groups.nth(2)).to_contain_text("Goal lead unassigned")
     expect(find("#rows .row-title")).to_have_count(3)
     expect(find('#rows [data-id="guide"] .goal-role')).to_have_text("Goal lead")
     expect(find('#rows [data-id="web-sid"] .goal-role')).to_contain_text("Worker")

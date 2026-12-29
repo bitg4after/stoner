@@ -61,6 +61,12 @@
 - **위험한 일은 먼저 확인받음.** 삭제·push·merge·Jira 변경·비용이 드는 일·외부 발행은 실행 전에 스레드로 묻고, 답장으로 승인해야 진행함
 - 휴대폰에서 읽기 좋게 짧게 답함. report 같은 파일은 같은 스레드에 첨부로 옴
 
+## 개인 멘션의 앞뒤 맥락
+
+로컬 Slack 감시를 이미 쓰고 있다면 리스너 환경에 `STONER_WATCH_SLACK_CONTEXT=on`을 지정해 채널의 단독 멘션 바로 앞뒤 글 링크를 함께 받을 수 있습니다. 기본은 꺼짐입니다. 기존 개인 사용자 토큰으로 조회하고 dispatcher에는 링크만 전달합니다.
+
+매 회차 새 멘션 한 건까지 [대화 기록](https://docs.slack.dev/reference/methods/conversations.history/)을 한 번 조회합니다. 감시 시작 이후 멘션 전후 각 5분 이내의 최대 15개 글이 대상입니다. 개인·그룹 DM, 유형을 확인하지 못한 G로 시작하는 대화, 확인된 스레드는 제외합니다. 멘션을 찾지 못했거나 권한 또는 호출 제한으로 조회가 실패해도 원래 멘션 링크는 전달합니다.
+
 ## 사람 간 메시지
 
 relay 모드에서 다른 사람의 stoner 로 메시지를 보낼 수 있음.
@@ -120,6 +126,15 @@ stoner peer status <메시지 번호>                              # 상대 쪽 
 상태 `accepted` 는 상대가 승인했다는 뜻일 뿐, 상대 PC 가 글을 받았거나 일을 했다는 보장이 아님 → 결과는 답장으로 확인할 것
 
 stoner 를 거치지 않고 직접 받는 에이전트는 `--direct --out <토큰 파일>`. 이 에이전트에는 stoner 의 도구 제한이 적용되지 않으니 승인할 때 내용을 확인할 것 ([규격](../spec/relay-v1.md#에이전트-메시지))
+
+### 선택 기능
+
+macOS·Linux용 독립 MCP 서버는 저장소 루트에서 `cargo build --release --locked --manifest-path native/relay-mcp/Cargo.toml`로 빌드. MCP 호스트에 `native/relay-mcp/target/release/relay-mcp` 실행 경로 지정. 실행 시 Python·stoner 설치 불필요. 아래 Python 버전과 같은 환경 변수와 발송 확인 절차 사용. 제어 터미널이 없으면 발송 거절. `RELAY_MCP_BIN`에 바이너리 절대 경로를 지정하고 `pytest tests/test_relay_mcp.py` 실행 시 Rust도 함께 검증.
+
+- [direct_mcp.py](../../src/stoner/relay/direct_mcp.py)를 Python으로 실행해 stdio MCP 서버로 사용. 호스트 환경 변수에 `RELAY_URL`과 `RELAY_AGENT_TOKEN` 설정. 매번 터미널에 `SEND`를 입력해야 발송되며 터미널이 없으면 발송 거절. 직접 HTTP 호출은 기존 정책 유지.
+- 기본값은 relay가 본문을 읽을 수 있는 평문. 지문을 확인했고 상대가 자기 PC에서 승인하는 경우 `stoner config set relay_seal on`으로 본문 봉인 가능. MCP는 파일 상단 안내에 따라 `RELAY_SEAL_FILE` 설정. 봉인한 글의 답장도 봉인되며 공유 앱 승인으로는 수신 불가.
+- 개인 Slack 앱에 허용된 사용자가 소유자 한 명이고 DM이 연결된 경우 `stoner config set slack_visitor_requests on`으로 외부 요청 접수 가능. 소유자가 접수와 답장 발송을 각각 승인.
+- 동료의 질문은 지문을 확인한 뒤에도 매번 [승인]을 눌러야 dispatcher로 전달됨. 내 PC 승인 모드에서 본인 계정의 direct 에이전트가 내 PC로 보낸 서명된 질문만 `stoner peer verify <내 Slack ID/에이전트> <지문>` 확인 후 자동 전달됨. 작업 요청과 자동 수신한 질문의 답장 발송은 별도 확인. direct 에이전트는 봉인 답장 수신 불가.
 
 ## 끄기 · 연결 정리 · 다른 PC
 
