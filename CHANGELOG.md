@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- `status --board` labels directly started tasks. A verified event or reply to the dispatcher can now trigger the existing watcher even before the first file change. The board suggests checking earlier handoffs when a later one on the same ticket to the same worker finishes within the last day. It never closes them automatically. Idle sessions in Top show their last turn end when available (#236).
+
 ## [0.2.32] - 2026-12-29
 
 ### Added
