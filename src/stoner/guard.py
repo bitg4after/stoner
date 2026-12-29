@@ -197,6 +197,7 @@ _IRREVERSIBLE = re.compile(
     r"|\bterraform\s+(?:apply|destroy|import|state\s+(?:rm|mv))\b|\bhelm\s+(?:install|upgrade|uninstall|rollback)\b"
     r"|\baws\s+\S+\s+(?:delete|terminate|remove|put|update)-", re.I)
 _STONER_SETTING = re.compile(r"\bstoner\s+(?:config\s+set|channel|uninstall|remove|install-\w+|setup|role\s+(?:set|unset)"
+                             r"|peer\s+questions"
                              r"|update\b[^\n;|&]*--source)\b")
 # stoner bug 는 공개 레포에 이슈를 올림. 터미널 확인(isatty)은 pty 로 감싸면 넘을 수 있어 모든 세션에서 사용자 확인.
 # 초안만 만드는 --dry-run·목록 --list/-v·해결 표시 --clear·--help 는 그대로 — 단 실제 인자(따옴표를 푼 낱말)로 볼 때만
