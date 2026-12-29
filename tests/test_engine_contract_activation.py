@@ -181,7 +181,7 @@ def legacy(monkeypatch, tmp_path):
 
 
 def legacy_world(monkeypatch, tmp_path):
-    """Two live Codex sessions with transport commands recorded (shared with test_engine_contract_pr170)."""
+    """Two live sessions with transport commands recorded (shared with test_engine_contract_pr170)."""
     monkeypatch.setenv("STONER_LANG", "en")
     monkeypatch.setattr(adapters, "codex_cli", lambda: "/fixture/codex")
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "/fixture/cmux")
@@ -210,7 +210,7 @@ def legacy_world(monkeypatch, tmp_path):
     with conn:
         store.insert_session(conn, QUEUE, "codex", None, [], str(tmp_path), 4242, now)
         adapters.codex_wait(conn, QUEUE, now)
-        store.insert_session(conn, PANE, "codex", None, [], str(tmp_path), 4242, now)
+        store.insert_session(conn, PANE, "gemini", None, [], str(tmp_path), 4242, now)
     yield conn, calls, outcome, surfaces
     conn.close()
 
@@ -262,17 +262,17 @@ def test_codex_queue_on_delivers_through_the_contract_with_the_same_effect(legac
 
 
 def test_codex_queue_that_could_not_start_falls_back_to_the_legacy_next_route(legacy):
-    conn, calls, outcome, _ = legacy
+    conn, calls, outcome, surfaces = legacy
     _turn_on(conn, "codex-queue")
     _handoff(conn, QUEUE)
     outcome["ok"], outcome["contract"] = False, "not_run"  # never sent: no effect, so the legacy fallback may run
-    herdr = {QUEUE: {"pane_id": "p1", "agent_status": "idle"}}
+    surfaces["surface"] = "SURF-1"
     with conn:
-        adapters.push(conn, time.time(), herdr=herdr)
-    assert [c[0] for c in calls] == ["/fixture/codex", "herdr"]
+        adapters.push(conn, time.time(), herdr={})
+    assert [c[0] for c in calls] == ["/fixture/codex", "/fixture/cmux"]
     stored = json.loads(conn.execute("SELECT receipt FROM engine_receipt").fetchone()[0])
     assert (stored["outcome"], stored["effect"]) == ("retryable_failure", "none")
-    assert conn.execute("SELECT message_id, adapter FROM delivery").fetchall() == []  # herdr ran, then failed too
+    assert conn.execute("SELECT message_id, adapter FROM delivery").fetchall() == []  # cmux ran, then failed too
 
 
 def test_turning_a_target_off_never_redelivers_a_completed_request(legacy):

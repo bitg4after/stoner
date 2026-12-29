@@ -123,12 +123,10 @@ def test_a_next_route_that_never_started_releases_the_messages(legacy, monkeypat
     _turn_on(conn, "codex-queue")
     surfaces["surface"] = "fixture-pane"
     _handoff(conn, QUEUE)
-    _per_command(monkeypatch, calls, {"/fixture/codex": "not_run", "/fixture/cmux": "not_run",
-                                      "herdr": "not_run"})
-    herdr = {QUEUE: {"pane_id": "p1", "agent_status": "idle"}}
+    _per_command(monkeypatch, calls, {"/fixture/codex": "not_run", "/fixture/cmux": "not_run"})
     with conn:
-        adapters.push(conn, time.time(), herdr=herdr)
-    assert [c[0] for c in calls] == ["/fixture/codex", "/fixture/cmux", "herdr"]  # the chain goes on
+        adapters.push(conn, time.time(), herdr={})
+    assert [c[0] for c in calls] == ["/fixture/codex", "/fixture/cmux"]
     _per_command(monkeypatch, calls, {"/fixture/codex": "ok"})
     with conn:
         adapters.push(conn, time.time(), herdr={})

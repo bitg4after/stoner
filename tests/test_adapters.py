@@ -62,7 +62,13 @@ def test_waiter_exits_when_session_resumes(db):
     assert time.time() - start < 2
 
 
-def test_herdr_push_only_when_idle(db, monkeypatch):
+@pytest.fixture
+def generic_db(db):
+    with store.connect() as conn:
+        conn.execute("UPDATE agent_session SET agent='gemini' WHERE session_id='x1'")
+
+
+def test_herdr_push_only_when_idle(generic_db, monkeypatch):
     calls = []
     monkeypatch.setattr(adapters, "run", lambda args, timeout=0, **kw: calls.append(args) or "ok")
     send(kind="handoff", sender="c1", to_type="session", to_value="x1", body="비밀 본문")
@@ -81,21 +87,107 @@ def test_herdr_push_only_when_idle(db, monkeypatch):
         assert adapters.push(conn, time.time(), {"x1": {"agent_status": "idle", "pane_id": "w1:p1"}}) == []
 
 
-def test_resting_codex_in_herdr_wakes_in_current_pane(db, monkeypatch):
-    calls = []
-    monkeypatch.setattr(adapters, "run", lambda args, **kw: calls.append(args) or "ok")
-    monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "old-surface")
+@pytest.mark.parametrize("status", ["idle", "done", "draft", "typing", "working", "blocked", None])
+@pytest.mark.parametrize("recorded", [True, False])
+def test_herdr_codex_does_not_type_and_only_hook_claims_mail(db, monkeypatch, status, recorded):
+    from stoner import ingress, watchdog
     now = time.time()
-    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db)}, now)
-    send(kind="handoff", sender="c1", to_type="session", to_value="x1")
+    payload = {"session_id": "x1", "cwd": str(db)}
+    hook.handle("codex", dict(payload, hook_event_name="Stop"), now)
+    conn = store.connect()
+    if recorded:
+        with conn:
+            store.set_terminal_env(conn, "x1", ["herdr"], None)
+    mid = send(kind="handoff", sender="c1", to_type="session", to_value="x1", body="private handoff")
+    info = {"x1": {"agent_status": status, "pane_id": "w31:p1"}}
+    queued = []
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: info)
+    monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *args: queued.append(args) or "ok")
+    monkeypatch.setattr(adapters, "run", lambda *a, **kw: pytest.fail("must not type into Herdr"))
+    monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: pytest.fail("must not use an inherited tab"))
+    adapters.push(conn, now + 1)
+    ingress.nudge(conn, "x1", 1)
+    s = watchdog.Session("x1", "codex", 123, None, "", now, None, None, None, None)
+    watchdog.wake(conn, s, [mid], True, now=now + 2)
+    adapters.push(conn, now + 3)
+    assert len(queued) == int(status in ("idle", "done"))
+    assert all("private handoff" not in text for _, text, _ in queued)
+    assert [m.id for m in mailbox.pending_for(conn, "x1", now + 3)] == [mid]
+    first = hook.handle("codex", dict(payload, hook_event_name="UserPromptSubmit", prompt="draft"), now + 4)
+    second = hook.handle("codex", dict(payload, hook_event_name="PostToolUse"), now + 5)
+    assert "private handoff" in first and "private handoff" not in (second or "")
+    assert conn.execute("SELECT adapter FROM delivery WHERE message_id=?", (mid,)).fetchall() == [("hook-inject",)]
+
+
+@pytest.mark.parametrize("outcome, attempts", [("not_run", 2), ("unknown", 1), ("ok", 1)])
+def test_herdr_queue_retries_only_proven_nonstart_before_hook(db, monkeypatch, outcome, attempts):
+    now = time.time()
     conn = store.connect()
     with conn:
         store.set_terminal_env(conn, "x1", ["herdr"], None)
-        adapters.push(conn, now + 1, {})
-        adapters.push(conn, now + 2, {"x1": {"agent_status": "working", "pane_id": "w31:p1"}})
-        assert not calls
-        adapters.push(conn, now + 3, {"x1": {"agent_status": "done", "pane_id": "w31:p1"}})
-    assert [cmd[:4] for cmd in calls] == [["herdr", "agent", "prompt", "w31:p1"]]
+        adapters.codex_wait(conn, "x1", now)
+    send(kind="handoff", sender="c1", to_type="session", to_value="x1")
+    calls = []
+    monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *args: calls.append(args) or outcome)
+    for tick in (1, 2):
+        adapters.push(conn, now + tick, {"x1": {"agent_status": "idle", "pane_id": "pane"}})
+    assert len(calls) == attempts
+    assert len(mailbox.claim_pending(conn, "x1", now + 3, "hook-inject")) == 1
+    assert not mailbox.claim_pending(conn, "x1", now + 4, "hook-inject")
+
+
+@pytest.mark.parametrize("outcome", ["ok", "unknown", "not_run"])
+def test_herdr_dispatcher_racing_wake_and_user_prompt(db, monkeypatch, outcome):
+    from stoner import ingress
+
+    now = time.time()
+    conn = store.connect()
+    with conn:
+        ingress.assign(conn, "x1", now)
+        adapters.codex_wait(conn, "x1", now)
+    mid = send(kind="handoff", sender="c1", to_type="session", to_value="x1", body="handoff payload")
+    info = {"x1": {"agent_status": "done", "pane_id": "current"}}
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: info)
+    monkeypatch.setattr(adapters, "cmux_surface_of", lambda _: pytest.fail("not the inherited cmux"))
+    calls = []
+
+    def queue(*args):
+        calls.append(args)
+        assert len(calls) == 1
+        other = store.connect()
+        try:
+            # 목록으로만 발견한 dispatcher도 선점 중 재촉과 프롬프트 입력이 경합할 수 있음.
+            assert ingress.nudge(other, "x1", 1) == "none"
+            adapters.push(other, now + 1, info)
+            prompt = {"session_id": "x1", "hook_event_name": "UserPromptSubmit", "cwd": str(db), "prompt": "초안"}
+            assert "handoff payload" in hook.handle("codex", prompt, now + 2)
+        finally:
+            other.close()
+        return outcome
+
+    monkeypatch.setattr(adapters, "codex_queue_outcome", queue)
+    adapters.push(conn, now + 1, info)
+    assert len(calls) == 1
+    assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id='x1'").fetchone() == (None,)
+    assert conn.execute("SELECT adapter FROM delivery WHERE message_id=?", (mid,)).fetchall() == [("hook-inject",)]
+    assert not mailbox.claim_pending(conn, "x1", now + 3, "mcp")
+
+
+def test_herdr_unclaimed_message_can_wake_after_next_stop(db, monkeypatch):
+    now = time.time()
+    conn = store.connect()
+    with conn:
+        store.set_terminal_env(conn, "x1", ["herdr"], None)
+    send(kind="handoff", sender="c1", to_type="session", to_value="x1")
+    calls = []
+    monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *args: calls.append(args) or "ok")
+    for tick in (1, 2):
+        with conn:
+            adapters.codex_wait(conn, "x1", now + tick)
+        adapters.push(conn, now + tick, {"x1": {"agent_status": "idle", "pane_id": "pane"}})
+    assert len(calls) == 2
+    assert len(mailbox.claim_pending(conn, "x1", now + 3, "mcp")) == 1
+    assert not mailbox.claim_pending(conn, "x1", now + 4, "hook-inject")
 
 
 def test_resting_codex_gets_codex_queue(db, monkeypatch):
@@ -215,7 +307,7 @@ def test_cmux_surface_of_uses_env_when_tab_has_no_tty(monkeypatch):
     monkeypatch.setattr(adapters, "run", fake(no_tty, "HERDR_ENV=1 CMUX_SURFACE_ID=SURF-DISP"))
     assert adapters.cmux_surface_of(123) is None  # herdr pane 안
 
-def test_cmux_push_preferred_over_herdr(db, monkeypatch):
+def test_cmux_push_preferred_over_herdr(generic_db, monkeypatch):
     calls = []
     monkeypatch.setattr(adapters, "run", fake_cmux(calls))
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "/bin/cmux")
@@ -236,7 +328,7 @@ def test_cmux_push_preferred_over_herdr(db, monkeypatch):
         assert adapters.push(conn, time.time(), {}) == []
 
 
-def test_cmux_failure_falls_back_to_herdr(db, monkeypatch):
+def test_cmux_failure_falls_back_to_herdr(generic_db, monkeypatch):
     calls = []
     monkeypatch.setattr(adapters, "run", fake_cmux(calls, message_ok=False))
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "/bin/cmux")
@@ -247,7 +339,7 @@ def test_cmux_failure_falls_back_to_herdr(db, monkeypatch):
     assert done == [("x1", "알림 전달")] and calls[-1][:3] == ["herdr", "agent", "prompt"]
 
 
-def test_session_outside_cmux_tabs_goes_to_herdr_not_recorded_surface(db, monkeypatch):
+def test_session_outside_cmux_tabs_goes_to_herdr_not_recorded_surface(generic_db, monkeypatch):
     """herdr 안 세션: 기록된 surface 는 바깥 cmux 탭(herdr 를 띄운 탭) → cmux 로 보내지 않고 herdr 로."""
     calls = []
     monkeypatch.setattr(adapters, "run", fake_cmux(calls, tty="ttys777"))
@@ -382,6 +474,18 @@ def _accept_this_turn(db):
     with conn:
         mailbox.ack(conn, mid, "x1", time.time(), state="accepted")
     return conn, mid
+
+
+def test_idle_accept_checks_each_handoff_even_after_unrelated_reply(db):
+    conn, first = _accept_this_turn(db)
+    second, third = [send(kind="handoff", sender="c1", to_type="session", to_value="x1") for _ in range(2)]
+    with conn:
+        for mid in (second, third):
+            mailbox.ack(conn, mid, "x1", time.time(), state="accepted")
+    send(kind="reply", sender="x1", to_type="session", to_value="c1", reply_to=third, body="progress")
+    for _ in range(2):
+        adapters.notify_idle_accept(conn, "x1", time.time())
+    assert sorted(mid for _, mid, _, text in _forwarded(conn) if IDLE in text) == sorted([first, second])
 
 
 def test_codex_accept_then_idle_turn_end_notifies_sender(db):
