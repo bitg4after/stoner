@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 
-- [`stoner resume-dispatcher`](docs/design/dispatcher-assignment-notice.md) reopens the same Codex or Claude dispatcher on macOS. Both CLIs support standalone installations, Homebrew casks and native binaries installed by npm under a Homebrew prefix.
+- [`stoner resume-dispatcher`](docs/design/dispatcher-assignment-notice.md) reopens the same Codex or Claude dispatcher on macOS. Both CLIs support standalone installations, Homebrew casks and native binaries installed by npm under a Homebrew prefix. Claude resume stops if the process list omits a live session’s start time.
 
 ## [0.2.33] - 2026-12-29
 

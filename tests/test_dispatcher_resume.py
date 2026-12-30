@@ -188,6 +188,48 @@ def test_claude_registry_must_exclude_live_session(db, monkeypatch, state):
     assert not db.execute("SELECT * FROM dispatcher_resume").fetchall()
 
 
+@pytest.mark.parametrize("starts", [{}, {PID + 1: 1.0}, None])
+def test_claude_registry_partial_process_probe_cannot_authorize_resume(db, monkeypatch, starts):
+    with db:
+        db.execute("UPDATE agent_session SET agent='claude' WHERE session_id=?", (SID,))
+    sessions = Path.home() / ".claude/sessions"
+    sessions.mkdir(parents=True)
+    (sessions / f"{PID}.json").write_text(json.dumps({
+        "sessionId": SID, "pid": PID, "procStart": "Wed Nov  4 02:30:38 2026",
+    }))
+    monkeypatch.setattr(resume.agents, "_start_times", lambda pids: starts)
+    monkeypatch.setattr(os, "execve", lambda *a: pytest.fail("duplicate launch"))
+    with pytest.raises(ValueError, match="Claude"):
+        resume.run(db)
+    assert not db.execute("SELECT * FROM dispatcher_resume").fetchall()
+
+
+def test_incomplete_probe_is_not_an_empty_registry_if_file_disappears(monkeypatch):
+    home = Path.home() / ".claude"
+    (home / "sessions").mkdir(parents=True)
+    record = home / f"sessions/{PID}.json"
+    record.write_text(json.dumps({
+        "sessionId": SID, "pid": PID, "procStart": "Wed Nov  4 02:30:38 2026",
+    }))
+
+    def partial(pids):
+        record.unlink()
+        return {}
+
+    monkeypatch.setattr(resume.agents, "_start_times", partial)
+    assert not resume._claude_stopped(SID, home)
+
+
+def test_claude_registry_proven_pid_reuse_is_not_a_live_session(monkeypatch):
+    home = Path.home() / ".claude"
+    (home / "sessions").mkdir(parents=True)
+    (home / f"sessions/{PID}.json").write_text(json.dumps({
+        "sessionId": SID, "pid": PID, "procStart": "Wed Nov  4 02:30:38 2026",
+    }))
+    monkeypatch.setattr(resume.agents, "_start_times", lambda pids: {PID: 1.0})
+    assert resume._claude_stopped(SID, home)
+
+
 def test_only_ordinary_handoff(db, monkeypatch):
     start(db, monkeypatch)
     assert not resume.verified(db, SID, OTHER)

@@ -137,7 +137,7 @@ def _start_times(pids: list[int]) -> dict[int, float] | None:
     return starts
 
 
-def _claude_live(skipped: list | None = None) -> dict[str, int] | None:
+def _claude_live(skipped: list | None = None, *, require_starts: bool = False) -> dict[str, int] | None:
     """~/.claude/sessions/<pid>.json (Claude Code 가 실행 중에 남기는 파일. 문서화 안 된 내부 형식).
     pid 가 살아 있고 procStart 가 그 pid 의 시작 시각과 같아야 살아 있는 세션 (pid 재사용 구분).
     폴더가 없거나 비었거나 pid·sessionId 가 없는 파일이 있으면 형식이 바뀐 것으로 보고 None (폴백).
@@ -165,6 +165,11 @@ def _claude_live(skipped: list | None = None) -> dict[str, int] | None:
     starts = _start_times([pid for pid, _, _ in entries]) if entries else {}
     live = {}
     for pid, sid, recorded in entries:
+        # An omitted sysctl/ps result is not proof of PID reuse or exit.
+        if require_starts and (starts is None or pid not in starts):
+            if skipped is not None:
+                skipped.append(f"{pid}.json")
+            return None
         expected = _lstart(recorded) if isinstance(recorded, str) else None
         if starts is not None and expected is not None:
             # procStart 는 UTC 의 `ps -o lstart` 모양 (macOS 실측). 형식을 못 읽으면 kill -0 결과만 믿음

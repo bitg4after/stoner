@@ -159,11 +159,13 @@ def _claude_stopped(sid, home):
     if registry.is_symlink() or not registry.is_dir():
         return False
     skipped = []
-    live = agents._claude_live(skipped)
+    live = agents._claude_live(skipped, require_starts=True)
+    if skipped:
+        return False
     if live is None:
         # An empty registry is normal after the last Claude exits. An unreadable one is not.
         return not any(p.suffix == ".json" for p in registry.iterdir())
-    return not skipped and sid not in live
+    return sid not in live
 
 
 def run(conn):
