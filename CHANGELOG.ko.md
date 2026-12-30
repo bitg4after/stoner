@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 변경
+
+- macOS에서 [`stoner resume-dispatcher`](docs/design/dispatcher-assignment-notice.md)로 종료된 Codex·Claude dispatcher의 기존 대화 재개 지원. 두 엔진 모두 독립 설치판, Homebrew cask, Homebrew 경로에 npm으로 설치한 네이티브 실행 파일을 찾음.
+
 ## [0.2.33] - 2026-12-29
 
 ### 추가

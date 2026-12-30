@@ -26,6 +26,8 @@ _EN = {
     "승인된 폴더에서 이 작업 세션의 권한 확인을 생략 (--to new)":
         "skip permission prompts for this worker in an approved directory (--to new)",
     "새 작업 세션 기본 엔진: claude(기본) | codex": "default engine for new working sessions: claude (default) | codex",
+    "원래 작업 폴더에서 종료된 Codex 또는 Claude dispatcher 재개":
+        "Resume the stopped Codex or Claude dispatcher from its original directory",
     "새 작업 세션 기본 모델 (비우면 엔진 기본값)": "default worker model (otherwise the engine default)",
     "--light 작업 세션 엔진: claude | codex (비우면 worker_engine)":
         "engine for --light workers: claude | codex (otherwise worker_engine)",
@@ -1827,7 +1829,8 @@ def _main() -> None:
     listen_p.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
     listen_p.add_argument("--once", action="store_true", help=t("한 회차만 (기다리지 않음)"))
     listen_p.add_argument("--restart", action="store_true", help=t("상시 실행 중인 listen 을 다시 띄움 (업데이트 반영)"))
-    sub.add_parser("resume-dispatcher", help="Resume a stopped local Codex dispatcher in this terminal")
+    resume_help = t("원래 작업 폴더에서 종료된 Codex 또는 Claude dispatcher 재개")
+    sub.add_parser("resume-dispatcher", help=resume_help, description=resume_help)
     role_p = sub.add_parser("role", help=t("세션 역할 보기·맡기·내려놓기 (dispatcher)"))
     role_p.add_argument("action", nargs="?", choices=["show", "set", "unset"], default="show")
     role_p.add_argument("role", nargs="?", metavar="dispatcher|goal-orchestrator|goal:NAME", default="dispatcher")
