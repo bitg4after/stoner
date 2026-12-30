@@ -109,7 +109,10 @@ def test_update_cancel_replay_and_human_edit(conn, monkeypatch):
     assert memo.get(conn, mid).body == "Edited manually"
 
 
-@pytest.mark.parametrize("due", ["2030-01-01", "tomorrow", "2030-02-01T19:00", "2000-01-01T19:00Z"])
+@pytest.mark.parametrize("due", [
+    "2030-01-01", "tomorrow", "2030-02-01T19:00", "2000-01-01T19:00Z",
+    "2030-02-01T19:00+09:60", "2030-02-01T19:00:00-05:90", "2030-02-01T19:00+24:00",
+])
 def test_no_ambiguous_or_elapsed_reminder(conn, due):
     with conn:
         store.set_setting(conn, "slack_memos", "reminders")
@@ -118,6 +121,17 @@ def test_no_ambiguous_or_elapsed_reminder(conn, due):
     with pytest.raises(ValueError):
         save(remind_at=due)
     assert not memo.find(conn)
+
+
+@pytest.mark.parametrize("local, utc", [
+    ("2030-02-01T19:00+09:59", "2030-02-01T09:01Z"),
+    ("2030-02-01T19:00:00-05:30", "2030-02-02T00:30Z"),
+])
+def test_valid_offset_preserves_deadline(conn, local, utc):
+    with conn:
+        store.set_setting(conn, "slack_memos", "reminders")
+        store.set_setting(conn, "reminders_enabled", "1")
+    assert slack_memo._deadline(conn, "pending", local, 0) == slack_memo._deadline(conn, "pending", utc, 0)
 
 
 def test_digest_rejects_ignored_and_unclassified_items(conn):

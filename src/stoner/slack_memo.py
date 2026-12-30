@@ -82,7 +82,9 @@ def _deadline(conn, kind, remind_at, now):
     if (kind != "pending" or store.get_setting(conn, "slack_memos", "off") != "reminders"
             or store.get_setting(conn, "reminders_enabled", "0") != "1"):
         raise ValueError("Slack reminders require opt-in, Reminders sync and kind=pending")
-    if not isinstance(remind_at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(Z|[+-]\d\d:\d\d)", remind_at):
+    # fromisoformat silently normalizes offset minute overflow, e.g. +09:60 to +10:00.
+    if not isinstance(remind_at, str) or not re.fullmatch(
+            r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", remind_at):
         raise ValueError("remind_at requires a date and time with UTC offset")
     due = datetime.fromisoformat(remind_at).timestamp()
     if due <= now:
