@@ -67,7 +67,9 @@ If you already use the local Slack watcher, set `STONER_WATCH_SLACK_CONTEXT=on` 
 
 Each poll checks at most one new mention with one [history request](https://docs.slack.dev/reference/methods/conversations.history/), limited to 15 messages within five minutes on either side and after watching began. DMs, group DMs, unclassified G-prefixed conversations and known threads are excluded. If the message is missing, access is restricted or Slack throttles the request, the original mention still arrives.
 
-## Personal memos from Slack
+## Shared memos from public Slack channels
+
+**Other local sessions and agents can read summaries and permalinks.** Automatic saving requires public channel metadata from Slack at observation time. DMs, group DMs, private channels and replies without verified visibility are excluded. This restriction only applies to automatic memos. Existing Slack watch notifications are unchanged. Switching off leaves earlier memos and reminders in place.
 
 This feature is off by default. If you already use the Slack watcher, run `stoner config set slack_memos on` in your terminal. When the dispatcher reads a watched conversation, it can save a short summary and permalink for a confirmed commitment, deadline, follow-up or important decision. It does not scan all Slack history. Check the original message before acting. A memo never grants approval.
 

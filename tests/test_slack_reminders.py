@@ -13,6 +13,7 @@ DUE = NOW + 3600
 @pytest.fixture
 def conn(monkeypatch):
     monkeypatch.setattr(reminders.time, "time", lambda: NOW)
+    monkeypatch.setattr(slack_memo, "_thread", lambda c, url: ("same", False))
     c = store.connect()
     with c:
         store.set_setting(c, reminders.ENABLED, "1")
@@ -57,8 +58,7 @@ def test_only_proven_slack_deadline_syncs_without_content(conn):
     assert memo.get(conn, mid).done_at is None
 
 
-def test_reschedule_then_cancel_only_updates_linked_reminder(conn, monkeypatch):
-    monkeypatch.setattr(slack_memo, "_thread", lambda c, url: ("same", False))
+def test_reschedule_then_cancel_only_updates_linked_reminder(conn):
     fake = FakeAdapter()
     mid = _save(conn)
     reminders.sync_once(conn, fake, NOW)
@@ -160,3 +160,15 @@ def test_opt_out_preserves_interrupted_creation_and_human_sync(conn):
     assert [op.memo_id for op in p.ops] == [human]
     assert rid in fake.items
     assert conn.execute("SELECT memo_id FROM reminder_create").fetchone() == (mid,)
+
+
+def test_pre_visibility_check_memo_is_preserved_but_not_synced(conn):
+    import json
+    mid = _save(conn)
+    item = memo.get(conn, mid)
+    legacy = memo.body_hash(json.dumps([item.body, item.source, item.kind, DUE], ensure_ascii=False))
+    with conn:
+        conn.execute("UPDATE memo SET origin_hash=? WHERE id=?", (legacy, mid))
+    assert not slack_memo.reminder_ids(conn)
+    assert reminders.sync_once(conn, FakeAdapter(), NOW)[0].empty()
+    assert memo.get(conn, mid).body == item.body

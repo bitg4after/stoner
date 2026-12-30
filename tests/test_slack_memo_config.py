@@ -47,7 +47,10 @@ def test_slack_memos_setup_explains_opt_in_without_enabling(tmp_path, monkeypatc
     _isolate_setup(monkeypatch)
     with i18n.using_language(lang):
         setup.setup(str(tmp_path), False, True, verbose=True)
-        assert "stoner config set slack_memos on" in capsys.readouterr().out
+        output = capsys.readouterr().out
+        assert "stoner config set slack_memos on" in output
+        for word_in_warning in (("공개 채널", "에이전트", "유지") if lang == "ko" else ("public channel", "agents", "keeps")):
+            assert word_in_warning in output and word_in_warning in cli.config_help(KEY)
         help_text = cli.config_help(KEY)
         assert word in help_text and "stoner install-reminders" in help_text
     with store.connect() as conn:

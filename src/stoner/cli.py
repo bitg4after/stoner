@@ -434,8 +434,8 @@ _EN = {
         "the main channel already is the relay, so it cannot be added → separate it from your own app: stoner channel split",
     "Slack 채널 모드 app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)": "Slack channel mode app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)",
     "Slack relay 서버 주소": "Slack relay server URL",
-    "dispatcher가 Slack을 읽을 때 off(기본) | on(개인 메모) | reminders(중요한 확정 기한은 macOS 미리알림에도 추가, stoner install-reminders 필요)":
-        "When the dispatcher reads Slack, off (default) | on (personal memos) | reminders (also add important confirmed deadlines to macOS Reminders, requires stoner install-reminders)",
+    "Slack 공개 채널 요약·링크를 다른 로컬 에이전트와 공유. off(기본, 기존 메모·미리알림 유지) | on(메모) | reminders(확정 기한도 연동, stoner install-reminders 필요)":
+        "Share Slack public channel summaries and links with other local agents. off (default, keeps existing memos and reminders) | on (memos) | reminders (sync confirmed deadlines, requires stoner install-reminders)",
     "on 이면 relay 모드에서도 권한 확인 버튼·입력 대기 답장·직접 연결을 처리 (기본 off)":
         "on: handle permission buttons, input-wait replies and direct links in relay mode too (default off)",
     "off 면 Slack의 Codex 승인 대기 상태 알림 끔 (기본 on)":
@@ -1266,7 +1266,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "report_palette": "report HTML 색: random(기본, 만들 때마다 무작위) · sage · latte · tokyonight · whitegithub 등",
                "telegram_allowed_users": "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)",
                "slack_allowed_users": "stoner listen 이 받을 Slack user_id (쉼표로 여럿)",
-               "slack_memos": "dispatcher가 Slack을 읽을 때 off(기본) | on(개인 메모) | reminders(중요한 확정 기한은 macOS 미리알림에도 추가, stoner install-reminders 필요)",
+               "slack_memos": "Slack 공개 채널 요약·링크를 다른 로컬 에이전트와 공유. off(기본, 기존 메모·미리알림 유지) | on(메모) | reminders(확정 기한도 연동, stoner install-reminders 필요)",
                "slack_mode": "Slack 채널 모드 app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)",
                "slack_relay_url": "Slack relay 서버 주소",
                "relay_link": "on 이면 개인 앱·Telegram 과 함께 relay 로 다른 사람 요청도 받음 (켜기: stoner channel link relay, 기본 off)",

@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
-- [Optional personal memos from Slack](docs/guide/slack.md#personal-memos-from-slack) for confirmed commitments and follow-ups, with separate opt-in for important deadlines in macOS Reminders.
+- [Optional shared memos from public Slack channels](docs/guide/slack.md#shared-memos-from-public-slack-channels) for confirmed commitments and follow-ups, with separate opt-in for important deadlines in macOS Reminders.
 
 ## [0.2.33] - 2026-12-29
 

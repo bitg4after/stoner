@@ -96,8 +96,8 @@ _EN = {
     "10분마다 stoner sync 를 등록할까? (PR 머지·Jira 상태 변경이 자동 반영됨, 나중에 stoner uninstall 로 해제)":
         "Register stoner sync every 10 minutes? (PR merges and Jira changes show up automatically; stoner uninstall removes it)",
     "다음 단계": "next steps",
-    "Slack 개인 메모 켜기(선택) → stoner config set slack_memos on · macOS 미리알림 안내 → stoner config get slack_memos":
-        "Enable personal Slack memos (optional) → stoner config set slack_memos on · macOS Reminders help → stoner config get slack_memos",
+    "Slack 공개 채널 요약·링크를 다른 로컬 에이전트와 공유(선택, off 시 기존 메모·미리알림 유지) → stoner config set slack_memos on · macOS 미리알림 안내 → stoner config get slack_memos":
+        "Share Slack public channel summaries and links with other local agents (optional, off keeps existing memos and reminders) → stoner config set slack_memos on · macOS Reminders help → stoner config get slack_memos",
     "선택 항목은 필요할 때 설치 후 stoner doctor 로 다시 확인": "install optional items when needed, then re-check with stoner doctor",
     "Codex 를 쓰면 ~/.codex/config.toml 의 [features] 에 hooks = true 추가 후 Codex 에서 stoner hook 신뢰 필요":
         "if you use Codex, add hooks = true under [features] in ~/.codex/config.toml and trust the stoner hooks in Codex",
@@ -860,7 +860,7 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     if not jira_url and not minimal:
         print("  - " + t("Jira 주소 설정: stoner config set jira_url https://<site>.atlassian.net/browse/"))
     if not minimal and slack_memos == "off":
-        print("  - " + t("Slack 개인 메모 켜기(선택) → stoner config set slack_memos on · macOS 미리알림 안내 → stoner config get slack_memos"))
+        print("  - " + t("Slack 공개 채널 요약·링크를 다른 로컬 에이전트와 공유(선택, off 시 기존 메모·미리알림 유지) → stoner config set slack_memos on · macOS 미리알림 안내 → stoner config get slack_memos"))
     for note in ingress_notes:
         print("  - " + note)
     print("  - " + t("선택 항목은 필요할 때 설치 후 stoner doctor 로 다시 확인"))

@@ -322,10 +322,18 @@ def slack(old, now, *, digest=False, capture=False):
     context = os.getenv("STONER_WATCH_SLACK_CONTEXT") == "on"
 
     # Bind later corrections to the actual Slack thread. Keep no message text or raw DM links here.
-    proofs = {k: v for k, v in old.get("memo_threads", {}).items() if v[0] >= now - 7 * DAY} if capture else {}
+    proofs = {k: v for k, v in old.get("public_memo_threads", {}).items() if v[0] >= now - 7 * DAY} if capture else {}
 
     def remember(channel, msg, *, own=False, parent=None):
         if not capture:
+            return
+        info = msg.get("channel")
+        # Replies may omit channel metadata. Never infer visibility from the ID or parent.
+        if (not isinstance(info, dict) or info.get("id") != channel or not channel.startswith("C")
+                or info.get("is_private") is not False
+                # search.messages may omit is_channel but explicitly excludes group DMs.
+                or info.get("is_channel", info.get("is_mpim") is False) is not True
+                or any(info.get(flag, False) is not False for flag in ("is_im", "is_mpim", "is_group"))):
             return
         ts = msg["ts"]
         root = parent or msg.get("thread_ts") or parse_qs(urlsplit(msg.get("permalink", "")).query).get("thread_ts", [ts])[0]
@@ -340,7 +348,8 @@ def slack(old, now, *, digest=False, capture=False):
         if msg.get("user") == uid or key in seen or not cutoff < float(ts) <= now:
             return
         url = f"{auth['url'].rstrip('/')}/archives/{channel}/p{ts.replace('.', '')}"
-        dm = kind == "DM" or channel.startswith("D") or msg.get("channel", {}).get("is_im", False)
+        info = msg["channel"] if isinstance(msg.get("channel"), dict) else {}
+        dm = kind == "DM" or channel.startswith("D") or info.get("is_im", False)
         if dm:
             marker = hashlib.sha256(key.encode()).hexdigest()
             if marker in seen:
@@ -359,14 +368,15 @@ def slack(old, now, *, digest=False, capture=False):
                     return
             elif re.search(rf"<@{re.escape(uid)}(?:[|][^>]*)?>", text):
                 kind = "mention"
-        remember(channel, msg, parent=parent)
+        if not dm:
+            remember(channel, msg, parent=parent)
         seen[key] = float(ts)
         if digest and kind != "mention":
             lines.append((key if dm else url, url, f"{kind} · {text[:2000]}", dm))
         else:
             suffix = ""
             # G identifiers may also refer to group DMs. Require explicit channel evidence there.
-            mpim = msg.get("channel", {}).get("is_mpim", not channel.startswith("C"))
+            mpim = info.get("is_mpim", not channel.startswith("C"))
             if (context and kind == "mention" and not dm and mpim is False and channel.startswith(("C", "G"))
                     and not msg.get("thread_ts") and not msg.get("reply_count")
                     and "thread_ts=" not in (msg.get("permalink") or "")):
@@ -420,8 +430,9 @@ def slack(old, now, *, digest=False, capture=False):
                     record(channel, msg, "thread", cursor, parent)
             threads[key]["cursor"] = float(replies[-1]["ts"]) if result.get("has_more") else now
     snapshot = {**old, "until": now, "seen": seen, "threads": threads}
+    snapshot.pop("memo_threads", None)  # Older snapshots did not verify channel visibility.
     if proofs:
-        snapshot["memo_threads"] = proofs
+        snapshot["public_memo_threads"] = proofs
     else:
-        snapshot.pop("memo_threads", None)
+        snapshot.pop("public_memo_threads", None)
     return snapshot, lines
