@@ -67,6 +67,14 @@ If you already use the local Slack watcher, set `STONER_WATCH_SLACK_CONTEXT=on` 
 
 Each poll checks at most one new mention with one [history request](https://docs.slack.dev/reference/methods/conversations.history/), limited to 15 messages within five minutes on either side and after watching began. DMs, group DMs, unclassified G-prefixed conversations and known threads are excluded. If the message is missing, access is restricted or Slack throttles the request, the original mention still arrives.
 
+## Personal memos from Slack
+
+This feature is off by default. If you already use the Slack watcher, run `stoner config set slack_memos on` in your terminal. When the dispatcher reads a watched conversation, it can save a short summary and permalink for a confirmed commitment, deadline, follow-up or important decision. It does not scan all Slack history. Check the original message before acting. A memo never grants approval.
+
+On macOS, run `stoner install-reminders` to enable the existing Reminders integration, then `stoner config set slack_memos reminders`. Only important personal tasks with an explicit future date, time and UTC offset qualify. The dispatcher decides what matters. Stoner validates the source and timestamp. Reminders receives a generic title with the memo number, a sync marker, the due date and completion state. The Slack text and link stay out of Reminders.
+
+A newer message in the same verified thread can reschedule or close an unedited memo. Repeated delivery of the same source does not create another memo. Use `stoner config set slack_memos on` to pause Slack reminder sync while keeping memos, or `stoner config set slack_memos off` to turn off both Slack features. Existing memos and reminders remain. Manually written memos keep their existing sync rules.
+
 ## Messages between people
 
 In relay mode you can send a message to another person's stoner.

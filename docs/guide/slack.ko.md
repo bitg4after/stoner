@@ -67,6 +67,14 @@
 
 매 회차 새 멘션 한 건까지 [대화 기록](https://docs.slack.dev/reference/methods/conversations.history/)을 한 번 조회합니다. 감시 시작 이후 멘션 전후 각 5분 이내의 최대 15개 글이 대상입니다. 개인·그룹 DM, 유형을 확인하지 못한 G로 시작하는 대화, 확인된 스레드는 제외합니다. 멘션을 찾지 못했거나 권한 또는 호출 제한으로 조회가 실패해도 원래 멘션 링크는 전달합니다.
 
+## Slack 개인 메모
+
+기본값은 꺼짐. Slack 감시를 이미 쓰고 있다면 터미널에서 `stoner config set slack_memos on`으로 활성화. dispatcher가 감시 대상 대화를 읽을 때 확정된 약속·마감, 챙길 일, 중요한 결정을 짧은 요약과 원문 링크로 저장할 수 있음. Slack 전체 기록은 탐색하지 않음. 실행 전 원문 확인 필요. 메모를 승인 근거로 사용하지 말 것.
+
+macOS에서는 `stoner install-reminders`로 기존 미리알림 연동을 켠 뒤 `stoner config set slack_memos reminders` 설정. 미래 날짜·시각·UTC 오프셋이 명확한 중요한 개인 할 일만 대상. 중요도는 dispatcher가 판단하고 Stoner는 출처와 기한을 검증함. 미리알림에는 메모 번호가 담긴 일반 제목, 동기화 표식, 기한, 완료 여부만 전달. Slack 본문과 링크는 전송하지 않음.
+
+같은 스레드에서 확인된 새 메시지로 직접 편집하지 않은 메모의 기한 변경·취소 가능. 같은 원문이 다시 도착해도 메모를 중복 생성하지 않음. `stoner config set slack_memos on`으로 Slack 미리알림 연동만 중지하거나 `stoner config set slack_memos off`로 Slack 메모와 연동 모두 중지 가능. 기존 메모·미리알림은 유지되고 직접 작성한 메모에는 기존 동기화 규칙 적용.
+
 ## 사람 간 메시지
 
 relay 모드에서 다른 사람의 stoner 로 메시지를 보낼 수 있음.
