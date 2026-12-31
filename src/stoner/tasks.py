@@ -25,7 +25,8 @@ from stoner import i18n, lanes, reply_choices, store, waittab
 _EN = {
     "진행 중": "running", "리뷰": "review", "내 답 필요": "needs you", "멈춤": "stopped", "다른 세션 대기": "waiting for session",
     "완료": "done", "실패": "failed", "거절됨": "declined",
-    "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
+    "요청 할 일 {open}건 미완료 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
+    "백로그": "backlog",
     "맡길 순서 (보드에서 정함)": "Hand out in this order (set on the board)", "외 {n}건": "{n} more",
     "{days}일째 대기": "waiting for {days} days",
     "메모": "memo", "할 일": "task", "직접 실행": "direct",
@@ -93,11 +94,12 @@ OPEN_STATES = ("waiting-user", "working", "review", "waiting-session")
 OWNER_ENDED = "owner-ended"  # 보기 전용: 주인 세션이 끝났는데 안 닫힌 줄 (저장하지 않음)
 IDLE = "idle"  # 보기 전용: working 인데 주인 세션이 턴을 끝내고 쉼 (저장하지 않음, lanes.view_state)
 VIEW_STATES = ("waiting-user", OWNER_ENDED, IDLE, "working", "review", "waiting-session")
+BOARD_STATES = ("waiting-user", IDLE, "working", "review", "backlog")
 DONE_STATES = ("done", "failed", "declined")
 STATES = OPEN_STATES + DONE_STATES
 # 작업 세션 상태 이름(lanes.LABELS)과 맞춤. 사용자가 답할 일은 웹과 같은 말로 (탭 레인 이름은 선택 대기)
 LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "내 답 필요", IDLE: "멈춤", "waiting-session": "다른 세션 대기",
-          OWNER_ENDED: "세션 끝남 · 확인 필요",
+          OWNER_ENDED: "세션 끝남 · 확인 필요", "backlog": "백로그",
           "done": "완료", "failed": "실패", "declined": "거절됨"}
 DONE_MARK = {"done": "✓", "failed": "✗", "declined": "–"}
 # handoff ack 상태 → 할 일 상태
@@ -926,6 +928,12 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     reason, since, seen, ended, otitle, pid, agent, reply_id, tool_id, prompt_at = session or (None,) * 10
     if task.state in DONE_STATES:
         return Row(task, task.state, None, None, None, False, otitle, reply, done_by)
+    # A reply to a specific handoff does not put the worker's other assignments on hold.
+    if reason == lanes.REPLY_REASON and reply_id and conn.execute(
+            "SELECT 1 FROM message m JOIN task t ON t.handoff_id=m.reply_to "
+            "WHERE m.id=? AND m.kind='reply' AND m.sender=? AND t.owner=m.sender AND m.reply_to IS NOT ? AND t.done_at IS NULL",
+            (reply_id, task.owner, task.handoff_id)).fetchone():
+        reason = since = None
     # Codex 대화들은 app-server 데몬 pid 하나를 같이 씀 → pid 로는 못 봄. sync 가 열린 rollout 파일로 남긴 종료 기록만
     pid_dead = agent != "codex" and pid is not None and pid != 0 and not store._alive(pid)
     ended = ended is not None or pid_dead
@@ -1047,7 +1055,8 @@ def to_hand_out(conn: sqlite3.Connection, open_rows: list[Row]) -> list[int]:
     if not any(f"task:{row.task.id}" in ranks for row in open_rows):
         return []
     dispatchers = {store.resolve_session(conn, sid) for (sid,) in conn.execute(mailbox.DISPATCHERS)}
-    waiting = [row for row in open_rows if row.shown_state != "waiting-user" and (not row.task.owner or row.owner_ended or row.task.owner in dispatchers)]
+    waiting = [row for row in open_rows if row.shown_state != "waiting-user"
+               and (not row.task.owner or row.owner_ended or row.task.owner in dispatchers and row.task.state != "review")]
     waiting.sort(key=lambda row: (row.owner_ended, ranks.get(f"task:{row.task.id}", -1), -(row.active_at or row.task.updated_at), row.task.id))
     return [row.task.id for row in waiting]
 
@@ -1138,8 +1147,22 @@ def _follow_up_hints(conn, shown, now):
                 "GROUP BY t.id", (now - 86400, json.dumps(list(shown))))]
 
 
+def workspace(conn, now, tag=None):
+    """Classify before filtering. A tag must not hide the other work that determines a session's state."""
+    from stoner import tags, top_board, top_web_data
+    opened, finished = board(conn, now, recent=None)
+    responses = top_web_data._responses(conn, now, None)[1]
+    cards = top_board.snapshot(conn, now, responses, task_rows=(opened, finished))["cards"]
+    states = top_board.task_states(cards)
+    if tag and (name := tags.clean(tag)):
+        opened = [row for row in opened if name in row.tags]
+        finished = [row for row in finished if name in row.tags]
+        states = {row.task.id: states[row.task.id] for row in opened}
+    return opened, finished, states, top_board.counts(states, len(finished))
+
+
 def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
-    open_rows, done_rows = board(conn, now, tag)
+    open_rows, done_rows, states, counts = workspace(conn, now, tag)
     out = overdue_decisions(conn, now, open_rows, include_memos=not tag)
     from stoner import approval
     selected = {} if tag else approval.modes(conn)
@@ -1168,29 +1191,33 @@ def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
                    + ", ".join(f"#{e['task_id']} epoch {e['epoch']} ({e['session_id'][:8]})" for e in legacy))
     if not open_rows and not done_rows:
         return "\n".join(out + [t("요청 할 일 없음")])
-    out.append(t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows)))
+    out.append(t("요청 할 일 {open}건 미완료 · 최근 완료 {done}건", open=counts["open"], done=counts["done"]))
     direct = {tid for tid, in conn.execute(f"SELECT t.id FROM task t WHERE t.done_at IS NULL AND {DIRECT_ROW}")}
     out.extend(_follow_up_hints(conn, shown, now))
     if line := not tag and hand_out_line(conn, open_rows):
         out.append(line)
-    for state in VIEW_STATES:
-        group = [r for r in open_rows if r.shown_state == state]
+    for state in BOARD_STATES:
+        group = [r for r in open_rows if states[r.task.id] == state]
         if group:
             out.append(f"[{t(LABELS[state])}] {len(group)}")
-            out += [f"  {_line(r, now)}" + (f" · {t('직접 실행')}" if r.task.id in direct else "") for r in group]
+            for r in group:
+                detail = t(LABELS[r.shown_state]) if r.shown_state in (OWNER_ENDED, "waiting-session") else ""
+                out.append(f"  {_line(r, now)}" + (f" · {detail}" if detail else "") + (f" · {t('직접 실행')}" if r.task.id in direct else ""))
     if done_rows:
         out.append(f"[{t('최근 완료')}]")
         out += [f"  {DONE_MARK[r.task.state]} #{r.task.id} {r.task.title}"
                 + (f" {_tag_label(r)}" if r.tags else "") + f" · {completion_label(r, now)}"
-                for r in done_rows]
+                for r in done_rows[:RECENT_DONE_MAX]]
+        if len(done_rows) > RECENT_DONE_MAX:
+            out.append("  " + t("외 {n}건", n=len(done_rows) - RECENT_DONE_MAX))
     return "\n".join(out)
 
 
 def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
-    open_rows, done_rows = board(conn, now, tag)
+    open_rows, done_rows, states, counts = workspace(conn, now, tag)
 
     def item(r: Row) -> dict:
-        data = {**asdict(r.task), "shown_state": r.shown_state, "wait_reason": r.wait_reason,
+        data = {**asdict(r.task), "shown_state": states.get(r.task.id, r.shown_state), "wait_reason": r.wait_reason,
                 "wait_since": r.wait_since, "quiet_since": r.quiet_since, "owner_ended": r.owner_ended,
                 "tags": r.tags}
         if r.done_by is not None:
@@ -1199,7 +1226,7 @@ def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str
     from stoner import assignment, lease_failover
     # M1a 그림자 비교: 검증 못 한 handoff 연결과 배정·주인 차이. 보기만 하고 고치지 않음 (docs/design/m1.md)
     # M1b: 지난 배정 세션의 늦은 회신 (전달 안 함, dispatcher 검토용)
-    return json.dumps({"open": [item(r) for r in open_rows], "recent_done": [item(r) for r in done_rows],
+    return json.dumps({"open": [item(r) for r in open_rows], "recent_done": [item(r) for r in done_rows], "counts": counts,
                        "backlog_order": to_hand_out(conn, open_rows),
                        "stale_min": stale_sec(conn) / 60, "now": now,
                        "assignment_conflicts": assignment.conflicts(conn),

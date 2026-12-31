@@ -268,6 +268,71 @@ def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> i
     return memo.edit(conn, ref, body, now=now, notify=False).id
 
 
+def _claude_input(conn, sid, parent, bound, body):
+    """A prompt needs one explicitly identified agent. A guessed pane, alias or shell is never a target."""
+    from stoner import top_web_data
+    matches = [row for row in adapters.herdr_agent_rows() if isinstance(row, dict)
+               and isinstance(row.get("agent_session"), dict) and row["agent_session"].get("value") == sid]
+    if len(matches) != 1 or matches[0].get("agent") != "claude" or matches[0].get("agent_status") not in ("idle", "done", "working"):
+        return "not_run"
+    pane = matches[0].get("pane_id")
+    if not isinstance(pane, str) or not re.fullmatch(r"w[a-zA-Z0-9]+:p[a-zA-Z0-9]+", pane):
+        return "not_run"
+    # Herdr was queried outside the write lock. The assignment or prompt may have changed in the meantime.
+    try:
+        if top_message.check(conn, sid, parent, bound) != "claude" or not top_web_data.can_input(conn, sid, time.time()):
+            return "not_run"
+    except top_message.StaleTarget:
+        return "not_run"
+    return adapters.herdr_prompt_outcome(pane, body)
+
+
+def _input(conn, sid, payload, now, request_id):
+    """Send the operator's own prompt to an existing agent, outside the Stoner mailbox."""
+    from stoner import top_web_data
+    if not request_id or set(payload) - {"prompted"} != {"binding", "replyTo", "body"} or payload.get("prompted", True) is not True:
+        raise ValueError
+    body, bound, parent = payload["body"], payload["binding"], payload["replyTo"]
+    if (not isinstance(body, str) or not body.strip() or len(body) > 4000 or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", body)
+            or not isinstance(bound, dict) or set(bound) != {"task", "epoch"}
+            or type(bound["task"]) is not int or not 0 < bound["task"] < 2**63
+            or bound["epoch"] is not None and type(bound["epoch"]) is not int or not isinstance(parent, str | None)):
+        raise ValueError
+    digest = hashlib.sha256(json.dumps([sid, payload], sort_keys=True).encode()).hexdigest()
+    saved = conn.execute("SELECT payload FROM event_log WHERE kind='top_input' AND source='web' AND summary=? "
+                         "AND ts>=? ORDER BY ts DESC LIMIT 1", (request_id, now - 86400)).fetchone()
+    if saved:
+        receipt = json.loads(saved[0])
+        if receipt["digest"] != digest:
+            raise Rejected(409, "conflict")
+        return {"id": request_id, "input": receipt["input"], "agent": receipt["agent"]}
+    try:
+        agent = top_message.check(conn, sid, parent, bound)
+        top_message.check_decision(conn, sid, body, payload.get("prompted", False))
+    except top_message.PromptClosed:
+        raise Rejected(409, "promptClosed") from None
+    except top_message.DecideInPrompt:
+        raise Rejected(409, "decideInPrompt") from None
+    except top_message.StaleTarget:
+        raise Rejected(409, "targetChanged") from None
+    if not top_web_data.can_input(conn, sid, now):
+        raise Rejected(409, "targetChanged")
+    # The native CLI takes an argument. Keep credentials out of process listings.
+    if incident.scrub_credentials(body) != body:
+        raise Rejected(400, "protected")
+    cwd = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id=?", (sid,)).fetchone()[0]
+    # Reserve before leaving the transaction. A timeout or restart must never cause a second submit.
+    receipt = {"digest": digest, "input": "unknown", "agent": agent}
+    event = conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source) VALUES(?,'top_input',?,?,'web')",
+                         (now, request_id, json.dumps(receipt))).lastrowid
+    conn.commit()
+    receipt["input"] = (adapters.codex_queue_outcome(sid, body.strip(), cwd) if agent == "codex"
+                        else _claude_input(conn, sid, parent, bound, body.strip()))
+    conn.execute("UPDATE event_log SET payload=? WHERE rowid=? AND kind='top_input' AND summary=?",
+                 (json.dumps(receipt), event, request_id))
+    return {"id": request_id, "input": receipt["input"], "agent": agent}
+
+
 def _message(conn, payload: dict, now: float, request_id=None):
     if payload.keys() - {"replyTo", "binding", "quote", "mode", "waitSince", "aside", *top_message.WRITER} != {"to", "subject", "body"} \
             or any(payload.get(key, True) is not True for key in top_message.WRITER):
@@ -479,7 +544,7 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     focus = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/focus", path)
     if focus:
         return _focus(focus.group(1), payload)
-    session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/(answer|review)", path)
+    session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/(answer|review|input)", path)
     dispatch_note = path == "/api/dispatcher/memo"
     if dispatch_note:
         path = "/api/memos"
@@ -500,6 +565,8 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
         now = time.time()
         if board:
             return _board_order(conn, payload)
+        if session and session[2] == "input":
+            return _input(conn, session[1], payload, now, request_id)
         if session and session[2] == "review":
             from stoner import remote
             if set(payload) != {"since"} or type(payload["since"]) not in (float, int):

@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -351,7 +352,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._json(401, {"error": "auth"})
             return
-        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest", "/api/board/order", TABS_CLOSE) and not self._operator():
+        if (self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest", "/api/board/order", TABS_CLOSE)
+                or self.path.endswith("/input")) and not self._operator():
             return
         if self.path in OPERATOR_POSTS and self.path != "/api/operator/claim" and not self._operator():
             return
@@ -434,6 +436,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if report_publish:
                 result = getattr(server, report_publish).start(payload)
+            elif self.path.endswith("/input") and request_id:
+                result = server.submit_input(request_id, fingerprint, payload)
+                if result is None:
+                    self._json(202, {"input": "pending"})
+                    return
             elif self.path == "/api/codex" and server.codex:
                 result = server.codex.post(payload)
             elif self.path in CLEAN_POSTS:  # 정리(AI): 미리보기 시작·고른 것 적용 (쓰기 모드만)
@@ -673,6 +680,26 @@ class Handler(BaseHTTPRequestHandler):
 class Server(HTTPServer):
     # A browser requests several assets at once. Keep DB writes serialized while multiple tabs load.
     request_queue_size = 64
+    input_workers = 4
+
+    def submit_input(self, key, fingerprint, payload):
+        """A slow agent CLI must not block other conversations. Repeated polls join the same submission."""
+        if key not in self.pending_inputs:
+            if len(self.pending_inputs) >= self.input_workers:
+                finished = next((k for k, (_, f) in self.pending_inputs.items() if f.done()), None)
+                if finished is None:
+                    raise top_web_write.Rejected(503, "writeBusy")
+                del self.pending_inputs[finished]
+            job = self.input_pool.submit(top_web_write.save, fingerprint[0], payload, request_id=key)
+            self.pending_inputs[key] = fingerprint, job
+            wait([job], timeout=0.1)
+        original, job = self.pending_inputs[key]
+        if original != fingerprint:
+            raise top_web_write.Rejected(409, "conflict")
+        if not job.done():
+            return None
+        del self.pending_inputs[key]
+        return job.result()
 
     def load_prs(self, repos):
         from stoner import pr_digest
@@ -705,6 +732,8 @@ class Server(HTTPServer):
             if writable else {}
         self.pairings: dict[str, float] = {}
         self.saved_writes = {}
+        self.input_pool = ThreadPoolExecutor(max_workers=self.input_workers, thread_name_prefix="top-input")
+        self.pending_inputs = {}
         self.codex = None
         self.managed = self.stopping = self.retiring = False
         self.pages: dict[str, float] = {}  # 화면 → 이때까지 기다림 (monotonic)
@@ -771,6 +800,7 @@ class Server(HTTPServer):
 
     def server_close(self):
         super().server_close()
+        self.input_pool.shutdown(wait=False, cancel_futures=True)
         self.dashboard.close()
 
 

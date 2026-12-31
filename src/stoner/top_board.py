@@ -1,4 +1,4 @@
-"""Agent board: one card per agent and the work it holds, in the column its recorded state puts it in.
+"""Agent board: an agent's tasks share a card when they are in the same state.
 
 Read only. A card never moves because someone dragged it; it moves when the ledger says something changed.
 Spec: docs/spec/agent-board.md. The questions are the rows of the "Needs you" page (top_web_data._responses), so both
@@ -109,11 +109,11 @@ def _asked_by(row) -> str | None:
     return next((target for view, target, _ in row["links"] if view == "sessions"), None)
 
 
-def snapshot(conn, now, responses) -> dict:
+def snapshot(conn, now, responses, *, task_rows=None) -> dict:
     """Every card, oldest question first and otherwise most recent first. responses: web._responses of the same read."""
     live = _sessions(conn)
     dispatchers = {store.resolve_session(conn, sid) for (sid,) in conn.execute(mailbox.DISPATCHERS)}
-    opened, finished = tasks.board(conn, now, include_reply=False, recent=None)
+    opened, finished = task_rows or tasks.board(conn, now, include_reply=False, recent=None)
     own = {row.task.id for row in web.own_actions(conn, now, opened)}
     groups = goals.session_groups(conn, live, now)
     named = {group["name"] for group in groups}
@@ -162,6 +162,21 @@ def snapshot(conn, now, responses) -> dict:
         rows, info, waits = held.get(sid, []), live.get(sid) or _named(conn, sid), asks.get(sid, [])
         chores = [chore(row) for row in rows if row.task.id in own]
         links = prs.get(sid, [])
+        asked = [row["taskNumber"] for row in waits if row.get("taskNumber")]
+        first = chores[0]["task"] if chores and not waits else asked[0] if asked else None
+        rows.sort(key=lambda row: (row.task.id != first, row.task.state == "review", -row.task.updated_at, -row.task.id))
+        # A session-wide approval stays on a single card. A targeted question, a chore
+        # or an explicit review must not move unrelated tasks into the same column.
+        def together(row):
+            if waits:
+                return not asked or row.task.id in asked or row.task.id in own
+            if chores:
+                return row.task.id in own
+            return row.task.state == rows[0].task.state
+
+        separate = [row for row in rows if not together(row)]
+        if separate:
+            rows = [row for row in rows if together(row)]
         # An answered prompt keeps its wait until the tool ends. An answer alone does not prove activity. Refused with Esc: the agent stopped there.
         done = None if waits else waittab.answered(conn, sid) or waittab.refused(conn, sid)
         answered, refused = (done["at"], done["refused"]) if done else (None, False)
@@ -176,9 +191,6 @@ def snapshot(conn, now, responses) -> dict:
         if not placed:
             return None
         column, status = placed
-        asked = next((row["taskNumber"] for row in waits if row.get("taskNumber")), None)
-        first = chores[0]["task"] if chores and not waits else asked
-        rows.sort(key=lambda row: (row.task.id != first, -row.task.updated_at, -row.task.id))
         past = _past_task(conn, sid, links[-1][1]) if not rows and links and sid not in leads else ()
         since = {"ask": min((row["openedAt"] or now for row in waits), default=now),
                  "chore": min((item["since"] for item in chores), default=now),
@@ -196,6 +208,18 @@ def snapshot(conn, now, responses) -> dict:
             made["title"] = web._text(leads.get(sid) or info.get("title") or sid[:8])
         if len(rows) > 1:
             made["more"] = [{"task": row.task.id, "title": title(row.task.title)} for row in rows[1:]]
+        if separate:
+            made["shared"] = True
+        for row in separate:
+            task, key = row.task, f"task:{row.task.id}"
+            # The session lane includes the primary task's wait. Look at the actual turn for other work.
+            other_lane = lane
+            if lane == lanes.WAIT:
+                other_lane = lanes.RUNNING if (began or 0) > (info.get("turn_ended") or 0) else lanes.IDLE
+            other, state = place(Facts(states=(task.state,), lane=other_lane if task.state == "working" else None))
+            cards[key] = card(key, other, state, row.active_at or task.updated_at, task=task.id, title=title(task.title),
+                              session=sid, shared=True, agent=made["agent"], repo=made["repo"], goals=goals_of([task.id], sid),
+                              note=web._text(task.next_step) if state == "waiting" else "")
         if sid in leads:
             made["lead"] = web._text(leads[sid])
         if waits:
@@ -267,7 +291,9 @@ def snapshot(conn, now, responses) -> dict:
                        store.resolve_session(conn, former[f"goal:{name}"]) == task.owner)
         # The next step of a task is private except where the task list shows it as well.
         public = row.shown_state == "waiting-session" or (row.owner_ended and task.state == "waiting-user")
-        cards[key] = card(key, BACKLOG, status, row.active_at or task.updated_at, **fields,
+        # The dispatcher can be tracking a review without a worker to hand it to.
+        column = REVIEW if status == "dispatcher" and task.state == "review" else BACKLOG
+        cards[key] = card(key, column, "review" if column == REVIEW else status, row.active_at or task.updated_at, **fields,
                           note=web._text(task.next_step) if public else "")
     for group in groups:
         name = group["name"]
@@ -279,11 +305,13 @@ def snapshot(conn, now, responses) -> dict:
                               results=[group["done"], group["total"]], workers=len(group["workers"]),
                               halted=sum(cards.get(f"session:{sid}", {}).get("status") in HALTED for sid in group["workers"]))
 
-    shown, ready = {made.get("task") for made in cards.values() if made["column"] != DONE}, {}
+    shown, ready = {made["task"]: made for made in cards.values() if made.get("task")}, {}
     for row in finished:
         task, key = row.task, f"task:{row.task.id}"
         ready[f"session:{task.owner}"] = max(row.latest_completion, ready.get(f"session:{task.owner}", 0))
-        if task.id not in shown:
+        if task.id in shown:
+            shown[task.id]["completed"] = task.state
+        else:
             repo = _repo(conn, task.owner) if task.owner else ""
             cards[key] = card(key, DONE, task.state, row.latest_completion, task=task.id, title=title(task.title),
                               goals=goals_of([task.id]), repo=repo, session=task.owner,
@@ -296,7 +324,9 @@ def snapshot(conn, now, responses) -> dict:
     for made in cards.values():
         made["goals"] = [web._text(name) for name in made["goals"]]
     ranks = {key: at for at, key in enumerate(tasks.backlog_order(conn))}
+    states = task_states(cards.values())
     return {
+        "counts": counts(states, len(finished)),
         # An agent whose work was finished just now is what the user looks for next, however long it has been silent.
         # Backlog cards that nobody has put in order yet come first: they are new.
         "cards": sorted(cards.values(), key=lambda made: (
@@ -311,9 +341,28 @@ def snapshot(conn, now, responses) -> dict:
 HALTED = ("stopped", "unread")  # a message starts nothing until it is read
 
 
+def task_states(cards):
+    """One place per open task. Goals, unassigned sessions and PRs left after completion are context only."""
+    states = {}
+    for card in cards:
+        if card["column"] == DONE or card.get("past") or not card.get("task"):
+            continue
+        state = {MINE: "waiting-user", REVIEW: "review", BACKLOG: "backlog"}.get(
+            card["column"], tasks.IDLE if card["status"] in HALTED else "working")
+        states[card["task"]] = state
+        for item in card.get("more", ()):
+            states[item["task"]] = state
+    return states
+
+
+def counts(states, done):
+    return {"open": len(states), "done": done,
+            **{name: sum(state == name for state in states.values()) for name in tasks.BOARD_STATES}}
+
+
 def agree_sessions(conn, now, rows, responses) -> None:
     """The same for the page of sessions. It called one that stands still in the middle of its work "Idle", like one that has no work."""
-    found = {card["session"]: card for card in snapshot(conn, now, responses)["cards"] if card.get("session") and card["column"] != DONE}
+    found = {card["session"]: card for card in snapshot(conn, now, responses)["cards"] if card["id"].startswith("session:") and card["column"] != DONE}
     stopped, working = web._text(tasks.t(tasks.LABELS[tasks.IDLE])), web.t("진행 중")
     for row in rows:
         card = found.get(row["id"])
@@ -325,11 +374,13 @@ def agree_sessions(conn, now, rows, responses) -> None:
         row["cells"][4], row["tone"], row["filters"] = label, tone, [*others, label]
 
 
-def agree(conn, now, rows, responses) -> None:
+def agree(conn, now, rows, responses) -> dict:
     """Give the rows of the task list the state that their card has here, so that both pages count by one rule (place()).
     What only the user can do for one task says nothing about another task of the same agent, so that one keeps its own state."""
+    board = snapshot(conn, now, responses)
+    states = task_states(board["cards"])
     found = {}
-    for card in snapshot(conn, now, responses)["cards"]:
+    for card in board["cards"]:
         for task_id in (card.get("task"), *(more["task"] for more in card.get("more", []))):
             if task_id is not None:
                 found[str(task_id)] = card
@@ -339,7 +390,8 @@ def agree(conn, now, rows, responses) -> None:
         if not card or row["state"] in tasks.DONE_STATES or (card["column"] == MINE and not row.get("ask")):
             continue
         status = card["status"]
-        row["place"] = {MINE: "waiting-user", REVIEW: "to-review", BACKLOG: "backlog"}.get(card["column"], "idle" if status in HALTED else "working")
+        state = states[int(row["id"])]
+        row["place"] = "to-review" if state == "review" else state
         if row["state"] == tasks.IDLE and row["place"] == "working":
             row["cells"][0], row["tone"] = web._text(tasks.t(tasks.LABELS["working"])), "ok"
         if row["place"] == "backlog" and row["state"] == "working":  # nobody has it, so nobody works on it
@@ -348,6 +400,7 @@ def agree(conn, now, rows, responses) -> None:
             says = web.t("맡긴 일 {n}개의 결과를 기다리는 중", n=card["crew"]["total"]) if status == "crew" else web.t("보낸 말을 읽기 전")
             row["reason"] = row["reason"].replace(halted, says, 1)
             row["quiet"] = row["quiet"] and status != "crew"
+    return board["counts"]
 
 
 def _channel(conn, request) -> str:
