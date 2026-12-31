@@ -706,3 +706,79 @@ def test_batch_card_answers_medium_risky_prompt_with_screen_check(env):
     (_, r), = ingress.ingest(conn, [m], "9", "telegram", 120.0)
     assert state(conn, token) == ("done", "y") and calls["keys"] and "허용함" in r.edit
     assert not runask.offered(token)
+
+
+# ---------- 만료된 코드 다시 받기 (/pending) ----------
+
+def expire(conn, ch):
+    first = code_of(ch)
+    flush(conn, ch, 100.0 + remote.TTL + 1)
+    assert not runask.codes()
+    return first
+
+
+def test_pending_sends_a_new_code_while_the_prompt_is_open(env):
+    conn, calls, ch = env
+    old = risky(conn)
+    flush(conn, ch)
+    first = expire(conn, ch)
+    reply = say(conn, ch, "/pending", 2, chat=DM, now=800.0).reply
+    assert "새 코드" in reply and RISKY not in reply and not re.search(r"\d{6}", reply)
+    assert say(conn, ch, "/pending", 3, chat=DM, now=800.5).reply.count("Airflow PR") == 1  # 보내기 전에 또 물어도 하나
+    flush(conn, ch, 801.0)
+    new = conn.execute("SELECT token, danger, state FROM remote_ask WHERE token <> ?", (old,)).fetchall()
+    assert len(new) == 1 and new[0][1] and new[0][2] == "done"        # 위험 분류는 그대로
+    assert len(runask.codes()) == 1 and RISKY in "\n".join(ch.to(RUN_CHAT)) and RISKY not in "\n".join(ch.to(DM))
+    say(conn, ch, f"/run {first}", 4, now=805.0)
+    assert calls["keys"] == []                                        # 옛 코드는 여전히 무효
+    say(conn, ch, f"/run {next(iter(runask.codes()))}", 5, now=806.0)
+    assert len(calls["keys"]) == 1 and state(conn, new[0][0]) == ("done", "y")
+
+
+@pytest.mark.parametrize("screen, line", [("$ ", False), (dialog("rm -rf build"), True), ("", True)])
+def test_pending_gives_no_code_unless_that_prompt_is_on_screen(env, screen, line):
+    """창이 없으면 목록에서 빠지고, 다른 창이거나 화면을 못 읽으면 컴퓨터에서 보라고 함."""
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    expire(conn, ch)
+    calls["screen"] = screen
+    reply = say(conn, ch, "/pending", 2, chat=DM, now=800.0).reply
+    assert ("컴퓨터에서" in reply) is line and "새 코드" not in reply
+    flush(conn, ch, 801.0)
+    assert not runask.codes()
+
+
+def test_pending_gives_no_code_for_what_was_never_eligible(env):
+    conn, calls, ch = env
+    command = "mysql -psecret1 && git push origin main"
+    calls["screen"] = dialog(command)
+    risky(conn, command=command)
+    flush(conn, ch)
+    reply = say(conn, ch, "/pending", 2, chat=DM, now=800.0).reply
+    flush(conn, ch, 801.0)
+    assert "컴퓨터에서만" in reply and not runask.codes()
+
+
+def test_pending_does_not_reissue_a_codex_prompt_that_the_dispatcher_raised(env):
+    conn, calls, ch = env
+    token = risky(conn)
+    flush(conn, ch)
+    expire(conn, ch)
+    with conn:
+        conn.execute("UPDATE remote_ask SET screen_hash = 'h' WHERE token = ?", (token,))
+    assert "컴퓨터에서만" in say(conn, ch, "/pending", 2, chat=DM, now=800.0).reply
+
+
+def test_pending_names_the_tab_of_a_computer_only_prompt(env, monkeypatch):
+    from stoner import waittab
+    conn, calls, ch = env
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "/cmux")
+    monkeypatch.setattr(waittab, "_tree", lambda exe: [{"id": "W", "title": "stoner-wait", "panes": [
+        {"surfaces": [{"id": "SURF", "title": "서버 설치 리뷰"}]}]}])
+    with conn:
+        store.set_setting(conn, "run_enabled", "off")
+    risky(conn)
+    flush(conn, ch)
+    reply = say(conn, ch, "/pending", 2, chat=DM, now=200.0).reply
+    assert "컴퓨터에서만" in reply and "stoner-wait › 서버 설치 리뷰" in reply

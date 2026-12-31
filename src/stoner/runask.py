@@ -194,6 +194,13 @@ def eligible(row: dict) -> bool:
             and not row.get("mode") and not row.get("answered_at"))
 
 
+def renewable(conn, channel: str, row: dict) -> bool:
+    """만료된 코드를 새로 낼 수 있는 요청인지 (/pending). 창이 아직 떠 있는지는 remote.reissue 가, 대화 인원은 offer 가 봄.
+    dispatcher 가 올린 Codex 확인창(screen_hash)은 뺌: 그 탭 화면과 묶인 기록이라 dispatcher 가 다시 올려야 함."""
+    from stoner import userrun
+    return eligible(row) and not row.get("screen_hash") and userrun.load(conn, channel)[0] is not None
+
+
 def _new_code() -> str:
     from stoner import userrun
     used = codes() | {p.code for p in userrun._pins.values()}

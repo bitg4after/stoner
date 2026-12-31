@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from functools import cache
 
-from stoner import adapters, health, i18n, mailbox, store
+from stoner import adapters, codextab, health, i18n, mailbox, store
 from stoner.proc import TRUSTED_PS, run, start_id
 
 SELF_KIND = "self-addressed"  # watchdog 기록 종류: 보낸 세션 자신에게 간 메시지마다 한 번 (#233)
@@ -56,6 +56,9 @@ _EN = {
         "idle and could not be woken automatically — type anything in that tab and it gets the message (last activity {ago} ago)",
     "쉬는 중, 알림을 안 읽음": "idle, notice not read",
     "Codex 승인 대기 — /pending 으로 확인": "waiting for Codex approval — see /pending",
+    "stoner 가 닫은 Codex 탭이라 깨우지 않음": "stoner closed this Codex tab, so it is not woken",
+    "할 수 있는 것: 다른 세션에 넘기기 · 탭 다시 열기 (codex resume {sid})":
+        "options: hand it to another session · reopen the tab (codex resume {sid})",
     "확인 창에서 멈춤 — 그 탭에서 답하면 메시지를 받음": "stopped at a prompt — gets the message once you answer in that tab",
     "Codex 작업 중 — 다음 훅에서 메시지를 받을 수 있음": "Codex is busy — it can pick up messages at the next hook",
     "Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 받음":
@@ -394,6 +397,9 @@ def wake(
                            code, at, source="watchdog", event_id=f"{s.session_id}@{now!r}" if now is not None else None)
         return tried
 
+    if s.agent == "codex" and codextab.closed(conn, s.session_id):
+        skipped = "codex_tab_closed"
+        return finish(skipped)
     info = adapters.herdr_agents().get(s.session_id) if s.agent in ("codex", "claude") else None
     in_herdr = store.session_in_herdr(conn, s.session_id) or info is not None
     if s.agent == "codex":
@@ -713,11 +719,13 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             surf = locate(s) if codex_wait and not in_herdr and s.pid == live_pid else None
             approval = claude_wait or codex_prompt_shown(conn, sid, screen(surf) if surf else None)
             # 확인 창 없이 작업 중이면 깨울 수 없고(입력 불가) 다음 도구 호출 hook 이 메시지를 넣음 → 그 이유를 알림
+            unseen = codex_wait and codextab.closed(conn, sid)  # 답할 탭이 없음 → /pending 으로 보내지 않음
             _record_deferred(conn, s, mids[0], [], "dialog" if approval else "busy", now)
             prior = _watch(conn, "approval-wait", sid)
             if now - oldest >= wake_sec + alert_sec and (not prior or msgs[-1][1] > prior[3]):
                 text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=msgs[0][0],
-                         reason=t("확인 창에서 멈춤 — 그 탭에서 답하면 메시지를 받음") if claude_wait
+                         reason=t("stoner 가 닫은 Codex 탭이라 깨우지 않음") if unseen
+                         else t("확인 창에서 멈춤 — 그 탭에서 답하면 메시지를 받음") if claude_wait
                          else t("Codex 승인 대기 — /pending 으로 확인") if approval
                          else t("Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 받음"))
                 managed = codex_wait and approval and _managed_worker(conn, sid)
@@ -810,7 +818,10 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             continue
         if app_wake and _watch(conn, APP_WAKE, sid):
             tried = ", ".join(x for x in (tried, t("dispatcher 에 앱 깨우기 요청")) if x)
-        if not alive:
+        unseen = s.agent == "codex" and codextab.closed(conn, sid)
+        if unseen:
+            hint = t("할 수 있는 것: 다른 세션에 넘기기 · 탭 다시 열기 (codex resume {sid})", sid=sid)
+        elif not alive:
             hint = t("할 수 있는 것: 다른 세션에 넘기기 · 세션 다시 열기 (claude --resume {sid})", sid=sid)
         elif terminal_on(conn):
             hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기")
@@ -820,7 +831,8 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             hint += t(" · dispatcher 에게 Claude 앱 세션 메시지로 깨워 달라고 하기")
         text = t("⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}",
                  name=s.name, n=len(msgs), ids=" ".join(f"#{m}" for m, _ in msgs[:5]), ago=_ago(now - oldest),
-                 reason=reason(s, alive, now, turn), tried=tried or t("깨울 수단 없음"), hint=hint)
+                 reason=t("stoner 가 닫은 Codex 탭이라 깨우지 않음") if unseen else reason(s, alive, now, turn),
+                 tried=tried or t("깨울 수단 없음"), hint=hint)
         with conn:
             conn.execute("UPDATE watchdog SET alerted_at = ? WHERE kind = 'wake' AND ref = ?", (now, sid))
             _tell_senders(conn, [m for m, _ in msgs], sid, text, now)
