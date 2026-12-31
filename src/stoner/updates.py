@@ -154,7 +154,7 @@ def notify_dispatcher(conn: sqlite3.Connection, now: float) -> bool:
         return False
     from stoner import mailbox
     with conn:
-        store.set_setting(conn, NOTIFIED, str(now))
+        store.set_setting(conn, NOTIFIED, str(int(now)))  # hook 과 같은 모양 (정수 초)
     mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
                  subject=t("stoner 업데이트 있음"), now=now,
                  body="🎁 " + text + "\n" + t("사용자에게 한 번 전할 것. 바뀐 점: stoner changelog --since {cur}",

@@ -6,6 +6,20 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.34] - 2026-12-31
+
+### Added
+
+- [Optional shared memos from public Slack channels](docs/guide/slack.md#shared-memos-from-public-slack-channels) for confirmed commitments and follow-ups, with separate opt-in for important deadlines in macOS Reminders.
+
+### Changed
+
+- [`stoner resume-dispatcher`](docs/design/dispatcher-assignment-notice.md) reopens the same Codex or Claude dispatcher on macOS. Both CLIs support standalone installations, Homebrew casks and native binaries installed by npm under a Homebrew prefix. Claude resume stops if the process list omits a live session’s start time.
+
+### Fixed
+
+- The session start hook no longer fails after the dispatcher hears about an update. It now reads the decimal timestamps that earlier versions stored, and new ones are saved in whole seconds (#463).
+
 ## [0.2.33] - 2026-12-29
 
 ### Added

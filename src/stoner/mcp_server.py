@@ -292,6 +292,19 @@ def call(name: str, args: dict) -> str:
                                   summarize=bool(args.get("summarize")), open_=bool(args.get("open")))
             path = next((line.split(": ", 1)[1] for line in printed.getvalue().splitlines() if ": /" in line), "")
             return t("mcp.report_html", path=path) + "\n\n" + digest.render_work_markdown(data)
+        if name == "memo" and any(key in args for key in ("slack_url", "previous_url", "remind_at")):
+            from stoner import ingress, memo, slack_memo
+            if args.keys() - {"session", "slack_url", "previous_url", "remind_at", "title", "body", "kind", "for_user"}:
+                raise ValueError(t("mcp.routine_restricted"))
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not sid or not ingress.is_active_dispatcher(conn, sid) or not (
+                        mailbox.sender_verified(conn, sid) or mailbox.codex_cli_sender_verified(conn, sid)):
+                    raise ValueError(t("mcp.routine_restricted"))
+                mid = slack_memo.save(conn, url=args.get("slack_url"), title=args.get("title"), body=args.get("body"),
+                                      kind=args.get("kind"), author=sid, now=now, previous_url=args.get("previous_url"),
+                                      remind_at=args.get("remind_at"))
+            return memo.line(memo.get(conn, mid), now, ROOT)
         if name in ("memo", "memos", "memo_done", "memo_edit"):
             from stoner import memo
             if routine and name in ("memo_edit", "memo_done"):

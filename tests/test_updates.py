@@ -192,7 +192,8 @@ def test_homebrew_checks_release_tags_and_dispatcher_hears_once_a_day(tmp_path, 
     assert not updates.notify_dispatcher(conn, now)  # dispatcher 를 안 쓰면 보내지 않음
     with conn:
         store.set_setting(conn, "dispatcher_command", "claude")
-    assert updates.notify_dispatcher(conn, now) and not updates.notify_dispatcher(conn, now + 3600)
+    assert updates.notify_dispatcher(conn, now + 0.811501) and not updates.notify_dispatcher(conn, now + 3600)
+    assert store.get_setting(conn, updates.NOTIFIED, "") == "1000000"  # SessionStart hook 과 같은 정수 초 (#463)
     assert updates.notify_dispatcher(conn, now + updates.CHECK_EVERY)
     bodies = [row[0] for row in conn.execute("SELECT body FROM message WHERE to_value = 'dispatcher'")]
     assert len(bodies) == 2 and bodies[0].startswith("🎁 업데이트 있음 0.2.9 → 0.2.10")

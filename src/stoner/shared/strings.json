@@ -128,6 +128,18 @@
     "ko": "true: 사용자와 나눈 대화를 보고 사용자가 나중에 볼 수 있게 남기는 메모 (결정·약속·사용자가 챙길 일). 에이전트 자신의 작업 기록에는 붙이지 말 것",
     "en": "true: a memo left for the user from the conversation, for them to see later (decisions, commitments, things they need to follow up). Do not set it on the agent's own work notes"
   },
+  "mcp.memo_slack_url": {
+    "ko": "Slack 자동 메모 설정을 켠 사용자 전용. 확인된 dispatcher가 감시 원문 링크와 kind(note·pending)를 전달. 같은 링크는 한 번만 저장",
+    "en": "Opt-in Slack capture. Verified dispatcher only. Use a watched Slack link and kind note or pending. Repeated links are idempotent."
+  },
+  "mcp.memo_previous_url": {
+    "ko": "같은 대화에서 일정이 바뀌면 이전 메모의 Slack 링크를 함께 전달. 취소는 kind=done",
+    "en": "Link of the earlier Slack memo when a later message changes the plan. Use kind=done for cancellation."
+  },
+  "mcp.memo_remind_at": {
+    "ko": "중요한 pending 마감만 시간대가 있는 ISO 8601 시각 지정. 예: 2030-05-10T17:30:00+09:00. 미리알림과 Slack 기한 연동 동의 필요",
+    "en": "Important pending items only. ISO 8601 with UTC offset, e.g. 2030-05-10T17:30:00+09:00. Requires both Reminders and Slack reminder opt-in."
+  },
   "mcp.memo_source": {
     "ko": "근거 메시지 ID. approved 는 사용자가 채널로 직접 보낸 메시지여야 함 (전달·다른 사람·세션 메시지는 거절됨)",
     "en": "source message ID. For approved it must be a message the user sent on a channel (forwarded, other people's and session messages are rejected)"

@@ -3210,7 +3210,11 @@ def test_dispatcher_resume_detail(db, monkeypatch, lang, cols):
 
     conn.execute("INSERT INTO session_role VALUES ('dispatcher', ?, 3, NULL)", (sid,))
     assert not any("resume-dispatcher" in s for s in screen())  # Claude
-    conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id=?", (sid,))
+    conn.execute("UPDATE agent_session SET ended_at=4 WHERE session_id=?", (sid,))
+    claude = screen()
+    assert "Claude · dispatcher" in claude and "stoner resume-dispatcher" in claude
+    assert not any("App Server" in line or "Codex · dispatcher" in line for line in claude)
+    conn.execute("UPDATE agent_session SET agent='codex', ended_at=NULL WHERE session_id=?", (sid,))
     before = conn.total_changes
     live = screen()
     assert conn.total_changes == before

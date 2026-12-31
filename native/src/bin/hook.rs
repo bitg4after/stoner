@@ -781,17 +781,19 @@ fn report_nudge_due(tx: &rusqlite::Transaction, now: f64) -> R<bool> {
 const UPDATE_NOTICE_EVERY: i64 = 24 * 3600;
 
 /// hook.py `_update_notice`: 업데이트가 있으면 하루 한 번 세션 시작 때 알림 (저장된 확인 결과만 읽음).
-/// 숫자가 아닌 값은 Python 이 판정 (int() 실패 → 예외 경로)
+/// 숫자가 아닌 값은 Python 이 판정 (int()·float() 실패 → 예외 경로)
 fn update_notice(tx: &rusqlite::Transaction, now: f64) -> R<Option<String>> {
-    let int_setting = |key: &str| -> R<i64> {
-        match db::get_setting(tx, key)?.filter(|v| !v.is_empty()) {
-            None => Ok(0),
-            Some(v) => v.parse::<i64>().map_err(|_| Fail::Delegate),
-        }
+    let setting = |key: &str| -> R<String> {
+        let value = db::get_setting(tx, key)?.filter(|v| !v.is_empty());
+        Ok(value.unwrap_or_else(|| "0".into()))
     };
-    let behind = int_setting("update_behind")?;
-    if behind <= 0 || (now - int_setting("update_notified_at")? as f64) < UPDATE_NOTICE_EVERY as f64
-    {
+    let behind = setting("update_behind")?.parse::<i64>().map_err(|_| Fail::Delegate)?;
+    if behind <= 0 {
+        return Ok(None);
+    }
+    // f64: 0.2.33 까지 updates.py 가 소수로 저장한 값이 남아 있음 (#463)
+    let notified = setting("update_notified_at")?.parse::<f64>().map_err(|_| Fail::Delegate)?;
+    if now - notified < UPDATE_NOTICE_EVERY as f64 {
         return Ok(None);
     }
     tx.execute(
@@ -2750,6 +2752,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_notice_reads_decimal_time() {
+        // 0.2.33 까지 updates.py 가 소수로 저장한 시각도 Python 에 넘기지 않고 읽음 (#463)
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO setting VALUES ('update_behind', '3'), ('update_notified_at', '1000000.811501');",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        assert!(matches!(update_notice(&tx, 1_000_000.0 + 3600.0), Ok(None)));
+        assert!(matches!(update_notice(&tx, 1_000_002.5 + 86400.0), Ok(Some(_))));
+        let saved = db::get_setting(&tx, "update_notified_at").ok().flatten();
+        assert_eq!(saved.as_deref(), Some("1086402"));
+    }
 
     #[test]
     fn path_words_cover_python_words() {
