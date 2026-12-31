@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Continue an existing Codex or Herdr-managed Claude conversation from a task in Top. Switch chats on the board without losing drafts and read the results in the same pane.
+
 ### Changed
 
 - A Codex worker whose tab stoner closed is no longer woken by a new message. It used to run without a visible tab and stop at a permission prompt. The sender is told right away to hand off with `--to new` or reopen the tab with `codex resume`.
@@ -14,6 +18,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - `/pending` no longer lists a Codex approval that has no tab to answer it in as "respond in the Codex prompt". When the tab is confirmed to be gone, a finished session is left out, and a session with unfinished work shows "no open tab" with the handoffs to reassign.
 - When the code for a risky action in the approval conversation has expired and the prompt is still open, `/pending` sends a new code. Lines that can only be answered at the computer name the tab.
+- Top, the CLI and MCP now count open tasks consistently, including when an agent has several assignments.
+- The watchdog clears stale Codex permission waits when the same thread records completion of all the pending commands.
 
 ## [0.2.34] - 2026-12-31
 
