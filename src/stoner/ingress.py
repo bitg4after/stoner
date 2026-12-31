@@ -48,7 +48,7 @@ RELAY_LINK = "relay_link"
 # 바뀌면 listen 이 채널로 알리는 설정 (*_allowed_users 포함). 같은 사용자 권한의 세션이 DB 를 직접 고쳐 신뢰 판정·실행 명령을
 # 바꿀 수 있어서, 막지는 못해도 사용자가 알게 함 (보안 #14)
 WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "doctor_command", "slack_webhook", "slack_relay_url",
-                    RELAY_REMOTE, RELAY_GUARD, RELAY_LINK, "relay_approval", "relay_seal", "slack_visitor_requests")
+                    RELAY_REMOTE, RELAY_GUARD, RELAY_LINK, "relay_approval", "relay_seal", "slack_visitor_requests", "slack_memos")
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
 # bug_repo: 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감. 폴더 목록 두 개: 권한 생략·추가 작업 루트
 WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs", "trusted_roots")
@@ -393,6 +393,9 @@ def dispatcher_start(conn: sqlite3.Connection, fallback: str | None = None) -> t
         warns.append(t("dispatcher 저널을 못 읽음: {err} → 열린 약속 없이 띄움", err=e))
     if commitments:
         block = f"{block}\n\n{commitments}" if block else commitments
+    from stoner import slack_memo
+    if guide := slack_memo.guidance(conn):
+        block = f"{block}\n\n{guide}" if block else guide
     prompt = dispatcher_prompt()
     if block:
         head, _, tail = prompt.rpartition("\n\n")

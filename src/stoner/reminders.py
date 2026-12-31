@@ -2,6 +2,7 @@
 
 - 대상: 사람이 직접 쓴 **지금 본문**이 확인되는 메모(memo.human_ids) 중 note·pending. 작성 주체로 거름 — author 가
   비었어도 근거가 없거나, 사람이 쓴 뒤 다른 경로(MCP·세션·Rust MCP)가 본문을 고쳤으면 안 보냄.
+  Slack 자동 메모는 별도 동의가 있고 원본과 기한이 확인된 항목만 번호와 기한으로 연동함.
   approved(허락 범위)·done(끝난 일 기록)은 보내지 않음. 켜는 순간 이미 닫힌 메모는 새로 만들지 않음.
 - 방향: stoner → 미리알림, 그리고 완료 체크만 되돌림 (미리알림에서 체크·해제 → 메모 닫기·다시 열기).
   제목 수정·삭제·사람이 넣은 항목은 stoner 에 가져오지 않음 (받는 것은 완료 여부 1비트뿐).
@@ -157,9 +158,11 @@ def mask(text: str) -> str:
 
 def title_for(m, mode: str) -> str:
     """미리알림 제목. body: 본문 첫 줄(머리표 뺌) → 자격 증명 가림 → 80자. id: 내용 없이 번호만."""
-    from stoner import memo
+    from stoner import memo, slack_memo
     if mode == "id":
         return t("stoner 메모 #{id}", id=m.id)
+    if (m.source or "").startswith(slack_memo.PREFIX):
+        return f"Stoner · Slack #{m.id}"
     first = mask(memo._strip_tag((m.body or "").splitlines()[0] if m.body else "").strip())
     if len(first) > TITLE_MAX:
         first = first[:TITLE_MAX - 1].rstrip() + "…"
@@ -189,7 +192,7 @@ def eligible(m, users: set[int]) -> bool:
 
 def fingerprint(m) -> tuple:
     """계획 때 본 메모 상태. 적용 직전에 다시 읽어 다르면 그 메모는 이번 회차에 손대지 않음."""
-    return (m.body, m.stored_kind, m.done_at, m.changed_at, m.until)
+    return (m.body, m.stored_kind, m.done_at, m.changed_at, m.until, m.source)
 
 
 # ---------- 계획 (부수효과 없음) ----------
@@ -223,7 +226,7 @@ def _reconcile(m, link: Link, r: Remote, mode: str, now: float, plan: Plan, allo
 def plan(memos: dict, users: set[int], links: dict[int, Link], list_id: str, remote: dict[str, Remote],
          mode: str, now: float, pending: dict[int, str] | None = None, blocked: set[int] | None = None,
          token: Callable[[], str] = new_token) -> Plan:
-    """memos: 대상 후보(열린 사람 메모 + 연결된 메모), users: 사람 메모 ID, links: 메모 ID → 연결,
+    """memos: 대상 후보(열린 메모 + 연결된 메모), users: 연동 근거가 확인된 메모 ID, links: 메모 ID → 연결,
     remote: rid → 미리알림 목록의 현재 항목, pending: 메모 ID → 연결 전 만들기 표식(reminder_create),
     blocked: 실패로 다음 시도를 늦춘 메모 (이번 회차에 손대지 않음)."""
     out, pending, blocked = Plan(), pending or {}, blocked or set()
@@ -294,10 +297,36 @@ def load_links(conn) -> dict[int, Link]:
             for r in conn.execute(f"SELECT {_LINK_COLS} FROM reminder_link")}
 
 
-def load_memos(conn, links: dict[int, Link]) -> tuple[dict, set[int]]:
-    """(대상 후보 메모, 그중 사람이 쓴 지금 본문이 확인되는 메모 ID). 후보: 열린 사람 후보 + 연결된 메모."""
+def _slack_enabled(conn) -> bool:
+    return enabled(conn) and store.get_setting(conn, "slack_memos", "off") == "reminders"
+
+
+def _paused_slack(conn) -> set[int]:
+    """연동 동의를 거두면 이미 만든 Slack 항목과 복구 표식을 보존함."""
+    if _slack_enabled(conn):
+        return set()
+    return {r[0] for r in conn.execute(
+        "SELECT id FROM memo WHERE origin='slack_watch' AND "
+        "(id IN (SELECT memo_id FROM reminder_create) OR id IN (SELECT memo_id FROM reminder_link))")}
+
+
+def _trusted_ids(conn, ids: list[int]) -> set[int]:
+    """기존 사람 메모의 근거와 별도로 Slack 연동 동의·원본 일치를 매번 확인함."""
     from stoner import memo
-    rows = conn.execute(f"SELECT {memo.COLUMNS} FROM memo WHERE done_at IS NULL AND {memo.HUMAN_SQL}").fetchall()
+    users = memo.human_ids(conn, ids)
+    if _slack_enabled(conn):
+        from stoner import slack_memo
+        users |= slack_memo.reminder_ids(conn, ids)
+    return users
+
+
+def load_memos(conn, links: dict[int, Link]) -> tuple[dict, set[int]]:
+    """(대상 후보 메모, 그중 연동 근거가 확인된 메모 ID)."""
+    from stoner import memo
+    candidates = memo.HUMAN_SQL
+    if _slack_enabled(conn):
+        candidates += " OR origin='slack_watch'"
+    rows = conn.execute(f"SELECT {memo.COLUMNS} FROM memo WHERE done_at IS NULL AND ({candidates})").fetchall()
     memos = {r[0]: memo.Memo(*r) for r in rows}
     missing = [i for i in links if i not in memos]
     for i in range(0, len(missing), 500):
@@ -307,7 +336,7 @@ def load_memos(conn, links: dict[int, Link]) -> tuple[dict, set[int]]:
     users = set()
     ids = list(memos)
     for i in range(0, len(ids), 500):
-        users |= memo.human_ids(conn, ids[i:i + 500])
+        users |= _trusted_ids(conn, ids[i:i + 500])
     return memos, users
 
 
@@ -346,7 +375,7 @@ def _pull(conn, mid: int, done: bool, seen, rid: str, now: float) -> bool:
         cur = memo.get(conn, mid)
         row = conn.execute("SELECT reminder_id FROM reminder_link WHERE memo_id = ?", (mid,)).fetchone()
         ok = (cur is not None and fingerprint(cur) == fingerprint(seen) and cur.kind in KINDS
-              and row is not None and row[0] == rid and mid in memo.human_ids(conn, [mid]))
+              and row is not None and row[0] == rid and mid in _trusted_ids(conn, [mid]))
         if ok:
             conn.execute("UPDATE memo SET done_at = ?, changed_at = ? WHERE id = ?", (now if done else None, now, mid))
             _log(conn, now, mid, done)
@@ -394,10 +423,11 @@ def _sole_deletes(items: dict[str, Remote], pending: dict[int, str]) -> tuple[li
     return ops, {mid for mid, rids in found.items() if len(rids) > 1}
 
 
-def _clear_stale_creates(conn, adapter: Adapter, name: str) -> set[int]:
+def _clear_stale_creates(conn, adapter: Adapter, name: str, paused=()) -> set[int]:
     """다른 목록(설정을 바꾸기 전 목록)을 향해 만들다 멈춘 요청: 그 목록에서 표식이 맞는 항목만 지우고 표식을 비움.
     그 목록을 읽거나 지우지 못하면 표식을 남기고 그 메모는 이번 회차에 새로 만들지 않음 (돌려줌: 그런 메모 ID)."""
-    rows = [r for r in conn.execute("SELECT memo_id, token, list_name FROM reminder_create") if r[2] not in ("", name)]
+    rows = [r for r in conn.execute("SELECT memo_id, token, list_name FROM reminder_create")
+            if r[2] not in ("", name) and r[0] not in paused]
     held: set[int] = set()
     for old in {r[2] for r in rows}:
         group = [r for r in rows if r[2] == old]
@@ -423,16 +453,17 @@ def sync_once(conn, adapter: Adapter, now: float | None = None, dry_run: bool = 
     from stoner import memo
     now = now or time.time()
     name = list_name(conn)
-    stale = set() if dry_run else _clear_stale_creates(conn, adapter, name)
+    paused = _paused_slack(conn)
+    stale = set() if dry_run else _clear_stale_creates(conn, adapter, name, paused)
     list_id, remote = adapter.snapshot(name, create=not dry_run)
     links = load_links(conn)
     memos, users = load_memos(conn, links)
     pending = {mid: tok for mid, tok, where in conn.execute("SELECT memo_id, token, list_name FROM reminder_create")
                if where in ("", name)}
-    p = plan(memos, users, links, list_id, remote, title_mode(conn), now, pending, _blocked(conn, now) | stale)
+    p = plan(memos, users, links, list_id, remote, title_mode(conn), now, pending, _blocked(conn, now) | stale | paused)
     if dry_run or p.empty():
         return p, []
-    skip: set[int] = set()
+    skip = _paused_slack(conn)
     seen = {mid: m for mid, m in memos.items()}
     for mid, done in p.pulls:
         if _pull(conn, mid, done, memos[mid], links[mid].rid, now):
@@ -442,7 +473,7 @@ def sync_once(conn, adapter: Adapter, now: float | None = None, dry_run: bool = 
     # 적용 직전 다시 읽기: 계획 뒤 바뀐(또는 사람 근거를 잃은) 메모의 만들기·고치기는 버림
     keep = [o.memo_id for o in p.ops if o.op != "delete"]
     fresh = {m.id: m for m in (memo.get(conn, i) for i in keep) if m}
-    still = memo.human_ids(conn, list(fresh)) if fresh else set()
+    still = _trusted_ids(conn, list(fresh)) if fresh else set()
     for o in p.ops:
         if o.op != "delete" and (o.memo_id not in fresh or o.memo_id not in still
                                  or fingerprint(fresh[o.memo_id]) != fingerprint(seen[o.memo_id])
@@ -455,7 +486,7 @@ def sync_once(conn, adapter: Adapter, now: float | None = None, dry_run: bool = 
             continue
         cur = memo.get(conn, o.memo_id)
         lk = now_links.get(o.memo_id)
-        back = cur is not None and cur.kind in KINDS and o.memo_id in memo.human_ids(conn, [o.memo_id])
+        back = cur is not None and cur.kind in KINDS and o.memo_id in _trusted_ids(conn, [o.memo_id])
         if back or lk is None or lk.rid != o.rid:
             skip.add(o.memo_id)
     ops = [o for o in p.ops if o.memo_id not in skip]
@@ -552,9 +583,8 @@ def kick(conn, memo_id: int | None = None) -> bool:
         if not enabled(conn):
             return False
         if memo_id is not None:
-            from stoner import memo
             linked = conn.execute("SELECT 1 FROM reminder_link WHERE memo_id = ?", (memo_id,)).fetchone()
-            if not linked and memo_id not in memo.human_ids(conn, [memo_id]):
+            if not linked and memo_id not in _trusted_ids(conn, [memo_id]):
                 return False
         _, dirty = _paths()
         dirty.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

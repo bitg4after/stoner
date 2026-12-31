@@ -94,7 +94,8 @@ def jira(old):
 
 def collect(conn, source, old, now):
     if source == "slack":
-        return slack(old, now, digest=news.enabled(conn))
+        return slack(old, now, digest=news.enabled(conn),
+                     capture=store.get_setting(conn, "slack_memos", "off") in ("on", "reminders"))
     removed = {}
     if source == "local":
         items = local(conn, now)
@@ -135,9 +136,14 @@ def poll(conn, source, now, batch, *, automatic=False):
         if queued:
             conn.executemany("INSERT OR IGNORE INTO watch_news(event_key,url,content,is_dm,received) VALUES (?,?,?,?,?)", queued)
             lines = [item for item in lines if isinstance(item, str)]
+        from stoner import slack_memo
+        guide = slack_memo.guidance(conn) if source == "slack" else ""
         for i in range(0, len(lines), batch):
+            body = "\n".join(lines[i:i + batch])
+            if guide:
+                body += "\n" + guide
             mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
-                         subject=f"watch · {source} · {int(now)} · {i // batch + 1}", body="\n".join(lines[i:i + batch]), now=now)
+                         subject=f"watch · {source} · {int(now)} · {i // batch + 1}", body=body, now=now)
         conn.execute("INSERT OR REPLACE INTO watcher_state VALUES (?,?)", (source, current))
 
 
@@ -294,7 +300,7 @@ def _mention_context(web, channel, ts, url, start, now):
     return ""
 
 
-def slack(old, now, *, digest=False):
+def slack(old, now, *, digest=False, capture=False):
     from datetime import date
     from urllib.parse import parse_qs, urlsplit
 
@@ -315,14 +321,35 @@ def slack(old, now, *, digest=False):
     bot = None
     context = os.getenv("STONER_WATCH_SLACK_CONTEXT") == "on"
 
-    def record(channel, msg, kind, cutoff):
+    # Bind later corrections to the actual Slack thread. Keep no message text or raw DM links here.
+    proofs = {k: v for k, v in old.get("public_memo_threads", {}).items() if v[0] >= now - 7 * DAY} if capture else {}
+
+    def remember(channel, msg, *, own=False, parent=None):
+        if not capture:
+            return
+        info = msg.get("channel")
+        # Replies may omit channel metadata. Never infer visibility from the ID or parent.
+        if (not isinstance(info, dict) or info.get("id") != channel or not channel.startswith("C")
+                or info.get("is_private") is not False
+                # search.messages may omit is_channel but explicitly excludes group DMs.
+                or info.get("is_channel", info.get("is_mpim") is False) is not True
+                or any(info.get(flag, False) is not False for flag in ("is_im", "is_mpim", "is_group"))):
+            return
+        ts = msg["ts"]
+        root = parent or msg.get("thread_ts") or parse_qs(urlsplit(msg.get("permalink", "")).query).get("thread_ts", [ts])[0]
+        url = f"{auth['url'].rstrip('/')}/archives/{channel}/p{ts.replace('.', '')}"
+        proofs[hashlib.sha256(url.encode()).hexdigest()] = [
+            float(ts), hashlib.sha256(f"{account}:{channel}:{root}".encode()).hexdigest(), own]
+
+    def record(channel, msg, kind, cutoff, parent=None):
         nonlocal bot, context
         ts = msg["ts"]
         key = f"{channel}:{ts}"
         if msg.get("user") == uid or key in seen or not cutoff < float(ts) <= now:
             return
         url = f"{auth['url'].rstrip('/')}/archives/{channel}/p{ts.replace('.', '')}"
-        dm = kind == "DM" or channel.startswith("D") or msg.get("channel", {}).get("is_im", False)
+        info = msg["channel"] if isinstance(msg.get("channel"), dict) else {}
+        dm = kind == "DM" or channel.startswith("D") or info.get("is_im", False)
         if dm:
             marker = hashlib.sha256(key.encode()).hexdigest()
             if marker in seen:
@@ -341,13 +368,15 @@ def slack(old, now, *, digest=False):
                     return
             elif re.search(rf"<@{re.escape(uid)}(?:[|][^>]*)?>", text):
                 kind = "mention"
+        if not dm:
+            remember(channel, msg, parent=parent)
         seen[key] = float(ts)
         if digest and kind != "mention":
             lines.append((key if dm else url, url, f"{kind} · {text[:2000]}", dm))
         else:
             suffix = ""
             # G identifiers may also refer to group DMs. Require explicit channel evidence there.
-            mpim = msg.get("channel", {}).get("is_mpim", not channel.startswith("C"))
+            mpim = info.get("is_mpim", not channel.startswith("C"))
             if (context and kind == "mention" and not dm and mpim is False and channel.startswith(("C", "G"))
                     and not msg.get("thread_ts") and not msg.get("reply_count")
                     and "thread_ts=" not in (msg.get("permalink") or "")):
@@ -368,6 +397,8 @@ def slack(old, now, *, digest=False):
             continue
         key = f"{msg['channel']['id']}:{parent}"
         last = float(msg["ts"])
+        if not initial and since < last <= now and not msg.get("bot_id"):
+            remember(msg["channel"]["id"], msg, own=True, parent=parent)
         thread = threads.setdefault(key, {"last": last, "cursor": max(last, old["start"]), "checked": 0})
         thread["last"] = max(last, thread["last"])
         if not thread["checked"]:
@@ -396,6 +427,12 @@ def slack(old, now, *, digest=False):
             replies = result["messages"]
             for msg in replies:
                 if msg["ts"] != parent:
-                    record(channel, msg, "thread", cursor)
+                    record(channel, msg, "thread", cursor, parent)
             threads[key]["cursor"] = float(replies[-1]["ts"]) if result.get("has_more") else now
-    return {**old, "until": now, "seen": seen, "threads": threads}, lines
+    snapshot = {**old, "until": now, "seen": seen, "threads": threads}
+    snapshot.pop("memo_threads", None)  # Older snapshots did not verify channel visibility.
+    if proofs:
+        snapshot["public_memo_threads"] = proofs
+    else:
+        snapshot.pop("public_memo_threads", None)
+    return snapshot, lines

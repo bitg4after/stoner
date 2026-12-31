@@ -166,6 +166,13 @@ CREATE TABLE IF NOT EXISTS memo (
     -- origin(사람이 직접 남긴 경로 top|terminal|channel, 세션·MCP·옛 메모는 NULL), origin_hash(그때 본문 해시),
     -- for_user(1: 에이전트가 대화를 보고 사용자를 위해 남긴 메모 — top 의 사용자 메모)
 );
+-- Retain each observed link once, including superseded links, to prevent replay after edits.
+CREATE TABLE IF NOT EXISTS slack_memo_event (
+    url TEXT PRIMARY KEY,
+    thread_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    memo_id INTEGER NOT NULL REFERENCES memo(id) ON DELETE CASCADE
+);
 -- 사용자 메모 ↔ macOS 미리알림 (reminders.py, 기본 꺼짐). 메모 하나에 미리알림 하나. reminders 모듈 밖에서는 안 읽음
 CREATE TABLE IF NOT EXISTS reminder_link (
     memo_id         INTEGER PRIMARY KEY,   -- memo.id

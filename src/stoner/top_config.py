@@ -71,7 +71,7 @@ GROUPS = (
     ("channel", "채널·알림", ("telegram_allowed_users", "slack_allowed_users", "slack_mode", "slack_relay_url",
                           "relay_link", "relay_allowed_users",
                           "slack_relay_remote", "slack_codex_approval_notices", "slack_relay_guard", "attach_dirs",
-                          "incident_notify", "reminders_list", "reminders_title")),
+                          "incident_notify", "slack_memos", "reminders_list", "reminders_title")),
     ("remote", "원격 응답·실행", ("remote_answer", "remote_remind_sec", "remote_answer_ttl_sec", "remote_approval_hours", "remote_hook_wait_sec", "remote_away",
                               "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "remote_via_dispatcher", "remote_relay_max_sec",
                               "remote_dispatcher_danger_detail",
@@ -115,7 +115,7 @@ t = i18n.translator({
 # 일반 설정(승인·비밀값이 아닌 config 키)도 화면에서 고침: 쓰기 모드 웹은 터미널을 잡은 사용자와 같음 (#027bc299).
 # 따로 값 검사가 있는 키(엔진·모델 고르기·업데이트 채널)는 터미널에서만. 승인이 필요한 키·비밀값·셸 명령은 그대로 읽기만
 _TERMINAL_ONLY = ("worker_engine", "worker_light_engine", "worker_model", "worker_light_model", "worker_permission_mode", "update_channel",
-                  *model_policy.SETTINGS)
+                  "slack_memos", *model_policy.SETTINGS)
 
 
 def _plain(key: str) -> bool:

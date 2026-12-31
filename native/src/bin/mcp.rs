@@ -360,7 +360,7 @@ fn ack(conn: &Connection, a: &Args, now: f64, en: bool, states: &[String]) -> R<
 
 /// 종류·근거·기한·사용자용·묶어 보기 인자가 있으면 Python (memo.add·edit 의 approved 근거 확인, memo.by_kind)
 fn kind_args(a: &Args) -> bool {
-    ["kind", "source", "until", "for_user", "by_kind"]
+    ["kind", "source", "until", "for_user", "by_kind", "slack_url", "previous_url", "remind_at"]
         .iter()
         .any(|k| a.get(*k).is_some_and(|v| !v.is_null()))
 }
