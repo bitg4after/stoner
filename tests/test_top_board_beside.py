@@ -2,6 +2,7 @@
 and a goal to the page of sessions. "보드의 오른쪽 창" in docs/spec/agent-board.md."""
 import json
 import re
+import threading
 import time
 from contextlib import closing
 
@@ -38,6 +39,201 @@ def _spoken(sid, task):
     with closing(store.connect()) as conn:
         top_web_data.install_reply_projection(conn)
         return [row["text"] for row in top_history.timeline(conn, sid, time.time(), task=task)["rows"] if row["source"] == "terminal"]
+
+
+@pytest.mark.parametrize("layout", ["board", "tasks"])
+def test_continue_the_same_thread_and_see_the_result(dispatcher_page, seeded, monkeypatch, layout):
+    from datetime import datetime, timezone
+    from stoner import adapters
+
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    sid = "01955555-2222-7777-9888-123456789000"
+    with conn:
+        store.insert_session(conn, sid, "codex", None, [], "/work", None, time.time())
+        tasks.update(conn, tid, time.time(), owner=sid)
+    path = top_history.Path.home() / f".codex/sessions/2026/12/30/rollout-today-{sid}.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid}}) + "\n")
+
+    def add(role, text):
+        with path.open("a") as output:
+            print(json.dumps({"type": "response_item", "timestamp": datetime.now(timezone.utc).isoformat(),
+                              "payload": {"type": "message", "role": role, "content": text}}), file=output)
+
+    add("user", "Check the build")
+    add("assistant", "Tests passed")
+    calls = []
+    monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *args: calls.append(args) or "ok")
+    if layout == "board":
+        _open(page)
+        _card(page, "session:" + sid).locator(".open").click()
+    else:
+        _refresh(page)
+        page.evaluate("id => openView('tasks', id)", str(tid))
+    history, field = page.locator("#reply-history"), page.locator("#reply-body")
+    expect(history).to_contain_text("Check the build")
+    expect(history).to_contain_text("Tests passed")
+    expect(page.locator(".task-total")).to_have_text("1 open")
+    expect(page.locator("#reply-mode")).to_have_value("input")
+    field.fill("Explain the result")
+    field.press("Enter")
+    expect(history).to_contain_text("Queued in Codex")
+    expect(field).to_have_value("")
+    assert calls == [(sid, "Explain the result", "/work")]
+    field.fill("Also check retries")
+    field.press("Enter")
+    expect(field).to_have_value("")
+    expect(history.get_by_text("Explain the result", exact=True)).to_have_count(1)
+    expect(history.get_by_text("Also check retries", exact=True)).to_have_count(1)
+    add("user", "Explain the result")
+    add("user", "Also check retries")
+    add("assistant", "All three checks passed")
+    _refresh(page)
+    expect(history).to_contain_text("All three checks passed")
+    expect(history.get_by_text("Explain the result", exact=True)).to_have_count(1)
+    expect(history).not_to_contain_text("Queued in Codex")
+    assert conn.execute("SELECT count(*) FROM message WHERE sender='user'").fetchone()[0] == 0
+
+
+def test_a_slow_agent_does_not_block_another_chat(dispatcher_page, seeded, monkeypatch):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    a, b = ("01955555-2222-7777-9888-12345678900" + n for n in "12")
+    with conn:
+        for sid in (a, b):
+            store.insert_session(conn, sid, "codex", None, [], "/work", None, time.time())
+        tasks.update(conn, tid, time.time(), owner=a)
+        tasks.add(conn, "Second job", time.time(), owner=b)
+    busy, release, calls = threading.Event(), threading.Event(), []
+
+    def queue(sid, text, cwd):
+        calls.append((sid, text))
+        if sid == a:
+            busy.set()
+            if not release.wait(10):
+                return "unknown"
+        return "ok"
+
+    monkeypatch.setattr("stoner.adapters.codex_queue_outcome", queue)
+    _open(page)
+    _card(page, "session:" + a).locator(".open").click()
+    field, switch = page.locator("#reply-body"), page.locator("#board-pane .chat-switch")
+    field.fill("Run the long check")
+    field.press("Enter")
+    try:
+        assert busy.wait(2)
+        switch.select_option("session:" + b)
+        expect(field).to_be_editable()
+        field.fill("Review the short one")
+        field.press("Enter")
+        expect(page.locator("#reply-history")).to_contain_text("Review the short one")
+        expect(page.locator("#reply-history")).not_to_contain_text("Run the long check")
+    finally:
+        release.set()
+    switch.select_option("session:" + a)
+    expect(page.locator("#reply-history")).to_contain_text("Run the long check")
+    expect(field).to_have_value("")
+    assert calls == [(a, "Run the long check"), (b, "Review the short one")]
+
+
+def test_direct_draft_cannot_silently_follow_a_thread_to_another_task(dispatcher_page, seeded, monkeypatch):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    sid = "01955555-2222-7777-9888-123456789000"
+    with conn:
+        store.insert_session(conn, sid, "codex", None, [], "/work", None, time.time())
+        tasks.update(conn, tid, time.time(), owner=sid)
+    calls = []
+    monkeypatch.setattr("stoner.adapters.codex_queue_outcome", lambda *args: calls.append(args) or "ok")
+    _open(page)
+    _card(page, "session:" + sid).locator(".open").click()
+    field = page.locator("#reply-body")
+    expect(page.locator("#reply-mode")).to_have_value("input")
+    field.fill("Review this one")
+    with conn:
+        tasks.update(conn, tid, time.time(), state="done")
+        next_id = tasks.add(conn, "Next job", time.time(), owner=sid)
+    _refresh(page)
+    expect(page.locator("#reply-target")).to_contain_text(f"#{next_id}")
+    expect(field).to_have_value("Review this one")
+    expect(page.locator("#reply-send")).to_be_disabled()
+    field.press("Enter")
+    assert not calls
+    page.locator("#reply-move").click()
+    expect(field).to_be_editable()
+    field.press("Enter")
+    expect(field).to_have_value("")
+    assert calls == [(sid, "Review this one", "/work")]
+
+
+def test_switch_agents_from_the_chat_and_keep_their_drafts(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, tid = seeded
+    with conn:
+        _claude_session(conn, "other", time.time(), "Worker")
+        other = tasks.add(conn, "Another task", time.time(), owner="other")
+    _open(page, 390, 844)
+    page.locator('[data-key="tab:work"]').click()
+    _card(page, "session:web-sid").locator(".open").click()
+    field, switch = page.locator("#reply-body"), page.locator("#board-pane .chat-switch")
+    field.fill("First draft")
+    switch.select_option("session:other")
+    expect(page.locator("#board-pane-title")).to_have_text("Another task")
+    expect(switch).to_contain_text(f"Draft · #{tid} Visible task")
+    expect(field).to_have_value("")
+    field.fill("Second draft")
+    switch.select_option("session:web-sid")
+    expect(switch).to_contain_text(f"Draft · #{other} Another task")
+    expect(field).to_have_value("First draft")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_open_a_dispatcher_task_with_its_own_context(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    with conn:
+        task = tasks.add(conn, "Waiting for review", time.time(), owner="desk", state="review")
+    _open(page)
+    _card(page, f"task:{task}").locator(".open").click()
+    page.locator('#board-pane [data-key="desk"]').click()
+    expect(page.locator("#desk-recent")).to_be_visible()
+    expect(page.locator("#desk-input")).to_be_editable()
+    page.locator("#desk-input").fill("What is left to review?")
+    page.locator("#desk-send").click()
+    expect(page.locator("#desk-input")).to_have_value("")
+    assert conn.execute("SELECT to_value FROM message WHERE sender='user'").fetchall() == [("desk",)]
+    assert conn.execute("SELECT json_extract(payload,'$.dispatch.focus.task') FROM event_log WHERE kind='top_message'").fetchone() == (task,)
+
+
+def test_switch_tasks_in_one_session_without_crossing_drafts_or_replies(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "shared", now - 600, "Worker")
+        jobs = [tasks.add(conn, name, now - 300 + i, owner="shared") for i, name in enumerate(("First", "Second"))]
+        roots = [_handoff(conn, tid, "shared", f"Request {tid}", now - 200) for tid in jobs]
+        for i, root in enumerate(roots):
+            mailbox.mark_delivered(conn, [root], "shared", "hook-inject", now - 100)
+            mailbox.send(conn, kind="reply", sender="shared", to_type="session", to_value="desk", reply_to=root,
+                         body=f"Update on {jobs[i]}", sender_verified=True, now=now - 20)
+    _open(page)
+    _card(page, "session:shared").locator(".open").click()
+    pane, field = page.locator("#board-pane"), page.locator("#reply-body")
+    for step, i in enumerate((0, 1, 0)):
+        pane.locator(f'[data-key="job:{jobs[i]}"]').click()
+        expect(pane.locator("#reply-history")).to_contain_text(f"Update on {jobs[i]}")
+        expect(pane.locator("#reply-history")).not_to_contain_text(f"Update on {jobs[1-i]}")
+        if i == 1:
+            expect(field).to_have_value("")
+            field.fill("Finish the second")
+            field.press("Enter")
+            expect(field).to_have_value("")
+            assert conn.execute("SELECT reply_to FROM message WHERE sender='user'").fetchall() == [(roots[1],)]
+        elif not step:
+            field.fill("Stay with the first")
+    expect(field).to_have_value("Stay with the first")
 
 
 def _over(conn, name, sid, began, done=None):

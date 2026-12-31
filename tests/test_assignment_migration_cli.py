@@ -129,7 +129,7 @@ OLD_REF = "8a5fb30"
 NEW_KEYS = ("assignment_conflicts", "assignment_mismatches", "held_replies",  # held_replies: M1b
             "launch_intents", "expired_assignments",  # M1c
             "cleanup_assignments",  # #265
-            "backlog_order")  # #434
+            "backlog_order", "counts")
 _OLD_RUN = """
 import json, sys, time
 time.time = lambda: {now}
@@ -168,7 +168,11 @@ def old_cli(src: Path, what: str = "task"):
 
 
 def legacy_view(result: dict) -> dict:
-    return {k: v for k, v in result.items() if k not in NEW_KEYS}
+    view = {k: v for k, v in result.items() if k not in NEW_KEYS}
+    # The old CLI displayed an unassigned wait by its stored state. Compare the same ledger on both versions.
+    view["open"] = [{**row, "shown_state": row["state"]} if row["owner"] is None and row["shown_state"] == "backlog" else row
+                    for row in result["open"]]
+    return view
 
 
 def user_version(path: Path) -> int:
@@ -224,6 +228,8 @@ def test_shadow_upgrade_and_restore_preserve_legacy_ledger(old_copy, old_src, mo
     before = owners(original)
     upgraded = board(monkeypatch, capsys)
     assert assignments(working) == [(1, 1, OWNER, "aaaa0001")]
+    assert upgraded["counts"]["backlog"] == 1
+    assert next(row["shown_state"] for row in upgraded["open"] if row["id"] == 2) == "backlog"
     upgraded_version = user_version(working)
     # The pre-M1a CLI reads the upgraded ledger as-is: no down-migration, assignments untouched, no new keys.
     old = old_cli(old_src)

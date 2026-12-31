@@ -188,14 +188,22 @@ def stop_waiter(conn: sqlite3.Connection, session_id: str) -> None:
 
 # ---------- herdr-prompt ----------
 
-def herdr_agents() -> dict[str, dict]:
-    """세션 ID → herdr 에이전트 정보. herdr 가 없거나 실패하면 빈 값."""
+def herdr_agent_rows() -> list[dict]:
+    """Herdr's own session IDs, before resolving unlabelled or continued panes."""
     out = run(["herdr", "agent", "list"], timeout=5)
     if not out:
-        return {}
+        return []
     try:
         agents = json.loads(out)["result"]["agents"]
-    except (json.JSONDecodeError, KeyError):
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return []
+    return agents if isinstance(agents, list) else []
+
+
+def herdr_agents() -> dict[str, dict]:
+    """세션 ID → herdr 에이전트 정보. herdr 가 없거나 실패하면 빈 값."""
+    agents = herdr_agent_rows()
+    if not agents:
         return {}
     found = {a["agent_session"]["value"]: a for a in agents if a.get("agent_session", {}).get("value")}
     conn = store.connect()
