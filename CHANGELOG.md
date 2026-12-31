@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Continue an existing Codex or Herdr-managed Claude conversation from a task in Top. Switch chats on the board without losing drafts and read the results in the same pane.
+
+### Fixed
+
+- Top, the CLI and MCP now count open tasks consistently, including when an agent has several assignments.
+- The watchdog clears stale Codex permission waits when the same thread records completion of all the pending commands.
+
 ## [0.2.34] - 2026-12-31
 
 ### Added
