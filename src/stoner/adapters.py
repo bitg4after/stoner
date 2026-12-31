@@ -555,8 +555,10 @@ def wake_herdr_codex(conn, sid: str, info: dict | None, now: float, ids=None) ->
 
     큐 접수는 본문 수신이 아니므로 delivery는 hook 또는 inbox가 직접 가져갈 때만 기록함.
     """
-    from stoner import watchdog
+    from stoner import codextab, watchdog
     if not info or not info.get("pane_id") or info.get("agent_status") not in ("idle", "done"):
+        return "wait"
+    if codextab.closed(conn, sid):  # 데몬이 이은 대화는 herdr 가 엉뚱한 pane 의 쉬는 세션으로 보임
         return "wait"
     if not watchdog.terminal_on(conn) or watchdog.codex_approval_wait(conn, sid):
         return "wait"

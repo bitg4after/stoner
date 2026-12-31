@@ -782,3 +782,84 @@ def test_pending_names_the_tab_of_a_computer_only_prompt(env, monkeypatch):
     flush(conn, ch)
     reply = say(conn, ch, "/pending", 2, chat=DM, now=200.0).reply
     assert "컴퓨터에서만" in reply and "stoner-wait › 서버 설치 리뷰" in reply
+
+
+def pending_codes(conn, ch, now=800.0) -> tuple[str, int]:
+    reply = say(conn, ch, "/pending", int(now), chat=DM, now=now).reply
+    flush(conn, ch, now + 1)
+    return reply, len(runask.codes())
+
+
+@pytest.mark.parametrize("why", ["wrong codes", "swapped button", "run off and on", "restart"])
+def test_pending_gives_no_code_for_a_cancelled_request(env, why):
+    """시간이 지나 만료된 것만 새 코드를 받음. 취소됐거나 왜 닫혔는지 모르면 컴퓨터에서만."""
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    if why == "wrong codes":
+        wrong = "000000" if code_of(ch) != "000000" else "000001"
+        for n in range(userrun.MAX_FAILS):
+            say(conn, ch, f"/run {wrong}", 10 + n, now=130.0 + n)
+        assert not runask.codes()
+    elif why == "swapped button":
+        ext, (yes, no) = code_post(ch)
+        press(conn, ch, yes, ext, markup=userrun.markup_of([[("✅ 실행", no), ("❌ 거부", yes)]]))
+    elif why == "restart":
+        runask.reset()
+    else:
+        runask.cancel_all("끔")
+    flush(conn, ch, 160.0)
+    reply, codes = pending_codes(conn, ch, 170.0)
+    assert "컴퓨터에서만" in reply and codes == 0
+
+
+@pytest.mark.parametrize("leak", [True, False])
+def test_cancelling_also_stops_renewal_of_codes_that_expired_before(env, leak):
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    expire(conn, ch)
+    if leak:
+        runask.cancel_all("코드 5번 틀림")
+    reply, codes = pending_codes(conn, ch)
+    assert ("컴퓨터에서만" in reply) is leak and codes == (0 if leak else 1)
+
+
+def test_late_code_can_be_renewed(env):
+    """만료 정리보다 먼저 온 늦은 입력도 만료임."""
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    flush(conn, ch, 100.0 + remote.TTL - 1)
+    assert "만료" in say(conn, ch, f"/run {code_of(ch)}", 2, now=100.0 + remote.TTL + 1).reply and calls["keys"] == []
+    assert pending_codes(conn, ch)[1] == 1
+
+
+def test_pending_does_not_promise_a_code_again_when_others_are_in_the_approval_chat(env):
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    expire(conn, ch)
+    ch.members = 3
+    first, codes = pending_codes(conn, ch)
+    assert "다른 사람이 있으면 보내지 않음" in first and codes == 0
+    second, codes = pending_codes(conn, ch, 810.0)
+    assert "컴퓨터에서만" in second and codes == 0
+
+
+def test_choice_from_another_channel_does_not_block_the_new_code(env):
+    from stoner import mailbox
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    expire(conn, ch)
+    hook.handle("claude", {"session_id": "s2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 20.0)
+    with conn:
+        store.set_setting(conn, "slack_allowed_users", "U1")
+        mid = mailbox.send(conn, kind="handoff", sender="tmp", to_type="session", to_value="s2", body="x", now=30.0)
+        conn.execute("UPDATE message SET sender = 'external:slack' WHERE id = ?", (mid,))
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, message_id, text, forwarded, status, received_at) "
+                     "VALUES ('slack', 'C1:1', 'C1', 'U1', ?, 'x', 0, 'routed', 30.0)", (mid,))
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, state, created_at, choice_request) "
+                     "VALUES ('ch', 's2', 'choice', '어느 쪽?', '[\"a\",\"b\"]', 'expired', 750.0, ?)", (mid,))
+    assert pending_codes(conn, ch)[1] == 1

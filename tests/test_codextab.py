@@ -95,14 +95,27 @@ def test_a_tab_that_stoner_did_not_close_keeps_the_line(world):
     assert "컴퓨터에서 확인" in wait(world)
 
 
-@pytest.mark.parametrize("shown", [True, False])
-def test_recorded_tab_decides_when_the_user_closed_it(world, shown):
+@pytest.mark.parametrize("command", [f"{CODEX} resume {OTHER}", f"{CODEX} fork {OTHER}"])
+def test_new_conversation_in_a_daemon_screen_keeps_the_line(world, monkeypatch, command):
+    """데몬에 붙은 화면에서 /new·fork 로 연 대화: 명령에는 앞 대화의 ID 만 있고, hook 은 데몬을 띄운 (이미 닫힌) 탭을 기록함."""
+    new = "01a2ffff-0000-7000-8000-000000000001"
+    world["ps"][1] = (95736, 95729, "ttys050", command)
+    monkeypatch.setenv("CMUX_SURFACE_ID", "DAEMON-START-TAB")
+    hook.handle("codex", {"session_id": new, "hook_event_name": "SessionStart", "cwd": "/tmp"}, world["now"] - 60)
+    world["live"][new] = DAEMON
+    waittab.mark(world["conn"], new, "permission", world["now"] - 10, move=False)
+    assert "Codex 승인 대기 — 컴퓨터에서 확인" in remote.pending(world["conn"], world["now"])
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_tab_recorded_by_the_daemon_is_no_evidence(world, held):
+    """데몬이 연 대화에 기록된 탭은 데몬을 띄운 탭. 데몬이 연 대화가 아니면 쉬는(프로세스 없는) 탭일 수 있음."""
     with world["conn"] as conn:
-        conn.execute("UPDATE spawned_work SET closed_at = NULL")
-        conn.execute("UPDATE agent_session SET cmux_surface = 'MINE' WHERE session_id = ?", (SID,))
-    if shown:
-        world["tree"] = tree(("MINE", "쉬는 탭"))
-    assert ("컴퓨터에서 확인" in wait(world)) is shown
+        conn.execute("UPDATE agent_session SET cmux_surface = 'DAEMON-TAB' WHERE session_id = ?", (SID,))
+    world["tree"] = tree(("DAEMON-TAB", "다른 대화"))
+    if not held:
+        world["live"].clear()
+    assert ("컴퓨터에서 확인" in wait(world)) is not held
 
 
 def test_open_tab_is_named(world):
@@ -182,4 +195,14 @@ def test_watchdog_says_why_the_message_is_not_picked_up(world, waiting):
         alerts += watchdog.check(conn, world["now"] + later)
     texts = [a.text for a in alerts if a.message_id == mid]
     assert texts and all("stoner 가 닫은 Codex 탭" in x and "/pending" not in x for x in texts)
+    assert world["queued"] == []
+
+
+def test_nudge_does_not_wake_a_closed_tab_unseen(world, monkeypatch):
+    """lease 가 만료된 일의 담당을 깨우는 길 (lease_failover._default_wake)."""
+    from stoner import lease_failover
+    rest(world)
+    handoff(world)
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {SID: {"pane_id": "w31:p2", "agent_status": "idle"}})
+    assert lease_failover._default_wake(world["conn"])(SID) is False
     assert world["queued"] == []

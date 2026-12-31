@@ -8,8 +8,9 @@ gone 은 모두 확인된 때만. 하나라도 못 읽거나 애매하면 unknow
 - cmux 탭 목록·프로세스 목록·Codex 가 연 대화 목록을 읽음
 - 그 대화를 연 Codex 화면(터미널에서 도는 codex)이 없고, 어느 대화를 보이는지 모르는 화면도 없음
 - 대화를 연 프로세스가 없거나 데몬임 (데스크톱 앱이면 앱에 보일 수 있음)
-- 기록된 탭이 목록에 없고, 세션 ID 가 제목에 든 탭도 없음
-- 탭이 닫힌 근거가 있음: stoner 가 닫았거나(spawned_work.closed_at), 기록된 탭이 사라짐"""
+- 세션 ID 가 제목에 든 탭이 없고, 데몬이 연 대화가 아니면 기록된 탭도 목록에 없음 (쉬는 탭은 프로세스가 없을 수 있음)
+- stoner 가 그 탭을 닫았음 (spawned_work.closed_at). 기록된 탭이 사라진 것은 근거가 못 됨: 데몬에 붙은 화면에서 /new·fork 로
+  연 대화에는 데몬을 처음 띄운 탭이 기록되고, 화면의 명령에는 앞 대화의 ID 만 남음"""
 import re
 import time
 from functools import cached_property
@@ -109,9 +110,11 @@ def look(conn, sid: str, looks: Looks | None = None) -> Tab:
     if holder is not None and not any(p == holder and " app-server" in command and "--listen" in command
                                       for p, _, _, command in looks.processes):
         return Tab(UNKNOWN)
-    if any(s.get("id") == recorded or sid[:8] in (s.get("title") or "") for s in looks.surfaces()):
+    if holder is not None:
+        recorded = None  # 데몬의 hook 이 물려받은 값
+    if any(recorded and s.get("id") == recorded or sid[:8] in (s.get("title") or "") for s in looks.surfaces()):
         return Tab(UNKNOWN)
-    return Tab(GONE if closed_at or recorded else UNKNOWN)
+    return Tab(GONE if closed_at else UNKNOWN)
 
 
 def closed(conn, sid: str) -> bool:

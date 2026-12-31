@@ -100,8 +100,8 @@ _EN = {
     " (탭: {place})": " (tab: {place})",
     "⚠️ {name}: Codex 승인 대기 — 열린 탭 없음. 끝나지 않은 일({ids})은 dispatcher 가 다른 세션에 다시 배정해야 함":
         "⚠️ {name}: waiting for Codex approval — no open tab. The dispatcher has to reassign its unfinished work ({ids})",
-    "🔁 {name}: 위험 작업({kind}) — 승인 전용 대화로 새 코드를 보냄":
-        "🔁 {name}: risky action ({kind}) — sending a new code to the approval conversation",
+    "🔁 {name}: 위험 작업({kind}) — 승인 전용 대화로 새 코드를 보냄 (그 대화에 다른 사람이 있으면 보내지 않음)":
+        "🔁 {name}: risky action ({kind}) — sending a new code to the approval conversation (not if anyone else is in it)",
     "새 승인 코드를 승인 전용 대화로 보냄": "A new approval code went to the approval conversation",
     "⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요":
         "⚠️ Risky action ({kind}) — denied while away. Ask again when you are back",
@@ -2456,8 +2456,8 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
             if row["choice_author"] and not _choice_owner(row, thread_ref, author):
                 continue
             if not row["choice_author"] and (origin := _choice_origin(conn, row, row["ask_msg"])):
-                channel, chat, user = origin
-                if (thread_ref, author) != (chat, f"{channel}:{user}"):
+                asked_in, chat, user = origin
+                if (thread_ref, author) != (chat, f"{asked_in}:{user}"):
                     continue
             elif not row["choice_author"] and author.startswith("telegram:"):
                 from stoner import ingress
@@ -2486,9 +2486,10 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
                 try:
                     if row["state"] != "queued":  # queued: 이미 보낼 차례임
                         # 코드가 만료됨 → 같은 창이 떠 있을 때만 새로. 위험 분류는 새 행에 그대로 남아 일반 버튼이 되지 않음
-                        reissue(conn, {**row, "danger": None, "waived": row["danger"]}, now)
+                        runask.renew(row["token"], reissue(conn, {**row, "danger": None, "waived": row["danger"]}, now))
                     seen.add(row["session_id"])
-                    lines.append(t("🔁 {name}: 위험 작업({kind}) — 승인 전용 대화로 새 코드를 보냄", name=name, kind=kind))
+                    lines.append(t("🔁 {name}: 위험 작업({kind}) — 승인 전용 대화로 새 코드를 보냄 (그 대화에 다른 사람이 있으면 보내지 않음)",
+                                   name=name, kind=kind))
                     continue
                 except Closed:
                     screen = _session_screen(conn, row["session_id"], screens) or ""
