@@ -1746,7 +1746,7 @@ def _unit_detail(conn, ref: str, now: float, root: str, expanded: frozenset = fr
     return t("작업 {ref}", ref=name), lines
 
 
-def _dispatcher_guide(conn, sid, ended, cols: int) -> list:
+def _dispatcher_guide(conn, sid, agent, ended, cols: int) -> list:
     """Display only. A recorded resume does not authenticate the current process."""
     rows = []
     if ended is None and conn.execute(
@@ -1760,9 +1760,10 @@ def _dispatcher_guide(conn, sid, ended, cols: int) -> list:
         rows.extend([t("같은 대화를 재개합니다. Goal은 변경하지 않습니다."),
                      t("Mac 터미널에서 시작 위치로 이동한 뒤 실행하세요."),
                      "stoner role show", "stoner resume-dispatcher", t("세션 ID와 경로를 직접 확인한 뒤 승인하세요.")])
-    rows.extend([t("기존 작업자에게 보내는 일반 CLI 배정만 검증합니다."), t("MCP 발신 인증·권한 위임 미지원"),
-                 t("Telegram 권한 승인 미지원"), t("Telegram 승인은 별도 App Server 실행에서만 지원합니다.")])
-    return ["", heading("Codex · dispatcher"), *(line for row in rows for line in memo.wrap(row, cols))]
+    if agent == "codex":
+        rows.extend([t("기존 작업자에게 보내는 일반 CLI 배정만 검증합니다."), t("MCP 발신 인증·권한 위임 미지원"),
+                     t("Telegram 권한 승인 미지원"), t("Telegram 승인은 별도 App Server 실행에서만 지원합니다.")])
+    return ["", heading(f"{agent.capitalize()} · dispatcher"), *(line for row in rows for line in memo.wrap(row, cols))]
 
 
 def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None = None,
@@ -1819,7 +1820,8 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
             place = t("위치          herdr·Orca·cmux 밖 세션")
         wait = None if ended or continued else conn.execute(
             "SELECT reason, since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (ref,)).fetchone()
-        dispatcher = agent == "codex" and not continued and conn.execute(
+        show_resume = agent == "codex" or (agent == "claude" and ended is not None)
+        dispatcher = show_resume and not continued and conn.execute(
             "SELECT 1 FROM session_role WHERE role='dispatcher' AND session_id=?", (ref,)).fetchone()
         identity = t("세션 ID      {ref}", ref=ref)
         directory = t("시작 위치     {cwd}", cwd=cwd or "-")
@@ -1838,7 +1840,7 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
             *(wait_detail(conn, ref, _wait_label(*wait, now), wait[0], now, cols) if wait else []),
         ]
         if dispatcher:
-            lines += _dispatcher_guide(conn, ref, ended, cols)
+            lines += _dispatcher_guide(conn, ref, agent, ended, cols)
         _, leads = goals.role_summary(conn)
         if name := leads.get(ref):
             lines.insert(2, Item("◆ " + t("목표 담당") + " #" + name + "  →", "goal", name, bold=True))

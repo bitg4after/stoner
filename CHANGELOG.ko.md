@@ -10,6 +10,10 @@
 
 - 확정된 약속과 챙길 일을 기록하는 [Slack 공개 채널 공유 메모](docs/guide/slack.ko.md#slack-공개-채널-공유-메모) 지원. 중요한 기한은 별도 설정으로 macOS 미리알림 연동 가능.
 
+### 변경
+
+- macOS에서 [`stoner resume-dispatcher`](docs/design/dispatcher-assignment-notice.md)로 종료된 Codex·Claude dispatcher의 기존 대화 재개 지원. 두 엔진 모두 독립 설치판, Homebrew cask, Homebrew 경로에 npm으로 설치한 네이티브 실행 파일을 찾음. 실행 중인 세션의 프로세스 시작 시각을 확인할 수 없으면 Claude 재개를 중단함.
+
 ## [0.2.33] - 2026-12-29
 
 ### 추가
