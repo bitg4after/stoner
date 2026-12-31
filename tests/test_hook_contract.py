@@ -163,6 +163,27 @@ def test_session_start_tells_update_once_a_day(env):
     assert r.stdout == ""
 
 
+def test_session_start_reads_decimal_update_notice_time(env):
+    """0.2.33 까지 updates.notify_dispatcher 가 소수로 저장한 시각도 읽음 (#463). 하루 안이면 조용하고, 지났으면 알리고 정수로 고침."""
+    env, db, wt = env
+
+    def start(sid, stored):
+        conn = store.connect()
+        with conn:
+            store.set_setting(conn, "update_behind", "3")
+            store.set_setting(conn, "update_notified_at", stored)
+        conn.close()
+        r = run_hook(env, {"session_id": sid, "hook_event_name": "SessionStart", "cwd": str(wt)})
+        assert r.returncode == 0 and "ValueError" not in r.stderr
+        assert rows(db, "SELECT 1 FROM agent_session WHERE session_id = ?", sid) == [(1,)]
+        return r.stdout, rows(db, "SELECT value FROM setting WHERE key = 'update_notified_at'")[0][0]
+
+    recent = f"{time.time() - 3600:.6f}"
+    assert start("s1", recent) == ("", recent)
+    out, saved = start("s2", f"{time.time() - 90000:.6f}")
+    assert "업데이트 있음 (변경 3개)" in out and saved.isdigit()
+
+
 def test_session_start_suggests_weekly_report_once(env):
     """주간 report 권유: 정한 요일·시각이 지난 첫 세션 시작 때 한 번. Rust 는 다음 확인 시각이 지났으면 Python 에 넘김."""
     env, db, wt = env

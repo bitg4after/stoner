@@ -231,7 +231,8 @@ def _update_notice(conn, now: float) -> str | None:
     """업데이트가 있으면 세션 시작 때 에이전트에게 알림. 여러 세션에 반복되지 않게 하루 한 번만.
     hook 은 빨라야 해서 원격은 보지 않고 updates.check 가 저장한 결과만 읽음."""
     behind = int(store.get_setting(conn, "update_behind", "") or 0)
-    if behind <= 0 or now - int(store.get_setting(conn, "update_notified_at", "") or 0) < UPDATE_NOTICE_EVERY:
+    # float: 0.2.33 까지 updates.notify_dispatcher 가 소수로 저장한 값이 남아 있음 (#463)
+    if behind <= 0 or now - float(store.get_setting(conn, "update_notified_at", "") or 0) < UPDATE_NOTICE_EVERY:
         return None
     store.set_setting(conn, "update_notified_at", str(int(now)))  # Rust hook 과 같은 모양 (정수 초)
     from stoner import shared
