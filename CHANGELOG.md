@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.37] - 2027-01-02
+
 ### Changed
 
 - While `run_top_approve` is `button`, a command that would expand variables more than 2,000 times is refused, because stoner cannot tell whether it types into another tab. Before, such a command could hold up the check.
