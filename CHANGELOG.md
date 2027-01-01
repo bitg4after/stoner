@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 
+- `pkill` and `killall` are denied in Claude sessions in every permission mode, with advice to use `kill <PID>` with a saved PID. A broad pattern could end other sessions and apps. `pkill -P <PID>` without a pattern still works.
 - A Codex worker whose tab stoner closed is no longer woken by a new message. It used to run without a visible tab and stop at a permission prompt. The sender is told right away to hand off with `--to new` or reopen the tab with `codex resume`.
 
 ### Fixed
