@@ -42,6 +42,26 @@ ALLOWED = [
 ]
 
 
+# 하위 프로세스만 끄기(-P)의 값: 부모·찾은 PID·만든 값이면 다른 세션까지 걸림 (herdr 서버의 자식 = 모든 탭)
+BLOCKED += ["pkill -P 01", "pkill -P $PPID", "pkill -TERM -P ${PPID}", 'pkill -P "$PPID"', "kill $(pgrep -P $PPID)",
+            "pgrep -P $PPID | xargs kill", "pkill -P $(pgrep -f claude)", "pkill -P `pgrep herdr`",
+            "kill $(pgrep -P $(pgrep herdr))", "pkill -P $(ps -o ppid= -p $PPID)", "pkill -P $(echo 1)",
+            "pkill -P ${X:-1}", "pkill -P ${!X}", "pkill -P 1$x", "pkill -P $(cat p; echo 1)", "pkill -P $(cat p | head -1)",
+            "pkill -P $(cat $(echo p))", "pkill -P $(cat <<< 1)", "echo $(cat p) $(echo 1); pkill -P $(echo 1)"]
+BLOCKED += ["pgrep x | grep -v y | xargs kill", "pgrep x | tr a b | xargs kill -9", "kill -9 $(pgrep a) $(pgrep b)",
+            "kill -n 9 -1", "kill -SIGKILL -1", "kill -9 -- -1", "kill -9 123 -- -1", "sh -c 'kill $(pgrep x)'",
+            "sudo -u a kill -9 -1", "nohup kill -9 -1", "xargs kill -9 -1", "kill -9 $(echo -1)", "{ kill -9 -1; }",
+            "pgrep x |& xargs kill", "xargs kill < <(pgrep x)", "xargs kill <<< $(pgrep x)", "kill $(pidof x)",
+            "pgrep x | while read p; do kill $p; done"]
+ALLOWED += ["pkill -P $!", "pkill -P $$", "pkill -P ${run}", 'pkill -9 -P "$(cat "$R/job.pid")"', "pkill -P `cat job.pid`",
+            "kill $(pgrep -P $(cat job.pid))", "kill $(pgrep -P $run)", "echo $(echo 1); pkill -P $(cat p.pid)"]
+ALLOWED += ["kill -HUP 1234", "kill -9 1234 -5678", "kill %1", "kill -0 $PID && echo up", "kill -s 0 123",
+            "git log -1; kill 123", "git log -1 --grep kill", "rg -n 'kill' -1", "grep -rn kill . | head -10",
+            "npm run kill-port -- -1", "pgrep -fl x; echo kill", "cat <<'EOF' > n.md\nkill -9 -1\nEOF",
+            "python3 x.py --kill -1", "docker kill -s TERM x-1", "tmux kill-pane -t -1", "kill $(lsof -ti :3000) # -1",
+            "kill $(cat a-1.pid)", "kill -l -1", "pgrep x | while read p; do echo $p; done; kill $mine"]
+
+
 @pytest.mark.parametrize("command", BLOCKED)
 def test_blocks_kill_by_name(command):
     assert guard_broadkill.reason(command)

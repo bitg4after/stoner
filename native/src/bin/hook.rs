@@ -2268,7 +2268,7 @@ fn broad_kill_candidate(payload: &Map<String, Value>) -> bool {
             .is_some_and(|cmd| {
                 let plain = cmd.replace(['\\', '\'', '"'], "");
                 let has = |word: &str| plain.contains(word);
-                has("pkill") || has("killall") || (has("kill") && (has("pgrep") || has("-1") || has("-0")))
+                has("pkill") || has("killall") || (has("kill") && (has("pgrep") || has("pidof") || has("-1") || has("-0")))
             })
 }
 

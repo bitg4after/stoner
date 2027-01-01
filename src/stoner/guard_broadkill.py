@@ -4,12 +4,14 @@
 패턴으로 읽어 명령줄에 "1" 이 든 프로세스가 모두 대상이 됐음. 막는 것:
   1. 이름·패턴으로 끄기: pkill·killall. 순서가 맞아도 다른 세션의 같은 이름 프로세스가 걸리므로 모양을 가리지 않음
   2. 대상이 -1 인 kill (`kill -9 -1`·`kill -- -1`): 내 프로세스 전부. 신호만 쓴 `kill -1 <PID>` 는 둠
-  3. pgrep 결과를 바로 끄기: `kill $(pgrep …)`·`pgrep … | xargs kill`. 1 과 같은 일임
-패턴 없이 부모 PID 만 준 `pkill [-신호] -P <PID>`·`pgrep -P <PID>` 는 그 하위 프로세스뿐이라 둠 (PID 0·1 은 막음).
+  3. pgrep·pidof 결과를 바로 끄기: `kill $(pgrep …)`·`pgrep … | xargs kill`·`pgrep … | while read p; do kill $p; done`. 1 과 같음
+패턴 없이 부모 PID 만 준 `pkill [-신호] -P <PID>`·`pgrep -P <PID>` 는 그 하위 프로세스뿐이라 둠. PID 는 저장해 둔 것이어야 함:
+1 보다 큰 숫자, 단순 변수(`$run`·`$!`·`$$`), `$(cat <파일>)`. `$PPID`·pgrep·ps 결과는 막음 — herdr 서버의 자식은 모든 탭임.
 확인(ask)이 아니라 거부: 권한 생략·자동 모드에서는 확인 창이 사람에게 닿지 않음.
 실제로 실행되는 자리만 봄: 명령 이름(sudo·env·timeout·xargs 같은 앞말 뒤), `$(…)`·`bash -c '…'`·`eval`·trap·셸에 넣는 heredoc 안.
-못 막는 것: 스크립트 파일·인터프리터 코드 안, ssh·docker exec 안(다른 기계), 변수로 정한 이름·PID(`P=$(pgrep x); kill $P`),
+못 막는 것: 스크립트 파일·인터프리터 코드 안, ssh·docker exec 안(다른 기계), 변수로 정한 이름·PID(`P=$(pgrep x); kill $P`·`P=1; pkill -P $P`),
 ps|grep|awk 로 뽑은 PID, find -exec·env -S·setsid·parallel 같은 다른 앞말."""
+import itertools
 import json
 import re
 
@@ -30,12 +32,13 @@ t = i18n.translator({
 
 TOOLS = frozenset({"Bash", "Monitor"})  # 셸 명령을 돌리는 도구 (Codex 도 셸 도구를 Bash 로 알려 줌)
 NAMES = frozenset({"pkill", "killall"})
+_LOOKUPS = frozenset({"pgrep", "pidof"})
 _ALL, _PGREP = "kill -1", "pgrep"  # _find 가 돌려주는 나머지 종류
 _PLAIN = str.maketrans("", "", "\\'\"")
 _KEYWORDS = frozenset({"!", "{", "do", "then", "else", "elif", "if", "while", "until"})
 _HELP = frozenset({"--help", "--version"})
 _SIGNAL = re.compile(r"-(?:\d+|(?:SIG)?(?:TERM|INT|KILL|HUP|QUIT|USR1|USR2|STOP|CONT))")
-_PID_VALUE = re.compile(r"\$(?:\w+|\{\w+\})")
+_PID_VAR = re.compile(r"\$(?:\{(?!PPID\})\w+\}|(?!PPID$)\w+|[!$])")
 _EVERYTHING = re.compile(r"-0*1")
 # 셸 문법을 못 읽을 때: 명령 자리(줄 처음·; & | ( { 백틱 뒤)의 이름만
 _AT_COMMAND = re.compile(r"(?:^|[;&|({`\n])\s*(?:sudo\s+)?(?:\S*/)?(pkill|killall)(?=\s|$)")
@@ -48,7 +51,7 @@ def mentions(command) -> bool:
         return False
     plain = command.translate(_PLAIN)
     return "pkill" in plain or "killall" in plain or (
-        "kill" in plain and ("pgrep" in plain or "-1" in plain or "-0" in plain))
+        "kill" in plain and ("pgrep" in plain or "pidof" in plain or "-1" in plain or "-0" in plain))
 
 
 def reason(command) -> str | None:
@@ -82,29 +85,29 @@ def _find(command: str, depth: int) -> str | None:
         m = _AT_COMMAND.search(command)
         return m.group(1) if m else None
     inner = list(subs)
-    marks = [sum(w.value.count("$()") for w in s.words if isinstance(w, shellscan.Word)) for s in simples]
-    linked = sum(marks) == len(subs)  # 치환이 어느 명령 것인지 아는 경우 (아니면 모두 그 명령 것으로 봄)
-    at, piped = 0, False  # piped: 같은 파이프 앞쪽에 pgrep 이 있음
-    for s, count in zip(simples, marks, strict=True):
-        mine, at = subs[at:at + count] if linked else subs, at + count
+    piped = looped = False  # 같은 파이프 앞쪽에 pgrep 이 있음 · 그 결과를 읽는 while 반복문 안
+    for s, mine in _with_subs(simples, subs):
         words = _words(s)
+        first = words[0].value if words else ""
+        looped = (looped or (piped and first in ("while", "until"))) and first != "done"
         k = _program(words)
         name = None if k is None else shellscan._name(words[k])
         args = [] if k is None else words[k + 1:]
-        if name in NAMES and not (name == "pkill" and _children_only(args)) and \
+        if name in NAMES and not (name == "pkill" and _children_only(args, mine)) and \
                 not (len(args) == 1 and args[0].value in _HELP):
             return name
         if name == "kill":
-            if _kills_everything(args):
+            if _kills_everything(args) or any(_prints_everything(x) for x in mine):
                 return _ALL
-            fed = piped and any(shellscan._name(w) == "xargs" for w in words[:k])
-            if fed or (any("$()" in w.value for w in args) and any(_runs_pgrep(x) for x in mine)):
+            xargs = any(shellscan._name(w) == "xargs" for w in words[:k])
+            if (xargs and piped) or (looped and any(w.vars for w in args)) or (
+                    (xargs or any("$()" in w.value for w in args)) and any(_looks_up(x) for x in mine)):
                 return _PGREP
         if name == "trap" and args:
             inner.append(args[0].value)
         if name in guard._SHELLS:
             inner += [h if isinstance(h, str) else getattr(h, "value", "") for h in s.heredocs]
-        piped = s.sep in ("|", "|&") and (piped or _is_pgrep(name, args))
+        piped = s.sep in ("|", "|&") and (piped or _is_lookup(name, args, mine))
     inner += guard._nested_scripts(command) or []  # bash -c '…' · eval … · echo … | sh
     return next((hit for text in inner if (hit := _find(text, depth + 1))), None)
 
@@ -115,16 +118,36 @@ def _words(s) -> list:
             and not (i and isinstance(s.words[i - 1], str))]
 
 
-def _is_pgrep(name: str | None, args: list) -> bool:
-    return name == "pgrep" and not _children_only(args)
+def _with_subs(simples: list, subs: list) -> list:
+    """(단순 명령, 그 명령에 든 치환들). 어느 명령 것인지 모르면 모두 그 명령 것으로 봄."""
+    marks = [sum(w.value.count("$()") for w in s.words if isinstance(w, shellscan.Word)) for s in simples]
+    if sum(marks) != len(subs):
+        return [(s, subs) for s in simples]
+    ends = list(itertools.accumulate(marks))
+    return [(s, subs[end - n:end]) for s, n, end in zip(simples, marks, ends, strict=True)]
 
 
-def _runs_pgrep(text: str) -> bool:
+def _is_lookup(name: str | None, args: list, subs: list) -> bool:
+    return name in _LOOKUPS and not (name == "pgrep" and _children_only(args, subs))
+
+
+def _looks_up(text: str) -> bool:
+    """치환 안에서 pgrep·pidof 로 찾는지 (저장한 PID 의 하위 프로세스만 찾는 pgrep -P 는 아님)."""
+    try:
+        simples, subs = shellscan.lex(text)
+    except (shellscan.Unparsed, RecursionError):
+        return any(x in text for x in _LOOKUPS)
+    return any((k := _program(words := _words(s))) is not None
+               and _is_lookup(shellscan._name(words[k]), words[k + 1:], mine) for s, mine in _with_subs(simples, subs))
+
+
+def _prints_everything(text: str) -> bool:
+    """`echo -1`·`printf -- -1` 처럼 -1 을 만들어 kill 에 넘기는 치환인지."""
     try:
         simples, _ = shellscan.lex(text)
     except (shellscan.Unparsed, RecursionError):
-        return "pgrep" in text
-    return any((k := _program(words)) is not None and _is_pgrep(shellscan._name(words[k]), words[k + 1:])
+        return False
+    return any(words and words[0].value in ("echo", "printf") and any(_EVERYTHING.fullmatch(w.value) for w in words[1:])
                for words in map(_words, simples))
 
 
@@ -140,14 +163,29 @@ def _kills_everything(args: list) -> bool:
     return any(_EVERYTHING.fullmatch(v) for v in values)
 
 
-def _children_only(args: list) -> bool:
-    """`[-신호] -P <PID>` 뿐인지: 패턴이 없고 PID 는 숫자(0·1 아님)나 변수·치환 하나."""
+def _children_only(args: list, subs: list) -> bool:
+    """`[-신호] -P <저장한 PID>` 뿐인지 (패턴 없음). subs: 이 명령에 든 치환들."""
     if args and _SIGNAL.fullmatch(args[0].value):
         args = args[1:]
     if len(args) != 2 or args[0].value != "-P":
         return False
     pid = args[1]
-    return int(pid.value) > 1 if re.fullmatch(r"[0-9]+", pid.value) else bool(_PID_VALUE.fullmatch(pid.value) or pid.vars or pid.bare)
+    if re.fullmatch(r"[0-9]+", pid.value):
+        return int(pid.value) > 1
+    if pid.value == "$()":
+        return bool(subs) and all(map(_reads_file, subs))
+    return pid.vars == [pid.value] and bool(_PID_VAR.fullmatch(pid.value))
+
+
+def _reads_file(text: str) -> bool:
+    """`cat <파일>` 하나뿐인지 (저장한 PID 읽기)."""
+    try:
+        simples, subs = shellscan.lex(text)
+    except (shellscan.Unparsed, RecursionError):
+        return False
+    words = simples[0].words if len(simples) == 1 and not simples[0].heredocs and not subs else []
+    return len(words) == 2 and all(isinstance(w, shellscan.Word) for w in words) and \
+        shellscan._name(words[0]) == "cat" and not words[1].value.startswith("-")
 
 
 def _program(words: list) -> int | None:
