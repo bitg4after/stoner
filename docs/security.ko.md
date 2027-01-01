@@ -39,7 +39,7 @@ stoner 는 내 에이전트, 내 채널, 그리고 (선택으로) 다른 사람 
 | 세션 worktree 밖 파일 | 확인 | 파일 도구의 경로가 worktree 밖 |
 
 - 표시는 일을 따라감: dispatcher → 일을 넘겨받은 세션 → 그다음 세션. 배달·보내기 때 SQLite 트리거가 옮김. `--from`·`CLAUDE_CODE_SESSION_ID`·MCP `session` 바꾸기는 차단하고, 표시가 붙은 세션이 stoner 를 부른 뒤 10초 안에 생긴 메시지는 그 표시를 이어받음
-- Codex 의 `PreToolUse` hook 은 이 제한을 판정하지 않아서(메일 전달과 아래 넓게 프로세스 끄기 거부만) 표시가 붙은 일은 Codex 세션에 넘기지 못함
+- Codex 의 `PreToolUse` hook 은 이 제한을 판정하지 않아서(메일 전달, 아래 넓게 프로세스 끄기 거부, Top 버튼 승인이 켜진 동안 다른 탭에 키 넣기 거부만) 표시가 붙은 일은 Codex 세션에 넘기지 못함
 - 푸는 건 사용자만: `stoner guard --off <세션|all>`. 표시가 붙은 세션은 이 명령을 못 씀
 - **모든 세션의 자기 보호** (표시와 상관없이, 0.2.9 부터 확인창 없음): 아래 판정은 hook 이 확인(ask)·거부(deny)를 띄우지 않고 자동 허용(읽기 전용 빠른 허용·같은 종류 허용)에서만 뺌 — 걸린 호출은 Claude Code 평소 권한 판정에 맡김. stoner 데이터 폴더·DB 건드리기, 설치 폴더 쓰기, `stoner config set`·`role set`·`channel`·`guard --off`. 명령 이름이 변수·치환인 명령(`$c -rf x`)과, 파일·프로세스를 다루면서 경로를 실행 중에 만들어 쓰는 인터프리터 코드(`python -c`·`node -e`·`ruby -e`·`perl -e`·`php -r`)도 같음. 그런 코드 안의 문자열은 셸 명령처럼 다시 판정 (기준: [M4 설계](design/m4.md#follow-up-dynamic-command-names-and-interpreter-code-policy-m42))
 - **넓게 프로세스 끄기 거부** (모든 Claude·Codex 세션, 표시·권한 모드와 상관없이): `pkill`·`killall`, 대상이 -1 인 `kill`(`kill -9 -1`), pgrep 결과를 바로 끄는 `kill $(pgrep …)`·`pgrep … | xargs kill` 은 다른 세션·앱까지 끌 수 있어 거부하고, 띄울 때 저장한 PID 로 `kill <PID>` 하라고 안내함 (`guard_broadkill.py`). macOS `pkill` 은 패턴 뒤의 옵션을 패턴으로 읽음. 패턴 없는 `pkill [-신호] -P <PID>` 는 PID 가 1 보다 큰 숫자, 단순 변수(`$run`·`$!`·`$$`), `$(cat <파일>)` 일 때만 됨 (`$PPID`·pgrep·ps 결과는 거부). 스크립트·인터프리터 코드·ssh 안, 변수에 담은 이름·PID(`P=1; pkill -P $P` 포함), Codex 가 이미 띄운 셸에 입력하는 글은 못 막음
@@ -68,7 +68,7 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 - 한 줄 코드의 우회 표현: `__builtins__.__dict__['open'](…)`·`posix.replace(…)` 처럼 판정 목록에 없는 이름
 - `osascript -l JavaScript` 의 `doShellScript`·Terminal `do script`, `gawk --source=…`, GNU `sed` 의 `e` 명령
 
-**Codex 세션**: Codex 의 stoner `PreToolUse` hook 은 메일을 전달하고 넓게 프로세스 끄기(`pkill`·`killall`·`kill -1`·pgrep 결과 끄기)만 거부함. 그 밖의 guard 판정은 없음. 나머지를 막아 주는 것은 Codex sandbox(`workspace-write`: 작업 폴더 밖 쓰기·네트워크 제한)뿐이고 확인 창은 뜨지 않음 — sandbox 를 넘는 명령은 확인 대신 실패함.
+**Codex 세션**: Codex 의 stoner `PreToolUse` hook 은 메일을 전달하고 넓게 프로세스 끄기(`pkill`·`killall`·`kill -1`·pgrep 결과 끄기)와, [Top 버튼 승인](#top-에서-실행-승인)이 켜진 동안 다른 탭에 키 넣기만 거부함. 그 밖의 guard 판정은 없음. 나머지를 막아 주는 것은 Codex sandbox(`workspace-write`: 작업 폴더 밖 쓰기·네트워크 제한)뿐이고 확인 창은 뜨지 않음 — sandbox 를 넘는 명령은 확인 대신 실패함.
 
 **위험과 범위**: 목록 안 세션은 파일 수정·삭제·`git push`·`gh pr create` 등을 묻지 않고 실행함. 그래서 목록에는 "PR 까지 자율" 로 맡겨도 되는 저장소만 넣고, 운영 서버·돈이 걸린 코드·비밀값이 있는 폴더는 넣지 말 것. Claude 세션은 merge·릴리스·기본 브랜치 push 를 guard 가 거부하고, Codex 세션은 지시서와 저장소 보호 규칙(branch protection)으로 지킴. 남의 요청을 받은(표시가 붙은) 세션의 제한은 그대로 적용됨.
 
@@ -108,7 +108,7 @@ Slack relay 모드에서는 권한 버튼·답장 입력이 기본 꺼짐(`slack
 
 `stoner run` 으로 등록한 스크립트는 원래 승인 전용 대화에서만 승인함. `run_top_approve` 를 `button` 으로 켜면 `stoner top` 에서도 버튼으로 승인할 수 있음 (기본 꺼짐, 터미널에서만 켬).
 
-편한 대신 남는 위험이 있음. **버튼은 누가 눌렀는지 모름.** 이 컴퓨터에서 도는 에이전트가 Top 이 열린 탭에 키를 보내면, 사용자가 보지 않은 스크립트가 사용자 권한으로 실행될 수 있음. stoner 는 에이전트가 자기 셸에서 직접 승인하는 것과 권한 생략 Claude 세션·Claude dispatcher 가 다른 탭에 키를 넣는 명령을 막지만, **Codex 세션**, 새 탭에서 띄운 프로그램(`cmux new-split --command`), 화면·브라우저 조작 도구는 막지 못함. 그래서 승인될 때마다 승인 전용 대화에 알림을 보냄 (채널이 끊겼으면 이어진 뒤에). 응답 시간이 초과되거나 보낸 기록을 지우지 못하면 같은 알림이 두 번 갈 수 있음. 누르지 않은 알림을 받으면 `/run stop` 으로 멈추고 `/run off` 로 끌 것. 이미 실행된 부분은 되돌릴 수 없음. 그래서 기본은 꺼짐이고, 켠다면 Mac 인증 창을 거치는 `auth` 를 권장함. [자세한 규칙](spec/user-run-v1.md#top-에서-승인-top_approvepy-run_top_approve-기본-off)
+편한 대신 남는 위험이 있음. **버튼은 누가 눌렀는지 모름.** 이 컴퓨터에서 도는 에이전트가 Top 이 열린 탭에 키를 보내면, 사용자가 보지 않은 스크립트가 사용자 권한으로 실행될 수 있음. stoner 는 에이전트가 자기 셸에서 직접 승인하는 것과 권한 생략 Claude 세션·Claude dispatcher·Codex 세션이 다른 탭에 키를 넣는 명령을 막지만, stoner hook 이 돌지 않는 **Codex 세션**, 스크립트 안의 명령, 새 탭에서 띄운 프로그램(`cmux new-split --command`), 화면·브라우저 조작 도구는 막지 못함. 그래서 승인될 때마다 승인 전용 대화에 알림을 보냄 (채널이 끊겼으면 이어진 뒤에). 응답 시간이 초과되거나 보낸 기록을 지우지 못하면 같은 알림이 두 번 갈 수 있음. 누르지 않은 알림을 받으면 `/run stop` 으로 멈추고 `/run off` 로 끌 것. 이미 실행된 부분은 되돌릴 수 없음. 그래서 기본은 꺼짐이고, 켠다면 Mac 인증 창을 거치는 `auth` 를 권장함. [자세한 규칙](spec/user-run-v1.md#top-에서-승인-top_approvepy-run_top_approve-기본-off)
 
 ## 승인 메모
 

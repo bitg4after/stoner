@@ -120,6 +120,25 @@ def test_typing_into_tabs_is_refused_only_while_top_approves_with_a_button(comma
     assert _decision(run_hook(hook, env, payload)) == ("deny" if typing else None)
 
 
+@pytest.mark.parametrize("command, typing", [("cmux send-key a", True), ("cmux \\\n paste a", True), ("cmux read-screen", False), ("ls", False)])
+def test_codex_typing_is_refused_through_the_rust_hook(command, typing, native_dir, box):  # noqa: F811
+    import json
+    import sqlite3
+    import subprocess
+    tmp, work, env = _env(box)
+    def ask():
+        r = subprocess.run([str(native_dir / "stoner-hook"), "codex"], input=json.dumps({**_payload(command, work), "permission_mode": "default"}),
+                           capture_output=True, text=True, env=env, timeout=30)
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+    assert ask().strip() == ""
+    conn = sqlite3.connect(tmp / "h/app/data/db.sqlite")
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO setting (key, value) VALUES ('run_top_approve', 'button')")
+    conn.close()
+    assert _decision(ask()) == ("deny" if typing else None)
+
+
 def _judged(cmd, env, payload):
     """바쁜 맥에서 제한 시간을 넘긴 답은 판정이 아니므로 한 번 더 봄."""
     out = run_hook(cmd, env, payload)

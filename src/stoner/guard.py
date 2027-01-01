@@ -29,6 +29,8 @@ from stoner import i18n, readonly, shared, shellscan, store
 
 _EN = {
     "차단 (권한 확인 생략 세션): {what}": "Blocked (worker with permission prompts skipped): {what}",
+    "차단: 다른 탭에 키 넣기 — Top 버튼 승인이 켜져 있어 승인을 대신 누를 수 있음. 다른 세션에는 stoner send 를 쓸 것: {what}":
+        "Blocked: typing into another tab. Top approves runs with a button, so this could press it for the user. Use stoner send to reach other sessions: {what}",
     "권한 확인 생략 모드로 띄운 작업 세션이라 확인 창 대신 거부함. 필요하면 dispatcher 에 회신해 "
     "사용자 확인을 받거나, 권한 생략 폴더(worker_permission_bypass_dirs) 밖에서 띄운 세션에 넘길 것.":
         "Denied instead of prompting: this worker was started with permission prompts skipped. If needed, reply to "
@@ -145,6 +147,19 @@ def _types_into_terminal(command) -> str | None:
         return None
     ran = shellscan.executed(command)
     return next((m.group(0).strip()[:120] for text in (ran.command_text, *ran.exec_texts) if (m := _TERM_INPUT.search(text))), None)
+
+
+def typing_refusal(conn, payload: dict) -> str | None:
+    """Top 버튼 승인(run_top_approve=button)이 켜진 동안 다른 탭에 키를 넣는 명령이면 거부하는 hook 출력 JSON.
+    어느 세션에 걸지는 부른 쪽이 정함: Claude 는 권한 생략 세션과 dispatcher(check), Codex 는 모든 세션(hook.handle)."""
+    tool_input = payload.get("tool_input")
+    if payload.get("tool_name") not in ("Bash", "Monitor") or not isinstance(tool_input, dict) or \
+            store.get_setting(conn, "run_top_approve", "").strip().lower() != "button" or \
+            not (what := _types_into_terminal(tool_input.get("command"))):
+        return None
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY, "permissionDecisionReason": t(
+        "차단: 다른 탭에 키 넣기 — Top 버튼 승인이 켜져 있어 승인을 대신 누를 수 있음. 다른 세션에는 stoner send 를 쓸 것: {what}", what=what)}},
+        ensure_ascii=False)
 
 
 def _shell_marks(cmd: str) -> tuple[list[tuple[str, ...]], list[int]]:
@@ -1791,9 +1806,7 @@ def check(payload: dict) -> str | None:
             bypass_work = [Path(r[0]) for r in conn.execute(
                 "SELECT worktree_path FROM session_worktree WHERE session_id IN (?, ?)", (sid, session_id))]
             bypass_work += [Path(cwd)] if isinstance(cwd, str) and cwd else []
-        typing = None
-        if tool in ("Bash", "Monitor") and (dispatcher or not marked and bypass_mode(payload)) and store.get_setting(conn, "run_top_approve", "").strip().lower() == "button":
-            typing = _types_into_terminal(raw_command)
+        typing = typing_refusal(conn, payload) if dispatcher or not marked and bypass_mode(payload) else None
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
             relay_only = peers_of(conn, sid) == {RELAY}  # 본인 요청이지만 relay 를 거쳐 온 것 (문구만 다름)
@@ -1828,10 +1841,7 @@ def check(payload: dict) -> str | None:
                                                   "permissionDecisionReason": t("차단 (권한 확인 생략 세션): {what}",
                                                                                 what=secret)}}, ensure_ascii=False)
     if typing:
-        return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
-                                                  "permissionDecisionReason": t(
-                                                      "차단: 다른 탭에 키 넣기 — Top 버튼 승인이 켜져 있어 승인을 대신 누를 수 있음. "
-                                                      "다른 세션에는 stoner send 를 쓸 것: {what}", what=typing)}}, ensure_ascii=False)
+        return typing
     # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
     # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
     public = isinstance(command, str) and _PUBLIC_LOOKUP.fullmatch(command.strip())

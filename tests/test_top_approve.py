@@ -448,6 +448,20 @@ def test_bypass_session_cannot_type_into_tabs_while_the_button_is_on(on):
     assert not any(map(check, typing))
 
 
+def test_codex_cannot_type_into_tabs_while_the_button_is_on(on):
+    from stoner import hook
+    def denied(command, mode="default"):
+        out = hook.handle("codex", {"session_id": "codex-1", "hook_event_name": "PreToolUse", "cwd": str(on.tmp), "tool_name": "Bash",
+                                    "tool_input": {"command": command}, "permission_mode": mode}, time.time())
+        return bool(out) and "다른 탭에 키 넣기" in out
+    typing = ("cmux send-key --surface surface:3 a", "cmux rpc surface.send_key '{}'", "tmux \\\n send-keys -t top a")
+    assert not any(map(denied, typing))  # the setting is auth
+    turn(on, "button")
+    assert all(denied(command, mode) for command in typing for mode in ("default", "bypassPermissions"))
+    # what Codex ran in 30 days of records: it only reads the screen and the tree
+    assert not any(map(denied, ("cmux read-screen --surface surface:3 --lines 80", "cmux tree --all", "cmux tree | rg 'send-key'", "ls")))
+
+
 def test_setting_needs_a_person_at_the_terminal(env, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", top_approve.SETTING, "auth"])
     cli.main()
