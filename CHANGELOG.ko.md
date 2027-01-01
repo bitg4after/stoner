@@ -13,6 +13,7 @@
 ### 변경
 
 - 터미널 `stoner top`에서 기다리는 실행 요청을 거부할 때 `x`를 두 번 누르는 대신 `x`를 누른 뒤 Enter를 누름.
+- `run_top_approve`가 `button`인 동안 권한 확인 생략 Claude 세션, Claude dispatcher, stoner hook이 도는 Codex 세션은 `cmux send`·`tmux send-keys`처럼 다른 탭에 키를 넣는 명령을 쓸 수 없음. 에이전트가 Top의 버튼을 대신 누를 위험을 줄임. [막지 못하는 것](docs/security.ko.md#top-에서-실행-승인)
 - 끝난 작업 세션의 탭을 닫을 때마다 채널로 알리지 않고, dispatcher 정기 보고에 다시 여는 명령과 함께 모아서 알림. 정기 보고를 받는 dispatcher가 없으면 지금처럼 바로 알림.
 - 백그라운드로 옮겨진 dispatcher에 깨울 대기자가 없을 때 메시지마다 보내던 채널 알림을 없애고 로그만 남김. 10분 넘게 못 가져가면 기다리는 메시지를 모아 한 번 알림.
 

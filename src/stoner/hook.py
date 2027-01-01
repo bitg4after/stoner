@@ -300,14 +300,17 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         return None
     event = payload.get("hook_event_name", "")
     if event == "PreToolUse" and agent == "codex":
-        # 넓게 프로세스 끄기만 Claude 와 같이 거부 (메일은 다음 hook 에서 전달). 그 밖의 권한 판정은 Codex 에 맡김
-        from stoner import guard_broadkill
+        # 넓게 프로세스 끄기와 (Top 버튼 승인이 켜진 동안) 다른 탭에 키 넣기만 거부 (메일은 다음 hook 에서 전달).
+        # 그 밖의 권한 판정은 Codex 에 맡김
+        from stoner import guard, guard_broadkill
         if denied := guard_broadkill.denial(payload):
             return denied
         # Check mail before a potentially long command. Leave tool permissions and wait state to their own hooks.
         with timing.measure("db_open"):
             conn = store.connect()
         try:
+            if denied := guard.typing_refusal(conn, payload):
+                return denied
             if not _may_have_mail(conn, session_id, now):
                 return None
             with timing.measure("db_transaction"), conn:

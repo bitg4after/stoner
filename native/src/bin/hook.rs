@@ -841,6 +841,10 @@ fn codex_pre_tool_use(payload: &Map<String, Value>, now: f64) -> R<Option<String
         return Ok(None);
     };
     let mut conn = db::open()?;
+    // Top 버튼 승인이 켜진 동안 다른 탭에 키를 넣는 명령은 Python 이 거부 (guard.typing_refusal)
+    if names_terminal(payload) && top_button(&conn)? {
+        return Err(Fail::Delegate);
+    }
     if !mailbox::may_have_mail(&conn, session_id, now)? {
         return Ok(None);
     }
@@ -1551,18 +1555,12 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     if bypass && tool.is_none() {
         return Err(Fail::Delegate);
     }
-    // Top 버튼 승인이 켜진 동안 다른 탭에 키를 넣는 명령(Bash·Monitor)은 Python 이 거부 (guard._types_into_terminal):
+    // Top 버튼 승인이 켜진 동안 다른 탭에 키를 넣는 명령(Bash·Monitor)은 Python 이 거부 (guard_typing.find):
     // 권한 생략 세션과, 권한 모드와 상관없이 dispatcher
-    if let (Some("Bash" | "Monitor"), Some(Value::String(command))) =
-        (tool, payload.get("tool_input").and_then(|t| t.get("command")))
-    {
-        let lower = command.replace("\\\n", "").to_lowercase();
-        if TERMINALS.iter().any(|t| lower.contains(t)) {
-            let conn = db::open()?;
-            let button = db::get_setting(&conn, "run_top_approve")?.is_some_and(|v| v.trim().eq_ignore_ascii_case("button"));
-            if button && (bypass || mailbox::is_dispatcher(&conn, session_id)?) {
-                return Err(Fail::Delegate);
-            }
+    if names_terminal(payload) {
+        let conn = db::open()?;
+        if top_button(&conn)? && (bypass || mailbox::is_dispatcher(&conn, session_id)?) {
+            return Err(Fail::Delegate);
         }
     }
     // 권한 생략이 아닌 세션의 Bash 아닌 도구: guard.check 가 판정에 쓰는 것은 보호 표시·같은 종류 허용뿐 (자기 보호·읽기 빠른
@@ -2279,6 +2277,24 @@ fn lazy_assign(word: &str) -> bool {
         !k.is_empty() && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
+}
+
+/// 셸 명령에 터미널 프로그램 이름이 있는지 (넓게. 키를 넣는 명령인지는 Python 이 봄). 줄 끝의 \\ 는 셸처럼 이어 붙임, 따옴표·역슬래시는 지움 (guard_typing.mentions 와 같음)
+fn names_terminal(payload: &Map<String, Value>) -> bool {
+    matches!(payload.get("tool_name").and_then(Value::as_str), Some("Bash" | "Monitor"))
+        && payload
+            .get("tool_input")
+            .and_then(|v| v.get("command"))
+            .and_then(Value::as_str)
+            .is_some_and(|command| {
+                let lower = command.replace("\\\n", "").replace(['\\', '\'', '"'], "").to_lowercase();
+                TERMINALS.iter().any(|t| lower.contains(t))
+            })
+}
+
+/// Top 버튼 승인이 켜져 있는지 (값만 봄. 승인된 값인지는 따지지 않고 넓게)
+fn top_button(conn: &rusqlite::Connection) -> R<bool> {
+    Ok(db::get_setting(conn, "run_top_approve")?.is_some_and(|v| v.trim().eq_ignore_ascii_case("button")))
 }
 
 /// guard_broadkill.mentions 와 같음: 따옴표·역슬래시를 지운 명령 글자로 넓게 고름 (실행되는 자리·대상인지는 Python 이 봄)

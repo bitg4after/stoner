@@ -13,6 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Changed
 
 - Denying a waiting run in the terminal `stoner top` now takes `x` then Enter instead of pressing `x` twice.
+- While `run_top_approve` is `button`, Claude sessions that skip permission prompts, a Claude dispatcher and Codex sessions running the stoner hook cannot use commands that type into other tabs, such as `cmux send` and `tmux send-keys`. This lowers the risk of an agent pressing the button in Top. [What it cannot stop](docs/security.md#approving-runs-in-top)
 - Closed tabs of finished work sessions are listed in the dispatcher's periodic report, with the command to reopen each one, instead of a channel alert per close. Without a dispatcher that receives periodic reports, the alert is still sent right away.
 - A dispatcher that was moved to the background and has no waiter no longer causes a channel alert per message; this is only logged. If messages stay undelivered for 10 minutes, one alert covers everything that is waiting.
 

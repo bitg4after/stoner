@@ -188,7 +188,7 @@ def _reads_file(text: str) -> bool:
         shellscan._name(words[0]) == "cat" and not words[1].value.startswith("-")
 
 
-def _program(words: list) -> int | None:
+def _program(words: list, names: frozenset = NAMES | {"kill"}) -> int | None:
     """실제로 실행되는 프로그램 낱말의 위치 (앞의 대입·셸 예약어·감싸는 명령 guard._WRAPPERS 를 건너뜀)."""
     k, n = 0, len(words)
     while k < n:
@@ -203,6 +203,6 @@ def _program(words: list) -> int | None:
             return None  # command -v pkill: 어디 있는지만 봄
         after = guard._skip_options(words, k + 1, spec)
         if after is None:  # 모르는 옵션: 뒤에 이름이 그대로 있으면 그것으로 봄
-            return next((i for i in range(k + 1, n) if shellscan._name(words[i]) in NAMES | {"kill"}), None)
+            return next((i for i in range(k + 1, n) if shellscan._name(words[i]) in names), None)
         k = after
     return None
