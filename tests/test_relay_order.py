@@ -1,6 +1,7 @@
 """메시지 규칙 (docs/spec/relay-v1.md#지키는-규칙) 을 무작위 순서로 검사. 보내는 사람 한 명과 PC 두 대·direct 에이전트를 가진 받는 사람이 실제
 relay 서버를 쓰고, 요청 하나가 끝나기 전에(Slack 을 부르는 사이, 인증 직후, 조회를 기다리는 사이, 응답 앞뒤) 다른 일이 끼어들거나 서버가
 중단됨. 시드가 같으면 순서도 같음."""
+import contextlib
 import http.client
 import json
 import random
@@ -20,8 +21,11 @@ from tests.test_relay_agents import UA, UB, Net
 
 QUIET = lambda *_: None  # noqa: E731
 SEEDS, STEPS = [*range(300), 794, 1061, 1321, 2186, 2590], 40  # 뒤의 다섯은 드문 순서 (보호 장치를 하나씩 빼 보고 고름. 동작을 바꾸면 다시 고를 것)
+LOST_COMMIT = range(3000, 3040)  # 저장은 됐는데 커밋 응답만 끊기는 일도 섞음 (다른 시드의 순서는 그대로 두려고 따로)
+NO_RETRY = range(4000, 4040)     # 끝에 다시 보내지 않고 기한을 넘김
 WRITES = ("agent", "agent_token", "agent_key", "agent_message", "agent_item", "item", "hold", "approval", "device", "peer_mode", "allow", "deny")
 DAY = 86400
+GATED = ("/v1/inbox", "/v1/agent", "/v1/approval", "/v1/rotate", "/v1/devices/revoke")  # 처리 중에 끊기면 다른 이유보다 먼저 401 인 경로
 SERVER = "server"  # 토큰을 가진 쪽이 아니라 서버가 스스로 하는 쓰기 (만료 정리, 저장한 뒤의 게시)
 
 
@@ -128,7 +132,7 @@ class Lane(slack_relay.SlackRelay):
         if self.w.fault("offline"):
             raise ChannelError("offline")
         token = self._token
-        r = self.w.as_token(token, lambda: super(Lane, self)._call(method, path, body, params, timeout))
+        r = self.w.as_token(token, lambda: super(Lane, self)._call(method, path, body, params, timeout) or {"ok": True})
         if path.endswith("/state"):
             if not self.w.quiet and self.w.rnd.random() < 0.1:  # 답이 늦게 옴 (기한이 지날 만큼)
                 self.w.net.now += 73 * 3600
@@ -146,9 +150,12 @@ class World:
         self.depth, self.token, self.quiet, self.faults = 0, None, True, Counter()
         self.sent, self.old, self.reasons, self.withdrawn = {}, set(), {}, set()
         self.agents = {}            # 받는 사람의 에이전트 이름 → direct 면 토큰, 아니면 None
+        self.direct = set()         # direct 로 만든 적이 있는 이름 (폐기한 것도)
         self.posts, self.kept = {}, {}  # 글 → (보낸 쪽 에이전트|None, 요청) / 저장됐다고 답한 id → 시각
         self.given = {}             # id → relay 가 본문을 건넨 (기기 또는 주소, 회차) 순서대로
-        self.crashed, self.error = False, ""
+        self.crashed, self.error, self.was_cut = False, "", False
+        self.chose = set()          # 내 PC 에서 승인하겠다고 한 적이 있는 기기
+        self.lost_commit, self.no_retry = seed in LOST_COMMIT, seed in NO_RETRY
         # 시드마다 하는 일을 일부 빼서 남은 것끼리 더 자주 겹치게 함
         self.acts = [(n, w) for n, w in ACTS if w > 8 or self.rnd.random() < 0.6]
         connect = sqlite3.connect  # 끼어드는 일은 서버 스레드에서 돎 (그동안 이 스레드는 답을 기다림)
@@ -213,6 +220,16 @@ class World:
                     self.bad.append("PC 에서 승인하는데 공유 앱의 승인으로 배달함")
             return real_execute(sql, params)
         self.raw = real_execute
+        real_tx = net.relay.db.tx
+
+        @contextlib.contextmanager
+        def tx():
+            with real_tx():
+                yield
+            if self.lost_commit and self.fault("commit"):
+                self.log.append("커밋 응답 유실")
+                raise sqlite3.OperationalError("commit response lost")
+        mp.setattr(net.relay.db, "tx", tx)
         mp.setattr(net.relay.db, "execute", execute)
         real_approve = peer.approve
 
@@ -278,6 +295,7 @@ class World:
                 self.net.relay.revoke(who.user, "", who.device)
             for _ in range(2 * (how != "끊김")):
                 (self.net.relay.messages if who.agent else self.net.relay).rotate(who)
+            self.was_cut = path.startswith(GATED)
         except (sqlite3.OperationalError, relay_server.RelayError):
             pass
 
@@ -333,12 +351,22 @@ class World:
 
     def as_token(self, token, call):
         (before, self.token), who = (self.token, token), self.linked(token)
+        error, was_cut, self.was_cut = "", self.was_cut, False
         try:
             r = call()
+            error = "" if r else self.error
+        except slack_relay.RelayError as e:
+            error = e.code
+            raise
         finally:
             self.token = before
             if self.crashed:
                 self.server_restart()
+            refused, self.was_cut = not who or self.was_cut, was_cut
+            if refused and error not in ("", None, "internal", "unauthorized"):
+                self.bad.append(f"끊긴 토큰의 요청을 401 이 아니라 {error} 로 거절함")
+            if who and error == "unauthorized" and self.linked(token):
+                self.bad.append("통하는 토큰의 요청을 401 로 거절함")
         if r and not who:
             self.bad.append("끊긴 토큰의 요청을 받아들임")
         if not self.linked(token) and r.get("items"):
@@ -348,6 +376,8 @@ class World:
             if not info.get("id"):
                 continue
             given = self.given.setdefault(info["id"], [])
+            if not self.addressed(info, who):
+                self.bad.append("받을 사람·기기·주소가 아닌 곳에 건넴")
             if not info.get("local"):
                 if self.raw_one("SELECT state FROM agent_message WHERE id = ?", info["id"])[0] not in ("accepted", "working", "completed", "failed"):
                     self.bad.append("승인되지 않은 글을 건넴")
@@ -355,6 +385,16 @@ class World:
                     self.bad.append("공유 앱에서 승인한 글이 두 곳에 감")
             given.append((who, info.get("round")))
         return r
+
+    def addressed(self, info, who):
+        """보낸 요청에 적은 받는 쪽이 맞는지 (relay 가 적은 받는 쪽은 보지 않음)."""
+        body = next((b for _, b in self.posts.values() if b["id"] == info["id"]), {"to": UB})  # 없으면 /v1/send
+        agent = body.get("to_agent")
+        if agent in self.direct:
+            return who == f"{body['to']}/{agent}"
+        if info.get("local") and who not in self.chose:
+            return False
+        return self.raw_one("SELECT user_id FROM device WHERE id = ?", who) in ((body["to"],), None)  # None: 답이 오는 사이 끊김
 
     def http(self, token, method, path, body=None):
         if token == self.alice and not self.linked(token):
@@ -408,7 +448,10 @@ class World:
         text = self.new_text()
         self.sent[text] = None
         self.old.add(text)
-        self.http(self.alice, "POST", "/v1/send", {"to": UB, "text": text})
+        ext = self.http(self.alice, "POST", "/v1/send", {"to": UB, "text": text}).get("external_id", "")
+        if ext.startswith("m:"):  # PC 에서 승인할 글로 저장함 → 사라지면 안 됨
+            self.sent[text] = ext[2:]
+            self.kept[ext[2:]] = self.net.now
 
     def cancel(self):
         if self.posts:
@@ -495,6 +538,8 @@ class World:
 
     def place_local(self):
         pc = self.rnd.choice(self.pcs)
+        if pc.window != "shared":
+            self.chose.add(pc.device)
         if pc.window != "shared" and self.http(pc.token, "POST", "/v1/approval", {"place": "local"}):
             with pc.conn:
                 store.set_setting(pc.conn, relay_trust.APPROVAL, "local")
@@ -539,6 +584,8 @@ class World:
                 self.agents.pop(old, None)
         if r := self.http(pc.token, "POST", "/v1/agents", {"name": name, "kind": kind}):
             self.agents[name] = r.get("token")
+            if kind == "direct":
+                self.direct.add(name)
 
     def others_turn(self):
         """direct 에이전트와 보내는 사람의 PC 가 자기 대기열을 읽음."""
@@ -599,7 +646,7 @@ class World:
                 delivered[pc.name, text] += 1
         for text in self.sent:
             row = self.row(text)
-            if text in self.old and not row:  # /v1/send 를 공유 앱에서 승인: 연결된 PC 모두가 받는 기존 규칙
+            if text in self.old and not row and self.sent[text] not in self.kept:  # /v1/send 를 공유 앱에서 승인: 연결된 PC 모두가 받는 기존 규칙
                 assert max(delivered["A", text], delivered["B", text]) <= 1
                 continue
             if delivered[text] > 1:
@@ -657,6 +704,7 @@ class World:
             self.others_turn()
             if any(d not in mine for d, in self.raw("SELECT device FROM agent_message WHERE state = 'held' AND place = 'local'").fetchall()):
                 pc = self.rnd.choice(self.pcs)
+                self.chose.add(pc.device)
                 assert self.http(pc.token, "POST", "/v1/approval", {"place": "local"})
                 with pc.conn:
                     store.set_setting(pc.conn, relay_trust.APPROVAL, "local")
@@ -687,6 +735,24 @@ class World:
                 self.bad.append("승인했는데 전달 안 됨")
         self.check()
 
+    def finish_silent(self):
+        """아무도 답하지 않고 보낸 쪽도 다시 보내지 않은 채 기한이 지남 → 모두 닫히고 보낸 사람마다 알림이 한 번 감."""
+        self.quiet = True
+        waiting = self.raw("SELECT id, from_trust, from_user FROM agent_message WHERE state = 'held'").fetchall()
+        old = [json.loads(d)["text"] for d, in self.raw("SELECT data FROM hold").fetchall()]
+        self.net.now += 3 * DAY + 1
+        seen = len(self.net.slack.posts)
+        self.http(self.alice, "GET", "/v1/inbox")
+        told = [(channel, text) for channel, text, _ in self.net.slack.posts[seen:]]
+        for mid, trust, sender in waiting:
+            if self.raw_one("SELECT state FROM agent_message WHERE id = ?", mid) != ("declined",):
+                self.bad.append("기한이 지났는데 안 닫힘")
+            if sum(c == f"D{sender}" and mid[:8] in t and "받지 않음" in t for c, t in told) != (trust != "agent"):
+                self.bad.append("만료를 보낸 사람에게 한 번 알리지 않음")
+        if self.raw_one("SELECT 1 FROM hold") or any(sum(c == f"D{UA}" and text in t for c, t in told) != 1 for text in old):
+            self.bad.append("/v1/send 만료를 닫고 한 번 알리지 않음")
+        self.check()
+
     def keeps_until(self, mid):
         """승인된 글을 받을 수 있는 기한: 공유 앱에서 승인했으면 대기열에 24시간, PC 에서 승인했으면 글의 기한(3일)까지."""
         decided, expires, place = self.raw_one("SELECT decided_at, expires_at, place FROM agent_message WHERE id = ?", mid)
@@ -706,7 +772,7 @@ class World:
         for _ in range(STEPS):
             self.act()
             self.check()
-        self.finish()
+        self.finish_silent() if self.no_retry else self.finish()
         threading.Thread(target=lambda: (self.net.httpd.shutdown(), self.net.httpd.server_close())).start()  # 끝나길 0.5초씩 기다리지 않음
         for pc in self.pcs:
             pc.conn.close()
@@ -720,7 +786,7 @@ ACTS = [("send", 11), ("send_old", 4), ("resend", 3), ("cancel", 2), ("shared_bu
 
 @pytest.mark.parametrize("batch", range(6))
 def test_rules_hold_in_any_order(batch, tmp_path, monkeypatch):
-    for seed in SEEDS[batch::6]:
+    for seed in [*SEEDS, *LOST_COMMIT, *NO_RETRY][batch::6]:
         path = tmp_path / str(seed)
         path.mkdir()
         with monkeypatch.context() as mp:
