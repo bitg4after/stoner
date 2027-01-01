@@ -33,6 +33,9 @@ _EN = {
     "  질문 #{id} · 보낸 때 {ago} · PENDING 메모 {memos}": "  question #{id} · sent {ago} · pending memo {memos}",
     "깨운 뒤 다시 확인하기까지 기다리는 초": "seconds to wait after a wake attempt before checking again",
     "두 번 깨워도 안 가져가면 알리기까지 더 기다리는 초": "extra seconds after the second wake before alerting",
+    "herdr 에 띄운 작업 세션이 이만큼 지나도 시작하지 않았으면 cmux 로 한 번 다시 띄움 (초, 0 이면 끔, launchcheck.py)":
+        "start a worker once more in cmux when it has not begun this long after its launch in herdr (seconds, 0 turns it "
+        "off, launchcheck.py)",
     "띄운 작업 세션이 이만큼 지나도 첫 지시를 받지 못하면 한 번 알림 — 시작 창에 멈춤 등 (초, 0 이면 끔, unstarted.py)":
         "alert once when a session stoner started has not received its first prompt after this long, for example because it is "
         "stuck at a startup dialog (seconds, 0 turns it off, unstarted.py)",
@@ -111,6 +114,8 @@ SETTINGS = {
     "watchdog_busy_sec": (60.0, "최근 hook 활동이 이 안이면 바쁜 세션으로 보고 판정 안 함 (초)"),
     "watchdog_app_wake_sec": (300.0, "살아 있는 Claude 세션이 안 가져가면 사용자에게 알리기 전에 dispatcher 에게 앱으로 깨워 "
                                      "달라고 하고 기다리는 초 (0 이면 바로 알림)"),
+    "watchdog_launch_sec": (30.0, "herdr 에 띄운 작업 세션이 이만큼 지나도 시작하지 않았으면 cmux 로 한 번 다시 띄움 (초, 0 이면 끔, "
+                                  "launchcheck.py)"),
     "watchdog_unstarted_sec": (180.0, "띄운 작업 세션이 이만큼 지나도 첫 지시를 받지 못하면 한 번 알림 — 시작 창에 멈춤 등 "
                                       "(초, 0 이면 끔, unstarted.py)"),
     "watchdog_prompt_sec": (300.0, "확인 창(권한·질문)이 이만큼 열려 있으면 채널에 한 번 알림 — hook 기록 또는 화면 감지 "

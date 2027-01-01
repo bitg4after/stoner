@@ -2031,7 +2031,7 @@ def test_failed_tab_ends_the_launch_window_early(conn, monkeypatch):
     launch = lambda c, sid, cwd, title: started.append(sid)  # noqa: E731
     fake.alive_set.discard(WORK)
     lease_failover.check(conn, clock.wall + 5, alive=fake.alive, wake=fake.wake, launch=launch)
-    monkeypatch.setattr(ingress, "launch_error", lambda sid, wait=0: "no server" if sid == started[0] else None)
+    monkeypatch.setattr(ingress, "launch_error", lambda sid, wait=0, keep=False: "no server" if sid == started[0] else None)
     done = lease_failover.check(conn, clock.wall + 8, alive=fake.alive, wake=fake.wake, launch=launch)
     assert (tid, 1, "launch-failed") in done and len(started) == 1
 

@@ -397,15 +397,16 @@ def _prepare_launch(conn, task_id: int, now: float):
         raise LaunchUnavailable(str(e)) from e
 
 
-def _check_launcher(conn, task_id: int, epoch: int, now: float) -> None:
-    """터미널 도구가 꺼져 있으면 시도 횟수를 쓰지 않고 다음 회차에 다시 봄 (켜지면 바로 이어감). 트랜잭션 밖에서, 띄울 차례일 때만 물음."""
+def _check_launcher(conn, task_id: int, epoch: int, now: float) -> tuple[str, str] | None:
+    """터미널 도구가 꺼져 있으면 시도 횟수를 쓰지 않고 다음 회차에 다시 봄 (켜지면 바로 이어감). 트랜잭션 밖에서, 띄울 차례일 때만 물음.
+    (띄울 틀, 정한 도구 대신 고른 까닭). 물을 때가 아니면 None."""
     from stoner import ingress
     attempt = conn.execute("SELECT attempts, launch_id, retry_at FROM assignment_launch_attempt WHERE task_id = ? AND epoch = ?",
                            (task_id, epoch)).fetchone()
     if attempt and (attempt[0] >= MAX_ATTEMPTS or attempt[1] or now < attempt[2]):
         return
     try:
-        ingress.require_launcher(ingress.work_template(conn))
+        return ingress.worker_launcher(ingress.work_template(conn))
     except ValueError:  # 띄울 도구가 정해지지 않음: _prepare_launch 가 다른 이유와 함께 판단함
         return
     except OSError as e:
@@ -437,9 +438,13 @@ def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
     ingress.spawn(template, sid, cwd, prompt, name=title, workspace=lanes.spawn_workspace(conn), profile=profile)
 
 
-def _launch_error(launch_id: str) -> str | None:
-    from stoner import ingress
-    return ingress.launch_error(launch_id)
+def _launch_error(conn, launch_id: str, now: float) -> str | None:
+    """탭을 만들지 못했고 다른 도구로도 다시 띄우지 못했으면 그 까닭."""
+    from stoner import ingress, launchcheck
+    if launchcheck.reason(conn, launch_id):  # 이미 다시 띄운 것: 그 도구도 실패했으면 끝
+        return ingress.launch_error(launch_id)
+    error = ingress.launch_error(launch_id, keep=True)
+    return error and launchcheck.retry(conn, launch_id, error, now)
 
 
 def _dispatcher(conn) -> str | None:
@@ -447,11 +452,11 @@ def _dispatcher(conn) -> str | None:
     return store.resolve_session(conn, row[0]) if row else None
 
 
-def _tell_dispatcher(conn, text: str, now: float) -> bool:
+def _tell_dispatcher(conn, text: str, now: float, priority: str = "normal") -> bool:
     disp = _dispatcher(conn)
     if not disp:
         return False
-    mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, body=text, now=now)
+    mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, body=text, now=now, priority=priority)
     return True
 
 
@@ -615,6 +620,24 @@ def _fail_attempt(conn, launch_id: str, now: float, *, rejected: bool = False) -
     return row is not None
 
 
+def launch_failed(conn, launch_id: str, why: str | None, now: float) -> bool:
+    """이어받을 세션의 기동 시도를 끝내고 다음 시도를 잡음. why: 시작하지 못한 것이 확실한 까닭 (기다리는 시간만 지났으면 None).
+    다른 도구로도 안 떴으면(launchcheck) 첫 번에 dispatcher 를 깨워 말하고, 그 뒤는 MAX_ATTEMPTS 에 닿았을 때 후보 알림으로 말함."""
+    from stoner import launchcheck
+    with conn:
+        assignment.begin(conn)
+        row = conn.execute("SELECT task_id, attempts FROM assignment_launch_attempt WHERE launch_id = ?", (launch_id,)).fetchone()
+        if not row or not _fail_attempt(conn, launch_id, now):
+            return False
+        if why is None:
+            return True
+        conn.execute("UPDATE spawned_work SET closed_at = ? WHERE session_id = ?", (now, launch_id))
+        if row[1] == 1 and launchcheck.reason(conn, launch_id):
+            _tell_dispatcher(conn, launchcheck.t("⚠️ 할 일 #{task} 을 이어받을 세션이 시작하지 않음: {why} → 잠시 뒤 다시 시도함",
+                                                 task=row[0], why=why), now, priority="wake")
+    return True
+
+
 def _forward_held_results(conn, task_id: int, epoch: int, owner: str, now: float) -> None:
     for sender, body in conn.execute("SELECT session_id, body FROM held_reply WHERE task_id = ? AND epoch = ? "
                                      "ORDER BY held_at, rowid", (task_id, epoch)):
@@ -679,10 +702,9 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
 def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, launch, reason: str,
             log=lambda *_: None, expect: tuple | None = None, generation: str | None = None) -> str | None:
     """Reserve one attempt for the current epoch, leaving its owner in place until the worker registers."""
-    from stoner import tabs
+    from stoner import ingress, launchcheck, tabs
     new = str(uuid.uuid4())
-    if launch is None:
-        _check_launcher(conn, task_id, epoch, now)
+    chosen = _check_launcher(conn, task_id, epoch, now) if launch is None else None
     with conn:
         assignment.begin(conn)
         last = assignment.latest(conn, task_id)
@@ -696,6 +718,8 @@ def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, l
         if attempt and (attempt[0] >= MAX_ATTEMPTS or attempt[1] or now < attempt[2]):
             return None
         prepared = _prepare_launch(conn, task_id, now) if launch is None else None
+        if prepared and chosen:
+            prepared = (chosen[0], prepared[1])
         engine = prepared[1].engine if prepared else _engine(conn, task_id)
         if engine is None:
             raise LaunchUnavailable(t("이전 배정의 엔진을 확인할 수 없음"))
@@ -714,7 +738,9 @@ def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, l
         if engine == "codex":
             store.reserve_codex_launch(conn, new, cwd, now)
         tabs.record_work(conn, new, now, title, launch_expires_at=deadline if engine == "codex" else None,
-                         engine=engine, cwd=cwd)
+                         engine=engine, cwd=cwd, launcher=ingress.work_tool(prepared[0]) if prepared else None)
+        if chosen and chosen[1]:
+            launchcheck.record(conn, new, chosen[1], now)
     try:
         if prepared is None:
             launch(conn, new, cwd, title)
@@ -870,13 +896,10 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                 assignment.pause_lease(conn, row.task_id, row.epoch, row.wait, now)
                 row.lease_until = assignment._lease_of(conn, row.task_id, row.epoch)
         if on and row.launch and (pending := row.launch[1]):
-            if now <= row.launch[2] and not (error := _launch_error(pending)):
+            if now <= row.launch[2] and not (error := _launch_error(conn, pending, now)):
                 done.append((row.task_id, row.epoch, "launch-pending"))
                 continue
-            with conn:
-                assignment.begin(conn)
-                failed = _fail_attempt(conn, pending, now)
-            if not failed:
+            if not launch_failed(conn, pending, error if now <= row.launch[2] else None, now):
                 continue
             if now <= row.launch[2]:
                 log(f"lease failover: task #{row.task_id} epoch {row.epoch}: {error}")

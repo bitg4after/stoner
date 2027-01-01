@@ -96,7 +96,7 @@ def test_expired_request_is_never_presented(env, monkeypatch):  # noqa: F811
 
 def test_approved_launch_without_a_tab_is_not_called_launched(env, launcher, monkeypatch):  # noqa: F811
     """전에는 탭을 못 만들어도 "🚀 새 작업 세션 띄움" 이라고 해서, 승인한 사람도 dispatcher 도 일이 시작된 줄 알았음."""
-    monkeypatch.setattr(ingress, "launch_error", lambda sid, wait=0: "no herdr server is running")
+    monkeypatch.setattr(ingress, "launch_error", lambda sid, wait=0, keep=False: "no herdr server is running")
     with env.conn:
         store.revive_session(env.conn, "disp", os.getpid())  # 확인된 dispatcher 라야 할 일이 생김
     mid = _approved_launch_handoff(env, monkeypatch)
