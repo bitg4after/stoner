@@ -573,3 +573,21 @@ def test_a_double_press_on_a_card_starts_nothing_in_its_pane(board, touch):
         expect(phone.locator("#board-pane .moving")).to_contain_text("Finishing the task.")
     finally:
         context.close()
+
+
+def test_words_to_a_finished_worker_say_that_it_was_not_woken(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    conn, _ = seeded
+    sid = "01955555-2222-7777-9888-123456789000"
+    with conn:
+        store.insert_session(conn, sid, "codex", None, [], "/work", None, time.time())
+        conn.execute("INSERT INTO spawned_work(session_id, spawned_at) VALUES(?, ?)", (sid, time.time() - 600))
+        conn.execute("INSERT INTO session_wait(session_id, since, reason) VALUES(?, ?, 'permission')", (sid, time.time() - 300))
+    _open(page)
+    _card(page, "session:" + sid).locator(".open").click()
+    field = page.locator("#reply-body")
+    field.fill("지난번 작업은 어디까지 했는지 알려 주세요, 급하지 않습니다")
+    field.press("Enter")
+    expect(page.locator("#reply-status")).to_contain_text(re.compile("깨우지 않았습니다|was not woken"))
+    expect(field).to_have_value("")
+    assert conn.execute("SELECT priority FROM message WHERE to_value=? AND sender='user'", (sid,)).fetchone() == ("normal",)

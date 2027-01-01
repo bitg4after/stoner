@@ -8,7 +8,7 @@ const conversation = (() => {
       claudeInput: "Claude에 입력됨", privateInput: "민감한 값이 포함돼 직접 입력할 수 없음",
       unavailableInput: "직접 입력을 시작하지 못함. ‘작업에 전달’ 선택 가능", changedInput: "대화 대상이 바뀜. 작업과 초안 확인 필요",
       steps: n => "도구 사용 " + n + "건", shared: "여러 작업이 같은 세션을 사용 중. 터미널 대화에 다른 작업이 포함될 수 있음",
-      replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말", notAnswer: "위 질문의 답으로 가지 않습니다.", sentBeside: "말을 보냈습니다. 위 질문은 아직 답을 기다립니다.",
+      replyLabel: name => name + "에게 답변", replyHint: "이 질문에 대한 답변을 입력하세요", chatHint: "세션에 보낼 메시지를 입력하세요", aside: "질문과 별개로 할 말", notAnswer: "위 질문의 답으로 가지 않습니다.", sentBeside: "말을 보냈습니다. 위 질문은 아직 답을 기다립니다.", keptQuiet: "기록만 했습니다. 일이 끝난 세션이라 깨우지 않았습니다.",
       closedQuestion: "요청이 닫히거나 교체됐습니다.", changes: n => "요청 이후 최근 활동 " + n + "건",
       checkDelivery: "전달 여부를 알 수 없습니다. 다시 보내기 전에 세션을 확인하세요.",
       answer: "질문에 글로 답장", choiceApart: "여기 쓴 글은 메시지로 갑니다. 답은 위 보기에서 고르세요.", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "지금 일 다음에 하기", queued: "지금 일이 끝나면 시작",
@@ -37,7 +37,7 @@ const conversation = (() => {
       claudeInput: "Submitted to Claude", privateInput: "Direct input cannot include sensitive values.",
       unavailableInput: "Could not start direct input. You can choose Send via Stoner.", changedInput: "The target changed. Check the task and draft.",
       steps: n => n + (n === 1 ? " tool call" : " tool calls"), shared: "This session has several tasks. Terminal messages may include other work.",
-      replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it", notAnswer: "This does not answer the question above.", sentBeside: "Sent. The question above still waits for an answer.",
+      replyLabel: name => "Answer " + name, replyHint: "Type your answer to this question", chatHint: "Write a message to this session", aside: "Something else to tell it", notAnswer: "This does not answer the question above.", sentBeside: "Sent. The question above still waits for an answer.", keptQuiet: "Saved only. This session has finished its work, so it was not woken.",
       closedQuestion: "The request was closed or replaced.", changes: n => "Recent activity since this request (" + n + ")",
       checkDelivery: "Delivery is uncertain. Check the session before sending again.",
       answer: "Type an answer", choiceApart: "Text here goes as a message. Pick the answer above.", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Add to the current work", queue: "Do after the current work", queued: "Starts after the current work",
@@ -738,10 +738,10 @@ const conversation = (() => {
         draft.body = "";
         draft.prompted = draft.sure = false;
         draft.quote = draft.request = draft.signature = draft.suggestion = null;
-        draft.savedId = result.id;
+        draft.savedId = result.resting ? null : result.id;  // its own line stays: nobody is about to read this
         atEnd = true;  // the next refresh shows what was just sent
-        if (personal && !row.managed && draft.mode !== "note") draft.until = Date.now() + 45000;
-        draft.feedback = row.managed ? text()[draft.mode === "answer" ? "decided" : draft.mode === "queue" ? "queued" : "waiting"] : `#${result.id} · ${text().saved}`;
+        if (personal && !row.managed && draft.mode !== "note" && !result.resting) draft.until = Date.now() + 45000;
+        draft.feedback = result.resting ? text().keptQuiet : row.managed ? text()[draft.mode === "answer" ? "decided" : draft.mode === "queue" ? "queued" : "waiting"] : `#${result.id} · ${text().saved}`;
         if (responding) {
           draft.answered = true;
           if (row.managed || payload.waitSince == null) responseNotice(draft.response.title + " · " + draft.feedback);

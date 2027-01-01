@@ -559,10 +559,13 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     db = store.db_path().absolute()
     store.refuse_real_db_in_tests(db)
     with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=0.4)) as conn, conn:
+        if session and session[2] == "input" and conn.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION:
+            from stoner import codextab
+            codextab.closed(conn, session[1])  # it reads tabs and processes: remembered here, outside the write lock
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
-        now = time.time()
+        now, resting = time.time(), False
         if board:
             return _board_order(conn, payload)
         if session and session[2] == "input":
@@ -596,6 +599,9 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
                                    lambda receipt: top_dispatch.send(conn, payload, now, receipt), True)
         elif view == "messages":
             saved, wake = _message(conn, payload, now, request_id)
+            # Kept without waking a finished worker (top_message.rests). Read from the message, so that a retry says the same.
+            resting = payload.get("mode", "send") == "send" and conn.execute(
+                "SELECT priority FROM message WHERE id=?", (saved,)).fetchone()[0] == "normal"
         else:
             return _setting(conn, payload)
     if answers:
@@ -606,4 +612,4 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
         return {"id": saved, "topic": payload["topic"] or "d:" + saved}
     if view == "messages" and wake:
         adapters.deliver_later(payload["to"])
-    return {"id": str(saved)}
+    return {"id": str(saved), **({"resting": True} if resting else {})}

@@ -88,7 +88,7 @@ def codex_notice(conn, wt, monkeypatch):
     def notice() -> str:
         with conn:
             assert adapters.push(conn, time.time(), {}) == [("x1", adapters.t("codex queue 로 전달"))]  # 언어 설정 따름
-        return calls[0][5]
+        return calls[0][4].removeprefix("--message=")
     return notice
 
 

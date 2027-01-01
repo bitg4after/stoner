@@ -1038,7 +1038,7 @@ def _run_row(conn, now, request, writable):
 
 def can_input(conn, sid, now):
     """An agent prompt belongs to a thread. Only an unambiguous, live task can use it."""
-    from stoner import adapters, guard
+    from stoner import adapters, codextab, guard
     if not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", sid):
         return False
     if (conn.execute("SELECT count(*), min(state) FROM task WHERE owner=? AND done_at IS NULL", (sid,)).fetchone()
@@ -1047,7 +1047,7 @@ def can_input(conn, sid, now):
         return False
     agent = top_message.live(conn, sid)
     if agent == ("codex",):
-        return bool(adapters.codex_cli())
+        return bool(adapters.codex_cli()) and not codextab.closed(conn, sid)  # it would go on where no tab shows it
     return agent == ("claude",) and store.session_in_herdr(conn, sid) and bool(shutil.which("herdr"))
 
 
@@ -1060,7 +1060,7 @@ def asking(conn, sid, now) -> bool:
 
 def _responses(conn, now, _root, *, writable=False):
     """Join by session, then count actual requests before any list limits. No approval authority here."""
-    from stoner import remote
+    from stoner import codextab, remote
     labels = {"permission": "권한", "choice": "선택", "question": "질문", "reply": "답장"}
     rows = []
     for sid, title, role, agent, pid, since, reason in conn.execute(
@@ -1072,6 +1072,10 @@ def _responses(conn, now, _root, *, writable=False):
         (now - max(remote.ttl(conn), remote.QUESTION_TTL),),
     ):
         if agent != "codex" and pid and not store._alive(pid):
+            continue
+        # Nobody can answer a finished session whose tab is closed. /pending leaves it out by the same rule.
+        if (agent == "codex" and reason == "permission" and not remote.waits_on_channel(conn, sid, since)
+                and not tasks.unfinished(conn, sid, now) and codextab.closed(conn, sid)):
             continue
         name = top.session_name(title, role)
         _, _, owned = _session_now(conn, sid, now)

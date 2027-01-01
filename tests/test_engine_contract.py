@@ -359,7 +359,7 @@ def test_shadow_wake_matches_what_push_sends(legacy, monkeypatch, route):
     assert shadow["envelope"]["operation"] == "wake" and shadow["envelope"]["contract"] == ec.CONTRACT
     with conn:
         adapters.push(conn, now, herdr=herdr)
-    assert len(calls) == 1 and calls[0][-1 if route != "codex-queue" else 5] == shadow["notice"]
+    assert len(calls) == 1 and (calls[0][4].removeprefix("--message=") if route == "codex-queue" else calls[0][-1]) == shadow["notice"]
 
 
 def test_shadow_wake_for_claude_names_rewake_and_the_hook_messages(legacy):
