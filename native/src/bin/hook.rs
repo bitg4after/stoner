@@ -1551,6 +1551,20 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     if bypass && tool.is_none() {
         return Err(Fail::Delegate);
     }
+    // Top 버튼 승인이 켜진 동안 다른 탭에 키를 넣는 명령(Bash·Monitor)은 Python 이 거부 (guard._types_into_terminal):
+    // 권한 생략 세션과, 권한 모드와 상관없이 dispatcher
+    if let (Some("Bash" | "Monitor"), Some(Value::String(command))) =
+        (tool, payload.get("tool_input").and_then(|t| t.get("command")))
+    {
+        let lower = command.replace("\\\n", "").to_lowercase();
+        if TERMINALS.iter().any(|t| lower.contains(t)) {
+            let conn = db::open()?;
+            let button = db::get_setting(&conn, "run_top_approve")?.is_some_and(|v| v.trim().eq_ignore_ascii_case("button"));
+            if button && (bypass || mailbox::is_dispatcher(&conn, session_id)?) {
+                return Err(Fail::Delegate);
+            }
+        }
+    }
     // 권한 생략이 아닌 세션의 Bash 아닌 도구: guard.check 가 판정에 쓰는 것은 보호 표시·같은 종류 허용뿐 (자기 보호·읽기 빠른
     // 허용·판정 표·범위 승인은 Bash 만, 일상 MCP 는 위에서 넘김) → stoner 글자·데이터 폴더 경로가 있어도 Python 을 부르지 않음
     if !bypass && tool != Some("Bash") {
@@ -1868,6 +1882,8 @@ const BYPASS_PYTHON_ONLY: [&str; 62] = [
     "kubectl", "op", "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
     "function", "select", "coproc", ".", "trap", "alias", "builtin", "enable", "let", "popd", "[[", "noglob",
 ];
+// guard._TERM_INPUT 의 프로그램: 다른 탭에 키를 넣을 수 있음. Top 버튼 승인(run_top_approve)이 켜졌는지는 Python 이 봄
+const TERMINALS: [&str; 5] = ["herdr", "cmux", "tmux", "screen", "orca"];
 // guard_bypass._ALL_ARGS · _GIT_READ
 const ALL_ARGS: [&str; 11] =
     ["rm", "rmdir", "unlink", "shred", "touch", "truncate", "chmod", "chown", "chgrp", "mkdir", "tee"];
@@ -2061,6 +2077,13 @@ fn bash_bypass_allows(command: &str, payload_cwd: &str, resolved: &[String], ctx
     };
     // 모든 낱말(옵션 값 포함)을 비밀값 이름·보호 폴더로 봄 (Python 은 경로처럼 보이는 낱말만 — 더 넓게 넘김)
     for c in &commands {
+        // 이름 자리만이 아니라 모든 낱말: `arch cmux send …` 처럼 앞에 다른 명령이 붙어도 넘김
+        if c.words.iter().any(|w| {
+            let name = w.rsplit('/').next().unwrap_or(w);
+            TERMINALS.iter().any(|t| name.eq_ignore_ascii_case(t))
+        }) {
+            return false;
+        }
         for w in c.words.iter().chain(&c.outs).chain(&c.ins) {
             let value = if w.starts_with('-') { w.split_once('=').map_or(w.as_str(), |x| x.1) } else { w };
             for cand in [w.as_str(), value] {

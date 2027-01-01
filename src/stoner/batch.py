@@ -385,6 +385,8 @@ def _advance(conn, ch, now: float, log) -> None:
             continue
         with conn:
             why = userrun.begin(conn, pin, pin.channel, pin.thread_ref, approver, ext, now, via="batch", batch=batch_id)
+            if why:  # 줄에서 빠졌는데 아직 열려 있으면 다시 승인을 기다리는 것 → Top 에 '차례 대기' 로 남지 않게
+                conn.execute("UPDATE user_run SET approved_at = NULL WHERE id = ? AND state = 'announced'", (run_id,))
             conn.execute("INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "
                          "VALUES (?, NULL, 'approval_batch', ?, ?, 'listen')",
                          (now, f"batch {batch_id} run {run_id}: {why or 'started'}"[:200],

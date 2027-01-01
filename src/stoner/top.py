@@ -139,7 +139,7 @@ _EN = {
     "→ 계보 미리보기": "→ lineage preview", "Enter 상세": "Enter details", "↑↓ 계보 줄": "↑↓ lineage lines",
     "PgUp/PgDn 한 화면": "PgUp/PgDn one screen",
     "→/Enter 메시지 상세": "→/Enter message details", "← 목록으로": "← back to list",
-    "계보 · {who}": "Lineage · {who}", "t 계보": "t lineage", "x 거부": "x deny", "Enter 메시지 상세": "Enter message details",
+    "계보 · {who}": "Lineage · {who}", "t 계보": "t lineage", "x 거부": "x deny", "a 승인": "a approve", "Enter 메시지 상세": "Enter message details",
     "답": "reply", "근거": "ref", "채널": "chan", "결과": "result",
     "{channel} 원문": "{channel} original", "{channel} 원문 (전달됨)": "{channel} original (forwarded)",
     "사용자 터미널": "user terminal", "… {n}개 더": "… {n} more", "계보 없음": "no lineage",
@@ -1157,12 +1157,14 @@ WORK_CHANGE_EVENTS = ("jira_status_changed", "pr_opened", "pr_merged", "pr_close
                       "worktree_removed", "worktree_gc")
 # 이벤트 대상자 (설계 8.2). 서로 겹치지 않는 넷: 사용자 > 에이전트 > 변경 > 시스템 순으로 먼저 맞는 쪽.
 # 사용자: 채널에서 사용자가 승인·거부했거나(payload approved_by·decided_by) stoner listen 이 채널 쪽에서 남긴 것.
+# Top 버튼으로 승인된 실행(approved_by = top:button)은 누가 눌렀는지 모르므로 사용자로 치지 않음.
 # 에이전트: 세션이 등록한 실행 요청·작업 요청. 변경: Jira·PR·worktree. 시스템: 나머지 (sync 알림 등)
 EVENT_CLASS_LABELS = {"user": ("사용자", "accent"), "agent": ("에이전트", "accent"), "change": ("변경", "accent"),
                       "system": ("시스템", "muted")}
 REQUEST_EVENTS = ("user_run", "operation_request")
-_EVENT_USER_SQL = (f"(source = 'listen' OR {lineage._json_key('approved_by')} IS NOT NULL "
-                   f"OR {lineage._json_key('decided_by')} IS NOT NULL)")
+UNCONFIRMED = "top:button"
+_EVENT_USER_SQL = (f"(COALESCE({lineage._json_key('approved_by')}, '') <> '{UNCONFIRMED}' AND (source = 'listen' "
+                   f"OR {lineage._json_key('approved_by')} IS NOT NULL OR {lineage._json_key('decided_by')} IS NOT NULL))")
 
 
 def _in(values) -> str:
@@ -1171,7 +1173,7 @@ def _in(values) -> str:
 
 def event_audience(kind: str, source: str, payload: str | None) -> str:
     p = lineage._payload(payload)
-    if source == "listen" or p.get("approved_by") is not None or p.get("decided_by") is not None:
+    if p.get("approved_by") != UNCONFIRMED and (source == "listen" or p.get("approved_by") is not None or p.get("decided_by") is not None):
         return "user"
     if kind in REQUEST_EVENTS:
         return "agent"
@@ -2441,7 +2443,7 @@ class App:
         self.orca: dict = {}  # 세션 ID → Orca 터미널 handle (세션 상세를 열 때 조회)
         self.detail_w = 0  # 상세 화면 본문 칸 폭 (그릴 때 정해짐, 메모 본문 접기에 씀)
         self.compose: dict | None = None  # 보내기 입력창 {sid, text, mode}
-        self.run_deny: tuple[str, float] | None = None  # 실행 요청 상세에서 x 를 한 번 누름 (요청 ID, 시각)
+        self.run_armed: tuple | None = None  # 실행 요청 상세에서 a·x 를 한 번 누름 (키, 요청 ID, 화면의 sha256, 시각)
         self.draft_times, self.writing_since, self.told_closed = {}, 0.0, ("", 0.0)
         self.drafts = {}  # process-local, keyed by destination and assignment, never persisted
         self.kitty = False  # 터미널에 kitty 키보드 프로토콜을 켜 둔 상태인지
@@ -3555,7 +3557,7 @@ class App:
                 "prod" if line and line.ref == PROD_PR else (line.kind if line else None)) or \
                 {"session": [t("g pane 이동"), t("c ID 복사")], "unit": [t("g 티켓 열기"), t("c URL 복사"), t("n 새 메모")],
                  "memo": [t("e 고치기"), t("x 끝냄·되돌림"), t("t 계보")], "message": [t("t 계보")],
-                 "event": [t("t 계보")], "run": [t("x 거부")]}.get(
+                 "event": [t("t 계보")], "run": [t("a 승인"), t("x 거부")]}.get(
                     self.detail[2], [])
             reply = [t("m 답장")] if self.detail[2] in ("task", "session", "message") else []
             return [t("Esc 뒤로"), *reply, t("↑↓ 이동"), t("PgUp/PgDn 구역 이동"), t("Home/End 처음/끝"), *extra, t("q 종료")]

@@ -567,13 +567,20 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
         path = "/api/memos"
     match = re.fullmatch(r"/api/(tasks|memos|messages|settings|dispatcher)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
     board = path == "/api/board/order"
-    run = re.fullmatch(r"/api/runs/([0-9a-f]{6})/deny", path)
+    run = re.fullmatch(r"/api/runs/([0-9a-f]{6})/(deny|approve)", path)
     if not match and not session and not board and not run:
         raise Rejected(404, "missingRow")
     view, row_id, state_route = match.groups() if match else ("sessions", None, None)
     if (view == "tasks" and row_id is None) or (view in ("messages", "settings", "dispatcher") and row_id) or (state_route and view != "tasks"):
         raise Rejected(404, "missingRow")
     ref = int(row_id) if row_id else None
+    if run and run[2] == "approve":  # listen 이 판정하고 실행함 (top_approve). DB 쓰기 잠금 밖에서
+        from stoner import top_approve, top_web_data
+        if payload.keys() != {"sha256"} or not isinstance(payload["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", payload["sha256"]):
+            raise ValueError
+        with closing(store.connect_readonly(timeout=0.4)) as conn, i18n.using_language(top_web_data.language(conn)):
+            asked, said = top_approve.request(run[1], payload["sha256"], "web")
+        return {"id": run[1], "asked": asked, "result": said}
     db = store.db_path().absolute()
     store.refuse_real_db_in_tests(db)
     with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=0.4)) as conn, conn:
@@ -584,7 +591,7 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
         now, resting = time.time(), False
-        if run:  # 거부만. 승인은 승인 전용 대화에서 (top_run)
+        if run:  # 거부 (top_run)
             from stoner import top_run, top_web_data
             if payload:
                 raise ValueError

@@ -76,7 +76,7 @@ GROUPS = (
                               "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "remote_via_dispatcher", "remote_relay_max_sec",
                               "remote_dispatcher_danger_detail",
                               "run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_batch_window_sec",
-                              "run_ttl_sec", "run_timeout_sec", "run_buttons", "run_ai_explain", "run_explain_command")),
+                              "run_ttl_sec", "run_timeout_sec", "run_buttons", "run_top_approve", "run_ai_explain", "run_explain_command")),
     ("guard", "권한 판정", (guard.FAST_READ, guard.EVALUATOR, guard_exception.SETTING, "scope_matching",
                          "guard.push_merge", "guard.release", "guard.stoner_query_read", "capability_routing",
                          "capability_routing_explicit", "approval_gate_window_days")),

@@ -53,7 +53,7 @@ WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principl
 # bug_repo: 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감. 폴더 목록 두 개: 권한 생략·추가 작업 루트
 WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs", "trusted_roots")
 WATCHED_SETTINGS += ("run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_ttl_sec", "run_timeout_sec", "run_batch_window_sec",
-                     "run_buttons", "run_ai_explain", "run_explain_command")
+                     "run_buttons", "run_top_approve", "run_ai_explain", "run_explain_command")
 
 _EN = {
     "{key}: JSON 목록 형식이 아님": "{key}: not a JSON list",
@@ -3158,6 +3158,8 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     works = threading.Thread(target=workapprove.serve, args=(stop, _log), daemon=True)  # 훅 → 범위 확인
     from stoner import hookdecide  # PreToolUse 원격 답: 답은 이 listen 메모리에만
     decides = threading.Thread(target=hookdecide.serve, args=(stop, _log), daemon=True)  # 훅 ↔ 채널·웹 답
+    from stoner import top_approve  # Top → listen 승인 신호: listen 이 이 Mac 의 인증 창으로 확인
+    approves = threading.Thread(target=top_approve.serve, args=(stop, _log), daemon=True)
     backoff = 1
     heartbeat_at = None
     upgraded = _upgrade_watch()  # brew upgrade 뒤 옛 코드로 계속 돌지 않게 (받은 말은 커서와 함께 적재된 뒤라 잃지 않음)
@@ -3167,6 +3169,7 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         exceptions.start()
         works.start()
         decides.start()
+        approves.start()
         if lane:
             _log(t("에이전트 선로 시작: relay"))
             threading.Thread(target=_lane_loop, args=(stop, wake), daemon=True).start()
