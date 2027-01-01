@@ -28,6 +28,7 @@ t = i18n.translator(_EN)
 KIND = "relaunch"                    # watchdog 기록: 세션마다 한 번. tried = 처음 도구에서 안 뜬 까닭
 SETTING = "watchdog_launch_sec"
 GIVE_UP_SEC = 180.0                  # 대신 띄울 도구도 못 쓰면 첫 탭이 늦게라도 뜨기를 이만큼까지 기다림
+MARK_SEC = 600.0                     # herdr 가 탭의 에이전트를 알아보기를 이만큼까지 기다림 (herdr_resume.mark)
 KEEP_SEC = 86400.0                   # 남은 실행 파일을 지우기까지
 
 
@@ -142,15 +143,69 @@ def retry(conn: sqlite3.Connection, sid: str, why: str, now: float) -> str | Non
     return None
 
 
-def _sweep(conn, now: float) -> None:
-    """확인이 끝난 실행 파일을 지움: 세션이 등록됐거나 하루가 지남."""
+def withdraw(sid: str) -> None:
+    """아직 시작하지 않은 탭이 뒤늦게 시작하지 못하게 함 (이미 시작했으면 아무것도 안 함)."""
+    kind, path = state(sid)
+    if kind == "waiting":
+        _drop(path)
+
+
+def relaunch_dispatcher(conn: sqlite3.Connection, role, template: str, now: float) -> tuple[bool, str | None]:
+    """띄운 디스패처가 아직 등록되지 않았을 때: (다른 도구로 다시 띄웠음, 첫 도구에서 안 된 까닭). 첫 탭이 시작하지 않은 것이 확실할 때만,
+    같은 세션 ID 로 한 번 → 역할도 프로세스도 하나뿐임. 확실하지 않으면 그대로 두고 기다림 (ingress.SPAWN_GRACE 뒤 다시 띄움)."""
     from stoner import ingress
+    sid = role.session_id
+    tool = next((ingress.FALLBACK.get(k) for k, v in ingress.DISPATCHER_TEMPLATES.items() if v == template), None)
+    if not tool or reason(conn, sid) or store.session_exists(conn, sid):
+        return False, ingress.launch_error(sid)
+    err, after = ingress.launch_error(sid, keep=True), watchdog.setting(conn, SETTING)
+    kind, path = state(sid)
+    if kind not in ("waiting", "ended") or not err and (after <= 0 or now - role.spawned_at < after):
+        return False, err
+    err = err or (t("{tool} 에 띄웠지만 {n}초 안에 시작하지 않음", tool="herdr", n=int(now - role.spawned_at)) if kind == "waiting"
+                  else t("{tool} 에서 시작하다 끝남", tool="herdr"))
+    if (off := _unusable(tool)) is not None:
+        _drop(path)
+        return False, f"{err} · {off}"
+    engine = ingress.dispatcher_launch_profile(conn, sid).engine
+    target = retry_path(sid)
+    with conn:
+        assignment.begin(conn)
+        if ingress.get_role(conn) != role or store.session_exists(conn, sid):
+            return False, None
+        try:
+            path.rename(target)
+        except FileNotFoundError:  # 그새 첫 탭이 시작함
+            return False, None
+        if engine == "codex":
+            ingress.name_cmux_tab(target, ingress._codex_dispatcher_workspace(sid))
+        record(conn, sid, err, now)
+        conn.execute("UPDATE session_role SET spawned_at = ? WHERE role = ? AND session_id = ?", (now, ingress.ROLE, sid))
+        conn.execute("UPDATE spawned_session SET spawned_at = ? WHERE session_id = ?", (now, sid))
+        conn.execute("UPDATE codex_launch SET expires_at = ? WHERE launch_id = ?", (now + store.CODEX_LAUNCH_TTL, sid))
+    try:
+        ingress.spawn(ingress.DISPATCHER_TEMPLATES[tool], sid, store.work_root(), "", script=target, profile=ingress.LaunchProfile(engine))
+    except OSError as e:
+        _drop(target)
+        return False, f"{err} · {e}"
+    return True, err
+
+
+def _sweep(conn, now: float) -> None:
+    """확인이 끝난 실행 파일을 지움: 세션이 등록됐거나 하루가 지남. herdr 탭에서 도는 세션이면 그 전에 재개 명령을 맡김."""
+    from stoner import herdr_resume, ingress
     folder = ingress.launcher_path("x").parent
     for path in folder.glob("*.sh.[0-9]*") if folder.is_dir() else ():
         sid = path.name.split(".", 1)[0]
         try:
-            if store.session_exists(conn, sid) or now - path.stat().st_mtime > KEEP_SEC:
-                path.unlink()
+            age = now - path.stat().st_mtime
+            if not store.session_exists(conn, sid):
+                if age <= KEEP_SEC:
+                    continue
+            elif (age < MARK_SEC and (pane := herdr_resume.pane_of(path)) and store._alive(int(path.suffix[1:]))
+                    and not herdr_resume.mark(conn, store.resolve_session(conn, sid), pane)):
+                continue
+            path.unlink()
         except FileNotFoundError:
             pass
 

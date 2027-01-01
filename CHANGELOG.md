@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - `stoner install-herdr` keeps the herdr server running with launchd ([details and limits](docs/install.md#keep-the-herdr-server-running)). Once it is registered, a worker in a herdr tab gets 60 seconds to come back before its task is reassigned.
+- When the herdr server restarts, workers and dispatchers that stoner launched return in their own tabs with the model and effort they were launched with, including Codex sessions that share one daemon. Permission prompts are skipped again only if the worker was launched that way and its folder is still approved.
 
 ### Changed
 
@@ -17,6 +18,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - A worker launched in herdr that never starts is started once more in cmux, with the same session ID and task, so a late herdr tab cannot do the work twice. This happens at once when herdr is off or refuses the tab, and after 30 seconds (`watchdog_launch_sec`, 0 turns this check off) when the launch reported success but nothing ran. If cmux fails too, the dispatcher is woken with both reasons.
+- A dispatcher that does not start in herdr is also started once in cmux. stoner does this only when the first tab certainly never ran, and waits while a restarting herdr may still bring the old dispatcher back, so there are never two.
 - `/pending` no longer lists a Codex approval that has no tab to answer it in as "respond in the Codex prompt". When the tab is confirmed to be gone, a finished session is left out, and a session with unfinished work shows "no open tab" with the handoffs to reassign.
 - When the code for a risky action in the approval conversation has expired and the prompt is still open, `/pending` sends a new code. Lines that can only be answered at the computer name the tab.
 

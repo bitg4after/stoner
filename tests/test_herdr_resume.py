@@ -1,0 +1,254 @@
+"""herdr 서버가 다시 켜질 때 처음 띄운 옵션으로 되살림 (herdr_resume). 실제 herdr 는 부르지 않음."""
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from stoner import agents, guard_exception, herdr_resume, ingress, launchcheck, store, tabs
+
+SID = "aaaaaaaa-1111-4111-8111-111111111111"
+NEW = "bbbbbbbb-1111-4111-8111-111111111111"
+
+
+@pytest.fixture
+def conn(monkeypatch, tmp_path):
+    monkeypatch.setattr(agents, "_claude_live", lambda skipped=None, **_: {})
+    monkeypatch.setattr(ingress.shutil, "which", lambda name, **_: f"/bin/{name}")
+    c = store.connect()
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def folder(tmp_path):
+    path = tmp_path / "work"   # tmp_path 는 stoner 데이터 폴더를 품어서 권한 생략 폴더로 승인되지 않음
+    path.mkdir()
+    return path
+
+
+def worker(conn, folder, engine="claude", sid=SID, **options):
+    with conn:
+        store.insert_session(conn, sid, engine, "1", ["herdr"], str(folder), None, time.time())
+        tabs.record_work(conn, sid, time.time(), "일", engine=engine, cwd=str(folder), launcher="herdr",
+                         options=herdr_resume.options(ingress.LaunchProfile(engine, **options)))
+
+
+def approve(conn, folder, mode="auto"):
+    with conn:
+        store.set_setting(conn, ingress.WORKER_BYPASS, json.dumps([str(folder)]))
+        store.approve_setting(conn, ingress.WORKER_BYPASS)
+        store.set_setting(conn, ingress.WORKER_PERMISSION_MODE, mode)
+
+
+def argv(conn):
+    return herdr_resume.plan(conn, SID)[2]
+
+
+@pytest.mark.parametrize("mode", ["auto", "explicit"])
+def test_claude_returns_with_the_options_it_was_launched_with(conn, folder, mode):
+    """herdr 는 `claude --resume <ID>` 만 실행해서 모델·강도·권한 모드가 빠진 채 살아났음."""
+    worker(conn, folder, model="sonnet", effort="high", bypass=True)
+    approve(conn, folder, mode)
+    args = argv(conn)
+    assert args[:2] == ["env", "STONER_HOOK_DECIDE=1"] and args[2].endswith("/claude")
+    assert args[3:] == ["--model", "sonnet", "--effort", "high", "--resume", SID, "--name", "일", *ingress.CLAUDE_BYPASS_ARGS]
+
+
+def test_codex_returns_with_its_options(conn, folder):
+    worker(conn, folder, "codex", model="gpt-6.3-astra", effort="low", bypass=True)
+    approve(conn, folder)
+    args = argv(conn)
+    assert args[0].endswith("/codex") and args[1:] == [
+        "resume", "--model", "gpt-6.3-astra", "-c", 'model_reasoning_effort="low"', *ingress.CODEX_BYPASS_ARGS, SID]
+
+
+@pytest.mark.parametrize("case", ["launched without", "never approved", "approval withdrawn", "changed without approval", "guarded", "other folder"])
+def test_permission_prompts_are_skipped_only_if_launched_so_and_still_approved(conn, folder, case):
+    worker(conn, folder, bypass=case != "launched without")
+    (folder.parent / "other").mkdir()
+    if case != "never approved":
+        approve(conn, folder.parent / "other" if case == "other folder" else folder)
+    with conn:
+        if case == "approval withdrawn":
+            store.set_setting(conn, ingress.WORKER_BYPASS, "")
+        elif case == "changed without approval":  # 다른 세션이 목록만 고침
+            store.set_setting(conn, ingress.WORKER_BYPASS, json.dumps([str(folder), str(folder / "sub")]))
+        elif case == "guarded":
+            conn.execute("INSERT INTO session_guard VALUES (?, 'x', 1)", (SID,))
+    assert "bypassPermissions" not in argv(conn)
+
+
+@pytest.mark.parametrize("raw", [None, "", "{", "[]", "3", '{"engine":"codex","model":null,"effort":null,"bypass":true}',
+                                 '{"engine":"claude","model":"x y","effort":"high","bypass":true}',
+                                 '{"engine":"claude","model":"opus","effort":"max","bypass":true}',
+                                 '{"engine":"claude","bypass":true}'])
+def test_unreadable_record_means_defaults_with_prompts(conn, folder, raw):
+    worker(conn, folder, bypass=True)
+    approve(conn, folder)
+    with conn:
+        conn.execute("UPDATE spawned_work SET options = ?", (raw,))
+    args = argv(conn)
+    assert "bypassPermissions" not in args and args[3:7] == ["--model", "opus", "--effort", "medium"]
+
+
+def test_bypass_must_be_exactly_true(conn, folder):
+    worker(conn, folder)
+    approve(conn, folder)
+    with conn:
+        conn.execute("UPDATE spawned_work SET options = ?", ('{"engine":"claude","model":"opus","effort":null,"bypass":"no"}',))
+    assert "bypassPermissions" not in argv(conn)
+
+
+@pytest.mark.parametrize("case", ["unknown", "closed", "taken over", "alive", "listed", "unreadable list", "no folder"])
+def test_not_resumed_when_it_should_not_run(conn, folder, monkeypatch, case):
+    if case != "unknown":
+        worker(conn, folder)
+    with conn:
+        if case == "closed":
+            conn.execute("UPDATE spawned_work SET closed_at = 1")
+        elif case == "taken over":
+            conn.executemany("INSERT INTO assignment (task_id, epoch, session_id, assigned_at, ended_at) VALUES (1, ?, ?, 1, ?)",
+                             [(1, SID, 2), (2, NEW, None)])
+        elif case == "alive":
+            conn.execute("UPDATE agent_session SET pid = ?", (os.getpid(),))
+    if case == "listed":
+        monkeypatch.setattr(agents, "_claude_live", lambda skipped=None, **_: {SID: 1})
+    elif case == "unreadable list":
+        monkeypatch.setattr(agents, "_claude_live", lambda skipped=None, **_: skipped.append("x") or {})
+    elif case == "no folder":
+        folder.rmdir()
+    with pytest.raises(ValueError):
+        argv(conn)
+
+
+def dispatcher(conn, folder, sid=SID):
+    with conn:
+        store.insert_session(conn, sid, "claude", "1", ["herdr"], str(folder), None, time.time())
+        conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES (?, ?)", (sid, time.time()))
+        ingress.assign(conn, sid, time.time(), spawned=True)
+
+
+def test_dispatcher_returns_only_while_it_still_holds_the_role(conn, folder):
+    """그새 새 디스패처가 떴는데 옛 디스패처도 살아나면 둘이 됨."""
+    approve(conn, folder)
+    dispatcher(conn, folder)
+    args = argv(conn)
+    assert args[1:] == ["--model", "opus", "--effort", "medium", "--resume", SID]  # 디스패처는 권한 확인을 생략하지 않음
+    dispatcher(conn, folder, NEW)
+    with pytest.raises(ValueError, match="디스패처"):
+        argv(conn)
+
+
+def test_agents_cannot_call_it(conn, folder, monkeypatch):
+    """세션이 자기 셸에서 불러 권한 확인 없는 세션을 얻지 못하게."""
+    worker(conn, folder, bypass=True)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    for name in guard_exception.agent_markers():
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(herdr_resume.os, "execvp", lambda *a: pytest.fail("ran"))
+    with pytest.raises(ValueError, match="터미널"):
+        herdr_resume.run(conn, SID)
+    from stoner import userrun
+    monkeypatch.setattr(userrun, "at_terminal", lambda: True)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    with pytest.raises(ValueError, match="CLAUDECODE"):
+        herdr_resume.run(conn, SID)
+    monkeypatch.delenv("CLAUDECODE")
+    monkeypatch.delenv("HERDR_ENV")
+    with pytest.raises(ValueError, match="herdr"):
+        herdr_resume.run(conn, SID)
+
+
+def test_run_changes_folder_and_leaves_its_tab_for_the_listener(conn, folder, monkeypatch):
+    worker(conn, folder)
+    monkeypatch.setattr(guard_exception, "blocker", lambda: None)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p4")
+    ran, here = [], os.getcwd()
+    monkeypatch.setattr(herdr_resume.os, "execvp", lambda exe, args: ran.append((exe, args[-1], os.getcwd())))
+    try:
+        herdr_resume.run(conn, SID)
+    finally:
+        os.chdir(here)
+    assert ran[0][0] == "env" and os.path.realpath(ran[0][2]) == os.path.realpath(folder)
+    left = ingress.launcher_path(SID).with_name(f"{SID}.sh.{os.getpid()}")
+    assert herdr_resume.pane_of(left) == "w1:p4"
+
+
+# ---------- 재개 명령 맡기기 (launchcheck 회차) ----------
+
+@pytest.fixture
+def herdr(monkeypatch):
+    calls = []
+    state = {"ok": True, "calls": calls}
+
+    def run(args, **_):
+        calls.append(args)
+        return "" if state["ok"] else None
+    monkeypatch.setattr(herdr_resume, "run_tool", run)
+    return state
+
+
+def begun(sid, pane="w1:p4", pid=None):
+    path = ingress.launcher_path(sid).with_name(f"{sid}.sh.{pid or os.getpid()}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexec x\n" + (f"\n# pane {pane}\n" if pane else ""))
+    return path
+
+
+def test_script_notes_the_tab_it_really_runs_in(conn, tmp_path, monkeypatch):
+    fake = tmp_path / "claude"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(ingress.shutil, "which", lambda name, **_: str(fake))
+    for sid, env, pane in ((SID, {"HERDR_PANE_ID": "w3:pA"}, "w3:pA"), (NEW, {}, None)):
+        subprocess.run(["sh", str(ingress.write_launcher(sid, str(tmp_path), "일", worker=True))], env={"PATH": "/usr/bin:/bin", **env}, check=True)
+        left, = Path(ingress.launcher_path(sid).parent).glob(f"{sid}.sh.*")
+        assert herdr_resume.pane_of(left) == pane
+
+
+def test_registered_session_gets_its_resume_command_until_herdr_accepts(conn, folder, herdr):
+    path = begun(SID)
+    launchcheck.check(conn, time.time())
+    assert herdr["calls"] == [] and path.exists()         # 세션이 아직 등록되지 않음
+    worker(conn, folder)
+    herdr["ok"] = False
+    launchcheck.check(conn, time.time())
+    assert path.exists()                                  # herdr 가 아직 에이전트를 못 알아봄
+    herdr["ok"] = True
+    launchcheck.check(conn, time.time())
+    assert not path.exists() and herdr["calls"][-1] == [
+        "herdr", "pane", "report-agent-session", "w1:p4", "--source", "stoner", "--agent", "claude", "--agent-session-id", SID,
+        "--", "stoner", "resume-tab", SID]
+    launchcheck.check(conn, time.time())
+    assert len(herdr["calls"]) == 2
+
+
+def test_codex_tabs_keep_their_own_conversations(conn, folder, herdr):
+    """공유 데몬의 hook 은 늘 첫 탭을 가리킴 → 탭은 실행 파일이 적은 값으로, 대화는 그 기동이 이어진 세션으로."""
+    for launch, real, pane in (("launch-a", SID, "w1:p1"), ("launch-b", NEW, "w1:p2")):
+        worker(conn, folder, "codex", real)
+        with conn:
+            store.insert_session(conn, launch, "codex", None, "", "/tmp", None, 1)
+            conn.execute("UPDATE agent_session SET continued_in = ? WHERE session_id = ?", (real, launch))
+        begun(launch, pane)
+    launchcheck.check(conn, time.time())
+    assert sorted((c[3], c[-1]) for c in herdr["calls"]) == [("w1:p1", SID), ("w1:p2", NEW)]
+
+
+@pytest.mark.parametrize("case", ["outside herdr", "process gone", "closed", "gave up"])
+def test_nothing_is_left_behind_when_there_is_nothing_to_mark(conn, folder, herdr, case):
+    worker(conn, folder)
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    path = begun(SID, None if case == "outside herdr" else "w1:p4", gone.pid if case == "process gone" else None)
+    herdr["ok"] = False
+    with conn:
+        if case == "closed":
+            conn.execute("UPDATE spawned_work SET closed_at = 1")
+    launchcheck.check(conn, time.time() + (launchcheck.MARK_SEC + 1 if case == "gave up" else 0))
+    assert not path.exists() and herdr["calls"] == []

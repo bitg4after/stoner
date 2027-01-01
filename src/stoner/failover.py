@@ -133,6 +133,7 @@ _EN = {
     "dispatcher_command 승인 필요 (터미널에서 stoner config approve dispatcher_command)":
         "dispatcher_command needs approval (stoner config approve dispatcher_command in a terminal)",
     "{ago} 전에 교체함 (다음 교체는 {left} 뒤부터)": "replaced {ago} ago (next replacement allowed in {left})",
+    "herdr 가 다시 켜지며 되살아나기를 기다림": "waiting for it to come back as herdr restarts",
     "새 디스패처를 띄우는 중": "a new dispatcher is starting",
     "띄우기 실패 뒤 {left} 뒤 다시 시도": "spawn failed; retrying in {left}",
     "새 디스패처 띄우기 실패: {err}": "failed to spawn a new dispatcher: {err}",
@@ -406,6 +407,9 @@ def blocker(conn: sqlite3.Connection, d: Diagnosis, now: float, pinged: float | 
         return t("띄우기 실패 뒤 {left} 뒤 다시 시도", left=watchdog._ago(RETRY_SEC - (now - failed)))
     if d.spawned_at and now - d.spawned_at < setting(conn, "failover_grace_sec") and not d.alive:
         return t("새 디스패처를 띄우는 중")  # listen 이 막 띄운 세션 → 겹쳐 띄우지 않음
+    from stoner import lease_failover
+    if d.sid and not d.alive and lease_failover.restoring(conn, d.sid, now):
+        return t("herdr 가 다시 켜지며 되살아나기를 기다림")  # 겹쳐 띄우면 디스패처가 둘이 됨
     return None
 
 
@@ -413,9 +417,9 @@ def replace(conn: sqlite3.Connection, d: Diagnosis, now: float, root: str, profi
     """새 디스패처를 띄우고 역할·밀린 요청을 넘김. 새 세션 ID. 띄우기 실패면 OSError, 역할이 그새 바뀌었으면 ValueError.
     한 트랜잭션(BEGIN IMMEDIATE) 안에서 역할을 다시 확인한 뒤 띄움 → listen 이나 다른 감시기와 겹쳐 둘을 띄우지 않음.
     이미 트랜잭션 안이면(listen 이 받은 /dispatcher new) 그 트랜잭션을 씀 (커밋은 부른 쪽)."""
-    from stoner import ingress
+    from stoner import ingress, launchcheck
     template, _ = ingress.dispatcher_template(conn)
-    ingress.require_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
+    template, instead = ingress.usable_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
     new = str(uuid.uuid4())
     own = not conn.in_transaction
     if own:
@@ -427,6 +431,11 @@ def replace(conn: sqlite3.Connection, d: Diagnosis, now: float, root: str, profi
         cwd, prompt, d.warning = ingress.dispatcher_start(conn, root)  # 고정 폴더·원칙 파일 (listen 이 띄울 때와 같음)
         profile = profile or ingress.dispatcher_launch_profile(conn, d.sid)
         d.launch_report = ingress.spawn_dispatcher(conn, template, new, cwd, prompt, now, profile, d.stuck)
+        if instead:
+            launchcheck.record(conn, new, instead, now)
+            d.launch_report += "\n" + ingress.t("↪️ dispatcher 를 {tool} 로 대신 띄움: {why}", tool=ingress.FALLBACK["herdr"], why=instead)
+        if d.sid:
+            launchcheck.withdraw(d.sid)  # 아직 시작하지 않은 옛 탭이 뒤늦게 시작하지 못하게
         conn.execute("INSERT OR REPLACE INTO spawned_session (session_id, spawned_at) VALUES (?, ?)", (new, now))
         # 살아 있는 옛 세션: 사용자 요청만 옮기고(아래) 옛 세션이 넘긴 일의 답장은 그대로 둠
         ingress.assign(conn, new, now, spawned=True, old_live=d.alive)
@@ -748,7 +757,8 @@ def check(conn: sqlite3.Connection, ch, now: float, live=None, log=_log, root: s
     role = ingress.get_role(conn)
     if role and role.spawned_at and not store.session_exists(conn, role.session_id):
         template, approved = ingress.dispatcher_template(conn)
-        if approved and template == ingress.DISPATCHER_TEMPLATES["cmux"]:
+        from stoner import launchcheck
+        if approved and (template == ingress.DISPATCHER_TEMPLATES["cmux"] or launchcheck.reason(conn, role.session_id)):
             pending = pending_external(conn, role.session_id, now, deliverable_only=True)
             if ingress.check_dispatcher_hook_review(conn, role, now, ch, pending[0][0] if pending else None, log):
                 return "wait"
