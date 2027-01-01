@@ -1003,7 +1003,7 @@ def session_work_sections(conn, now: float, root: str, session_limit: int | None
         for sid in ([owner] if owner else []) + group["workers"]:
             live[sid].setdefault("goals", []).append(group["name"])
     rows = {}
-    order = sorted(live, key=lambda sid: (leads.get(sid, len(leads)), -live[sid]["seen"]))
+    order = sorted(live, key=lambda sid: (leads.get(sid, len(leads)), -live[sid]["seen"], sid))
     for sid in order[:session_limit]:
         s = live[sid]
         touched = ", ".join(sorted({p.removeprefix(root) for p in s["paths"]})) or "-"

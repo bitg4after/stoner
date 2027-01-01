@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS task_tag (
     PRIMARY KEY (task_id, tag)
 );
 CREATE INDEX IF NOT EXISTS idx_task_tag_tag ON task_tag(tag);
+CREATE INDEX IF NOT EXISTS idx_task_tag_created ON task_tag(created_at);  -- 최근에 붙은 것 (tags.settle since)
 -- 목표 (goals.py): 정의된 태그 하나에 바라는 상태·기한·핵심 결과를 붙인 것. name = tag_def.name (rename·merge 때 따라감).
 -- epic_key: Jira 에픽 (선택). state: open·done·dropped (done·dropped 해도 태그는 남음). decided_via: dispatcher·terminal
 CREATE TABLE IF NOT EXISTS goal (

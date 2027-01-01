@@ -203,12 +203,16 @@ def remove(conn, unit: str, tags, now: float | None = None) -> list[str]:
 
 def settle(conn, since: float | None = None) -> None:
     """handoff 태그 → 받은 세션이 그 뒤 작업한 작업 단위. 티켓 없던 작업의 태그 → 같은 worktree 의 지금 작업 단위.
-    since: 이 시각 뒤에 작업한 세션만 봄 (top 이 몇 초마다 부를 때). 새로 붙을 것이 없으면 쓰기 잠금을 잡지 않음."""
+    since: 이 시각 뒤에 작업했거나, 이 뒤에 태그가 붙은 할 일을 받은 세션만 봄 (top 이 몇 초마다 부를 때). 새로 붙을 것이 없으면 쓰기 잠금을 잡지 않음."""
     works: dict[str, list[tuple]] = {}
     for sid, unit, worked, first in conn.execute(
             "SELECT sw.session_id, w.work_unit_id, sw.worked_at, sw.first_seen_at FROM session_worktree sw "
             "JOIN worktree w ON w.path = sw.worktree_path WHERE +sw.worked_at IS NOT NULL AND w.is_base = 0"
-            + ("" if since is None else " AND sw.session_id IN (SELECT session_id FROM session_worktree WHERE worked_at >= ?)"),
+            + ("" if since is None else " AND sw.session_id IN (SELECT session_id FROM session_worktree WHERE worked_at >= ?1 "
+               "UNION SELECT d.session_id FROM task_tag g CROSS JOIN task k ON k.id = g.task_id CROSS JOIN delivery d ON d.message_id = k.handoff_id "
+               "WHERE g.created_at >= ?1 "
+               "UNION SELECT m.to_value FROM task_tag g CROSS JOIN task k ON k.id = g.task_id CROSS JOIN message m ON m.id = k.handoff_id "
+               "WHERE g.created_at >= ?1 AND m.to_type = 'session')"),
             () if since is None else (since,)):
         works.setdefault(sid, []).append((unit, worked, first))
     sids = json.dumps(list(works))

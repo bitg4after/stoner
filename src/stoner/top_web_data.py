@@ -722,7 +722,7 @@ def _taskless_waits(conn, now, writable):
         "SELECT s.session_id, s.title, w.since, w.reason, s.agent, s.pid FROM session_wait w "
         "JOIN agent_session s ON s.session_id = w.session_id WHERE w.cleared_at IS NULL "
         "AND w.reason IN ('permission', 'question') AND s.ended_at IS NULL AND s.continued_in IS NULL "
-        "ORDER BY w.since DESC",
+        "ORDER BY w.since DESC, w.session_id",
     ):
         if agent != "codex" and pid and not store._alive(pid):  # tasks._view_row 과 같은 종료 판정
             continue
@@ -1073,7 +1073,8 @@ def _responses(conn, now, _root, *, writable=False):
         "s.agent,s.pid,w.since,w.reason FROM agent_session s "
         "LEFT JOIN session_wait w ON s.session_id=w.session_id AND w.cleared_at IS NULL "
         "WHERE s.ended_at IS NULL AND s.continued_in IS NULL AND (w.session_id IS NOT NULL OR "
-        f"s.session_id IN (SELECT session_id FROM remote_ask WHERE {_PENDING} AND created_at>=?))",
+        f"s.session_id IN (SELECT session_id FROM remote_ask WHERE {_PENDING} AND created_at>=?)) "
+        "ORDER BY s.session_id",  # 시각이 같은 줄의 순서
         (now - max(remote.ttl(conn), remote.QUESTION_TTL),),
     ):
         if agent != "codex" and pid and not store._alive(pid):

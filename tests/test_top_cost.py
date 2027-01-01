@@ -256,3 +256,30 @@ def test_live_only_drops_just_the_finished_sessions(conn):
     assert json.dumps(only) == json.dumps({path: found for path, by_sid in every.items()
                                            if (found := {sid: s for sid, s in by_sid.items() if s["live"]})})
     assert sorted(only) == ["/w/live0", "/w/live1", "/w/old4", "/w/old7"]
+
+
+def test_a_tag_added_later_to_an_old_handoff_shows_at_once(conn):
+    now = time.time()
+    working(conn, now)
+    history(conn, 0, 5, now)
+    tags.settle(conn, now - 86400)
+    assert "untracked:/w/old3" not in tags.read_by_unit(conn)
+    with conn:
+        tags.add_task(conn, 1003, ["late"], now, None)  # 9일 전에 일한 세션이 받은 할 일
+    tags.settle(conn, now - 86400)
+    assert "late" in tags.read_by_unit(conn)["untracked:/w/old3"]
+    conn.execute("DELETE FROM delivery WHERE message_id = 'h4'")  # 배달 기록이 없어도 받는 세션은 앎
+    with conn:
+        tags.add_task(conn, 1004, ["late"], now, None)
+    tags.settle(conn, now - 86400)
+    assert "late" in tags.read_by_unit(conn)["untracked:/w/old4"]
+
+
+def test_sessions_seen_at_the_same_time_keep_one_order(conn, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({f"live{i}": 0 for i in range(3)}, {"claude", "codex"}))
+    working(conn, now)
+    conn.execute("UPDATE session_worktree SET rowid = 100 - rowid")  # 기록된 차례와 상관없이
+    conn.commit()
+    section = top.session_work_sections(conn, now, "/w", None, 40)[0]
+    assert [item.ref for item in section.items if item.kind == "session"] == ["live0", "live1", "live2"]
