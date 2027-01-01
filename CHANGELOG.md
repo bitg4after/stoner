@@ -19,6 +19,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - The Slack watch no longer reports stoner's own direct messages back to the dispatcher. It recognizes the connected app by its Slack ID, so direct messages from people and other bots are still watched.
+- Relay: pressing Approve on a person-to-person message after its approval deadline (24 hours by default) now closes it as expired and tells the sender, even if no PC has checked the relay since.
 
 ## [0.2.35] - 2027-01-01
 
