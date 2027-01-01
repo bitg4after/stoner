@@ -2249,6 +2249,65 @@ def test_guarded_follow_up_keeps_its_guard_when_quoted(conn):
     assert conn.execute("SELECT peer FROM message_guard WHERE message_id = ?", (mid,)).fetchall() == [("U9",)]
 
 
+@pytest.mark.parametrize("how", ["event", "reply", "reply to its reply", "event to the first owner", "delivered by ticket", "user event"])
+def test_any_later_word_from_the_dispatcher_drops_the_scope_and_is_quoted(conn, how):
+    """The text is not interpreted: it may have narrowed the scope, and the new session can simply ask again."""
+    tid, src, hid = _scoped(conn, ("push", "pr"))
+    epoch = 1
+    with conn:
+        kind, to, parent = "event", WORK, None
+        if how.startswith("reply"):
+            kind, parent = "reply", hid
+        if how == "reply to its reply":
+            parent = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid, body="ready?", now=NOW + 1)
+    if how == "event to the first owner":
+        epoch, mid = assignment.reassign(conn, tid, 1, NEW, NOW + 1)
+        assert _shown(conn, mid)[1]
+    with conn:
+        said = mailbox.send(conn, kind=kind, sender="user" if how == "user event" else DISP,
+                            to_type="ticket" if how == "delivered by ticket" else "session",
+                            to_value="AB-1" if how == "delivered by ticket" else to, reply_to=parent, body="Report only.\nNo PR.", now=NOW + 2)
+        if how == "delivered by ticket":
+            assert not assignment._later_messages(conn, tid, hid)
+            mailbox.mark_delivered(conn, [said], WORK, "hook-inject", NOW + 2)
+    for sid in ("n" * 36, "o" * 36):
+        epoch, mid = assignment.reassign(conn, tid, epoch, sid, NOW + 3)
+        m, line = _shown(conn, mid)
+        assert line is None and m.refs == [f"#{src}"]
+        assert f"(#{said}):\n> Report only.\n> No PR." in m.body
+
+
+@pytest.mark.parametrize("case", ["before the handoff", "worker's own reply", "stoner notice", "other session", "about another task"])
+def test_messages_that_are_no_later_word_on_the_task_keep_the_scope(conn, case):
+    tid, _, hid = _scoped(conn, ("push",))
+    sender, to, at, kind, parent = DISP, WORK, NOW + 2, "event", None
+    with conn:
+        if case == "before the handoff":
+            at = NOW - 501
+        elif case == "worker's own reply":
+            sender, to, kind, parent = WORK, DISP, "reply", hid
+        elif case == "stoner notice":
+            sender = "stoner"
+        elif case == "other session":
+            to = NEW
+        else:
+            kind, parent = "reply", mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="another",
+                                                 now=NOW + 1, sender_verified=True)
+        mailbox.send(conn, kind=kind, sender=sender, to_type="session", to_value=to, reply_to=parent, body="unrelated words", now=at)
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
+    m, line = _shown(conn, mid)
+    assert line and ("unrelated words" in m.body) is (case == "worker's own reply")
+
+
+def test_many_later_messages_quote_the_newest_and_name_the_rest(conn):
+    tid, _, _ = _scoped(conn, ("push",))
+    with conn:
+        ids = [mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body=f"word {n}.", now=NOW + n) for n in range(13)]
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 20)
+    body = _shown(conn, mid)[0].body
+    assert all(f"#{i}" in body for i in ids) and "> word 12." in body and "> word 3." in body and "> word 2." not in body
+
+
 def test_unverified_handoff_gives_no_scope_to_its_replacement(conn):
     tid, _, hid = _scoped(conn, (), verified=False)
     with conn:

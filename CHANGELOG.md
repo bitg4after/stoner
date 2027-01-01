@@ -12,7 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- A handoff that stoner moves to a new session keeps the original handoff's `--ref` references and approval scope, exactly as the dispatcher gave them. If the task got a `--follow-up` instruction since, the scope is left out and the instruction is quoted.
+- A handoff that stoner moves to a new session keeps the original handoff's `--ref` references and approval scope, exactly as the dispatcher gave them. If the dispatcher or you have since sent anything about the task or to its session, the scope is left out and that text is quoted.
 - When a session has ended and one of its tasks was declined or superseded afterwards, its other open tasks no longer start a new session by themselves. The dispatcher is told that they are still open. The alert for a session that never began lists its other open tasks.
 - A goal handed to a new Claude session that exited while starting can be handed to another new session after 3 minutes instead of an hour.
 - The notice about the closed tab of a finished work session is no longer lost when the shared Codex daemon still holds the conversation, or when sending to the channel fails.
