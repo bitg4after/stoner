@@ -113,6 +113,19 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
 ORDER_MAX = 2000  # cards of the backlog that keep the place that the user gave them
 
 
+# A card that was dropped with the mouse is sent with its id as "drag" (board-move.js). A drop only puts the backlog in order or asks
+# for an agent. What else can be done with a card is a choice in its menu, which sends no "drag".
+DROPS = ("/api/board/order", "/api/dispatcher")
+
+
+def _dropped(conn, card, now: float) -> None:
+    if not isinstance(card, str):
+        raise ValueError
+    from stoner import top_board
+    if not top_board.in_backlog(conn, now, card):
+        raise Rejected(409, "conflict")
+
+
 def _board_order(conn, payload: dict) -> dict:
     """What to do first, as the user put it. An order only: nothing is handed out and no task changes."""
     ids = payload.get("order")
@@ -473,6 +486,10 @@ def _focus(sid: str, payload: dict) -> dict:
 def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
+    dragged, card = "drag" in payload, payload.get("drag")
+    if dragged and path not in DROPS:
+        raise Rejected(409, "dragRefused")
+    payload = {key: value for key, value in payload.items() if key != "drag"}
     keys = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/keys", path)
     if keys:
         return _screen_keys(keys.group(1), payload)
@@ -515,6 +532,8 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
                     raise Rejected(409, "conflict")
                 return {"id": run[1], "result": top_run.t("#{id} 거부함 · 등록한 세션에 알림", id=run[1])}
         if board:
+            if dragged:
+                _dropped(conn, card, now)
             return _board_order(conn, payload)
         if session and session[2] == "review":
             from stoner import remote
@@ -541,8 +560,13 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
             saved = _memo(conn, ref, payload, now)
         elif view == "dispatcher":
             from stoner import top_dispatch
-            saved, wake = _enqueue(conn, payload, now, request_id,
-                                   lambda receipt: top_dispatch.send(conn, payload, now, receipt), True)
+
+            def send(receipt):  # not for a message that has arrived before: its card may have left the backlog since
+                if dragged:
+                    _dropped(conn, card, now)
+                return top_dispatch.send(conn, payload, now, receipt)
+
+            saved, wake = _enqueue(conn, payload, now, request_id, send, True)
         elif view == "messages":
             saved, wake = _message(conn, payload, now, request_id)
         else:
