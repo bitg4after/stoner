@@ -1007,8 +1007,9 @@ def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply:
 
 
 def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *, include_reply: bool = True,
-          recent: int | None = RECENT_DONE_MAX) -> tuple[list[Row], list[Row]]:
-    """Return open and recently finished requests. tag: 이 태그가 붙은 할 일만. recent: 최근 완료를 몇 건까지 (None 이면 하루 치 모두)."""
+          recent: int | None = RECENT_DONE_MAX, done_replies: bool = True) -> tuple[list[Row], list[Row]]:
+    """Return open and recently finished requests. tag: 이 태그가 붙은 할 일만. recent: 최근 완료를 몇 건까지 (None 이면 하루 치 모두).
+    done_replies: 끝난 일의 회신도 찾음 (안 보여 줄 때는 False, 하루에 수백 건)."""
     from stoner import tags as tag_mod
     name = tag_mod.clean(tag) if tag else None
     marks = ",".join("?" * len(OPEN_STATES))
@@ -1035,7 +1036,7 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *, inclu
     done_rows = done_rows[:recent]
     for row in done_rows:
         row.open_pr = _open_pr(conn, row.task)
-        if include_reply:
+        if include_reply and done_replies:
             _with_reply(conn, row)
     return open_rows, done_rows
 
@@ -1164,10 +1165,10 @@ def _follow_up_hints(conn, shown, now):
                 "GROUP BY t.id", (now - 86400, json.dumps(list(shown))))]
 
 
-def workspace(conn, now, tag=None):
+def workspace(conn, now, tag=None, *, include_reply=True, done_replies=True):
     """Classify before filtering. A tag must not hide the other work that determines a session's state."""
     from stoner import tags, top_board, top_web_data
-    opened, finished = board(conn, now, recent=None)
+    opened, finished = board(conn, now, include_reply=include_reply, recent=None, done_replies=done_replies)
     responses = top_web_data._responses(conn, now, None)[1]
     cards = top_board.snapshot(conn, now, responses, task_rows=(opened, finished))["cards"]
     states = top_board.task_states(cards)
@@ -1179,7 +1180,7 @@ def workspace(conn, now, tag=None):
 
 
 def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
-    open_rows, done_rows, states, counts = workspace(conn, now, tag)
+    open_rows, done_rows, states, counts = workspace(conn, now, tag, done_replies=False)
     out = overdue_decisions(conn, now, open_rows, include_memos=not tag)
     from stoner import approval
     selected = {} if tag else approval.modes(conn)

@@ -45,11 +45,16 @@ const labels = {
       replyMissing: "원래 질문을 찾을 수 없습니다. 대화 열기에서 확인하세요.",
       action: "답할 질문은 없음 — 위 일을 하고 나면 메시지로 알려 주세요", actionMissing: "답할 질문도, 적어 둔 할 일도 없음 — 맡은 세션에 메시지로 무엇이 필요한지 물어보세요",
       run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다.",
-      runHere: "승인은 실행 승인 대화에서 같은 번호의 글로 합니다. 여기서는 내용을 보고 거부할 수 있습니다."},
+      runHere: "내용을 열어 보고 거부할 수 있습니다. 승인은 실행 승인 대화에서 같은 번호의 글로 합니다. Top 승인을 켰으면 내용 아래에 승인 버튼이 나옵니다."},
+    runApprove: "실행 승인", runApproveSure: "한 번 더 눌러 실행", runApproveHint: {
+      button: "누르면 위 파일이 바로 실행됩니다. 승인되면 실행 승인 대화에도 알립니다.",
+      auth: "누르면 이 stoner 가 도는 Mac 화면에 인증 창이 뜹니다. 번호와 sha256 이 같은지 보고 지문이나 암호로 확인하세요."},
+    runApproveCaution: "설명과 등록한 쪽은 확인되지 않은 글입니다. 실행되는 것은 아래 파일 내용입니다.",
     runShow: "내용 보기", runDeny: "실행 거부", runDenySure: "한 번 더 눌러 거부",
     runCaution: "기록과 지금 파일을 읽은 것이라 승인 근거가 아닙니다. 승인할 때는 승인 대화의 글을 보세요.",
     runFacts: {summary: "등록한 쪽의 설명 (확인 안 됨)", path: "파일", sha256: "sha256", who: "등록한 쪽 (스스로 적은 값)", created: "등록", expires: "만료"},
-    runContent: (lines, masked) => `파일 내용 · ${lines}줄 · 등록 때와 같음${masked ? " · 비밀값 모양은 가림" : ""}`, runClosed: "이미 끝난 요청입니다.",
+    runContent: lines => `파일 내용 · ${lines}줄 · 등록 때와 같음`,
+    runMasked: n => `⚠ 아래 내용에서 ${n}줄을 가렸습니다. 가린 곳에 명령이 있을 수 있으니, 원문은 실행 승인 대화에서 보고 승인하세요.`, runClosed: "이미 끝난 요청입니다.",
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
     askUnknown: "❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요", responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", denyWhy: "거부하는 까닭 (선택)", typeAllow: "'허용' 입력",
@@ -153,11 +158,16 @@ const labels = {
       replyMissing: "The original question is unavailable. Open the chat to check.",
       action: "No question to answer — do the above, then tell the session with a message", actionMissing: "No question and no recorded action — message the session to ask what it needs",
       run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it.",
-      runHere: "Approve it in the run approval conversation, in the post with this number. Here you can read it and deny it."},
+      runHere: "Open the content to read it. You can deny it here. Approve it in the run approval conversation, in the post with this number. If approval in Top is on, a button to approve appears below the content."},
+    runApprove: "Approve run", runApproveSure: "Press again to run", runApproveHint: {
+      button: "The file above runs at once. The run approval conversation is told as well.",
+      auth: "An authentication window opens on the Mac that runs this stoner. Check that the number and sha256 match, then confirm with Touch ID or the password."},
+    runApproveCaution: "The description and the sender are unverified. What runs is the file content below.",
     runShow: "Show content", runDeny: "Deny run", runDenySure: "Press again to deny",
     runCaution: "This is the stored record and the file as it is now, not a basis for approval. To approve, read the post in the approval conversation.",
     runFacts: {summary: "Description by the requester (unverified)", path: "File", sha256: "sha256", who: "Registered by (self-declared)", created: "Registered", expires: "Expires"},
-    runContent: (lines, masked) => `File content · ${lines} lines · same as registered${masked ? " · values that look like secrets are masked" : ""}`, runClosed: "This request is already closed.",
+    runContent: lines => `File content · ${lines} lines · same as registered`,
+    runMasked: n => `⚠ Masked lines below: ${n}. They may hold commands, so read the original and approve in the run approval conversation.`, runClosed: "This request is already closed.",
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
     askUnknown: "❔ Kind not recognized: read the command before you press", responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", denyWhy: "Reason to deny (optional)", typeAllow: "type 'allow'",
@@ -2655,7 +2665,7 @@ function askPanel(row) {
   return box;
 }
 
-// Two separate presses. A double-click or a held key is one press: it only starts the wait again.
+// Two separate presses. A double-click is one press: it only starts the wait again. A held key presses once, however late it repeats.
 function pressTwice(button, label, sure, act) {
   let armed, pressed = 0;
   const disarm = () => {
@@ -2663,6 +2673,7 @@ function pressTwice(button, label, sure, act) {
     armed = undefined;
     button.textContent = label;
   };
+  button.addEventListener("keydown", event => { if (event.repeat) event.preventDefault(); });
   button.onclick = () => {
     const quick = performance.now() - pressed < 600;
     pressed = performance.now();
@@ -2677,8 +2688,8 @@ function pressTwice(button, label, sure, act) {
   };
 }
 
-// A script that waits for approval: read on demand, and denied with two presses. Nothing here can approve it.
-function runRequest(ask, denied) {
+// A script that waits for approval: read on demand, and denied with two presses. Approval takes two presses too, when it is turned on (top_approve).
+function runRequest(ask, answered) {
   const box = node("div"), details = node("details"), body = node("div"), actions = node("div"), status = node("span");
   const deny = node("button", words().runDeny);
   box.className = "run-request";
@@ -2707,7 +2718,7 @@ function runRequest(ask, denied) {
         body.append(node("p", words().runClosed));
         return;
       }
-      body.append(node("p", words().runCaution));
+      body.append(node("p", run.approve ? words().runApproveCaution : words().runCaution));
       if (run.problem) {
         body.append(node("p", "⚠ " + run.problem));
         return;
@@ -2715,18 +2726,50 @@ function runRequest(ask, denied) {
       const brief = node("pre", run.brief.join("\n")), script = node("pre");
       script.dir = "ltr";
       script.append(node("code", run.content));
-      body.append(brief, node("small", words().runContent(run.lines, run.masked)), script);
+      body.append(brief);
+      if (run.masked) {
+        const hidden = node("p", words().runMasked(run.masked));
+        hidden.className = "run-masked";
+        body.append(hidden);
+      }
+      body.append(node("small", words().runContent(run.lines)), script);
+      if (run.approve) offerApproval(run);  // only after its content was on this screen
     } catch {
       body.replaceChildren(node("p", words().offline));
     }
   };
+  // The answer names the content that was on this screen. listen refuses it when that is not what would run (top_approve).
+  function offerApproval(run) {
+    actions.querySelector(".approval-once")?.remove();
+    box.querySelector(".run-hint")?.remove();
+    const approve = node("button", words().runApprove), hint = node("small", words().runApproveHint[run.approve]);
+    approve.type = "button";
+    approve.className = "approval-once";
+    hint.className = "run-hint";
+    pressTwice(approve, words().runApprove, words().runApproveSure, async () => {
+      approve.disabled = true;
+      status.textContent = words().saving;
+      try {
+        const {ok, result} = await postWrite(ask.run + "/approve", {sha256: run.sha256}, crypto.randomUUID());
+        status.textContent = ok ? result.result : words()[result.error] || words().saveFailed;
+        if (ok && result.asked && run.approve === "button") answered(result.result);
+        stopPolling();
+        await poll();
+      } catch {
+        status.textContent = words().offline;
+      }
+      approve.disabled = false;
+    });
+    actions.prepend(approve);
+    actions.after(hint);
+  }
   pressTwice(deny, words().runDeny, words().runDenySure, async () => {
     deny.disabled = true;
     status.textContent = words().saving;
     try {
       const {ok, result} = await postWrite(ask.run + "/deny", {}, crypto.randomUUID());
       status.textContent = ok ? result.result : result.error === "conflict" ? words().runClosed : words()[result.error] || words().saveFailed;
-      if (ok) denied(result.result);
+      if (ok) answered(result.result);
       stopPolling();
       await poll();
     } catch {

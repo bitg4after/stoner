@@ -410,8 +410,8 @@ def wake(
     if s.agent == "codex":
         if in_herdr:
             outcome = adapters.wake_herdr_codex(conn, s.session_id, info, at, ids)
-            if outcome == "wait":
-                skipped = "herdr_wait_hook"
+            if outcome not in ("ok", "not_run", "unknown"):
+                skipped = outcome
                 return finish(skipped)
             attempt("codex-queue", outcome == "ok", "codex queue")
             return finish({"ok": None, "not_run": "queue_failed"}.get(outcome, "queue_unconfirmed"))
@@ -860,9 +860,14 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기 · stoner config set wake_terminal on (꺼 둔 자동 입력 다시 켜기)")
         if app_wake:
             hint += t(" · dispatcher 에게 Claude 앱 세션 메시지로 깨워 달라고 하기")
+        blocked = None
+        if alive and in_herdr and s.agent == "codex" and not unseen:
+            info = adapters.herdr_agents().get(sid) if terminal_on(conn) else None
+            blocked = adapters.herdr_codex_block(conn, sid, info, now)
         text = t("⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}",
                  name=s.name, n=len(msgs), ids=" ".join(f"#{m}" for m, _ in msgs[:5]), ago=_ago(now - oldest),
-                 reason=t("stoner 가 닫은 Codex 탭이라 깨우지 않음") if unseen else reason(s, alive, now, turn),
+                 reason=t("stoner 가 닫은 Codex 탭이라 깨우지 않음") if unseen
+                 else adapters.herdr_codex_text(blocked, sid) if blocked else reason(s, alive, now, turn),
                  tried=tried or t("깨울 수단 없음"), hint=hint)
         with conn:
             conn.execute("UPDATE watchdog SET alerted_at = ? WHERE kind = 'wake' AND ref = ?", (now, sid))
@@ -1043,14 +1048,17 @@ def expired_asks(conn: sqlite3.Connection, now: float) -> str | None:
 
 
 def prune(conn: sqlite3.Connection, now: float) -> None:
-    from stoner import news
+    from stoner import failover, news
     news.prune(conn, now)  # Also runs when source polling is disabled.
     cutoff = now - 2 * WINDOW
     # 만료 질문 알림 기록은 ASK_WINDOW 동안 남김 (지우면 같은 질문을 다시 알림). 배정 failover 기록(LEASE_KINDS)은 그 배정이
     # 끝날 때 lease_failover 가 지움 — 열린 배정의 후보 알림을 기간이 지났다고 지우면 같은 후보를 다시 알림
-    args = (ASK_KIND, cutoff, now - ASK_WINDOW, *LEASE_KINDS)
+    # 닫은 탭 기록은 알릴 때까지 남김: 아직 안 실었거나(tried 없음), 실은 정기 보고 요청을 dispatcher 가 아직 못 받음 (만료되면 다시 실음)
+    args = (ASK_KIND, cutoff, now - ASK_WINDOW, *LEASE_KINDS, failover.CLOSED_TAB)
     # autonomy.remind owns the report cursors and removes them when the owner changes.
-    where = "(kind NOT IN ('autonomy', ?1, ?4, ?5, ?6, ?7, ?8) AND since < ?2) OR (kind = ?1 AND since < ?3)"
+    where = ("(kind NOT IN ('autonomy', ?1, ?4, ?5, ?6, ?7, ?8) AND since < ?2 AND NOT (kind = ?9 AND (tried IS NULL OR EXISTS ("
+             "SELECT 1 FROM message m WHERE m.id = watchdog.tried AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id))))) "
+             "OR (kind = ?1 AND since < ?3)")
     if conn.execute(f"SELECT 1 FROM watchdog WHERE {where} LIMIT 1", args).fetchone():
         with conn:
             conn.execute(f"DELETE FROM watchdog WHERE {where}", args)

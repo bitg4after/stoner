@@ -1,16 +1,17 @@
 """Top(TUI·웹)에서 기다리는 실행 요청(stoner run request) 보기·거부 (규격: docs/spec/user-run-v1.md).
 
-여기서는 승인할 수 없음. 승인은 지금처럼 승인 전용 대화의 코드·버튼으로만: 코드와 실행할 내용은 listen 메모리에만 있음.
+승인은 켜 두었을 때만(`run_top_approve`) listen 에 청함: 판정과 실행은 listen 이 메모리에 고정한 내용으로 함 (top_approve).
 거부는 줄이는 쪽이라 `stoner run cancel` 과 같은 길(userrun.cancel)을 씀 → 채널에서 동시에 승인해도 DB 갱신 하나만 이김.
 
-보이는 것은 DB 의 기록과 지금 디스크의 파일임. 같은 사용자 권한의 프로세스가 고칠 수 있으므로 승인 근거로 쓰지 않음
-(승인은 listen 이 고정한 내용을 올린 승인 대화의 글을 보고 함)."""
+보이는 것은 DB 의 기록과 지금 디스크의 파일임. 같은 사용자 권한의 프로세스가 고칠 수 있으므로 그것만으로는 승인 근거가 아님
+→ 승인할 때 화면에 보인 내용의 sha256 을 listen 이 고정한 것과 대조함."""
+import curses
 import re
 import sqlite3
 import time
 from pathlib import Path
 
-from stoner import i18n, incident, memo, report, runsummary, store, userrun
+from stoner import i18n, incident, memo, report, runsummary, store, top_approve, userrun
 
 _EN = {
     "실행 승인 {n}": "Run approval {n}",
@@ -18,12 +19,21 @@ _EN = {
     "{when} 만료": "expires {when}",
     "실행 요청 #{id}": "Run request #{id}",
     "기록 없음": "No record",
+    "[비밀값 {n}줄 가림]": "[{n} lines of a secret masked]",
+    "⚠ 아래 내용에서 {n}줄을 가림 · 가린 곳에 명령이 있을 수 있음 → 원문은 승인 전용 대화에서 보고 승인":
+        "⚠ {n} lines below are masked · they may hold commands → read the original and approve in the run approval chat",
     "승인됨 · 차례 대기": "approved · waiting its turn",
     "승인됨 · 차례 대기 (앞 실행이 끝나면 시작) · 거두려면 x": "Approved · waiting its turn (starts when the run before it ends) · x withdraws it",
-    "#{id} 는 이미 승인한 요청. 거두려면 x 를 한 번 더": "#{id} is already approved. Press x again to withdraw it",
+    "#{id} 는 이미 승인한 요청. 거두려면 Enter": "#{id} is already approved. Press Enter to withdraw it",
     "저장소가 바빠 #{id} 를 거부하지 못함 → 다시 누를 것": "The database is busy, so #{id} was not denied → try again",
     "이미 끝난 요청 (상태: {state})": "This request is already closed (state: {state})",
     "승인은 승인 전용 대화에서 · 여기서는 x 로 거부": "Approve in the run approval chat · x denies it here",
+    "a 승인 · x 거부 (누른 뒤 Enter) · 승인 전용 대화에서도 됨": "a approves · x denies (then Enter) · the run approval chat works too",
+    "여기서는 승인할 수 없음 → 승인 전용 대화에서": "It cannot be approved here → use the run approval chat",
+    "#{id} 를 승인하려면 Enter": "Press Enter to approve #{id}",
+    "확인 시간이 지났거나 내용이 바뀜 → 처음부터 다시": "Too late, or the content changed → start again",
+    "설명과 등록한 쪽은 확인되지 않은 글. 실행되는 것은 아래 파일 내용":
+        "The claim and the sender are unverified. What runs is the file content below",
     "아래는 DB 기록과 지금 파일이라 승인 근거가 아님. 승인할 때는 승인 대화의 글을 볼 것":
         "What follows is the stored record and the file as it is now, not a basis for approval. To approve, read the post in the approval chat",
     "등록한 쪽    {who} (스스로 적은 값)": "Registered by  {who} (self-declared)",
@@ -32,18 +42,18 @@ _EN = {
     "크기 {size} · sha256 {sha}": "Size {size} · sha256 {sha}",
     "등록 {made} · 만료 {until}": "Registered {made} · expires {until}",
     "파일 내용 ({n}줄, 등록 때와 같음)": "File content ({n} lines, same as registered)",
-    "비밀값 모양은 가림": "values that look like secrets are masked",
     "파일 내용을 보일 수 없음: {why}": "Cannot show the file: {why}",
     "등록 뒤 파일이 바뀜 → 승인해도 실행되지 않음": "The file changed after it was registered → it will not run even if approved",
-    "#{id} 를 거부하려면 x 를 한 번 더": "Press x again to deny #{id}",
+    "#{id} 를 거부하려면 Enter": "Press Enter to deny #{id}",
     "#{id} 거부함 · 등록한 세션에 알림": "Denied #{id} · the session that registered it was told",
     "#{id} 는 이미 처리됨": "#{id} was already handled",
 }
 t = i18n.translator(_EN)
 
-CONFIRM_SEC = 10.0  # TUI 에서 x 를 두 번째로 누를 때까지
+CONFIRM_SEC = 10.0  # TUI 에서 Enter 로 확인할 때까지
+CONTENT = "run_content"  # 상세 화면의 파일 내용 머리줄 (ref = 보인 내용의 sha256)
 QUEUED = "run_queued"  # 상세 화면 첫 줄의 종류: 이미 승인한 요청
-HOLD_SEC = 0.6      # 이보다 빨리 다시 온 키는 누르고 있는 것(키 반복)이라 두 번째로 치지 않음
+ENTER = (10, 13, curses.KEY_ENTER)  # 확인 키. 같은 키 두 번이 아닌 것은, 터미널에서는 길게 누른 것과 두 번 누른 것을 구분할 수 없어서
 
 
 def waiting(conn, now: float) -> list[dict]:
@@ -51,9 +61,21 @@ def waiting(conn, now: float) -> list[dict]:
     return userrun._rows(conn, f"state IN ({marks}) AND expires_at > ? ORDER BY created_at, id", (*userrun.OPEN, now))
 
 
+_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S)
+
+
+def masked(text: str) -> tuple[str, int]:
+    """화면에 내보낼 글과 가린 줄 수. 개인 키는 시작과 끝이 다 있는 블록만 가림: 표시 한 줄만 적어 나머지 명령을 숨기지 못하게."""
+    blocks = [m.group().count("\n") + 1 for m in _KEY_BLOCK.finditer(text)]
+    text = _KEY_BLOCK.sub(lambda m: t("[비밀값 {n}줄 가림]", n=m.group().count("\n") + 1), text)
+    shown = userrun.redact_output(incident.scrub_credentials(text), cut=False)
+    before, after = text.split("\n"), shown.split("\n")
+    changed = sum(a != b for a, b in zip(before, after)) + abs(len(before) - len(after))
+    return shown, sum(blocks) + changed
+
+
 def mask(text: str) -> str:
-    """화면에 내보내기 전에 비밀값 모양을 가림 (개인 키 블록은 실행 출력의 규칙에만 있어 둘을 함께 씀)."""
-    return userrun.redact_output(incident.scrub_credentials(text))
+    return masked(text)[0]
 
 
 def _line(text: str | None, limit: int = userrun.SUMMARY_MAX) -> str:
@@ -75,7 +97,7 @@ def view(conn, run_id: str, now: float) -> dict | None:
     shown = {"id": row["id"], "open": row["state"] in userrun.OPEN and row["expires_at"] > now, "state": row["state"], "queued": queued(row),
              "summary": _line(row["summary"]), "path": _line(row["path"], 1000), "sha256": row["sha256"], "size": row["size"],
              "who": _line(ingress._sender_label(conn, row["requester"])), "created": row["created_at"], "expires": row["expires_at"],
-             "content": None, "masked": False, "lines": 0, "brief": [], "problem": None}
+             "approve": None, "content": None, "masked": 0, "lines": 0, "brief": [], "problem": None}
     if not shown["open"]:
         return shown
     cfg, why = userrun.load(conn, approved=store.command_approved_view)
@@ -89,9 +111,10 @@ def view(conn, run_id: str, now: float) -> dict | None:
         shown["problem"] = t("파일 내용을 보일 수 없음: {why}", why=_line(str(e), 600))
         return shown
     text = data.decode("utf-8")
-    shown["content"] = mask(text)
-    shown["masked"] = shown["content"] != text
+    shown["content"], shown["masked"] = masked(text)
     shown["lines"] = len(text.splitlines())
+    if row["state"] == "announced" and not shown["queued"] and not shown["masked"]:  # 가린 자리에 명령을 숨길 수 있음 → 원문이 보이는 승인 대화에서만
+        shown["approve"] = top_approve.method(conn)
     shown["brief"] = [mask(line) for line in runsummary.lines(userrun.summarize(data))]
     return shown
 
@@ -135,6 +158,7 @@ def detail(conn, run_id: str, now: float, cols: int = 0) -> tuple[str, list]:
         return [part for raw in text.split("\n") for part in (memo.wrap(indent + raw, cols, indent + "  ") if cols else [indent + raw])]
 
     lines = body(t("승인됨 · 차례 대기 (앞 실행이 끝나면 시작) · 거두려면 x") if shown["open"] and shown["queued"]
+                 else t("a 승인 · x 거부 (누른 뒤 Enter) · 승인 전용 대화에서도 됨") if shown["open"] and shown["approve"]
                  else t("승인은 승인 전용 대화에서 · 여기서는 x 로 거부") if shown["open"]
                  else t("이미 끝난 요청 (상태: {state})", state=shown["state"]))
     if shown["open"] and shown["queued"]:
@@ -145,24 +169,45 @@ def detail(conn, run_id: str, now: float, cols: int = 0) -> tuple[str, list]:
               t("등록 {made} · 만료 {until}", made=report.ago(shown["created"], now), until=userrun._clock(shown["expires"]))]
     if not shown["open"]:
         return title, lines
-    lines += ["", *body(t("아래는 DB 기록과 지금 파일이라 승인 근거가 아님. 승인할 때는 승인 대화의 글을 볼 것"))]
+    lines += ["", *body(t("설명과 등록한 쪽은 확인되지 않은 글. 실행되는 것은 아래 파일 내용") if shown["approve"]
+                         else t("아래는 DB 기록과 지금 파일이라 승인 근거가 아님. 승인할 때는 승인 대화의 글을 볼 것"))]
     if shown["problem"]:
         return title, [*lines, "", *body("⚠ " + shown["problem"])]
+    warning = body(t("⚠ 아래 내용에서 {n}줄을 가림 · 가린 곳에 명령이 있을 수 있음 → 원문은 승인 전용 대화에서 보고 승인", n=shown["masked"])) if shown["masked"] else []
     lines += ["", *(part for line in shown["brief"] for part in body(line)), ""]
-    head = t("파일 내용 ({n}줄, 등록 때와 같음)", n=shown["lines"]) + (" · " + t("비밀값 모양은 가림") if shown["masked"] else "")
-    return title, [*lines, top.heading(head), *body(shown["content"].rstrip("\n").expandtabs(4), "  ")]
+    lines += [*(top.heading(line) for line in warning), *([""] if warning else [])]
+    head = t("파일 내용 ({n}줄, 등록 때와 같음)", n=shown["lines"])
+    title_line = top.heading(head, CONTENT, shown["sha256"]) if shown["approve"] else top.heading(head)
+    return title, [*lines, title_line, *body(shown["content"].rstrip("\n").expandtabs(4), "  ")]
 
 
 def tui_key(app, key: int) -> bool:
-    """상세 화면의 x: 두 번 눌러 거부. 다른 키를 누르면 처음부터."""
+    """상세 화면의 a(승인)·x(거부): 누른 뒤 Enter. 다른 키를 누르거나 그 사이 보이는 파일이 바뀌면 처음부터."""
     run_id, now = app.detail[3], time.time()
-    armed, app.run_deny = app.run_deny, None
-    if key != ord("x"):
+    armed, app.run_armed = app.run_armed, None
+    sha = next((line.ref for line in app.detail[1] if getattr(line, "kind", None) == CONTENT), None)
+    if key in ENTER:
+        if armed is None:
+            return False
+        key, asked = armed[0], armed[1:3]
+        if asked != (run_id, sha) or now - armed[3] > CONFIRM_SEC:
+            app.message = t("확인 시간이 지났거나 내용이 바뀜 → 처음부터 다시")
+            return True
+    elif key not in (ord("a"), ord("x")):
         return False
-    if armed is None or armed[0] != run_id or not HOLD_SEC <= now - armed[1] <= CONFIRM_SEC:
-        app.run_deny = run_id, now
+    elif key == ord("a") and sha is None:
+        app.message = t("여기서는 승인할 수 없음 → 승인 전용 대화에서")
+        return True
+    else:
+        app.run_armed = key, run_id, sha, now
         approved = any(getattr(line, "kind", None) == QUEUED for line in app.detail[1])
-        app.message = t("#{id} 는 이미 승인한 요청. 거두려면 x 를 한 번 더", id=run_id) if approved else t("#{id} 를 거부하려면 x 를 한 번 더", id=run_id)
+        app.message = t("#{id} 를 승인하려면 Enter", id=run_id) if key == ord("a") \
+            else t("#{id} 는 이미 승인한 요청. 거두려면 Enter", id=run_id) if approved \
+            else t("#{id} 를 거부하려면 Enter", id=run_id)
+        return True
+    if key == ord("a"):
+        app.message = top_approve.request(run_id, sha, "tui")[1]
+        app.reload()
         return True
     try:
         conn = store.connect()

@@ -80,7 +80,7 @@ dispatcher 세션 (Claude 면 rewake 로 깨어남)
 3. 없거나 죽음 + 처리할 메시지 있음
    - `dispatcher_command` 설정 있음 → 새 세션 ID(UUID)로 명령 실행, 역할 등록, 메시지 주소 옮김. 재시도는 120초 간격
    - 설정 없음 → 채널에 "dispatcher 없음, 메시지는 대기 중" 을 메시지당 한 번 알림
-4. 살아 있는데 깨울 메시지를 120초 넘게 안 가져감 (Claude rewake 대기자는 7일 뒤 끝남) → herdr·cmux 로 고정 문구 알림 한 번. 10분 넘게 그대로면 채널에 한 번 알림
+4. 살아 있는데 깨울 메시지를 120초 넘게 안 가져감 (Claude rewake 대기자는 7일 뒤 끝남) → herdr·cmux 로 고정 문구 알림 한 번. 10분 넘게 그대로면 기다리는 메시지를 모아 채널에 한 번 알림
    - cmux 알림 대상 탭은 dispatcher 프로세스의 tty 와 같은 surface (`cmux tree --json` 의 `tty`). hook 이 기록한 `CMUX_SURFACE_ID` 는 물려받은 값일 수 있어 쓰지 않음. cmux 는 쉬는 Claude 도 깨움 (cmux 가 Claude 에 거는 inbox-wait hook). 못 찾으면 herdr idle pane
 5. 띄운 세션이 안 살아난 채 역할이 다른 세션으로 넘어갔는데(다시 띄움 또는 `role set`), 앞서 띄운 세션이 늦게 뜸 → 그 세션에 "dispatcher 아님, 종료해도 됨" 을 한 번 알림 (강제 종료 안 함, 1시간까지 지켜봄). 기록은 `spawned_session` 에 있어서 `stoner listen` 이 재시작해도 이어서 봄
 

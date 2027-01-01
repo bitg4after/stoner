@@ -32,6 +32,7 @@ MCP 전용 세션은 routine의 memo 작업에 kind=note, 제목 `[decision goal
 본문에 이유와 복구 방법을 넣는다. dispatcher의 제목은 `[decision dispatcher] 결정 내용`이다.
 높음 역할을 감시기가 처음 확인한 시점부터 기본 3시간마다(1~24시간) 담당 세션에 보고를 요청한다.
 담당자는 진행 요약과 직전 구간에 자신이 남긴 결정 건수를 dispatcher 또는 승인된 채널로 보낸다. 보통은 결과만 보고한다.
+dispatcher 에게 보내는 요청에는 지난 보고 뒤 자동으로 닫은 작업 세션 탭의 제목과 다시 열기 명령도 싣는다. 다른 변화가 없어도 닫은 탭이 있으면 요청한다.
 
 ## English
 
@@ -49,6 +50,7 @@ Always obtain explicit approval for orders, spending, account operations, merges
 Jira changes, default-branch pushes, work-branch pushes and PRs outside approved scope, external posts or submissions, key or settings changes, server restarts, clear-halt and accept-exposure.
 No level grants permissions. Agents handle the objection window and notifications. The watchdog reminds high-level
 owners to report progress and the decision count to the dispatcher or an approved channel every three hours by default.
+The dispatcher request also lists the work session tabs closed since the last report with the command to reopen each one, and is sent for them even when nothing else changed.
 Only the user at a terminal can change dispatcher policy. Active owners receive policy updates. Repeat starts suppress identical guidance except on compact, clear or resume.
 Decision lists show up to 50 recent notes. Agents can record only for their own role and list that role’s entries across owner changes, with authors. MCP sessions can save the same record with routine memo, kind note,
 title `[decision goal:demo] Choice` and a body explaining the rationale and rollback.

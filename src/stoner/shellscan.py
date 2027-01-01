@@ -53,6 +53,7 @@ class Word:
     glob: bool = False  # 따옴표·역슬래시 밖의 * ? [ { (셸이 파일 이름으로 펼침, readonly.py)
     assign: bool = False  # 따옴표 밖 NAME= 로 시작 (값은 따옴표여도 대입: LOG="$HOME/x" · A=(…))
     bare: bool = False  # 큰따옴표 밖의 $NAME·$(…)·백틱 (bash 는 값을 낱말로 나누고 glob 으로 펼침, readonly.py)
+    array: str = ""  # 배열 대입 A=(…) 의 괄호 안 원문 (value 에는 A=() 만 남음, guard_typing.py)
 
 
 @dataclass
@@ -272,6 +273,7 @@ def lex(cmd: str) -> tuple[list[Simple], list[str]]:
             j = _close(cmd, i + 1)
             subs.extend(_subs_in(cmd[i + 1:j]))
             word.value += "()"
+            word.array = cmd[i + 1:j]
             i = j + 1
             continue
         if c in ";&|()\n":

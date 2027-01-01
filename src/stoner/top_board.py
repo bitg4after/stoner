@@ -120,7 +120,7 @@ def snapshot(conn, now, responses, *, task_rows=None) -> dict:
     leads = {group["owner"]: group["name"] for group in groups if group["owner"]}
     members = {sid for group in groups for sid in group["workers"]}
     member = {sid: {group["name"] for group in groups if sid in (group["owner"], *group["workers"])} for sid in live}
-    task_tags = tags.by_task(conn)
+    task_tags = tags.by_task(conn, [row.task.id for row in (*opened, *finished)])
     prs = _open_prs(conn, now, live)
 
     failing = {sid: (kind, since) for kind, sids, since in conn.execute("SELECT kind, sessions, since FROM account_issue WHERE kind IN ('login', 'limit') ORDER BY kind = 'login'")
@@ -192,6 +192,8 @@ def snapshot(conn, now, responses, *, task_rows=None) -> dict:
             return None
         column, status = placed
         past = _past_task(conn, sid, links[-1][1]) if not rows and links and sid not in leads else ()
+        if past:  # it can be older than the finished tasks read above
+            task_tags.update(tags.by_task(conn, past[:1]))
         since = {"ask": min((row["openedAt"] or now for row in waits), default=now),
                  "chore": min((item["since"] for item in chores), default=now),
                  "running": began, "stopped": answered, "review": links[-1][1] if links else info.get("turn_ended")}.get(status)

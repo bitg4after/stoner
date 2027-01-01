@@ -6,6 +6,28 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.36] - 2027-01-02
+
+### Added
+
+- With the new `run_top_approve` setting (off by default, needs approval in a terminal), a run request can be approved from Top. `button` runs it after you approve the opened request and confirm. `auth` runs it only after the Mac authentication window (Touch ID or the password) passes. `button` does not check who pressed, so an agent on the same Mac can press it for you. Every approval with the button is announced in the run approval conversation, later if the channel is down. [Details](docs/security.md#approving-runs-in-top)
+
+### Changed
+
+- Denying a waiting run in the terminal `stoner top` now takes `x` then Enter instead of pressing `x` twice.
+- While `run_top_approve` is `button`, Claude sessions that skip permission prompts, a Claude dispatcher and Codex sessions running the stoner hook cannot use commands that type into other tabs, such as `cmux send` and `tmux send-keys`. This lowers the risk of an agent pressing the button in Top. [What it cannot stop](docs/security.md#approving-runs-in-top)
+- Closed tabs of finished work sessions are listed in the dispatcher's periodic report, with the command to reopen each one, instead of a channel alert per close. Without a dispatcher that receives periodic reports, the alert is still sent right away.
+- A dispatcher that was moved to the background and has no waiter no longer causes a channel alert per message; this is only logged. If messages stay undelivered for 10 minutes, one alert covers everything that is waiting.
+
+### Fixed
+
+- The Slack watch no longer reports stoner's own direct messages back to the dispatcher. It recognizes the connected app by its Slack ID, so direct messages from people and other bots are still watched.
+- Relay: pressing Approve on a person-to-person message after its approval deadline (24 hours by default) now closes it as expired and tells the sender, even if no PC has checked the relay since.
+- An idle Codex tab opened with `codex` inside herdr now wakes for new messages. Such a tab attaches to the shared Codex daemon, so herdr does not know its session. stoner links the two only when the conversation name in the screen title matches exactly one tab. It types nothing into the tab and sends the request to `codex queue` by conversation ID.
+- When a Codex session in herdr cannot be woken, stoner now shows the actual reason and what to do, instead of always saying "Codex input protected". Reasons include an unconfirmed tab, a running turn, a pending answer, a wake already requested and automatic waking turned off. The no-response alert shows the same reason.
+- `stoner top` reads the database again only when something in it changed, and every 30 seconds to update times. An idle screen used about 23% of a CPU core and now uses about 0.3%.
+- `stoner top` no longer slows down as finished work piles up. It tidies only the work tags that can have changed, and all of them every 10 minutes.
+
 ## [0.2.35] - 2027-01-01
 
 ### Added

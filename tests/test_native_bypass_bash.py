@@ -95,6 +95,51 @@ def test_risky_or_unparsed_commands_match_python(command, native_dir, box):  # n
     assert run_hook([str(native_dir / "stoner-hook")], env, payload) == py
 
 
+@pytest.mark.parametrize("command, typing", [
+    ("cmux send-key --surface surface:3 a", True), ("tmux send-keys -t top a a", True), ("arch cmux send aa", True),
+    ("herdr pane send-keys p1 a", True), ("cmux paste --surface surface:3 a", True), ("cmux rpc surface.send_key '{}'", True), ("tmux pasteb -t top", True), ("cmux \\\n send-key a", True), ("cm\\\nux send-key a", True), ("ls && cmux send-key a", True), ("cmux read-screen --surface surface:3", False),
+    ("c\"mu\"x send-key a", True), ("sh -c 'cmux send a'", True), ("git push origin fix/cmux-send-key", False), ("cat <<'E'\ncmux send a\nE", False),
+])
+def test_typing_into_tabs_is_refused_only_while_top_approves_with_a_button(command, typing, native_dir, box):  # noqa: F811
+    """Rust 가 혼자 통과시키면 Python 의 거부(guard_typing.find)가 걸리지 않음."""
+    import sqlite3
+    tmp, work, env = _env(box)
+    payload, hook = _payload(command, work), [str(native_dir / "stoner-hook")]
+    assert run_hook(hook, env, payload) == ""
+    conn = sqlite3.connect(tmp / "h/app/data/db.sqlite")
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO setting (key, value) VALUES ('run_top_approve', 'button')")
+    conn.close()
+    assert _decision(run_hook(hook, env, payload)) == ("deny" if typing else None)
+    assert _decision(run_hook(hook, env, {**payload, "tool_name": "Monitor"})) == ("deny" if typing else None)
+    payload["permission_mode"] = "default"
+    assert run_hook(hook, env, payload) == ""
+    conn = sqlite3.connect(tmp / "h/app/data/db.sqlite")
+    with conn:
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', ?, 1)", (payload["session_id"],))
+    conn.close()
+    assert _decision(run_hook(hook, env, payload)) == ("deny" if typing else None)
+
+
+@pytest.mark.parametrize("command, typing", [("cmux send-key a", True), ("cmux \\\n paste a", True), ("c\\mux send a", True), ("cat docs/cmux-send.md", False), ("cmux read-screen", False), ("ls", False)])
+def test_codex_typing_is_refused_through_the_rust_hook(command, typing, native_dir, box):  # noqa: F811
+    import json
+    import sqlite3
+    import subprocess
+    tmp, work, env = _env(box)
+    def ask():
+        r = subprocess.run([str(native_dir / "stoner-hook"), "codex"], input=json.dumps({**_payload(command, work), "permission_mode": "default"}),
+                           capture_output=True, text=True, env=env, timeout=30)
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+    assert ask().strip() == ""
+    conn = sqlite3.connect(tmp / "h/app/data/db.sqlite")
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO setting (key, value) VALUES ('run_top_approve', 'button')")
+    conn.close()
+    assert _decision(ask()) == ("deny" if typing else None)
+
+
 def _judged(cmd, env, payload):
     """바쁜 맥에서 제한 시간을 넘긴 답은 판정이 아니므로 한 번 더 봄."""
     out = run_hook(cmd, env, payload)

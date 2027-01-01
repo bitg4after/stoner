@@ -29,6 +29,8 @@ from stoner import i18n, readonly, shared, shellscan, store
 
 _EN = {
     "차단 (권한 확인 생략 세션): {what}": "Blocked (worker with permission prompts skipped): {what}",
+    "차단: 다른 탭에 키 넣기 — Top 버튼 승인이 켜져 있어 승인을 대신 누를 수 있음. 다른 세션에는 stoner send 를 쓸 것: {what}":
+        "Blocked: typing into another tab. Top approves runs with a button, so this could press it for the user. Use stoner send to reach other sessions: {what}",
     "권한 확인 생략 모드로 띄운 작업 세션이라 확인 창 대신 거부함. 필요하면 dispatcher 에 회신해 "
     "사용자 확인을 받거나, 권한 생략 폴더(worker_permission_bypass_dirs) 밖에서 띄운 세션에 넘길 것.":
         "Denied instead of prompting: this worker was started with permission prompts skipped. If needed, reply to "
@@ -126,10 +128,28 @@ _PLAIN = r"[^\s|;&<>()`$'\"]+"
 _DECODE_TAIL = re.compile(rf"(?:\s+{_PLAIN})*(?:\s*\|\s*(?:jq|head|tail|wc|cat|less|more|grep|xxd|od|hexdump|shasum|sha256sum|md5sum"
                           rf"|md5|file|sort|uniq|tr|cut|tee)\b(?:\s+{_PLAIN})*)*(?:\s*\d?>>?\s*{_PLAIN})?\s*", re.I)
 # 터미널 pane·탭에 글·키를 넣는 명령. 표시가 붙은 세션이 자기 pane 에 프롬프트를 넣으면 사용자 입력으로 보여 relay 표시가 풀리고
-# (on_prompt), 다른 세션 pane 에 넣으면 표시 없이 일을 시킴 → 확인
+# (on_prompt), 다른 세션 pane 에 넣으면 표시 없이 일을 시킴 → 확인.
+# cmux rpc 는 메서드 이름이 늘어날 수 있어 모두 (surface.send_text·terminal.input 등). tmux 는 명령 앞부분만 적어도 됨 (pasteb·send-k).
+# 이름·알림 글만 받는 cmux 명령은 그 글 속 낱말(rename-tab 'send report')로 잡지 않음
 _TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|pane\s+(?:send-(?:text|keys?)|run))\b"
-                         r"|\bcmux\b[^\n;|&]*\bsend(?:-key|-text)?\b|\btmux\b[^\n;|&]*\b(?:send-keys|send|paste-buffer)\b"
-                         r"|\bscreen\b[^\n;|&]*\s-X\s+stuff\b|\borca\b[^\n;|&]*\bterminal\s+send\b", re.I)
+                         r"|\bcmux\b(?!\s+(?:rename-(?:tab|workspace|window)|notify|log)\s)[^\n;|&]*\b(?:send(?:-key|-text)?|paste(?:-buffer)?|rpc)\b"
+                         r"|\btmux\b[^\n;|&]*\b(?:send(?:-k[a-z]*)?|pa(?:s(?:te?)?)?(?:-?b[a-z]*)?)\b"
+                         r"|\btmux\b[^\n;|&]*\bpi(?:pe?)?(?:-?p[a-z]*)?\b[^\n;|&]*\s-[a-z]*(?-i:I)"
+                         r"|\bscreen\b[^\n;|&]*\s-X\s+(?:stuff|paste)\b|\borca\b[^\n;|&]*\bterminal\s+send\b", re.I)
+
+
+def typing_refusal(conn, payload: dict) -> str | None:
+    """Top 버튼 승인(run_top_approve=button)이 켜진 동안 다른 탭에 키를 넣는 명령이면 거부하는 hook 출력 JSON.
+    어느 세션에 걸지는 부른 쪽이 정함: Claude 는 권한 생략 세션과 dispatcher(check), Codex 는 모든 세션(hook.handle)."""
+    from stoner import guard_typing
+    tool_input = payload.get("tool_input")
+    if payload.get("tool_name") not in ("Bash", "Monitor") or not isinstance(tool_input, dict) or \
+            store.get_setting(conn, "run_top_approve", "").strip().lower() != "button" or \
+            not (what := guard_typing.find(tool_input.get("command"))):
+        return None
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY, "permissionDecisionReason": t(
+        "차단: 다른 탭에 키 넣기 — Top 버튼 승인이 켜져 있어 승인을 대신 누를 수 있음. 다른 세션에는 stoner send 를 쓸 것: {what}", what=what)}},
+        ensure_ascii=False)
 
 
 def _shell_marks(cmd: str) -> tuple[list[tuple[str, ...]], list[int]]:
@@ -1776,6 +1796,7 @@ def check(payload: dict) -> str | None:
             bypass_work = [Path(r[0]) for r in conn.execute(
                 "SELECT worktree_path FROM session_worktree WHERE session_id IN (?, ?)", (sid, session_id))]
             bypass_work += [Path(cwd)] if isinstance(cwd, str) and cwd else []
+        typing = typing_refusal(conn, payload) if dispatcher or not marked and bypass_mode(payload) else None
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
             relay_only = peers_of(conn, sid) == {RELAY}  # 본인 요청이지만 relay 를 거쳐 온 것 (문구만 다름)
@@ -1809,6 +1830,8 @@ def check(payload: dict) -> str | None:
         return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
                                                   "permissionDecisionReason": t("차단 (권한 확인 생략 세션): {what}",
                                                                                 what=secret)}}, ensure_ascii=False)
+    if typing:
+        return typing
     # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
     # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
     public = isinstance(command, str) and _PUBLIC_LOOKUP.fullmatch(command.strip())

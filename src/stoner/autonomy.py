@@ -168,6 +168,11 @@ def _owners(conn):
             yield sid, role
 
 
+def reporting_dispatcher(conn):
+    """정기 보고 요청을 받는 dispatcher 세션 (없으면 None)."""
+    return next((sid for sid, role in _owners(conn) if role == "dispatcher" and policy(conn, role)[0] == "high"), None)
+
+
 def _workers(conn):
     """진행 중 handoff 로 목표 정책을 상속받은, 역할 없는 활성 세션."""
     candidates = conn.execute(
@@ -263,7 +268,7 @@ def _needs_report(conn, sid, role, since, now, interval, owners):
 
 
 def remind(conn, now):
-    from stoner import news
+    from stoner import failover, news
 
     active = set()
     starts, resets, due = [], [], []
@@ -291,8 +296,9 @@ def remind(conn, now):
         elif now - row[0] >= hours * 3600:
             # A quiet dispatcher still reports new work news. Classify before claiming a write lock.
             summary = news.work(conn, now, row[1]) if role == "dispatcher" else ""
-            send = bool(summary) or _needs_report(conn, sid, role, row[1], now, hours * 3600, owners)
-            due.append((sid, role, ref, *row, send, summary))
+            closed = failover.untold_tabs(conn, now) if role == "dispatcher" else []
+            send = bool(summary or closed) or _needs_report(conn, sid, role, row[1], now, hours * 3600, owners)
+            due.append((sid, role, ref, *row, send, summary, closed))
 
     # Inspect all owners before the first write. Claim each due interval once, even if another
     # listener ran during the read phase. Claim and enqueue remain in the same transaction.
@@ -300,7 +306,7 @@ def remind(conn, now):
         conn.executemany("INSERT OR IGNORE INTO watchdog(kind,ref,since,attempt_at) VALUES ('autonomy',?,?,?)", starts)
     if resets:
         conn.executemany("UPDATE watchdog SET since=?, attempt_at=? WHERE kind='autonomy' AND ref=? AND since=?", resets)
-    for sid, role, ref, scheduled, since, send, summary in due:
+    for sid, role, ref, scheduled, since, send, summary, closed in due:
         claimed = conn.execute(
             "UPDATE watchdog SET since=?, tried=?, attempt_at=? WHERE kind='autonomy' AND ref=? AND since=?",
             (now, None if send else "idle", now if send else since, ref, scheduled)).rowcount
@@ -313,11 +319,16 @@ def remind(conn, now):
         count = conn.execute("SELECT COUNT(*) FROM memo WHERE author=? AND kind='note' AND instr(body,?)=1 "
                              "AND created_at>? AND created_at<=?", (sid, f"[decision {role}] ", since, now)).fetchone()[0]
         order = role == "dispatcher" and tasks.hand_out_line(conn, tasks.board(conn, now, include_reply=False)[0])
-        mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
-                     body_limit=None if summary else mailbox.BODY_LIMIT,
-                     body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요. 보고 첫머리에 [정기 보고]를 붙이세요."
-                     + (f"\n{order}\n맡길 일은 이 순서로 보고하세요. 자동 배정이 아니라 사용자가 보드에서 정한 순서입니다." if order else "")
-                     + ("\n" + summary if summary else ""))
+        tabs = (f"\n지난 보고 뒤 닫은 끝난 작업 세션 탭 {len(closed)}개. 보고에 제목과 다시 열기 명령을 그대로 넣으세요.\n"
+                + failover.tab_lines(conn, closed)) if closed else ""
+        mid = mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid, now=now, priority="wake",
+                           body_limit=None if summary or closed else mailbox.BODY_LIMIT,
+                           body=_report_head(role) + f"진행 요약 + 스스로 정한 결정 {count}건을 dispatcher/승인된 채널에 보고하세요. 보고 첫머리에 [정기 보고]를 붙이세요."
+                           + (f"\n{order}\n맡길 일은 이 순서로 보고하세요. 자동 배정이 아니라 사용자가 보드에서 정한 순서입니다." if order else "")
+                           + tabs + ("\n" + summary if summary else ""))
+        if closed:
+            conn.executemany("UPDATE watchdog SET tried=? WHERE kind=? AND ref=?",
+                             [(mid, failover.CLOSED_TAB, tab) for tab in closed])
     # Avoid acquiring a write lock during an idle watchdog pass.
     stale = [(kind, ref) for kind, ref in conn.execute(
         "SELECT kind,ref FROM watchdog WHERE kind='autonomy' OR (kind='autonomy-context' AND NOT EXISTS "

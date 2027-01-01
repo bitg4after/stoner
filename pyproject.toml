@@ -1,6 +1,6 @@
 [project]
 name = "stoner"
-version = "0.2.35"
+version = "0.2.36"
 description = "개인용 에이전트 작업 현황 관제"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -49,6 +49,7 @@ select = ["F"]
 "tests/test_top_board_answers.py" = ["F811"]  # test_top_web 의 dispatcher_page fixture 를 씀
 "tests/test_top_board_page.py" = ["F811"]  # test_top_web 의 dispatcher_page fixture 를 씀
 "tests/test_top_run.py" = ["F811"]  # test_userrun 의 env, test_top_web 의 browser_api·seeded fixture 를 씀
+"tests/test_top_approve.py" = ["F811"]  # test_userrun 의 env fixture 를 씀
 "tests/test_dispatcher_fallback.py" = ["F811"]  # test_launch_probe 의 tool·disp·real_spawn fixture 를 씀
 "tests/test_launchcheck.py" = ["F811"]  # test_launch_probe 의 tool·disp·real_spawn fixture 를 씀
 "tests/test_goals.py" = ["F811"]  # test_tags 의 conn fixture 를 씀
