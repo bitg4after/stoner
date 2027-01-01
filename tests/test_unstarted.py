@@ -109,6 +109,18 @@ def test_sender_is_told_how_to_hand_the_work_on_without_two_workers(env):
     assert body.startswith(text) and body.endswith(f"--supersedes {number}") and "--supersedes" not in text
 
 
+def test_sender_is_told_about_the_other_work_of_the_session(env):
+    """#1870: 둘을 맡긴 세션이 안 떴는데 하나만 알려서, 나머지가 한 시간 뒤 새 세션으로 재배정됨."""
+    from stoner import tasks
+    with env["conn"] as conn:
+        first = tasks.add(conn, "차익 점검", 100.0, owner=SID, handoff_id=env["mid"])
+        more = mailbox.send(conn, kind="handoff", sender="boss", to_type="session", to_value=SID, body="둘째 일", now=101.0, new_session=True)
+        second = tasks.add(conn, "둘째 일", 101.0, owner=SID, handoff_id=more)
+    texts(env, 300.0)
+    (body,), = env["conn"].execute("SELECT body FROM message WHERE to_value = 'boss' AND sender = 'stoner'").fetchall()
+    assert f"--supersedes {first}" in body and f"남은 다른 할 일: #{second}" in body
+
+
 def test_each_line_says_what_to_do_and_close_explains(env):
     conn = env["conn"]
     line = unstarted.listing(conn, 300.0)[1]

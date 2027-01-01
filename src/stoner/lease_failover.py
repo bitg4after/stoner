@@ -27,6 +27,7 @@ stoner listen 관리 회차(ingress.watch)마다 한 번. 작업 세션이 맡�
   꺼져 있으면 기록을 바꾸지 않음.
 
 확정 실패일 때:
+- 세션이 끝난 뒤 그 세션의 다른 할 일을 누가 직접 닫았으면 (_cleaned_up) 켜져 있어도 띄우지 않고 후보 알림만.
 - assignment_failover 꺼짐(기본) 또는 켰지만 터미널 승인 없음 → 할 일표 표시(expired_assignments)만 + dispatcher 에
   '재배정 후보' 알림 (할 일·epoch 마다 한 번, 한 회차 것은 한 메시지로). 알린 기록은 그 배정이 끝날 때까지 남김.
 - 켜짐·승인됨, 그 할 일의 자동 재배정이 MAX_REASSIGNS 번 미만 (epoch 을 넘어 셈) → 현재 epoch 에 기동 시도를 먼저 기록하고
@@ -117,6 +118,8 @@ _EN = {
         "it)",
     "🔁 할 일 #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} 새 세션 {new}":
         "🔁 task #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} new session {new}",
+    "세션 종료 뒤 같은 세션의 다른 할 일을 닫음 · 이 일도 닫거나 다시 넘길 것":
+        "another task of this ended session was closed by hand; close this one too or hand it on",
     "새 세션 기동 {attempts}회 실패 · 수동 재배정 필요":
         "worker launch failed {attempts} times; manual reassignment needed",
     "할 일 #{id} epoch {epoch} · 이전 담당 {owner} 의 보류 회신 (기록 인용)":
@@ -574,6 +577,14 @@ def _task_answer(conn, row: Row, since: float) -> bool:
     return False
 
 
+def _cleaned_up(conn, row: Row) -> bool:
+    """끝난 세션의 다른 할 일을 그 뒤에 누가 직접 닫았는지 (declined·superseded). 그 세션의 일을 손으로 정리하는 중이라, 남은 일을
+    새 세션에 띄우면 이미 다른 세션에 넘긴 일을 또 함 (#1870). 살아 있을 때 스스로 거절한 것과, 정리한 뒤 새로 넘긴 일은 아님."""
+    ended = (row.ended_at or row.last_seen or 0) if row.agent is not None else 0
+    return conn.execute("SELECT 1 FROM assignment WHERE session_id = ? AND task_id != ? AND reason IN ('declined', 'superseded') "
+                        "AND ended_at > ? AND ended_at >= ? LIMIT 1", (row.sid, row.task_id, ended, row.assigned_at)).fetchone() is not None
+
+
 def _cwd(conn, task_id: int) -> str:
     """그 할 일의 지난 배정 세션 가운데 작업 루트 안에서 시작한 가장 최근 폴더, 없으면 작업 루트."""
     from pathlib import Path
@@ -926,7 +937,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                 result, _ = _resume(conn, row, clock, now, holdings[row.sid], wake, log)
                 done.append((row.task_id, row.epoch, result))
             continue
-        why, failed_at = None, None
+        why, failed_at, life = None, None, None
         if row.intent and row.intent[1] == "pending":
             if not on:
                 continue  # 꺼져 있으면 기동 기록을 바꾸지 않음
@@ -994,6 +1005,9 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
             continue
         if row.reassigns >= MAX_REASSIGNS:  # 같은 일이 epoch 마다 새로 띄워지는 연쇄를 끊음 (attempts 는 epoch 마다 0)
             unsure.append((row, t("자동 재배정 {n}회 도달 · 더 띄우지 않음 (사용자에게 알릴 것)", n=row.reassigns)))
+            continue
+        if (failed_at is not None or life is False) and _cleaned_up(conn, row):
+            unsure.append((row, t("세션 종료 뒤 같은 세션의 다른 할 일을 닫음 · 이 일도 닫거나 다시 넘길 것")))
             continue
         if row.launch and now < row.launch[2]:
             continue

@@ -2221,3 +2221,65 @@ def test_unverified_handoff_gives_no_scope_to_its_replacement(conn):
     m, line = _shown(conn, new)
     assert line is None and m.refs == []
     assert conn.execute("SELECT COUNT(*) FROM handoff_scope WHERE message_id = ?", (new,)).fetchone() == (0,)
+
+
+# ---------------------------------------------------------------- work left on a dead session after its other task was closed by hand
+
+def _two_tasks(conn, sid, started):
+    """Two verified tasks handed to a session that is gone: (first task, second task)."""
+    with conn:
+        if not started:
+            tabs.record_work(conn, sid, NOW - 200, engine="claude", launch_expires_at=NOW - 1)
+        ids = []
+        for n in (1, 2):
+            hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=sid, body=f"review {n}",
+                               now=NOW - 100 + n, sender_verified=True)
+            ids.append(conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()[0])
+        if started:
+            conn.execute("UPDATE agent_session SET last_seen_at = ?, ended_at = ? WHERE session_id = ?", (NOW - 50, NOW - 50, sid))
+    return ids
+
+
+def _close(conn, tid, now, state="declined"):
+    with conn:
+        tasks.update(conn, tid, now, state=state)
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_task_left_after_its_dead_session_was_cleaned_up_is_not_relaunched(conn, started):
+    """#1870: the dispatcher gave the work of a session that never began to another one and closed one task. The other task
+    must not start a new session an hour later; the dispatcher is told once that it is still there."""
+    enable(conn)
+    with conn:
+        store.set_setting(conn, lease_failover.APPROVED_AT, repr(NOW - 5000))
+    first, left = _two_tasks(conn, WORK if started else "g" * 36, started)
+    _close(conn, first, NOW + 10)
+    fake = FakeAdapter(alive=(DISP,))
+    for n in range(3):
+        fake.check(conn, NOW + 20 + n)
+    assert fake.launched == [] and epochs(conn, left)[-1][0] == 1
+    notes = [b for b in events_to(conn, DISP) if f"#{left} " in b and "another task" in b]
+    assert len(notes) == 1
+
+
+@pytest.mark.parametrize("case", ["done", "closed-before-death", "handed-over-later"])
+def test_task_of_a_dead_session_is_still_relaunched(conn, case):
+    """Finished by the worker, declined while it lived, or handed over after the clean-up: failover goes on as before."""
+    enable(conn)
+    with conn:
+        store.set_setting(conn, lease_failover.APPROVED_AT, repr(NOW - 5000))
+    first, left = _two_tasks(conn, WORK, True)
+    if case == "done":
+        _close(conn, first, NOW - 10, "done")
+    elif case == "closed-before-death":
+        _close(conn, first, NOW - 60)
+    else:
+        _close(conn, first, NOW - 10)
+        _close(conn, left, NOW - 10)
+        with conn:
+            hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="next", now=NOW,
+                               sender_verified=True)
+        left, = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()
+    fake = FakeAdapter(alive=(DISP,))
+    fake.check(conn, NOW + 20)
+    assert len(fake.launched) == 1 and assignment.latest(conn, left)[1] == fake.launched[0]
