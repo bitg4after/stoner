@@ -13,7 +13,7 @@ from tests.test_top_web import browser_api, dispatcher_page, seeded  # noqa: F40
 from tests.test_userrun import (  # noqa: F401
     OWNER, _fresh_listen, announce, env, execute, group, quiet, ran, register, row, script, told, type_code, wait_for)
 
-X = ord("x")
+X, ENTER = ord("x"), 10
 
 
 def frame_rows(env, now, **kw):
@@ -29,10 +29,7 @@ def app_on(run_id, monkeypatch, now=None):
 
 
 def press(app, *keys):
-    """따로 누른 것: 누르고 있는 것으로 보이지 않게 앞 누름을 조금 전으로 돌림."""
     for key in keys:
-        if app.run_armed:
-            app.run_armed = *app.run_armed[:3], app.run_armed[3] - 1
         app.handle(key, 20)
 
 
@@ -183,11 +180,11 @@ def test_tui_denies_after_two_presses_and_the_channel_says_where(env, monkeypatc
     run_id = register(env, script(env), now=now)
     code = announce(env, now)
     app = app_on(run_id, monkeypatch)
-    press(app, X)
-    assert row(env, run_id)["state"] == "announced" and "한 번 더" in app.message
-    press(app, ord("j"), X)  # another key in between starts over
+    press(app, ENTER, X)  # Enter alone does nothing
+    assert row(env, run_id)["state"] == "announced" and "Enter" in app.message
+    press(app, ord("j"), ENTER)  # another key in between starts over
     assert row(env, run_id)["state"] == "announced"
-    press(app, X)
+    press(app, X, ENTER)
     got = row(env, run_id)
     assert got["state"] == "canceled" and got["error"] == "Top 에서 거부"
     assert "사용자가 거부·취소함: Top 에서 거부" in told(env)[-1]
@@ -198,7 +195,7 @@ def test_tui_denies_after_two_presses_and_the_channel_says_where(env, monkeypatc
     assert hit.run is None and ran(env) == 0
     userrun.flush(env.conn, env.ch, now, log=quiet)
     assert any("Top 에서 거부" in text for _, _, text in env.ch.edits)
-    press(app, X, X)
+    press(app, X, ENTER)
     assert "이미 처리됨" in app.message
 
 
@@ -207,16 +204,21 @@ def test_second_press_after_a_while_starts_over(env, monkeypatch):
     app = app_on(run_id, monkeypatch)
     press(app, X)
     app.run_armed = (*app.run_armed[:3], time.time() - top_run.CONFIRM_SEC - 1)
-    press(app, X)
+    press(app, ENTER)
     assert row(env, run_id)["state"] == "requested"
 
 
-def test_holding_the_key_is_one_press(env, monkeypatch):
+def test_holding_the_key_never_confirms(env, monkeypatch):
+    """키 반복이 늦게 시작해도(Mac 의 반복 지연 시간) 같은 키로는 확인되지 않음."""
     run_id = register(env, script(env), now=time.time())
     app = app_on(run_id, monkeypatch)
     for _ in range(40):
-        app.handle(X, 20)
+        if app.run_armed:
+            app.run_armed = *app.run_armed[:3], app.run_armed[3] - 0.7
+        press(app, X)
     assert row(env, run_id)["state"] == "requested"
+    press(app, ENTER)
+    assert row(env, run_id)["state"] == "canceled"
 
 
 def test_busy_database_does_not_close_the_screen(env, monkeypatch):
@@ -225,7 +227,7 @@ def test_busy_database_does_not_close_the_screen(env, monkeypatch):
     def locked(*_):
         raise sqlite3.OperationalError("database is locked")
     monkeypatch.setattr(top_run, "deny", locked)
-    press(app, X, X)
+    press(app, X, ENTER)
     assert "바빠" in app.message and row(env, run_id)["state"] == "requested"
 
 

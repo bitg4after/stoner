@@ -128,8 +128,8 @@ _DECODE_TAIL = re.compile(rf"(?:\s+{_PLAIN})*(?:\s*\|\s*(?:jq|head|tail|wc|cat|l
 # 터미널 pane·탭에 글·키를 넣는 명령. 표시가 붙은 세션이 자기 pane 에 프롬프트를 넣으면 사용자 입력으로 보여 relay 표시가 풀리고
 # (on_prompt), 다른 세션 pane 에 넣으면 표시 없이 일을 시킴 → 확인
 _TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|pane\s+(?:send-(?:text|keys?)|run))\b"
-                         r"|\bcmux\b[^\n;|&]*\bsend(?:-key|-text)?\b|\btmux\b[^\n;|&]*\b(?:send-keys|send|paste-buffer)\b"
-                         r"|\bscreen\b[^\n;|&]*\s-X\s+stuff\b|\borca\b[^\n;|&]*\bterminal\s+send\b", re.I)
+                         r"|\bcmux\b[^\n;|&]*\b(?:send(?:-key|-text)?|paste(?:-buffer)?)\b|\btmux\b[^\n;|&]*\b(?:send-keys|send|paste-buffer)\b"
+                         r"|\bscreen\b[^\n;|&]*\s-X\s+(?:stuff|paste)\b|\borca\b[^\n;|&]*\bterminal\s+send\b", re.I)
 
 
 def _types_into_terminal(command) -> str | None:
@@ -1781,7 +1781,7 @@ def check(payload: dict) -> str | None:
                 "SELECT worktree_path FROM session_worktree WHERE session_id IN (?, ?)", (sid, session_id))]
             bypass_work += [Path(cwd)] if isinstance(cwd, str) and cwd else []
         typing = None
-        if bypass_work is not None and tool == "Bash" and store.get_setting(conn, "run_top_approve", "").strip().lower() == "button":
+        if tool == "Bash" and (dispatcher or not marked and bypass_mode(payload)) and store.get_setting(conn, "run_top_approve", "").strip().lower() == "button":
             typing = _types_into_terminal(raw_command)
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
@@ -1819,7 +1819,7 @@ def check(payload: dict) -> str | None:
     if typing:
         return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
                                                   "permissionDecisionReason": t(
-                                                      "차단 (권한 확인 생략 세션): 다른 탭에 키 넣기 — Top 버튼 승인이 켜져 있어 승인을 대신 누를 수 있음. "
+                                                      "차단: 다른 탭에 키 넣기 — Top 버튼 승인이 켜져 있어 승인을 대신 누를 수 있음. "
                                                       "다른 세션에는 stoner send 를 쓸 것: {what}", what=typing)}}, ensure_ascii=False)
     # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
     # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함

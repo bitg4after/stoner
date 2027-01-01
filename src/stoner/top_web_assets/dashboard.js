@@ -2657,7 +2657,7 @@ function askPanel(row) {
   return box;
 }
 
-// Two separate presses. A double-click or a held key is one press: it only starts the wait again.
+// Two separate presses. A double-click is one press: it only starts the wait again. A held key presses once, however late it repeats.
 function pressTwice(button, label, sure, act) {
   let armed, pressed = 0;
   const disarm = () => {
@@ -2665,6 +2665,7 @@ function pressTwice(button, label, sure, act) {
     armed = undefined;
     button.textContent = label;
   };
+  button.addEventListener("keydown", event => { if (event.repeat) event.preventDefault(); });
   button.onclick = () => {
     const quick = performance.now() - pressed < 600;
     pressed = performance.now();

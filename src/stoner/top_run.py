@@ -5,6 +5,7 @@
 
 보이는 것은 DB 의 기록과 지금 디스크의 파일임. 같은 사용자 권한의 프로세스가 고칠 수 있으므로 그것만으로는 승인 근거가 아님
 → 승인할 때 화면에 보인 내용의 sha256 을 listen 이 고정한 것과 대조함."""
+import curses
 import re
 import sqlite3
 import time
@@ -23,13 +24,14 @@ _EN = {
         "⚠ {n} lines below are masked · they may hold commands → read the original and approve in the run approval chat",
     "승인됨 · 차례 대기": "approved · waiting its turn",
     "승인됨 · 차례 대기 (앞 실행이 끝나면 시작) · 거두려면 x": "Approved · waiting its turn (starts when the run before it ends) · x withdraws it",
-    "#{id} 는 이미 승인한 요청. 거두려면 x 를 한 번 더": "#{id} is already approved. Press x again to withdraw it",
+    "#{id} 는 이미 승인한 요청. 거두려면 Enter": "#{id} is already approved. Press Enter to withdraw it",
     "저장소가 바빠 #{id} 를 거부하지 못함 → 다시 누를 것": "The database is busy, so #{id} was not denied → try again",
     "이미 끝난 요청 (상태: {state})": "This request is already closed (state: {state})",
     "승인은 승인 전용 대화에서 · 여기서는 x 로 거부": "Approve in the run approval chat · x denies it here",
-    "a 승인 · x 거부 (두 번 누름) · 승인 전용 대화에서도 됨": "a approves · x denies (press twice) · the run approval chat works too",
+    "a 승인 · x 거부 (누른 뒤 Enter) · 승인 전용 대화에서도 됨": "a approves · x denies (then Enter) · the run approval chat works too",
     "여기서는 승인할 수 없음 → 승인 전용 대화에서": "It cannot be approved here → use the run approval chat",
-    "#{id} 를 승인하려면 a 를 한 번 더": "Press a again to approve #{id}",
+    "#{id} 를 승인하려면 Enter": "Press Enter to approve #{id}",
+    "확인 시간이 지났거나 내용이 바뀜 → 처음부터 다시": "Too late, or the content changed → start again",
     "설명과 등록한 쪽은 확인되지 않은 글. 실행되는 것은 아래 파일 내용":
         "The claim and the sender are unverified. What runs is the file content below",
     "아래는 DB 기록과 지금 파일이라 승인 근거가 아님. 승인할 때는 승인 대화의 글을 볼 것":
@@ -42,16 +44,16 @@ _EN = {
     "파일 내용 ({n}줄, 등록 때와 같음)": "File content ({n} lines, same as registered)",
     "파일 내용을 보일 수 없음: {why}": "Cannot show the file: {why}",
     "등록 뒤 파일이 바뀜 → 승인해도 실행되지 않음": "The file changed after it was registered → it will not run even if approved",
-    "#{id} 를 거부하려면 x 를 한 번 더": "Press x again to deny #{id}",
+    "#{id} 를 거부하려면 Enter": "Press Enter to deny #{id}",
     "#{id} 거부함 · 등록한 세션에 알림": "Denied #{id} · the session that registered it was told",
     "#{id} 는 이미 처리됨": "#{id} was already handled",
 }
 t = i18n.translator(_EN)
 
-CONFIRM_SEC = 10.0  # TUI 에서 같은 키를 두 번째로 누를 때까지
+CONFIRM_SEC = 10.0  # TUI 에서 Enter 로 확인할 때까지
 CONTENT = "run_content"  # 상세 화면의 파일 내용 머리줄 (ref = 보인 내용의 sha256)
 QUEUED = "run_queued"  # 상세 화면 첫 줄의 종류: 이미 승인한 요청
-HOLD_SEC = 0.6      # 이보다 빨리 다시 온 키는 누르고 있는 것(키 반복)이라 두 번째로 치지 않음
+ENTER = (10, 13, curses.KEY_ENTER)  # 확인 키. 같은 키 두 번이 아닌 것은, 터미널에서는 길게 누른 것과 두 번 누른 것을 구분할 수 없어서
 
 
 def waiting(conn, now: float) -> list[dict]:
@@ -156,7 +158,7 @@ def detail(conn, run_id: str, now: float, cols: int = 0) -> tuple[str, list]:
         return [part for raw in text.split("\n") for part in (memo.wrap(indent + raw, cols, indent + "  ") if cols else [indent + raw])]
 
     lines = body(t("승인됨 · 차례 대기 (앞 실행이 끝나면 시작) · 거두려면 x") if shown["open"] and shown["queued"]
-                 else t("a 승인 · x 거부 (두 번 누름) · 승인 전용 대화에서도 됨") if shown["open"] and shown["approve"]
+                 else t("a 승인 · x 거부 (누른 뒤 Enter) · 승인 전용 대화에서도 됨") if shown["open"] and shown["approve"]
                  else t("승인은 승인 전용 대화에서 · 여기서는 x 로 거부") if shown["open"]
                  else t("이미 끝난 요청 (상태: {state})", state=shown["state"]))
     if shown["open"] and shown["queued"]:
@@ -180,21 +182,28 @@ def detail(conn, run_id: str, now: float, cols: int = 0) -> tuple[str, list]:
 
 
 def tui_key(app, key: int) -> bool:
-    """상세 화면의 a(승인)·x(거부): 같은 키를 두 번. 다른 키를 누르거나 그 사이 보이는 파일이 바뀌면 처음부터."""
+    """상세 화면의 a(승인)·x(거부): 누른 뒤 Enter. 다른 키를 누르거나 그 사이 보이는 파일이 바뀌면 처음부터."""
     run_id, now = app.detail[3], time.time()
     armed, app.run_armed = app.run_armed, None
-    if key not in (ord("a"), ord("x")):
-        return False
     sha = next((line.ref for line in app.detail[1] if getattr(line, "kind", None) == CONTENT), None)
-    if key == ord("a") and sha is None:
+    if key in ENTER:
+        if armed is None:
+            return False
+        key, asked = armed[0], armed[1:3]
+        if asked != (run_id, sha) or now - armed[3] > CONFIRM_SEC:
+            app.message = t("확인 시간이 지났거나 내용이 바뀜 → 처음부터 다시")
+            return True
+    elif key not in (ord("a"), ord("x")):
+        return False
+    elif key == ord("a") and sha is None:
         app.message = t("여기서는 승인할 수 없음 → 승인 전용 대화에서")
         return True
-    if armed is None or armed[:3] != (key, run_id, sha) or not HOLD_SEC <= now - armed[3] <= CONFIRM_SEC:
+    else:
         app.run_armed = key, run_id, sha, now
         approved = any(getattr(line, "kind", None) == QUEUED for line in app.detail[1])
-        app.message = t("#{id} 를 승인하려면 a 를 한 번 더", id=run_id) if key == ord("a") \
-            else t("#{id} 는 이미 승인한 요청. 거두려면 x 를 한 번 더", id=run_id) if approved \
-            else t("#{id} 를 거부하려면 x 를 한 번 더", id=run_id)
+        app.message = t("#{id} 를 승인하려면 Enter", id=run_id) if key == ord("a") \
+            else t("#{id} 는 이미 승인한 요청. 거두려면 Enter", id=run_id) if approved \
+            else t("#{id} 를 거부하려면 Enter", id=run_id)
         return True
     if key == ord("a"):
         app.message = top_approve.request(run_id, sha, "tui")[1]

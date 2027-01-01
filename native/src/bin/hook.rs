@@ -1552,6 +1552,17 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     if !bypass && tool != Some("Bash") {
         return session_marks(session_id);
     }
+    // Top 버튼 승인이 켜진 동안 dispatcher 가 다른 탭에 키를 넣는 것은 권한 모드와 상관없이 Python 이 거부 (guard._types_into_terminal)
+    if let Some(Value::String(command)) = payload.get("tool_input").and_then(|t| t.get("command")) {
+        let lower = command.to_lowercase();
+        if tool == Some("Bash") && TERMINALS.iter().any(|t| lower.contains(t)) {
+            let conn = db::open()?;
+            let button = db::get_setting(&conn, "run_top_approve")?.is_some_and(|v| v.trim().eq_ignore_ascii_case("button"));
+            if button && mailbox::is_dispatcher(&conn, session_id)? {
+                return Err(Fail::Delegate);
+            }
+        }
+    }
     // 권한 생략이 아닌 세션의 Bash: stoner 글자가 있어도 guard.check 가 낼 수 있는 답은 읽기 빠른 허용(fast_read)뿐.
     // 그 허용이 확실히 안 되는 명령(readonly.command 가 None)이면 자기 보호 판정도 결과에 안 쓰이므로 여기서 끝냄
     if !bypass {

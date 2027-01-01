@@ -1443,6 +1443,8 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
     if cfg is not None and not _recalled:
         _recalled = True
         _recall_untold(conn, cfg, now)
+    from stoner import top_approve
+    top_approve.send_owed(conn, ch, log)  # 결과 글보다 먼저
     _send_unsent(conn, ch, now, log)
     _post_notes(ch, log)
     from stoner import oprequest  # S9 일회 승인: 실행·만료·카드 (실패해도 run 관리는 계속)
@@ -1524,9 +1526,14 @@ def _edit_or_keep(ch, thread: str, ext: str, text: str, run_id: str, log) -> Non
         ch.edit_message(thread, ext, text)
     except ChannelError as e:
         log(f"run #{run_id}: {e}")
-        with _lock:
-            _unedited.append([thread, ext, text, time.monotonic() + UNSENT_KEEP, 0.0])
-            del _unedited[:-50]
+        edit_later(thread, ext, text)
+
+
+def edit_later(thread: str, ext: str, text: str) -> None:
+    """채널 글을 다음 관리 회차에 고침 (부른 쪽이 네트워크를 기다리지 않게)."""
+    with _lock:
+        _unedited.append([thread, ext, text, time.monotonic() + UNSENT_KEEP, 0.0])
+        del _unedited[:-50]
 
 
 def _send_unsent(conn: sqlite3.Connection, ch, now: float, log) -> None:

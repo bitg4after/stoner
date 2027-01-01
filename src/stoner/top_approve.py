@@ -39,8 +39,10 @@ _EN = {
     "방금 취소한 요청 → 잠시 뒤 다시, 또는 승인 전용 대화에서": "Just cancelled → try again later or use the run approval chat",
     "Top 에서 승인함 (이 Mac 에서 인증) → 실행 시작": "Approved in Top (authenticated on this Mac) → started",
     "Top 버튼으로 승인됨 → 실행 시작": "Approved with the button in Top → started",
-    "🔔 #{id} Top 버튼으로 승인됨 ({where}) · {at} · `{name}`\n누가 눌렀는지는 확인하지 않음. 직접 누르지 않았으면 중단: `/run stop`":
-        "🔔 #{id} approved with the button in Top ({where}) · {at} · `{name}`\nWho pressed it was not checked. If it was not you, stop it: `/run stop`",
+    "🔔 #{id} Top 버튼으로 승인됨 ({where}) · {at} · `{name}`\n누가 눌렀는지는 확인하지 않음.":
+        "🔔 #{id} approved with the button in Top ({where}) · {at} · `{name}`\nWho pressed it was not checked.",
+    "직접 누르지 않았으면 중단: `/run stop`": "If it was not you, stop it: `/run stop`",
+    "실행은 이미 끝남. 직접 누르지 않았으면 끄기: `/run off`": "The run has ended. If it was not you, turn this off: `/run off`",
     "TUI": "TUI", "웹": "web",
     "#{id} 실행 시작 · 결과는 승인 전용 대화에": "#{id} started · the result goes to the run approval chat",
     "화면에 보인 파일이 승인할 내용과 다름 → 승인 전용 대화에서": "The file on the screen differs from what would run → use the run approval chat",
@@ -53,6 +55,8 @@ SETTING = userrun.TOP_APPROVE
 METHODS = ("button", "auth")
 WHERE = {"tui": "TUI", "web": "웹"}
 SOCKET = "run-approve.sock"
+NOTICE = "run_top_notice"             # watchdog 표: 아직 못 보낸 버튼 승인 알림 (ref 요청 ID, since 승인한 때, tried 누른 곳)
+NOTICE_WAIT = 5.0                     # 실행 전에 알림을 기다리는 시간 (userrun.CLAIM_GRACE 보다 짧아야 함)
 PROMPT_SEC = 60.0
 COOLDOWN = 300.0
 POLICY = 2                           # LAPolicy.deviceOwnerAuthentication: 지문, 못 쓰면 Mac 암호
@@ -60,6 +64,7 @@ _TIMEOUT = 3.0
 
 _lock = threading.Lock()
 _open = False                        # 인증 창이 떠 있음
+_sending: set[str] = set()           # 지금 알림을 보내는 요청 (실행 스레드와 관리 회차가 겹쳐 두 번 보내지 않게)
 _cooling: dict[str, float] = {}      # 요청 ID → 다시 띄울 수 있는 때 (time.monotonic)
 
 # 자식 프로세스: argv = 정책, 창의 글. 통과하면 'ok' 만 찍음. 표준 라이브러리만 씀 (-I: 사용자 환경·site 를 안 봄)
@@ -201,6 +206,9 @@ def start(pin, how: str, where: str, now: float, log=lambda *_: None) -> str | N
                 if cfg is not None and method(conn) != how:
                     why = t("Top 승인이 꺼져 있음 → 승인 전용 대화에서")
                 why = why or userrun.begin(conn, pin, cfg.channel, cfg.chat, f"top:{how}", None, now, via=f"top:{where}")
+                if not why and how == "button":  # 승인과 같은 트랜잭션: 승인만 남고 알림이 빠지는 일이 없게
+                    conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, tried) VALUES (?, ?, ?, 0, ?)",
+                                 (NOTICE, pin.id, now, where))
         finally:
             conn.close()
     except sqlite3.Error as e:
@@ -213,24 +221,62 @@ def start(pin, how: str, where: str, now: float, log=lambda *_: None) -> str | N
 
 
 def _run(pin, how: str, where: str, now: float, log) -> None:
-    """승인 대화에 먼저 알리고 실행. 알리지 못해도 (채널 끊김) 실행은 하고, 글은 userrun 이 다시 보냄."""
+    """알림을 먼저 보내고 실행. 채널이 느리면 NOTICE_WAIT 만 기다림 (실행이 밀려 자리를 잃지 않게). 못 보낸 알림은 빚으로 남아
+    실행 뒤와 관리 회차(send_owed)에 다시 보냄. 채널의 코드 글은 관리 회차가 고침."""
+    if pin.external_id:
+        said = t("Top 버튼으로 승인됨 → 실행 시작") if how == "button" else t("Top 에서 승인함 (이 Mac 에서 인증) → 실행 시작")
+        userrun.edit_later(pin.thread_ref, pin.external_id, f"#{pin.id} {said}")
+    notice = threading.Thread(target=_send_now, args=(pin.channel, pin.id, log), daemon=True)
+    if how == "button":
+        notice.start()
+        notice.join(NOTICE_WAIT)
+    userrun._run_thread(pin.channel, pin, pin.external_id, log)
+    if how == "button" and not notice.is_alive():
+        _send_now(pin.channel, pin.id, log)
+
+
+def _send_now(channel: str, run_id: str, log) -> None:
     from stoner import channels
     try:
         conn = store.connect()
         try:
-            ch = channels.get(pin.channel, conn)
-            if pin.external_id and getattr(ch, "edit_message", None):  # 채널의 코드·버튼이 살아 있는 것처럼 남지 않게
-                said = t("Top 버튼으로 승인됨 → 실행 시작") if how == "button" else t("Top 에서 승인함 (이 Mac 에서 인증) → 실행 시작")
-                userrun._edit_or_keep(ch, pin.thread_ref, pin.external_id, f"#{pin.id} {said}", pin.id, log)
-            if how == "button":  # 글 고치기는 알림이 안 옴 → 새 글로
-                userrun._post_or_keep(conn, ch, now, log, pin.id, pin.thread_ref, t(
-                    "🔔 #{id} Top 버튼으로 승인됨 ({where}) · {at} · `{name}`\n누가 눌렀는지는 확인하지 않음. 직접 누르지 않았으면 중단: `/run stop`",
-                    id=pin.id, where=t(WHERE[where]), at=userrun._clock(now), name=_name(pin)), pin.external_id)
+            _send(conn, channels.get(channel, conn), run_id, log)
         finally:
             conn.close()
-    except Exception as e:  # noqa: BLE001 — 알림이 실패해도 이미 승인된 실행은 진행
-        log(f"run #{pin.id} Top 승인 알림: {type(e).__name__}: {e}")
-    userrun._run_thread(pin.channel, pin, pin.external_id, log)
+    except Exception as e:  # noqa: BLE001 — 빚은 DB 에 남아 있음
+        log(f"run #{run_id} Top 승인 알림: {type(e).__name__}: {e}")
+
+
+def _send(conn, ch, run_id: str, log) -> None:
+    """알림 하나를 보내고 빚을 지움. 이미 보냈거나 다른 스레드가 보내는 중이면 그만둠. 보낸 직후 listen 이 죽으면 한 번 더 갈 수 있음."""
+    with _lock:
+        if run_id in _sending:
+            return
+        _sending.add(run_id)
+    try:
+        owed = conn.execute("SELECT w.since, w.tried, r.path, r.thread_ref, r.external_id, r.state FROM watchdog w JOIN user_run r ON r.id = w.ref "
+                            "WHERE w.kind = ? AND w.ref = ? AND r.channel = ?", (NOTICE, run_id, ch.name)).fetchone()
+        if owed is None:
+            return
+        at, where, path, thread, ext, state = owed
+        stop = t("직접 누르지 않았으면 중단: `/run stop`") if state == "running" else t("실행은 이미 끝남. 직접 누르지 않았으면 끄기: `/run off`")
+        ch.reply(thread, t("🔔 #{id} Top 버튼으로 승인됨 ({where}) · {at} · `{name}`\n누가 눌렀는지는 확인하지 않음.", id=run_id,
+                           where=t(WHERE.get(where, "TUI")), at=userrun._clock(at), name=userrun._plain(userrun._clean(Path(path).name, 60)))
+                 + " " + stop, ext)
+        with conn:
+            conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (NOTICE, run_id))
+    finally:
+        with _lock:
+            _sending.discard(run_id)
+
+
+def send_owed(conn, ch, log) -> None:
+    """listen 관리 회차: 아직 못 보낸 Top 승인 알림 (채널이 끊겼거나 listen 이 다시 시작됨). 보낼 때까지 남음."""
+    for run_id, in conn.execute("SELECT ref FROM watchdog WHERE kind = ? ORDER BY since", (NOTICE,)).fetchall():
+        try:
+            _send(conn, ch, run_id, log)
+        except Exception as e:  # noqa: BLE001 — 다음 회차에 다시. 다른 관리 일은 계속
+            log(f"run #{run_id} Top 승인 알림: {type(e).__name__}: {e}")
 
 
 # ---------- Top → listen (Unix 소켓). 답에 서명하지 않음: 답을 꾸며도 화면의 말만 바뀜 ----------
@@ -349,4 +395,5 @@ def reset() -> None:
     global _open
     with _lock:
         _open = False
+        _sending.clear()
         _cooling.clear()

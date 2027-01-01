@@ -83,6 +83,7 @@ def test_passed_authentication_runs_what_listen_pinned(on, no_window):
     assert run_id in reason and "job.sh" in reason and pin.sha256[:12] in reason and "FORGED" not in reason and code not in reason
     got = row(on, run_id)
     assert got["state"] == "done" and got["approved_by"] == "top:auth" and ran(on) == 1
+    userrun.flush(on.conn, on.ch, time.time(), log=quiet)
     assert any("Top 에서 승인함" in text for _, _, text in on.ch.edits)
     assert "사용자가 승인해 실행함" in told(on)[-1]
     assert type_code(on, code, now=time.time())[1].run is None and ran(on) == 1
@@ -320,7 +321,65 @@ def test_button_still_runs_when_the_chat_cannot_be_told(on):
     on.ch.fail = True
     assert ask(on, run_id)[0]
     assert ran(on) == 1
-    assert any("Top 버튼으로 승인됨" in kept[3] for kept in userrun._unsent)  # goes out when the channel is back
+    assert not notices(on) and owed(on)
+    on.ch.fail = False
+    for _ in range(3):
+        userrun.flush(on.conn, on.ch, time.time(), log=quiet)
+    assert len(notices(on)) == 1 and "이미 끝남" in notices(on)[0] and not owed(on)
+
+
+def notices(on):
+    return [x[1] for x in on.ch.sent if "누가 눌렀는지는 확인하지 않음" in x[1]]
+
+
+def owed(on):
+    return on.conn.execute("SELECT COUNT(*) FROM watchdog WHERE kind = ?", (top_approve.NOTICE,)).fetchone()[0]
+
+
+@pytest.mark.parametrize("why", ["open", "error", "restart", "died before the run"])
+def test_a_button_approval_is_always_announced_once(on, monkeypatch, why):
+    turn(on, "button")
+    run_id, _ = waiting(on)
+    reply, get = on.ch.reply, channels.get
+    if why == "open":
+        monkeypatch.setattr(channels, "get", lambda *a: (_ for _ in ()).throw(OSError("keychain")))
+    elif why == "error":
+        monkeypatch.setattr(on.ch, "reply", lambda *a, **k: (_ for _ in ()).throw(ValueError("not a ChannelError")))
+    elif why == "restart":
+        on.ch.fail = True
+    else:
+        monkeypatch.setattr(top_approve, "_run", lambda *a: None)
+    assert ask(on, run_id)[0]
+    assert not notices(on) and owed(on) == 1
+    monkeypatch.setattr(channels, "get", get)
+    monkeypatch.setattr(on.ch, "reply", reply)
+    on.ch.fail = False
+    userrun.reset()  # listen starts again: nothing is left in memory
+    with on.conn:
+        on.conn.execute("UPDATE user_run SET boot = 'old' WHERE id = ?", (run_id,))
+    for _ in range(3):
+        userrun.flush(on.conn, on.ch, time.time(), log=quiet)
+    assert len(notices(on)) == 1 and run_id in notices(on)[0] and not owed(on)
+
+
+def test_a_slow_channel_does_not_hold_back_the_run(on, monkeypatch):
+    turn(on, "button")
+    monkeypatch.setattr(top_approve, "NOTICE_WAIT", 0.1)
+    run_id, _ = waiting(on)
+    gate, reply = threading.Event(), on.ch.reply
+    def slow(thread, text, *args):
+        if "누가 눌렀는지는" in text:
+            gate.wait(10)
+        return reply(thread, text, *args)
+    monkeypatch.setattr(on.ch, "reply", slow)
+    assert ask(on, run_id)[0] and ran(on) == 1 and not notices(on)
+    top_approve.send_owed(on.conn, on.ch, quiet)  # the round of listen does not send it a second time
+    gate.set()
+    for _ in range(200):
+        if not owed(on):
+            break
+        time.sleep(0.02)
+    assert len(notices(on)) == 1
 
 
 def test_tui_approves_with_two_presses_of_what_it_showed(on, monkeypatch):
@@ -332,8 +391,8 @@ def test_tui_approves_with_two_presses_of_what_it_showed(on, monkeypatch):
     monkeypatch.setattr(app, "reload", lambda **_: None)
     app.open_detail("run", run_id)
     app.handle(ord("a"), 20)
-    assert not sent and "한 번 더" in app.message
-    press(app, ord("x"), ord("a"))  # the other key does not finish it, and does not deny either
+    assert not sent and "Enter" in app.message
+    press(app, ord("x"), ord("a"), ord("j"), 10)  # another key starts over
     assert not sent and row(on, run_id)["state"] == "announced"
     script(on, body="echo CHANGED\n")
     app.open_detail("run", run_id)
@@ -341,10 +400,11 @@ def test_tui_approves_with_two_presses_of_what_it_showed(on, monkeypatch):
     assert not sent and "승인할 수 없음" in app.message
     script(on)
     app.open_detail("run", run_id)
-    for _ in range(40):  # holding the key is one press
-        app.handle(ord("a"), 20)
+    for _ in range(40):  # a held key never confirms, however late it repeats
+        press(app, ord("a"))
+        app.run_armed = *app.run_armed[:3], app.run_armed[3] - 0.7
     assert not sent
-    press(app, ord("a"))
+    press(app, 10)
     assert sent == [(run_id, userrun._pins[run_id].sha256, "tui")] and app.message == "SAID"
 
 
@@ -366,12 +426,17 @@ def test_bypass_session_cannot_type_into_tabs_while_the_button_is_on(on):
         out = guard.check({"session_id": "agent-1", "cwd": str(on.tmp), "tool_name": "Bash", "tool_input": {"command": command}, "permission_mode": mode})
         return bool(out) and "다른 탭에 키 넣기" in out
     typing = ("cmux send-key --surface surface:3 a", "cmux send --surface surface:3 aa", "tmux send-keys -t top a a", "bash -c 'cmux send-key a'",
-              "herdr pane send-keys p1 a")
+              "herdr pane send-keys p1 a", "cmux paste --surface surface:3 a", "cmux paste-buffer --surface surface:3", "cmux send-panel --panel p a")
     assert not any(map(check, typing))  # the setting is auth
     turn(on, "button")
     assert all(map(check, typing))
     assert not check("cmux read-screen --surface surface:3") and not check("echo 'cmux send-key a'") and not check("ls")
     assert not check(typing[0], "default")
+    with on.conn:  # the dispatcher is refused in every permission mode
+        on.conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'agent-1', 1)")
+    assert all(check(c, mode) for c in typing for mode in ("default", "bypassPermissions"))
+    turn(on, "auth")
+    assert not any(map(check, typing))
 
 
 def test_setting_needs_a_person_at_the_terminal(env, monkeypatch):
@@ -421,8 +486,14 @@ def test_page_approves_with_two_presses_after_the_content(waiting_run, dispatche
     approve.dblclick()  # one press, however fast
     expect(approve).to_have_text("Press again to run")
     approve.focus()
-    for _ in range(5):  # a held Enter repeats the click
-        page.keyboard.press("Enter")
+    page.wait_for_timeout(5200)  # back to the first press
+    expect(approve).to_have_text("Approve run")
+    page.keyboard.down("Enter")
+    page.wait_for_timeout(700)  # a long delay until the key repeats
+    for _ in range(5):
+        page.keyboard.down("Enter")
+    page.keyboard.up("Enter")
+    expect(approve).to_have_text("Press again to run")
     assert not sent
     page.wait_for_timeout(700)
     approve.click()
