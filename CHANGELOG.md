@@ -24,6 +24,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - `/pending` no longer lists a Codex approval that has no tab to answer it in as "respond in the Codex prompt". When the tab is confirmed to be gone, a finished session is left out, and a session with unfinished work shows "no open tab" with the handoffs to reassign. The board and **Needs you** leave out the same finished sessions.
 - Text that starts with `-`, such as a list, now reaches Codex. Codex read it as an unknown option.
 - `stoner top`, the task list and `stoner status` no longer read every message for each task to find its last reply. With 16,000 messages a refresh of `stoner top` took about 3 seconds of CPU and now takes about 0.1.
+- The task list and work tags no longer slow down as finished work piles up. Opening the database once after the update builds the new indexes (about 0.1 seconds with 16,000 messages). Tidying work tags takes the write lock only when there is a tag to add.
 - When the code for a risky action in the approval conversation has expired and the prompt is still open, `/pending` sends a new code. Lines that can only be answered at the computer name the tab.
 
 ## [0.2.34] - 2026-12-31
