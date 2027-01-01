@@ -718,7 +718,7 @@ _VIEW_SQL = (
 
 # 배정과 그 후속 지시에 맡은 세션이 보낸 회신. 사용자가 그 질문에 답한 글에 온 회신까지: 빼면 답한 뒤에도 옛 질문이 '마지막 회신' 이었음.
 # CROSS JOIN·+ 는 답장 색인(idx_message_reply_to)으로 찾게 함: 없으면 SQLite 가 할 일마다 message 전체를 두세 번 훑어 top 갱신이 3초였음
-_REPLIES = ("WITH root(id) AS (SELECT ?1 UNION SELECT f.message_id FROM task_followup f JOIN task t ON t.id = f.task_id WHERE t.handoff_id = ?1), "
+_REPLIES = ("WITH root(id) AS (SELECT ?1 UNION SELECT f.message_id FROM task t CROSS JOIN task_followup f ON f.task_id = t.id WHERE t.handoff_id = ?1), "
             "asked(id) AS (SELECT id FROM root UNION SELECT m.id FROM root CROSS JOIN message m ON m.reply_to = root.id WHERE +m.kind = 'reply' AND +m.sender = ?2), "
             "told(id) AS (SELECT id FROM root UNION SELECT m.id FROM asked CROSS JOIN message m ON m.reply_to = asked.id WHERE +m.sender = 'user' AND m.to_value = ?2) "
             "SELECT {column} FROM told CROSS JOIN message m ON m.reply_to = told.id WHERE +m.kind = 'reply' AND +m.sender = ?2 "
@@ -913,11 +913,23 @@ def _stop(conn, task: Task, state: str, given, now: float) -> Stop | None:
     return Stop(given["at"] if refused else ended, refused, bool(asked), replied and replied[0], merged)
 
 
+def _noted(conn, task: Task) -> str | None:
+    """마지막 회신. 할 일의 메모 자리에도 한 줄로 넣음."""
+    reply = _reply(conn, task)
+    task.note = _one_line(reply, NOTE_MAX) or None
+    return reply
+
+
+def _with_reply(conn, row: Row) -> Row:
+    """끝난 일의 마지막 회신. 하루에 수백 건이 끝나는데 목록은 몇 건만 보여, 보일 줄을 고른 뒤에 찾음."""
+    if row.task.state in DONE_STATES:
+        row.reply = _noted(conn, row.task)
+    return row
+
+
 def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True, answer=None) -> Row:
     task, done_by = _effective_task(conn, record)
-    reply = _reply(conn, task) if include_reply else None
-    if include_reply:
-        task.note = _one_line(reply, NOTE_MAX) or None
+    reply = _noted(conn, task) if include_reply and task.state not in DONE_STATES else None  # 끝난 일은 보일 것만 (_with_reply)
     session = conn.execute(
         "SELECT w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid, s.agent, "
         "w.reply_id, w.tool_use_id, s.last_prompt_at FROM agent_session s "
@@ -980,7 +992,9 @@ def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply:
     if not record:
         return None
     row = _view_row(conn, record, now, stale_sec(conn), include_reply=include_reply, answer=_answers(conn, now, task_id).get(task_id))
-    row.tags = tag_mod.by_task(conn).get(task_id, [])
+    if include_reply:
+        _with_reply(conn, row)
+    row.tags = tag_mod.by_task(conn, [task_id]).get(task_id, [])
     return row
 
 
@@ -989,12 +1003,12 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *, inclu
     """Return open and recently finished requests. tag: 이 태그가 붙은 할 일만. recent: 최근 완료를 몇 건까지 (None 이면 하루 치 모두)."""
     from stoner import tags as tag_mod
     name = tag_mod.clean(tag) if tag else None
-    task_tags = tag_mod.by_task(conn)
     marks = ",".join("?" * len(OPEN_STATES))
     cutoff = now - RECENT_DONE_SEC
     rows = conn.execute(
         _VIEW_SQL + f"WHERE t.state IN ({marks}) OR t.done_at >= ?", (*OPEN_STATES, cutoff),
     ).fetchall()
+    task_tags = tag_mod.by_task(conn, [record[0] for record in rows])
     quiet_after = stale_sec(conn)
     open_rows, done_rows = [], []
     answered = _answers(conn, now)
@@ -1013,6 +1027,8 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *, inclu
     done_rows = done_rows[:recent]
     for row in done_rows:
         row.open_pr = _open_pr(conn, row.task)
+        if include_reply:
+            _with_reply(conn, row)
     return open_rows, done_rows
 
 
