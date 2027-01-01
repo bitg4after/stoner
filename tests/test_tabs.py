@@ -690,6 +690,42 @@ def test_closed_tab_is_reported_again_when_the_request_expired_undelivered(env, 
     assert WORK in _report_requests(conn)[1][1] and sent == []
 
 
+def test_closed_tab_is_kept_until_it_is_told(env, said, monkeypatch):
+    """보고 요청은 3일 뒤 만료되고 감시 기록은 2일 뒤 지움 → 아직 못 알린 기록은 남아 다음 보고에 다시 실리고, 알린 뒤에는 지워짐."""
+    from stoner import autonomy, watchdog
+    conn, _, sent = _close_with_reports(env, monkeypatch)
+    day = 86400
+    watchdog.prune(conn, T0 + 4 * day)
+    assert failover.untold_tabs(conn, T0 + 4 * day) == [WORK]       # 아직 어느 요청에도 안 실림
+    told = []
+    for now in (T0 + 4 * day, T0 + 6 * day, T0 + 8 * day):          # 첫 요청은 7일째에 배달되지 않은 채 만료
+        watchdog.prune(conn, now)
+        with conn:
+            autonomy.remind(conn, now)
+        told.append([mid for mid, body in _report_requests(conn) if WORK in body])
+    assert [len(t) for t in told] == [1, 1, 2] and sent == []
+    with conn:
+        mailbox.mark_delivered(conn, [next(m for m in told[2] if m not in told[1])], "disp", "hook-inject", T0 + 8 * day)
+    watchdog.prune(conn, T0 + 8 * day)
+    assert not conn.execute("SELECT 1 FROM watchdog WHERE kind = ?", (failover.CLOSED_TAB,)).fetchone()
+
+
+def test_reopened_tab_is_not_reported_as_closed(env, said, monkeypatch):
+    from stoner import autonomy
+    conn, live, sent = _close_with_reports(env, monkeypatch)
+    closed = T0 + WAIT
+    failover.close_done(conn, object(), closed + MIN, live, log=lambda *_: None)     # 닫은 직후에는 아직 끝나는 중일 수 있음
+    assert failover.untold_tabs(conn, closed + MIN) == [WORK]
+    del live.pids[WORK]
+    failover.close_done(conn, object(), closed + 10 * MIN, live, log=lambda *_: None)
+    assert failover.untold_tabs(conn, closed + 10 * MIN) == [WORK]
+    live.pids[WORK] = 8                                                              # claude --resume
+    failover.close_done(conn, object(), closed + 11 * MIN, live, log=lambda *_: None)
+    with conn:
+        autonomy.remind(conn, T0 + 3 * 3600)
+    assert all(WORK not in body for _, body in _report_requests(conn)) and sent == []
+
+
 def test_watchdog_closes_worker_after_idle_threshold_and_logs_its_id(env, said, monkeypatch):
     from types import SimpleNamespace
 

@@ -1048,14 +1048,17 @@ def expired_asks(conn: sqlite3.Connection, now: float) -> str | None:
 
 
 def prune(conn: sqlite3.Connection, now: float) -> None:
-    from stoner import news
+    from stoner import failover, news
     news.prune(conn, now)  # Also runs when source polling is disabled.
     cutoff = now - 2 * WINDOW
     # 만료 질문 알림 기록은 ASK_WINDOW 동안 남김 (지우면 같은 질문을 다시 알림). 배정 failover 기록(LEASE_KINDS)은 그 배정이
     # 끝날 때 lease_failover 가 지움 — 열린 배정의 후보 알림을 기간이 지났다고 지우면 같은 후보를 다시 알림
-    args = (ASK_KIND, cutoff, now - ASK_WINDOW, *LEASE_KINDS)
+    # 닫은 탭 기록은 알릴 때까지 남김: 아직 안 실었거나(tried 없음), 실은 정기 보고 요청을 dispatcher 가 아직 못 받음 (만료되면 다시 실음)
+    args = (ASK_KIND, cutoff, now - ASK_WINDOW, *LEASE_KINDS, failover.CLOSED_TAB)
     # autonomy.remind owns the report cursors and removes them when the owner changes.
-    where = "(kind NOT IN ('autonomy', ?1, ?4, ?5, ?6, ?7, ?8) AND since < ?2) OR (kind = ?1 AND since < ?3)"
+    where = ("(kind NOT IN ('autonomy', ?1, ?4, ?5, ?6, ?7, ?8) AND since < ?2 AND NOT (kind = ?9 AND (tried IS NULL OR EXISTS ("
+             "SELECT 1 FROM message m WHERE m.id = watchdog.tried AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id))))) "
+             "OR (kind = ?1 AND since < ?3)")
     if conn.execute(f"SELECT 1 FROM watchdog WHERE {where} LIMIT 1", args).fetchone():
         with conn:
             conn.execute(f"DELETE FROM watchdog WHERE {where}", args)

@@ -168,6 +168,7 @@ SETTINGS = {
 }
 KIND = "failover"                  # watchdog 표의 사건 기록 (ref = 디스패처 세션, 없으면 "-")
 CLOSED_TAB = "closed-tab"          # watchdog 표: 닫고 아직 안 알린 작업 세션 (ref = 세션, tried = 실어 보낸 정기 보고 요청 ID)
+REOPENED_SEC = 300.0              # 닫고 이만큼 지나도 그 세션의 프로세스가 있으면 사용자가 다시 연 탭 (닫은 직후에는 끝나는 중일 수 있음)
 LEASE_KEY = "failover_lease"       # "<토큰> <만료 시각>"
 LEASE_SEC = 180.0
 REPLACED_KEY = "failover_replaced_at"
@@ -536,7 +537,7 @@ def close_done(conn: sqlite3.Connection, ch, now: float, live=None, log=None) ->
     """--to new 로 띄운 작업 세션 가운데 일을 끝내고 work_close_sec 넘게 쉬는 세션의 탭을 닫음 (tabs.close_done). 닫은 세션 ID.
     처음 한 번은 spawned_work 가 없던 버전에서 띄운 세션 기록을 채워 넣음 (tabs.backfill_work).
     닫은 세션은 dispatcher 정기 보고 요청에 실림 (autonomy.remind). 정기 보고를 받을 dispatcher 가 없으면 채널로 바로 알림."""
-    from stoner import autonomy, ingress, tabs
+    from stoner import agents, autonomy, ingress, tabs
     tabs.check_due_pr(conn, now)
     wait = setting(conn, "work_close_sec")
     closed = []
@@ -550,13 +551,28 @@ def close_done(conn: sqlite3.Connection, ch, now: float, live=None, log=None) ->
         with conn:
             conn.executemany("INSERT OR REPLACE INTO watchdog (kind, ref, since) VALUES (?, ?, ?)",
                              [(CLOSED_TAB, sid, now) for sid in closed])
-    if untold := untold_tabs(conn, now):
+    untold = untold_tabs(conn, now)
+    if untold:
+        live = agents.live_sessions() if live is None else live
+        untold = _drop_reopened(conn, untold, now, live)
+    if untold:
         reporter = autonomy.reporting_dispatcher(conn)
         if not reporter or not ingress.is_alive(conn, reporter, live):
             _notify(conn, ch, None, t("🧹 끝난 작업 세션 탭 닫음") + "\n" + tab_lines(conn, untold), log)
             with conn:
                 conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(CLOSED_TAB, sid) for sid in untold])
     return closed
+
+
+def _drop_reopened(conn: sqlite3.Connection, untold: list[str], now: float, live) -> list[str]:
+    """사용자가 다시 연 세션은 닫은 탭으로 알리지 않음. 남은 세션."""
+    running = store.live_ids(conn, live)
+    reopened = [sid for (sid,) in conn.execute("SELECT ref FROM watchdog WHERE kind = ? AND since <= ?",
+                                               (CLOSED_TAB, now - REOPENED_SEC)) if sid in running and sid in untold]
+    if reopened:
+        with conn:
+            conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(CLOSED_TAB, sid) for sid in reopened])
+    return [sid for sid in untold if sid not in reopened]
 
 
 def untold_tabs(conn: sqlite3.Connection, now: float) -> list[str]:
