@@ -27,6 +27,7 @@ stoner listen 관리 회차(ingress.watch)마다 한 번. 작업 세션이 맡�
   꺼져 있으면 기록을 바꾸지 않음.
 
 확정 실패일 때:
+- 세션이 끝난 뒤 그 세션의 다른 할 일을 누가 직접 닫았으면 (_cleaned_up) 켜져 있어도 띄우지 않고 후보 알림만.
 - assignment_failover 꺼짐(기본) 또는 켰지만 터미널 승인 없음 → 할 일표 표시(expired_assignments)만 + dispatcher 에
   '재배정 후보' 알림 (할 일·epoch 마다 한 번, 한 회차 것은 한 메시지로). 알린 기록은 그 배정이 끝날 때까지 남김.
 - 켜짐·승인됨, 그 할 일의 자동 재배정이 MAX_REASSIGNS 번 미만 (epoch 을 넘어 셈) → 현재 epoch 에 기동 시도를 먼저 기록하고
@@ -95,6 +96,10 @@ _EN = {
         "that work. There is nothing else to do here, so the tab can be closed.",
     "할 일 #{id}: 이어받으려고 띄운 세션 {sid} 은 필요 없어짐 → 그 탭을 닫을 것":
         "task #{id}: the session {sid} that was started to take it over is no longer needed → close its tab",
+    "승인 범위는 이어받지 않음. 이전 담당에게 범위가 바뀌었을 수 있음. 사용자 원문과 뒤에 온 말을 확인하고, 불확실하면 사용자에게 물을 것. 다시 주기: stoner send --kind handoff --to session:{sid} --follow-up {id} --scope <확인한 범위> --ref '#<사용자 원문>'":
+        "its approval scope was not carried over. It may have been changed with the previous session. Check the user's message and what "
+        "came after it, and ask the user if unsure. To give it again: stoner send --kind handoff --to session:{sid} --follow-up {id} "
+        "--scope <the scope you confirmed> --ref '#<the user's message>'",
     "이전 배정의 엔진을 확인할 수 없음": "could not identify the previous assignment's engine",
     "{engine} 실행 파일을 찾을 수 없음": "{engine} executable was not found",
     "보호 중인 요청은 Claude 세션에만 넘길 수 있음": "guarded requests can only be handed off to a Claude session",
@@ -117,6 +122,8 @@ _EN = {
         "it)",
     "🔁 할 일 #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} 새 세션 {new}":
         "🔁 task #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} new session {new}",
+    "세션 종료 뒤 같은 세션의 다른 할 일을 닫음 · 이 일도 닫거나 다시 넘길 것":
+        "another task of this ended session was closed by hand; close this one too or hand it on",
     "새 세션 기동 {attempts}회 실패 · 수동 재배정 필요":
         "worker launch failed {attempts} times; manual reassignment needed",
     "할 일 #{id} epoch {epoch} · 이전 담당 {owner} 의 보류 회신 (기록 인용)":
@@ -147,6 +154,7 @@ GONE_KIND = "herdr-gone"  # ref=세션: herdr 안 세션이 없어진 것을 처
 RESTORE_SEC = 60.0        # herdr 서버가 다시 켜져 대화를 되살리기를 기다리는 시간 (launchd 재시작 최대 30초 + 세션 시작)
 GONE_AGAIN_SEC = 600.0    # 기다리던 중 회차가 이만큼 끊겼으면(listen 정지·긴 절전) 처음부터 다시 셈
 LAUNCH_GRACE = 600.0   # 기동 기록(spawned_work)도 없는 pending intent 를 failed 로 보기까지
+NEVER_BEGAN_SEC = 180.0  # 띄운 Claude 가 이만큼 지나도 등록도 프로세스도 없으면 시작하지 못한 것
 RETRY_SEC = 300.0      # 띄우기 실패 뒤 다시 재배정하기까지
 MAX_ATTEMPTS = 3       # 같은 배정에서 시도할 수 있는 기동 횟수
 MAX_LAUNCHES = 1       # 한 회차에 띄우는 새 세션 수
@@ -289,8 +297,12 @@ def confirmed_ended(conn, sid: str, now: float) -> bool:
     row = conn.execute("SELECT agent, pid, ended_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     if not row:
         # SessionStart 전에는 기동 기록과 기동 기한이 있는 경우에만 실패를 확정할 수 있다.
-        work = conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
-        return bool(work) and not assignment._launching(conn, sid, now)
+        work = conn.execute("SELECT spawned_at, engine FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
+        if not work or not assignment._launching(conn, sid, now):
+            return bool(work)
+        # 기동 창(1시간) 안이라도 Claude 는 프로세스가 없으면 시작하다 끝난 것 (unstarted 가 알리는 것과 같은 판정)
+        from stoner import unstarted
+        return work[1] == "claude" and now - work[0] >= NEVER_BEGAN_SEC and (pids := unstarted._pids()) is not None and sid not in pids
     return _default_alive(conn, None, {sid: _SessionState(*row)})(sid) is False
 
 
@@ -414,16 +426,9 @@ def _check_launcher(conn, task_id: int, epoch: int, now: float) -> tuple[str, st
 
 
 def _guarded_task(conn, task_id: int, now: float) -> bool:
-    # The summary can quote progress from any earlier handoff, including guarded replies.
-    guarded = conn.execute(
-        "WITH handoffs(id) AS (SELECT handoff_id FROM assignment WHERE task_id = ? "
-        "UNION SELECT handoff_id FROM task WHERE id = ?) "
-        "SELECT 1 FROM message_guard WHERE message_id IN (SELECT id FROM handoffs "
-        "UNION SELECT source_id FROM task WHERE id = ? "
-        "UNION SELECT id FROM message WHERE kind = 'reply' AND reply_to IN (SELECT id FROM handoffs)) LIMIT 1",
-        (task_id, task_id, task_id),
-    ).fetchone()
-    return bool(guarded) or mailbox._guarded_send(conn, "stoner", now)
+    quoted = assignment.quoted_messages(conn, task_id)
+    guarded = any(conn.execute("SELECT 1 FROM message_guard WHERE message_id = ?", (mid,)).fetchone() for mid in quoted)
+    return guarded or mailbox._guarded_send(conn, "stoner", now)
 
 
 def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
@@ -574,6 +579,14 @@ def _task_answer(conn, row: Row, since: float) -> bool:
     return False
 
 
+def _cleaned_up(conn, row: Row) -> bool:
+    """끝난 세션의 다른 할 일을 그 뒤에 누가 직접 닫았는지 (declined·superseded). 그 세션의 일을 손으로 정리하는 중이라, 남은 일을
+    새 세션에 띄우면 이미 다른 세션에 넘긴 일을 또 함 (#1870). 살아 있을 때 스스로 거절한 것과, 정리한 뒤 새로 넘긴 일은 아님."""
+    ended = (row.ended_at or row.last_seen or 0) if row.agent is not None else 0
+    return conn.execute("SELECT 1 FROM assignment WHERE session_id = ? AND task_id != ? AND reason IN ('declined', 'superseded') "
+                        "AND ended_at > ? AND ended_at >= ? LIMIT 1", (row.sid, row.task_id, ended, row.assigned_at)).fetchone() is not None
+
+
 def _cwd(conn, task_id: int) -> str:
     """그 할 일의 지난 배정 세션 가운데 작업 루트 안에서 시작한 가장 최근 폴더, 없으면 작업 루트."""
     from pathlib import Path
@@ -695,6 +708,9 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
     conn.execute("DELETE FROM assignment_launch_attempt WHERE launch_id = ?", (launch_id,))
     text = t("🔁 할 일 #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} 새 세션 {new}", id=task_id, old=epoch,
              owner=owner[:8], why=t("기동 확인"), epoch=new_epoch, new=session_id[:8])
+    if assignment.scope_left_behind(conn, task_id):
+        text += "\n" + t("승인 범위는 이어받지 않음. 이전 담당에게 범위가 바뀌었을 수 있음. 사용자 원문과 뒤에 온 말을 확인하고, 불확실하면 사용자에게 물을 것. 다시 주기: stoner send --kind handoff --to session:{sid} --follow-up {id} --scope <확인한 범위> --ref '#<사용자 원문>'",
+                         sid=session_id, id=task_id)
     _tell_dispatcher(conn, text, now)
     return True
 
@@ -926,7 +942,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                 result, _ = _resume(conn, row, clock, now, holdings[row.sid], wake, log)
                 done.append((row.task_id, row.epoch, result))
             continue
-        why, failed_at = None, None
+        why, failed_at, life = None, None, None
         if row.intent and row.intent[1] == "pending":
             if not on:
                 continue  # 꺼져 있으면 기동 기록을 바꾸지 않음
@@ -994,6 +1010,9 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
             continue
         if row.reassigns >= MAX_REASSIGNS:  # 같은 일이 epoch 마다 새로 띄워지는 연쇄를 끊음 (attempts 는 epoch 마다 0)
             unsure.append((row, t("자동 재배정 {n}회 도달 · 더 띄우지 않음 (사용자에게 알릴 것)", n=row.reassigns)))
+            continue
+        if (failed_at is not None or life is False) and _cleaned_up(conn, row):
+            unsure.append((row, t("세션 종료 뒤 같은 세션의 다른 할 일을 닫음 · 이 일도 닫거나 다시 넘길 것")))
             continue
         if row.launch and now < row.launch[2]:
             continue

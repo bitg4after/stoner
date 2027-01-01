@@ -2999,6 +2999,27 @@ def test_goal_owner_replacement(conn, monkeypatch, state):
         assert ingress.get_role(conn, "goal:demo").session_id == "old"
 
 
+@pytest.mark.parametrize("state", ["gone", "running", "just launched", "unreadable", "codex"])
+def test_goal_owner_that_never_began_is_replaced_once_its_process_is_gone(conn, monkeypatch, state):
+    """685a923d: 시작하지 못한 세션이 기동 창(1시간) 동안 목표 담당을 잡고 있어 다시 맡길 수 없었음."""
+    from stoner import goals, tabs, unstarted
+
+    now = 2000
+    monkeypatch.setattr(unstarted, "_pids", lambda: None if state == "unreadable" else {"old": 7} if state == "running" else {})
+    with conn:
+        goals.add(conn, "demo", "목표", "2099-12-31", ["검증"], 10)
+        goals.register_orchestrator(conn, "demo", "old", 20)
+        tabs.record_work(conn, "old", now - (60 if state == "just launched" else 400), engine="codex" if state == "codex" else "claude")
+    if state == "gone":
+        with conn:
+            goals.register_orchestrator(conn, "demo", "new", now)
+        assert ingress.get_role(conn, "goal:demo").session_id == "new"
+    else:
+        with pytest.raises(ValueError, match="already assigned"), conn:
+            goals.register_orchestrator(conn, "demo", "new", now)
+        assert ingress.get_role(conn, "goal:demo").session_id == "old"
+
+
 @pytest.mark.parametrize("caller", ["terminal", "dispatcher", "worker", "codex", "spoof"])
 def test_goal_role_unset(conn, monkeypatch, caller):
     from stoner import goals

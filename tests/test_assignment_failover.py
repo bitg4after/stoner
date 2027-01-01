@@ -2168,3 +2168,285 @@ def test_staged_trust_never_extends_a_replaced_epoch(conn, monkeypatch):
                         "Trust this folder?\n/tmp\n› 1. Trust and continue\n  2. Open restricted")
     assert not unstarted.check(conn, expiry + 2)
     assert conn.execute("SELECT retry_at FROM assignment_launch_attempt").fetchone() == (expiry,)
+
+
+# ---------------------------------------------------------------- no approval scope, but the user's original and later words, on a reassigned handoff
+
+def _scoped(conn, scope, verified=True):
+    """(task, original request, original handoff) handed over with an approval scope."""
+    with conn:
+        src = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value=DISP,
+                           body="push it", now=NOW - 600, external_ok=True)
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, "
+                     "received_at) VALUES ('telegram', 'T1:9', 'T1', 'U1', 'push it', 'routed', ?, ?)", (src, NOW - 600))
+        hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="do it", now=NOW - 500,
+                           refs=[f"#{src}"], sender_verified=verified, scope=scope)
+    return conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()[0], src, hid
+
+
+def _shown(conn, mid):
+    m = mailbox._row(conn.execute(f"SELECT {mailbox.COLUMNS}, tags FROM message WHERE id = ?", (mid,)).fetchone())
+    return m, mailbox.scope_line(conn, m)
+
+
+@pytest.mark.parametrize("scope", [(), ("push",), ("push", "pr")])
+@pytest.mark.parametrize("given", ["handoff", "follow-up", "forged row"])
+def test_a_reassigned_handoff_never_has_a_scope_but_keeps_the_refs(conn, scope, given):
+    """Whatever narrowed it may have left no record, such as words typed into the tab: the dispatcher has to give it again."""
+    tid, src, hid = _scoped(conn, scope if given == "handoff" else (), verified=given != "forged row")
+    trust_dispatcher(conn)
+    epoch, owner = 1, WORK
+    for sid in ("n" * 36, "o" * 36):  # a second replacement too
+        with conn:
+            store.insert_session(conn, sid, "claude", None, [], "/tmp", None, NOW)
+            if given == "follow-up":  # also one given again to the session that took the task over
+                again = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=owner, now=NOW, follow_up=tid, body="go",
+                                     sender_verified=True, refs=[f"#{src}"], scope=scope)
+                assert bool(_shown(conn, again)[1]) is bool(scope)
+            elif given == "forged row" and owner == WORK:
+                conn.execute("INSERT INTO handoff_scope (message_id, scope) VALUES (?, 'push,pr')", (hid,))
+        epoch, new = assignment.reassign(conn, tid, epoch, sid, NOW)
+        owner = sid
+        m, line = _shown(conn, new)
+        assert line is None and "approval scope" not in mailbox.render([m], conn).split(f"#{new}", 1)[1].split("\n[", 1)[0]
+        assert m.refs == ([] if given == "forged row" else [f"#{src}"])
+        assert not conn.execute("SELECT 1 FROM handoff_scope WHERE message_id = ?", (new,)).fetchone()
+    assert assignment.scope_left_behind(conn, tid) is (bool(scope) and given != "forged row")
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("lang, check, blank", [("ko", "불확실하면 사용자에게 물을 것", "<확인한 범위>"),
+                                                ("en", "ask the user if unsure", "<the scope you confirmed>")])
+@pytest.mark.parametrize("scope", [(), ("push",), ("push", "pr")])
+def test_dispatcher_is_told_that_the_scope_was_left_behind(conn, scope, lang, check, blank):
+    """The command has no scope filled in: copied as it is, it must not approve more than the user did."""
+    from stoner import i18n
+    tid, _, _ = _scoped(conn, scope)
+    enable(conn)
+    with conn:
+        store.set_setting(conn, lease_failover.APPROVED_AT, repr(NOW - 5000))
+        conn.execute("UPDATE agent_session SET last_seen_at = ?, ended_at = ? WHERE session_id = ?", (NOW, NOW, WORK))
+    fake = FakeAdapter(alive=(DISP,))
+    with i18n.using_language(lang):
+        fake.check(conn, NOW + 20)
+    new, = fake.launched
+    note, = [b for b in events_to(conn, DISP) if b.startswith("🔁")]
+    command = f"--to session:{new} --follow-up {tid} --scope {blank} --ref"
+    assert (command in note) is (check in note) is bool(scope)
+    assert "push" not in note and (not scope or note.index(check) < note.index(command))
+
+
+def test_follow_up_is_quoted(conn):
+    tid, src, _ = _scoped(conn, ("push", "pr"))
+    trust_dispatcher(conn)
+    with conn:
+        note = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, now=NOW + 1, follow_up=tid,
+                            body="Do not push or open a PR.\nReport only.", sender_verified=True)
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=note, body="ok", now=NOW + 2)
+    epoch = 1
+    for sid in ("n" * 36, "o" * 36):
+        epoch, mid = assignment.reassign(conn, tid, epoch, sid, NOW + 3)
+        assert f"follow-up instruction (#{note}):\n> Do not push or open a PR.\n> Report only." in _shown(conn, mid)[0].body
+
+
+def test_guarded_follow_up_keeps_its_guard_when_quoted(conn):
+    """A follow-up carrying another person's request: its text goes only to a guarded Claude session."""
+    tid, _, _ = _scoped(conn, ())
+    trust_dispatcher(conn)
+    with conn:
+        note = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, now=NOW + 1, follow_up=tid,
+                            body="from Kim", sender_verified=True)
+        assert not lease_failover._guarded_task(conn, tid, NOW + 2)
+        conn.execute("INSERT INTO message_guard (message_id, peer) VALUES (?, 'U9')", (note,))
+    assert lease_failover._guarded_task(conn, tid, NOW + 2)
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
+    assert conn.execute("SELECT peer FROM message_guard WHERE message_id = ?", (mid,)).fetchall() == [("U9",)]
+
+
+HEARD = ["event", "reply", "reply to its reply", "event to the first owner", "delivered by ticket", "user event", "event with a ref",
+         "handoff as a reply", "plain handoff", "direct from a channel", "replaced dispatcher", "another worker",
+         "sent before, delivered after"]
+
+
+@pytest.mark.parametrize("how", HEARD)
+def test_what_the_holder_received_later_is_quoted_or_named(conn, how):
+    """Words of the dispatcher or the user about the task are quoted. The rest is named by ID."""
+    tid, src, hid = _scoped(conn, ("push", "pr"))
+    trust_dispatcher(conn)
+    epoch, other = 1, "b" * 36
+    kw = dict(kind="event", sender=DISP, to_type="session", to_value=WORK, body="Report only.\nNo PR.", now=NOW + 2)
+    with conn:
+        if how == "reply":
+            kw.update(kind="reply", reply_to=hid)
+        elif how == "reply to its reply":
+            kw.update(kind="reply", reply_to=mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid,
+                                                          body="ready?", now=NOW + 1))
+        elif how == "delivered by ticket":
+            kw.update(to_type="ticket", to_value="AB-1")
+        elif how == "user event":
+            kw["sender"] = "user"
+        elif how == "event with a ref":  # stored as a handoff (mailbox._dispatcher_wake)
+            kw["refs"] = [f"#{hid}"]
+        elif how == "handoff as a reply":
+            kw.update(kind="handoff", reply_to=hid, refs=[f"#{hid}"])
+        elif how == "plain handoff":
+            kw["kind"] = "handoff"
+        elif how == "direct from a channel":
+            kw.update(kind="handoff", sender="external:telegram", external_ok=True)
+        elif how == "replaced dispatcher":
+            store.insert_session(conn, other, "claude", None, [], "/tmp", None, NOW)
+            ingress.assign(conn, other, NOW)
+            kw["sender"] = other
+        elif how == "another worker":
+            kw["sender"] = other
+        elif how == "sent before, delivered after":
+            kw["now"] = NOW - 700
+    if how == "event to the first owner":
+        epoch, _ = assignment.reassign(conn, tid, 1, NEW, NOW + 1)
+    with conn:
+        said = mailbox.send(conn, **kw)
+        if how == "direct from a channel":
+            conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, received_at) "
+                         "VALUES ('telegram', 'T1:10', 'T1', 'U1', 'x', 'routed', ?, ?)", (said, NOW + 2))
+        elif how == "replaced dispatcher":
+            store.insert_session(conn, "c" * 36, "claude", None, [], "/tmp", None, NOW)
+            ingress.assign(conn, "c" * 36, NOW + 2)
+        elif how in ("delivered by ticket", "sent before, delivered after"):
+            mailbox.mark_delivered(conn, [said], WORK, "hook-inject", NOW + 2)
+    quoted = how not in ("plain handoff", "replaced dispatcher", "another worker")
+    for sid in ("n" * 36, "o" * 36):
+        epoch, mid = assignment.reassign(conn, tid, epoch, sid, NOW + 3)
+        m, line = _shown(conn, mid)
+        assert line is None and m.refs == [f"#{src}"]
+        assert f"#{said}" in m.body and ("> Report only.\n> No PR." in m.body) is quoted  # others are only named
+
+
+@pytest.mark.parametrize("case", ["before the handoff", "worker's own reply", "stoner notice", "other session", "other ticket"])
+def test_what_the_holder_did_not_receive_is_left_out(conn, case):
+    tid, _, hid = _scoped(conn, ("push",))
+    kw = dict(kind="event", sender=DISP, to_type="session", to_value=WORK, body="unrelated words", now=NOW + 2)
+    kw.update({"before the handoff": {"now": NOW - 501}, "worker's own reply": {"sender": WORK, "to_value": DISP, "kind": "reply", "reply_to": hid},
+               "stoner notice": {"sender": "stoner"}, "other session": {"to_value": NEW},
+               "other ticket": {"to_type": "ticket", "to_value": "AB-1"}}[case])
+    with conn:
+        said = mailbox.send(conn, **kw)
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
+    body = _shown(conn, mid)[0].body
+    assert ("unrelated words" in body) is (f"#{said}" in body) is (case == "worker's own reply")  # as the latest reply
+
+
+@pytest.mark.parametrize("follow_up", [False, True])
+def test_many_later_messages_quote_the_newest_and_name_the_rest(conn, follow_up):
+    tid, _, _ = _scoped(conn, ("push",))
+    trust_dispatcher(conn)
+    kw = {"kind": "handoff", "follow_up": tid, "sender_verified": True} if follow_up else {"kind": "event"}
+    with conn:
+        ids = [mailbox.send(conn, sender=DISP, to_type="session", to_value=WORK, body=f"word {n}.", now=NOW + n, **kw) for n in range(13)]
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 20)
+    body = _shown(conn, mid)[0].body
+    assert all(f"#{i}" in body for i in ids) and "> word 12." in body and "> word 3." in body and "> word 2." not in body
+
+
+def test_replacement_body_has_a_limit(conn):
+    """Quoting makes short lines longer: 24 long messages once made a 185,000 character handoff."""
+    tid, _, hid = _scoped(conn, ())
+    trust_dispatcher(conn)
+    with conn:
+        for n in range(12):
+            mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body="x" * 5000, now=NOW + 1)
+            mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, now=NOW + 1, follow_up=tid, body="\n" * 4000 + "y",
+                         sender_verified=True)
+            mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid, body="\n" * 3000 + "z?", now=NOW + 1)
+        last = mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body="the newest", now=NOW + 2)
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
+    body = _shown(conn, mid)[0].body
+    assert len(body) < 40000 and f"(#{last}):\n> the newest" in body
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("marked", ["source", "handoff", "reply", "later event"])
+def test_guard_mark_stays_on_the_reassigned_work(conn, agent, marked):
+    """Another person's request is quoted in the new handoff: the new session gets the same limits (Claude), or cannot receive it at
+    all (Codex, which has no hook to apply them)."""
+    tid, src, hid = _scoped(conn, ())
+    sid = "n" * 36
+    with conn:
+        store.insert_session(conn, sid, agent, None, [], "/tmp", None, NOW)
+        reply = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid, body="so far", now=NOW + 1)
+        event = mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body="Kim says", now=NOW + 1)
+        conn.execute("UPDATE message SET refs = '[]' WHERE id = ?", (hid,))
+        conn.execute("INSERT INTO message_guard (message_id, peer) VALUES (?, 'U9')",
+                     ({"source": src, "handoff": hid, "reply": reply, "later event": event}[marked],))
+    assert lease_failover._guarded_task(conn, tid, NOW + 2)
+    epoch, mid = assignment.reassign(conn, tid, 1, sid, NOW + 3)
+    assert conn.execute("SELECT peer FROM message_guard WHERE message_id = ?", (mid,)).fetchall() == [("U9",)]
+    got = [m.id for m in mailbox.pending_for(conn, sid, NOW + 4)]
+    assert (mid in got) is (agent == "claude")
+    if agent == "claude":
+        with conn:
+            mailbox.mark_delivered(conn, [mid], sid, "hook-inject", NOW + 4)
+        assert conn.execute("SELECT peer FROM session_guard WHERE session_id = ?", (sid,)).fetchall() == [("U9",)]
+    _, again = assignment.reassign(conn, tid, epoch, "o" * 36, NOW + 5)  # and on the next one
+    assert conn.execute("SELECT peer FROM message_guard WHERE message_id = ?", (again,)).fetchall() == [("U9",)]
+
+
+# ---------------------------------------------------------------- work left on a dead session after its other task was closed by hand
+
+def _two_tasks(conn, sid, started):
+    """Two verified tasks handed to a session that is gone: (first task, second task)."""
+    with conn:
+        if not started:
+            tabs.record_work(conn, sid, NOW - 200, engine="claude", launch_expires_at=NOW - 1)
+        ids = []
+        for n in (1, 2):
+            hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=sid, body=f"review {n}",
+                               now=NOW - 100 + n, sender_verified=True)
+            ids.append(conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()[0])
+        if started:
+            conn.execute("UPDATE agent_session SET last_seen_at = ?, ended_at = ? WHERE session_id = ?", (NOW - 50, NOW - 50, sid))
+    return ids
+
+
+def _close(conn, tid, now, state="declined"):
+    with conn:
+        tasks.update(conn, tid, now, state=state)
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_task_left_after_its_dead_session_was_cleaned_up_is_not_relaunched(conn, started):
+    """#1870: the dispatcher gave the work of a session that never began to another one and closed one task. The other task
+    must not start a new session an hour later; the dispatcher is told once that it is still there."""
+    enable(conn)
+    with conn:
+        store.set_setting(conn, lease_failover.APPROVED_AT, repr(NOW - 5000))
+    first, left = _two_tasks(conn, WORK if started else "g" * 36, started)
+    _close(conn, first, NOW + 10)
+    fake = FakeAdapter(alive=(DISP,))
+    for n in range(3):
+        fake.check(conn, NOW + 20 + n)
+    assert fake.launched == [] and epochs(conn, left)[-1][0] == 1
+    notes = [b for b in events_to(conn, DISP) if f"#{left} " in b and "another task" in b]
+    assert len(notes) == 1
+
+
+@pytest.mark.parametrize("case", ["done", "closed-before-death", "handed-over-later"])
+def test_task_of_a_dead_session_is_still_relaunched(conn, case):
+    """Finished by the worker, declined while it lived, or handed over after the clean-up: failover goes on as before."""
+    enable(conn)
+    with conn:
+        store.set_setting(conn, lease_failover.APPROVED_AT, repr(NOW - 5000))
+    first, left = _two_tasks(conn, WORK, True)
+    if case == "done":
+        _close(conn, first, NOW - 10, "done")
+    elif case == "closed-before-death":
+        _close(conn, first, NOW - 60)
+    else:
+        _close(conn, first, NOW - 10)
+        _close(conn, left, NOW - 10)
+        with conn:
+            hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="next", now=NOW,
+                               sender_verified=True)
+        left, = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()
+    fake = FakeAdapter(alive=(DISP,))
+    fake.check(conn, NOW + 20)
+    assert len(fake.launched) == 1 and assignment.latest(conn, left)[1] == fake.launched[0]

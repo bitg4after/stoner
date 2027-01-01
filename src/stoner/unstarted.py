@@ -26,6 +26,7 @@ _EN = {
     "넘기려면 옛 할 일을 함께 닫을 것 (둘이 같은 일을 하지 않게): stoner send … --kind handoff --supersedes {task}":
         "when handing it on, close the old one with it so that two sessions do not do the same work: "
         "stoner send … --kind handoff --supersedes {task}",
+    "이 세션에 남은 다른 할 일: {tasks} — 함께 닫거나 넘길 것": "other open tasks of this session: {tasks}. Close them or hand them on as well",
     "할 수 있는 것: 다른 세션에 넘기기": "Options: hand the work to another session",
     "시작 못 함 ({n}개)": "not started ({n})",
     "그 탭에서 답하면 시작함": "begins once you answer in its tab",
@@ -224,12 +225,16 @@ def check(conn: sqlite3.Connection, now: float) -> list[watchdog.Alert]:
                      else t("할 수 있는 것: 탭이 멈춰 있으면 그 탭에서 답하기. 탭이 없으면 다른 세션에 넘기기"))
         text = "\n".join(lines)
         task = conn.execute("SELECT id FROM task WHERE handoff_id = ? ORDER BY id DESC LIMIT 1", (u.handoff_id,)).fetchone()
+        others = [f"#{tid}" for tid, in conn.execute("SELECT task_id FROM assignment WHERE session_id = ? AND ended_at IS NULL "
+                                                     "AND task_id IS NOT ? ORDER BY task_id", (u.session_id, task and task[0]))]
+        hint = [t("넘기려면 옛 할 일을 함께 닫을 것 (둘이 같은 일을 하지 않게): stoner send … --kind handoff --supersedes {task}", task=task[0])] if task else []
+        if others:
+            hint.append(t("이 세션에 남은 다른 할 일: {tasks} — 함께 닫거나 넘길 것", tasks=", ".join(others)))
         try:
             with conn:
                 conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at, tried) VALUES (?, ?, ?, 0, ?, ?)",
                              (KIND, u.session_id, u.since, now, u.why))
-                watchdog._tell_senders(conn, [u.handoff_id], u.session_id, text + (("\n" + t(
-                    "넘기려면 옛 할 일을 함께 닫을 것 (둘이 같은 일을 하지 않게): stoner send … --kind handoff --supersedes {task}", task=task[0])) if task else ""), now)
+                watchdog._tell_senders(conn, [u.handoff_id], u.session_id, "\n".join([text, *hint]), now)
         except sqlite3.OperationalError:  # DB 잠김: 이미 기록한 알림은 돌려주고 이것은 다음 회차에
             break
         alerts.append(watchdog.Alert(text, u.handoff_id))

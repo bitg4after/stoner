@@ -1479,8 +1479,9 @@ def _resolve_peer(resolve, to: str) -> dict | None:
 
 
 def notify(conn: sqlite3.Connection, ch: Channel, message_id: str | None, text: str, log=_log,
-           buttons: list | None = None) -> None:
-    """관리 흐름의 알림을 그 메시지가 온 대화로 바로 보냄 (실패해도 다음 회차에 다시 하지 않음).
+           buttons: list | None = None) -> bool | None:
+    """관리 흐름의 알림을 그 메시지가 온 대화로 바로 보냄 (실패해도 여기서는 다시 하지 않음). 보냈으면 True, 실패하면 False,
+    보낼 대화가 없으면 None.
     그 대화가 DM 이 아니면(채널에서 @멘션한 요청) 사용자 DM 으로 보냄 — 세션 상태 알림을 채널 사람들에게 보이지 않게.
     buttons: 알림에 달 버튼 줄 (디스패처 이상 알림, failover.py). 버튼을 못 다는 채널이거나 버튼 글이 실패하면 글만 보냄."""
     thread = thread_for(conn, ch.name, message_id)
@@ -1495,7 +1496,7 @@ def notify(conn: sqlite3.Connection, ch: Channel, message_id: str | None, text: 
             with timing.measure("channel_notify"):
                 external_id = send(thread_ref, text, buttons)
             direct.record_post(conn, ch.name, external_id, time.time())
-            return
+            return True
         except ChannelError as e:
             log(t("보내기 실패: #{id} {err}", id=message_id or "-", err=e))
     try:
@@ -1503,6 +1504,8 @@ def notify(conn: sqlite3.Connection, ch: Channel, message_id: str | None, text: 
             ch.reply(thread_ref, text, thread[1] if thread else None)
     except ChannelError as e:
         log(t("보내기 실패: #{id} {err}", id=message_id or "-", err=e))
+        return False
+    return True
 
 
 def notice(conn: sqlite3.Connection, ch: Channel, message_id: str | None, text: str, now: float, log=_log,
