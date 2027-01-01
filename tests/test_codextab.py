@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from stoner import adapters, agents, codextab, hook, mailbox, remote, store, waittab, watchdog
+from stoner import adapters, agents, codextab, hook, mailbox, remote, store, tasks, top_message, top_web_write, waittab, watchdog
 
 SID = "01a2ca67-131f-7250-bd3c-af397b476d4b"
 OTHER = "01a232f2-ac6c-7fd2-bdc3-80b9c1671110"
@@ -173,6 +173,28 @@ def test_handoff_still_wakes_when_the_tab_is_not_known_to_be_closed(world, chang
     with conn:
         adapters.push(conn, world["now"])
     assert len(world["queued"]) == 1
+
+
+@pytest.mark.parametrize("state", ["closed", "reopened", "never closed"])
+def test_top_input_needs_a_tab_that_stoner_did_not_close(world, monkeypatch, state):
+    """Top 에서 입력해도 codex queue --resume 으로 이어지므로, 닫힌 탭이면 보이지 않게 돎."""
+    conn, now = world["conn"], world["now"]
+    monkeypatch.setattr(adapters, "codex_cli", lambda: CODEX)
+    if state == "reopened":
+        world["ps"].append((777, 1, "ttys010", f"{CODEX} resume {SID}"))
+    with conn:
+        if state == "never closed":
+            conn.execute("UPDATE spawned_work SET closed_at = NULL")
+        tid = conn.execute("INSERT INTO task (title, owner, state, created_at, updated_at) VALUES ('x', ?, 'working', 1, 1)", (SID,)).lastrowid
+    bound = top_message.binding(conn, tasks.get(conn, tid))
+    payload = {"binding": {"task": tid, "epoch": bound["epoch"]}, "replyTo": None, "body": "계속"}
+    if state == "closed":
+        with pytest.raises(top_web_write.Rejected):
+            top_web_write._input(conn, SID, payload, now, "request")
+        assert world["queued"] == []
+    else:
+        assert top_web_write._input(conn, SID, payload, now, "request")["input"] == "ok"
+        assert [(sid, body) for sid, body, _ in world["queued"]] == [(SID, "계속")]
 
 
 def test_sender_is_told_that_the_tab_is_closed(world):

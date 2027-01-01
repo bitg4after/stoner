@@ -1038,7 +1038,7 @@ def _run_row(conn, now, request, writable):
 
 def can_input(conn, sid, now):
     """An agent prompt belongs to a thread. Only an unambiguous, live task can use it."""
-    from stoner import adapters, guard
+    from stoner import adapters, codextab, guard
     if not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", sid):
         return False
     if (conn.execute("SELECT count(*), min(state) FROM task WHERE owner=? AND done_at IS NULL", (sid,)).fetchone()
@@ -1047,7 +1047,7 @@ def can_input(conn, sid, now):
         return False
     agent = top_message.live(conn, sid)
     if agent == ("codex",):
-        return bool(adapters.codex_cli())
+        return bool(adapters.codex_cli()) and not codextab.closed(conn, sid)
     return agent == ("claude",) and store.session_in_herdr(conn, sid) and bool(shutil.which("herdr"))
 
 
