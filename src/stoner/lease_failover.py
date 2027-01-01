@@ -422,14 +422,14 @@ def _check_launcher(conn, task_id: int, epoch: int, now: float) -> tuple[str, st
 
 
 def _guarded_task(conn, task_id: int, now: float) -> bool:
-    # The summary can quote progress from any earlier handoff, including guarded replies.
+    # The summary can quote progress from any earlier handoff, including guarded replies, and follow-up instructions.
     guarded = conn.execute(
         "WITH handoffs(id) AS (SELECT handoff_id FROM assignment WHERE task_id = ? "
         "UNION SELECT handoff_id FROM task WHERE id = ?) "
         "SELECT 1 FROM message_guard WHERE message_id IN (SELECT id FROM handoffs "
-        "UNION SELECT source_id FROM task WHERE id = ? "
+        "UNION SELECT source_id FROM task WHERE id = ? UNION SELECT message_id FROM task_followup WHERE task_id = ? "
         "UNION SELECT id FROM message WHERE kind = 'reply' AND reply_to IN (SELECT id FROM handoffs)) LIMIT 1",
-        (task_id, task_id, task_id),
+        (task_id,) * 4,
     ).fetchone()
     return bool(guarded) or mailbox._guarded_send(conn, "stoner", now)
 

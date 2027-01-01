@@ -2213,6 +2213,42 @@ def test_scope_of_another_handoff_is_not_carried(conn):
     assert _shown(conn, new)[1] is None
 
 
+@pytest.mark.parametrize("when", ["before", "after-first-replacement"])
+def test_follow_up_drops_the_scope_and_is_quoted(conn, when):
+    """A follow-up can narrow the scope ("report only"). Its worker answered and the note was overwritten, so the next
+    session saw the scope line and nothing of the follow-up."""
+    tid, src, _ = _scoped(conn, ("push", "pr"))
+    epoch, owner = 1, WORK
+    if when != "before":
+        epoch, mid = assignment.reassign(conn, tid, 1, NEW, NOW)
+        assert _shown(conn, mid)[1]
+        owner = NEW
+    trust_dispatcher(conn)
+    with conn:
+        note = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=owner, now=NOW + 1, follow_up=tid,
+                            body="Do not push or open a PR.\nReport only.", sender_verified=True)
+        mailbox.send(conn, kind="reply", sender=owner, to_type="session", to_value=DISP, reply_to=note, body="ok", now=NOW + 2)
+    for sid in ("n" * 36, "o" * 36):
+        epoch, mid = assignment.reassign(conn, tid, epoch, sid, NOW + 3)
+        m, line = _shown(conn, mid)
+        assert line is None and m.refs == [f"#{src}"]
+        assert f"follow-up instruction (#{note}):\n> Do not push or open a PR.\n> Report only." in m.body
+
+
+def test_guarded_follow_up_keeps_its_guard_when_quoted(conn):
+    """A follow-up carrying another person's request: its text goes only to a guarded Claude session."""
+    tid, _, _ = _scoped(conn, ())
+    trust_dispatcher(conn)
+    with conn:
+        note = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, now=NOW + 1, follow_up=tid,
+                            body="from Kim", sender_verified=True)
+        assert not lease_failover._guarded_task(conn, tid, NOW + 2)
+        conn.execute("INSERT INTO message_guard (message_id, peer) VALUES (?, 'U9')", (note,))
+    assert lease_failover._guarded_task(conn, tid, NOW + 2)
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
+    assert conn.execute("SELECT peer FROM message_guard WHERE message_id = ?", (mid,)).fetchall() == [("U9",)]
+
+
 def test_unverified_handoff_gives_no_scope_to_its_replacement(conn):
     tid, _, hid = _scoped(conn, (), verified=False)
     with conn:
