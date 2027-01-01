@@ -370,11 +370,11 @@ def _ids(ids: list[str]) -> str:
     return shown + (f" +{len(ids) - 5}" if len(ids) > 5 else "")
 
 
-def _notify(conn, ch, d: Diagnosis | None, text: str, log, buttons: list | None = None) -> None:
+def _notify(conn, ch, d: Diagnosis | None, text: str, log, buttons: list | None = None) -> bool:
+    """보내다 실패했으면 False (보낼 채널이 없는 것은 실패가 아님)."""
     from stoner import ingress
     log(text.splitlines()[0])
-    if ch is not None:
-        ingress.notify(conn, ch, d.stuck[0] if d and d.stuck else None, text, log, buttons)
+    return ch is None or ingress.notify(conn, ch, d.stuck[0] if d and d.stuck else None, text, log, buttons) is not False
 
 
 def unusable(conn: sqlite3.Connection) -> str | None:
@@ -558,17 +558,23 @@ def close_done(conn: sqlite3.Connection, ch, now: float, live=None, log=None) ->
     if untold:
         reporter = autonomy.reporting_dispatcher(conn)
         if not reporter or not ingress.is_alive(conn, reporter, live):
-            _notify(conn, ch, None, t("🧹 끝난 작업 세션 탭 닫음") + "\n" + tab_lines(conn, untold), log)
-            with conn:
-                conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(CLOSED_TAB, sid) for sid in untold])
+            if _notify(conn, ch, None, t("🧹 끝난 작업 세션 탭 닫음") + "\n" + tab_lines(conn, untold), log):  # 실패하면 다음 회차에 다시
+                with conn:
+                    conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(CLOSED_TAB, sid) for sid in untold])
     return closed
 
 
 def _drop_reopened(conn: sqlite3.Connection, untold: list[str], now: float, live) -> list[str]:
-    """사용자가 다시 연 세션은 닫은 탭으로 알리지 않음. 남은 세션."""
+    """사용자가 다시 연 세션은 닫은 탭으로 알리지 않음. 남은 세션.
+    Codex 는 탭을 닫아도 공용 데몬이 대화를 열고 있을 수 있어, 그 대화를 보여 주는 탭이 확인될 때만 다시 연 것으로 봄."""
+    from stoner import codextab
     running = store.live_ids(conn, live)
     reopened = [sid for (sid,) in conn.execute("SELECT ref FROM watchdog WHERE kind = ? AND since <= ?",
                                                (CLOSED_TAB, now - REOPENED_SEC)) if sid in running and sid in untold]
+    if reopened:
+        codex = {sid for (sid,) in conn.execute("SELECT session_id FROM agent_session WHERE agent = 'codex'")}
+        looks = codextab.Looks()
+        reopened = [sid for sid in reopened if sid not in codex or codextab.look(conn, sid, looks).state == codextab.OPEN]
     if reopened:
         with conn:
             conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(CLOSED_TAB, sid) for sid in reopened])

@@ -726,6 +726,47 @@ def test_reopened_tab_is_not_reported_as_closed(env, said, monkeypatch):
     assert all(WORK not in body for _, body in _report_requests(conn)) and sent == []
 
 
+@pytest.mark.parametrize("state, told", [("gone", True), ("unknown", True), ("open", False)])
+def test_closed_codex_tab_held_by_the_shared_daemon_is_not_taken_as_reopened(env, said, monkeypatch, state, told):
+    """공용 데몬은 탭을 닫은 뒤에도 대화를 열고 있음: 프로세스만 보면 다시 연 탭으로 보여, 알리지 않은 채 기록을 지움."""
+    from stoner import codextab
+    conn, live, sent = _close_with_reports(env, monkeypatch)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = ?", (WORK,))
+    live.agents.add("codex")
+    monkeypatch.setattr(codextab, "look", lambda conn, sid, looks=None: codextab.Tab(state))
+    now = T0 + WAIT + 10 * MIN
+    failover.close_done(conn, object(), now, live, log=lambda *_: None)
+    assert failover.untold_tabs(conn, now) == ([WORK] if told else []) and sent == []
+
+
+def test_closed_tab_is_kept_when_the_channel_fails(env, said, monkeypatch):
+    """채널로 보내기가 실패하면 기록을 남겨 다음 회차에 다시 알림."""
+    from stoner.channels import ChannelError
+    real = ingress.notify
+    conn, live, _ = _close_with_reports(env, monkeypatch)
+    monkeypatch.setattr(ingress, "notify", real)
+    monkeypatch.setattr(ingress, "default_thread", lambda conn, name: "T1")
+    with conn:
+        store.set_setting(conn, "autonomy.dispatcher", "normal")
+    sent, broken = [], [True]
+
+    class Channel:
+        name = "telegram"
+
+        def reply(self, thread, text, reply_to=None):
+            if broken[0]:
+                raise ChannelError("down")
+            sent.append(text)
+    for n in (1, 2):
+        failover.close_done(conn, Channel(), T0 + WAIT + n * MIN, live, log=lambda *_: None)
+        assert failover.untold_tabs(conn, T0 + WAIT + n * MIN) == [WORK] and sent == []
+    broken[0] = False
+    for n in (3, 4):
+        failover.close_done(conn, Channel(), T0 + WAIT + n * MIN, live, log=lambda *_: None)
+    assert len(sent) == 1 and WORK in sent[0] and failover.untold_tabs(conn, T0 + WAIT + 4 * MIN) == []
+
+
 def test_watchdog_closes_worker_after_idle_threshold_and_logs_its_id(env, said, monkeypatch):
     from types import SimpleNamespace
 
