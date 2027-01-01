@@ -51,7 +51,8 @@ def find(command) -> str | None:
     if not isinstance(command, str):
         return None
     # 셸은 줄 끝의 \ 를 이어 붙이지만 작은따옴표·따옴표 친 heredoc 안에서는 아님 → 원문과 이어 붙인 글을 모두 봄
-    return next((hit for text in dict.fromkeys((command, command.replace("\\\n", ""))) if (hit := _find(text, 0, {}))), None)
+    done: set = set()
+    return next((hit for text in dict.fromkeys((command, command.replace("\\\n", ""))) if (hit := _find(text, 0, {}, done))), None)
 
 
 def _by_letters(command: str) -> str | None:
@@ -60,10 +61,14 @@ def _by_letters(command: str) -> str | None:
     return m.group(0).strip()[:120] if m else None
 
 
-def _find(command: str, depth: int, known: dict) -> str | None:
-    """known: 변수 이름 → 바깥에서 넣은 글들 (X='cmux send a'; eval "$X")."""
+def _find(command: str, depth: int, known: dict, done: set) -> str | None:
+    """known: 변수 이름 → 바깥에서 넣은 값들. 글은 str, 배열은 낱말의 tuple (X='cmux send a'; eval "$X").
+    done: 이미 본 (글, 변수 값). X="$X a" 가 되풀이될 때 같은 글을 거듭 보지 않게."""
     if not mentions(command) and not (known and "$" in command):
         return None
+    if (key := (command, frozenset((name, tuple(values)) for name, values in known.items()))) in done:
+        return None
+    done.add(key)
     if depth > MAX_DEPTH:
         return _by_letters(command)
     try:
@@ -85,46 +90,63 @@ def _find(command: str, depth: int, known: dict) -> str | None:
     for (s, mine), words in zip(pairs, lines, strict=True):
         if len(words) > 2 and words[0].value == "function":  # function f { cmux …; }
             words = words[2:]
-        k = guard_broadkill._program(words, PROGRAMS)
-        if k is None:
-            inner += _env_split(words)
-            continue
-        name, args = shellscan._name(words[k]).lower(), words[k + 1:]
-        if name in PROGRAMS:
-            if hit := _typed_any(name, args, known):
-                return hit
-            if not args and any(shellscan._name(w) == "xargs" for w in words[:k]):  # 하위 명령을 입력에서 받음
-                return f"xargs {name}"
-            inner += _runs(name, args)
-        elif "$" in name or words[k].glob or _DEFAULT.fullmatch(words[k].value):  # 이름이 변수·치환: 값을 아는 글이거나 뒤가 키 넣기 모양이면
-            if name in ("$@", "$*", "${@}", "${*}") and (hit := next(filter(None, map(_anywhere, lines)), None)):
-                return hit  # 함수가 받은 낱말을 실행: 부르는 쪽 낱말에서 찾음
-            if words[k].value == "$()":  # eval "$(echo cmux send a)"
-                for text in mine:
-                    if (out := _output(text)) is None and (hit := _by_letters(text)):
-                        return hit
-                    inner.append(out or "")
-            if m := _DEFAULT.fullmatch(words[k].value):  # ${C:-cmux} send a
-                inner.append(" ".join([m[1], *(w.value for w in args)]))
-            texts = _texts(words[k].value, known)
-            maybe = PROGRAMS if texts is None else {t.split()[0].rsplit("/", 1)[-1].lower() for t in texts if t.strip()} & PROGRAMS
-            seen = " ".join([command, *itertools.chain(*known.values())]).lower()
-            for p in sorted(maybe):  # 모르는 이름이니 인자가 글자 그대로 키 넣기일 때만, 이 글에 그 프로그램 이름이 낱말로 있을 때만
-                if re.search(rf"(?<![\w-]){p}(?![\w-])", seen) and (hit := _typed_any(p, args, known, sure=True)):
+        if hit := _judge(words, s.heredocs, mine, lines, known, inner, command, depth, done, frozenset()):
+            return hit
+    return next((hit for text in dict.fromkeys(inner) if text != command and (hit := _find(text, depth + 1, known, done))), None)
+
+
+def _judge(words: list, heredocs: list, mine: list, lines: list, known: dict, inner: list, command: str, depth: int,
+           done: set, opened: frozenset) -> str | None:
+    """단순 명령 하나(낱말 목록)를 판정. 더 볼 셸 글은 inner 에 더함. mine: 이 명령에 든 치환들, opened: 펼치는 중인 변수."""
+    k = guard_broadkill._program(words, PROGRAMS)
+    if k is None:
+        inner += _env_split(words)
+        return None
+    head, args = words[k], words[k + 1:]
+    name = shellscan._name(head).lower()
+    if name in PROGRAMS:
+        if hit := _typed_any(name, args, known):
+            return hit
+        if not args and any(shellscan._name(w) == "xargs" for w in words[:k]):  # 하위 명령을 입력에서 받음
+            return f"xargs {name}"
+        inner += _runs(name, args)
+    elif "$" in name or head.glob or _DEFAULT.fullmatch(head.value):  # 이름이 변수·치환
+        if name in ("$@", "$*", "${@}", "${*}") and (hit := next(filter(None, map(_anywhere, lines)), None)):
+            return hit  # 함수가 받은 낱말을 실행: 부르는 쪽 낱말에서 찾음
+        if head.value == "$()":  # eval "$(echo cmux send a)"
+            for text in mine:
+                if (out := _output(text)) is None and (hit := _by_letters(text)):
                     return hit
-            inner += [" ".join([t, *(w.value for w in args)]) for t in texts or []]
-        elif name == "trap" and args:
-            inner.append(args[0].value)
-        elif name in guard._SHELLS or name in ("source", "."):
-            if hit := _script_with_args(args, depth, known):
-                return hit
-            inner += [h if isinstance(h, str) else getattr(h, "value", "") for h in s.heredocs]
-        elif name not in guard._DATA_COMMANDS:
-            if hit := _anywhere(args):
-                return hit
-            if name in _RUNNERS:
-                inner += [w.value for w in args if " " in w.value]
-    return next((hit for text in dict.fromkeys(inner) if text != command and (hit := _find(text, depth + 1, known))), None)
+                inner.append(out or "")
+        m, var = _DEFAULT.fullmatch(head.value), _VAR.fullmatch(head.value)
+        values = [m[1]] if m else known.get(var[1] or var[2], []) if var else []
+        if values and head.value not in opened and len(opened) < MAX_DEPTH:
+            # 값을 낱말로 펼쳐 같은 판정 (글로 이으면 인자의 따옴표가 사라져 글 속 낱말이 명령으로 보임)
+            inner += [v for v in values if isinstance(v, str)]  # eval "$X" 의 X='ls; cmux send a'
+            return next((hit for v in values if (hit := _judge(
+                [*words[:k], *map(shellscan.Word, _split(v)), *args], heredocs, [], lines, known, inner, command, depth,
+                done, opened | {head.value}))), None)
+        # 값을 모름: 인자가 글자 그대로 키 넣기이고, 이 글에 그 프로그램 이름이 낱말로 있을 때만
+        seen = " ".join([command, *(x for v in itertools.chain(*known.values()) for x in _split(v))]).lower()
+        return next((hit for p in sorted(PROGRAMS) if re.search(rf"(?<![\w-]){p}(?![\w-])", seen)
+                     and (hit := _typed_any(p, args, known, sure=True))), None)
+    elif name == "trap" and args:
+        inner.append(args[0].value)
+    elif name in guard._SHELLS or name in ("source", "."):
+        if hit := _script_with_args(args, depth, known, done):
+            return hit
+        inner += [h if isinstance(h, str) else getattr(h, "value", "") for h in heredocs]
+    elif name not in guard._DATA_COMMANDS:
+        if hit := _anywhere(args):
+            return hit
+        if name in _RUNNERS:
+            inner += [w.value for w in args if " " in w.value]
+    return None
+
+
+def _split(value) -> list[str]:
+    """변수 값이 되는 낱말들: 글은 빈칸으로 나누고, 배열(tuple)은 낱말 그대로."""
+    return value.split() if isinstance(value, str) else list(value)
 
 
 def _braces(words: list) -> list:
@@ -139,12 +161,17 @@ def _braces(words: list) -> list:
     return out
 
 
-def _array(text: str) -> str:
-    """배열 대입 괄호 안의 낱말들."""
+def _array(text: str, known: dict) -> tuple:
+    """배열 대입 괄호 안의 낱말들. 값을 아는 변수는 펼침: A=("$C" send a)."""
     try:
-        return " ".join(w.value for s in shellscan.lex(text)[0] for w in _braces(guard_broadkill._words(s)))
+        words = [w for s in shellscan.lex(text)[0] for w in _braces(guard_broadkill._words(s))]
     except (shellscan.Unparsed, RecursionError):
-        return text
+        return tuple(text.split())
+    out = []
+    for w in words:
+        texts = _texts(w.value, known)
+        out += _split(texts[0]) if texts and len(texts) == 1 else [w.value]
+    return tuple(out)
 
 
 def _output(command: str) -> str | None:
@@ -160,15 +187,15 @@ def _output(command: str) -> str | None:
     return guard._produced([w.value for w in words])
 
 
-def _script_with_args(args: list, depth: int, known: dict) -> str | None:
+def _script_with_args(args: list, depth: int, known: dict, done: set) -> str | None:
     """bash -c '"$@"' _ cmux send a: 글 뒤의 낱말이 $0·$1… 이 됨."""
     k = next((k for k, w in enumerate(args) if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", w.value)), None)
     rest = [w for w in args[k + 1:] if w.value[:1] not in ("-", "+")] if k is not None else []
-    if len(rest) < 2:
+    if not rest:
         return None
-    given = [t[0] if (t := _texts(w.value, known)) else w.value for w in rest[1:]]
+    given = [" ".join(_split(t[0])) if (t := _texts(w.value, known)) else w.value for w in rest[1:]]
     numbered = {str(n): [value] for n, value in enumerate(given)}
-    return _find(rest[0].value, depth + 1, {**known, **numbered, "@": [" ".join(given[1:])], "*": [" ".join(given[1:])]})
+    return _find(rest[0].value, depth + 1, {**known, **numbered, "@": [tuple(given[1:])], "*": [tuple(given[1:])]}, done)
 
 
 def _values(lines: list, subs: list, known: dict) -> dict:
@@ -179,29 +206,30 @@ def _values(lines: list, subs: list, known: dict) -> dict:
             if w.assign:
                 name, _, text = w.value.partition("=")
                 if w.array:
-                    text = _array(w.array)
+                    text = _array(w.array, out)
                 elif text == "$()" and len(mine) == 1:
                     text = _output(mine[0]) or text
                 elif m := _DEFAULT.fullmatch(text):  # C=${C:-cmux}
                     text = m[1]
                 if name.endswith("+"):  # A+=(send a): 앞의 값에 이어 붙임
                     name = name[:-1]
-                    out[name] = [t + (" " if w.array else "") + text for t in out.get(name, [""])][:MAX_VARIANTS]
+                    out[name] = [t + text if isinstance(t, str) and isinstance(text, str) else (*_split(t), *_split(text))
+                                 for t in out.get(name, [""])][:MAX_VARIANTS]
                 else:
                     out.setdefault(name, []).append(text)
         if len(words) > 2 and words[0].value == "set" and words[1].value == "--":
             given = [w.value for w in words[2:]]
-            out.update({str(n): [value] for n, value in enumerate(given, 1)} | {"@": [" ".join(given)], "*": [" ".join(given)]})
+            out.update({str(n): [value] for n, value in enumerate(given, 1)} | {"@": [tuple(given)], "*": [tuple(given)]})
         if len(words) > 2 and words[0].value == "for" and words[2].value == "in":
             out.setdefault(words[1].value, []).extend(w.value for w in words[3:])
     return out
 
 
-def _texts(value: str, known: dict) -> list[str] | None:
+def _texts(value: str, known: dict) -> list | None:
     """낱말 전체가 변수일 때 그 값들. 하나라도 모르면 None."""
     m = _VAR.fullmatch(value)
     texts = known.get(m[1] or m[2]) if m else None
-    return texts if texts and not any("$" in t or t == "()" for t in texts) else None
+    return texts if texts and not any("$" in x for t in texts for x in (t if isinstance(t, tuple) else [t])) else None
 
 
 def _typed_any(name: str, args: list, known: dict, sure: bool = False) -> str | None:
@@ -212,7 +240,7 @@ def _typed_any(name: str, args: list, known: dict, sure: bool = False) -> str | 
         names, variants = [], [()]
     for texts in variants:
         value = dict(zip(names, texts, strict=True))
-        words = [x for w in args for x in ([shellscan.Word(t) for t in value[w.value].split()] if w.value in value else [w])]
+        words = [x for w in args for x in ([shellscan.Word(t) for t in _split(value[w.value])] if w.value in value else [w])]
         if (hit := _typed(name, words)) and not (sure and "$" in hit):
             return hit
     return None
