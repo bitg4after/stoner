@@ -183,6 +183,10 @@ Select the unread count to find new answers. From a question, use **Follow up**,
 
 Back and Forward restore the selected task, filters, conversation and Q&A. Reloading the same personal tab also restores recent search terms. Search text stays out of the URL. **More** contains Sessions, Work, Events, Settings, Docs and reports. [See which records appear](docs/web-ui.md#디스패처와-대화하기).
 
+On the **Board**, open a task to see the agent’s recent conversation and results. **Switch chat** keeps a separate draft for each conversation. The open count includes each task once, even when one card holds several tasks. Goals and agents without tasks appear separately.
+
+**Direct input** continues the existing Codex thread or a Claude session identified by Herdr. It’s the default in the task list and board when a single task has a verified destination and no prompt is waiting. **Queued in Codex** means the prompt is in the queue. Look for the reply in the same pane. Choose **Send via Stoner** to use the mailbox. If several tasks share a session, use the task’s mailbox thread. Answer permission requests with the separate prompt controls.
+
 #### Reply from the selected row
 
 1. Pick a **Task** or **Session** to focus the composer with the recipient already set. A session with one open task shares its draft with that task. When a session owns several tasks, choose a task for a specific thread. Use **Reply** next to a message to quote it.

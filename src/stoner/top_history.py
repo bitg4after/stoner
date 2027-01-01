@@ -12,6 +12,7 @@ from pathlib import Path
 from stoner import guard, mailbox, store, top_message, top_web_data as web, top_web_write
 
 MAX_BYTES = 2 * 1024 * 1024
+COMMAND_BYTES = 32 * 1024 * 1024  # a long test run can outlive the visible conversation tail
 MAX_ROWS = 120
 LAST_WORDS = 300  # an agent that has more to do still says for a moment what came of the work that it just finished
 WORDS_BYTES, WORDS = 64 * 1024, 140  # what an agent said just before it asked: read at most, show at most
@@ -101,8 +102,8 @@ def _tail(path, agent, sid, inode, length, modified):
     return _read(path, agent, sid, inode, length, modified, MAX_BYTES)
 
 
-def _read(path, agent, sid, inode, length, modified, limit, turn=False):
-    """turn: back to the last words of the agent and no further, with whole texts and where a turn began that no user wrote (_words, _end)."""
+def _lines(path, agent, sid, inode, length, modified, limit):
+    """Only a verified, local transcript. Preserve line numbers when the first line in the tail is incomplete."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
@@ -130,9 +131,17 @@ def _read(path, agent, sid, inode, length, modified, limit, turn=False):
         offset = max(0, length - limit)
         stream.seek(offset)
         lines = stream.read(limit).splitlines()
+    if offset and lines:
+        lines[0] = b""
+    return lines
+
+
+def _read(path, agent, sid, inode, length, modified, limit, turn=False):
+    """turn: back to the last words of the agent and no further, with whole texts and where a turn began that no user wrote (_words, _end)."""
+    lines = _lines(path, agent, sid, inode, length, modified, limit)
     result = []
     # A partial JSON line on either boundary is harmless. Start at the latest complete entry.
-    for index in range(len(lines) - 1, int(offset > 0) - 1, -1):
+    for index in range(len(lines) - 1, -1, -1):
         try:
             raw = json.loads(lines[index])
             if not isinstance(raw, dict):
@@ -157,6 +166,39 @@ def _read(path, agent, sid, inode, length, modified, limit, turn=False):
         if len(result) >= MAX_ROWS or turn and result and result[-1]["kind"] == "assistant":
             break
     return tuple(reversed(result[:MAX_ROWS]))
+
+
+def commands_finished(sid, commands, now):
+    """Completion evidence for the watchdog only. Never return the command or its output to a client."""
+    if not re.fullmatch(r"[0-9a-f-]{36}", sid):
+        return False
+    remaining = dict(commands)
+    if not remaining or len(remaining) != len(commands):
+        return False
+    try:
+        path = _path("codex", sid)
+        if not path:
+            return False
+        info = path.stat()
+        for line in reversed(_lines(path, "codex", sid, info.st_ino, info.st_size, info.st_mtime_ns, COMMAND_BYTES)):
+            if b'CommandExecution' not in line:
+                continue
+            row = json.loads(line)
+            event = row.get("payload", {})
+            item = event.get("item", {})
+            if (row.get("type") != "event_msg" or event.get("type") != "item_completed" or event.get("thread_id") != sid
+                    or item.get("type") != "CommandExecution" or item.get("status") not in ("completed", "failed")):
+                continue
+            argv = item.get("command")
+            if not isinstance(argv, list) or len(argv) != 3 or argv[1] not in ("-c", "-lc") or argv[2] not in remaining:
+                continue
+            if remaining[argv[2]] * 1000 <= event["started_at_ms"] <= event["completed_at_ms"] <= now * 1000:
+                del remaining[argv[2]]
+                if not remaining:
+                    return True
+    except (AttributeError, KeyError, TypeError, OSError, ValueError, RecursionError, RuntimeError):
+        pass
+    return False
 
 
 def _terminal(agent, sid):
@@ -281,6 +323,10 @@ def task_previews(conn, rows):
     """One screened line per current assignment. Never open session transcripts for a list."""
     targets = [(row["id"], row["message"]["to"], row["message"]["replyTo"]) for row in rows
                if row.get("canNote") and row.get("message", {}).get("replyTo")]
+    return _previews(conn, targets)
+
+
+def _previews(conn, targets):
     if not targets:
         return {}
     # Use the same three private projections as timeline. An owner alone cannot
@@ -458,12 +504,26 @@ def with_board_questions(conn, cards):
     """The same for the board: its cards carry the rows of the response list."""
     rows = [row for card in cards for row in card.get("requests", ())]
     shown = dict(zip((row["id"] for row in rows), with_questions(conn, "responses", rows)))
+    owners = {card["task"]: card["session"] for card in cards if card.get("task") and card.get("session")
+              and not card.get("dispatcher") and card["column"] in ("work", "review", "done")}
+    targets = [(tid, sid, root) for tid, sid, root in conn.execute(
+        "SELECT id,owner,handoff_id FROM task WHERE id IN (SELECT value FROM json_each(?)) AND handoff_id IS NOT NULL",
+        (json.dumps(list(owners)),)) if sid == owners[tid] and not mailbox.is_dispatcher(conn, sid)]
+    previews = _previews(conn, targets)
     def request(card, row):
         says = _before_asking(conn, card, row)
         return {**row, "says": says} if says else row
 
-    return [{**card, "requests": [request(card, shown[row["id"]]) for row in card["requests"]]} if card.get("requests") else
-            _why_stopped(conn, card) if card["status"] == "stopped" and not card.get("managed") else card for card in cards]
+    def annotate(card):
+        if card.get("requests"):
+            return {**card, "requests": [request(card, shown[row["id"]]) for row in card["requests"]]}
+        if card["status"] == "stopped" and not (card.get("managed") or card.get("shared") or card.get("more")):
+            card = _why_stopped(conn, card)
+        if not card.get("says") and (preview := previews.get(card.get("task"))) and not preview["mine"]:
+            return {**card, "preview": preview["text"]}
+        return card
+
+    return [annotate(card) for card in cards]
 
 
 def given(conn, now, sid=None):
@@ -574,6 +634,8 @@ def timeline(conn, sid, now, *, task=None):
         terminal = [item for item in terminal if during[0] <= item["time"] < during[1]]
     # The answers to its questions. One that was typed into the terminal stands there as the user's own words.
     for item in given(conn, now, sid):
+        if task is not None and item["task"] not in (None, task):
+            continue
         if item["kind"] not in ("", "said") and not any(
                 row["mine"] and row.get("text", "").split() == item["said"].split() and abs(row["time"] - item["at"]) < 120 for row in terminal):
             history.append({"id": f"answer-{item['at']}", "time": item["at"], "mine": True, "kind": "answer", "source": "top", "stage": "", "parent": None,

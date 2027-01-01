@@ -33,6 +33,9 @@ _EN = {
     "  질문 #{id} · 보낸 때 {ago} · PENDING 메모 {memos}": "  question #{id} · sent {ago} · pending memo {memos}",
     "깨운 뒤 다시 확인하기까지 기다리는 초": "seconds to wait after a wake attempt before checking again",
     "두 번 깨워도 안 가져가면 알리기까지 더 기다리는 초": "extra seconds after the second wake before alerting",
+    "herdr 에 띄운 작업 세션이 이만큼 지나도 시작하지 않았으면 cmux 로 한 번 다시 띄움 (초, 0 이면 끔, launchcheck.py)":
+        "start a worker once more in cmux when it has not begun this long after its launch in herdr (seconds, 0 turns it "
+        "off, launchcheck.py)",
     "띄운 작업 세션이 이만큼 지나도 첫 지시를 받지 못하면 한 번 알림 — 시작 창에 멈춤 등 (초, 0 이면 끔, unstarted.py)":
         "alert once when a session stoner started has not received its first prompt after this long, for example because it is "
         "stuck at a startup dialog (seconds, 0 turns it off, unstarted.py)",
@@ -111,6 +114,8 @@ SETTINGS = {
     "watchdog_busy_sec": (60.0, "최근 hook 활동이 이 안이면 바쁜 세션으로 보고 판정 안 함 (초)"),
     "watchdog_app_wake_sec": (300.0, "살아 있는 Claude 세션이 안 가져가면 사용자에게 알리기 전에 dispatcher 에게 앱으로 깨워 "
                                      "달라고 하고 기다리는 초 (0 이면 바로 알림)"),
+    "watchdog_launch_sec": (30.0, "herdr 에 띄운 작업 세션이 이만큼 지나도 시작하지 않았으면 cmux 로 한 번 다시 띄움 (초, 0 이면 끔, "
+                                  "launchcheck.py)"),
     "watchdog_unstarted_sec": (180.0, "띄운 작업 세션이 이만큼 지나도 첫 지시를 받지 못하면 한 번 알림 — 시작 창에 멈춤 등 "
                                       "(초, 0 이면 끔, unstarted.py)"),
     "watchdog_prompt_sec": (300.0, "확인 창(권한·질문)이 이만큼 열려 있으면 채널에 한 번 알림 — hook 기록 또는 화면 감지 "
@@ -649,6 +654,31 @@ def _alert_messages_behind_cmux_write(conn, s: Session, msgs, reserved_ids: set[
     return Alert(text, new_ids[0])
 
 
+def _finished_codex_waits(conn, now):
+    """A missing PostToolUse must not keep completed commands on the board. A more recent hook alone proves nothing."""
+    from stoner import remote, waittab
+    waits = conn.execute(
+        "SELECT w.session_id,w.since,w.tool_use_id,p.created_at FROM session_wait w JOIN agent_session s USING(session_id) "
+        "JOIN codex_pending_command p ON p.session_id=w.session_id AND p.tool_key=w.tool_use_id "
+        "WHERE w.cleared_at IS NULL AND w.reason='permission' AND w.tool_use_id LIKE 'in:%' AND s.agent='codex' "
+        "AND s.ended_at IS NULL AND s.continued_in IS NULL AND w.since>=? AND p.created_at BETWEEN w.since AND ? "
+        "AND NOT EXISTS(SELECT 1 FROM session_guard WHERE session_id=w.session_id)", (now - remote.PENDING_KEEP, now - 10)).fetchall()
+    for sid, since, key, latest in waits:
+        if mailbox.is_dispatcher(conn, sid):
+            continue
+        from stoner import top_history
+        commands = conn.execute("SELECT command,created_at FROM codex_pending_command WHERE session_id=? AND created_at>=? "
+                                "ORDER BY created_at", (sid, since)).fetchall()
+        if not commands or commands[0][1] != since or commands[-1][1] != latest or not top_history.commands_finished(sid, commands, now):
+            continue
+        # A new approval can arrive while the file is read, even for the exact same command.
+        with conn:
+            conn.execute(waittab.DEFER_RESTORE_SQL + " AND since=? AND tool_use_id=? AND reason='permission' "
+                         "AND NOT EXISTS (SELECT 1 FROM session_guard WHERE session_id=session_wait.session_id) "
+                         "AND NOT EXISTS (SELECT 1 FROM codex_pending_command WHERE session_id=? AND created_at>?)",
+                         (now, sid, since, key, sid, latest))
+
+
 def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), log=lambda *_: None) -> list[Alert]:
     """한 회차. 채널로 보낼 알림 목록 반환 (보낸 세션에 알리는 것은 여기서 함).
     live: agents.live_sessions() 결과 (프로세스 기준 생존 판정). 없으면 판정할 세션이 있을 때만 만듦."""
@@ -668,6 +698,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
     from stoner import autonomy
     with conn:
         autonomy.remind(conn, now)
+    _finished_codex_waits(conn, now)
     remote.notify_dispatcher_of_waits(conn, now, wake_sec + alert_sec, WINDOW)
     alerts: list[Alert] = []
     pending = undelivered(conn, now, exclude)

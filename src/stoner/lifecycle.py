@@ -227,6 +227,8 @@ def _rewrite_plists(old: Path, new: Path) -> None:
             return {k: swap(x) for k, x in v.items()}
         return v
     for plist in install.LAUNCH_AGENTS.glob(PLIST_GLOB):
+        if plist == install.herdr_plist_path():
+            continue  # stoner 경로가 없고, 내리면 herdr 탭의 에이전트가 모두 꺼짐
         data = plistlib.loads(plist.read_bytes())
         plist.write_bytes(plistlib.dumps(swap(data)))
         domain = f"gui/{os.getuid()}"

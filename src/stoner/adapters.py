@@ -189,14 +189,22 @@ def stop_waiter(conn: sqlite3.Connection, session_id: str) -> None:
 
 # ---------- herdr-prompt ----------
 
-def herdr_agents() -> dict[str, dict]:
-    """세션 ID → herdr 에이전트 정보. herdr 가 없거나 실패하면 빈 값."""
+def herdr_agent_rows() -> list[dict]:
+    """Herdr's own session IDs, before resolving unlabelled or continued panes."""
     out = run(["herdr", "agent", "list"], timeout=5)
     if not out:
-        return {}
+        return []
     try:
         agents = json.loads(out)["result"]["agents"]
-    except (json.JSONDecodeError, KeyError):
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return []
+    return agents if isinstance(agents, list) else []
+
+
+def herdr_agents() -> dict[str, dict]:
+    """세션 ID → herdr 에이전트 정보. herdr 가 없거나 실패하면 빈 값."""
+    agents = herdr_agent_rows()
+    if not agents:
         return {}
     found = {a["agent_session"]["value"]: a for a in agents if a.get("agent_session", {}).get("value")}
     conn = store.connect()
@@ -531,7 +539,7 @@ def codex_queue(session_id: str, text: str, cwd: str | None = None) -> bool:
     exe = codex_cli()
     if not exe:
         return False
-    args = [exe, "queue", "--thread", session_id, "--message", text, "--resume"]
+    args = [exe, "queue", "--thread", session_id, f"--message={text}", "--resume"]  # 한 인자로: 따로 주면 '-' 로 시작하는 글을 옵션으로 읽음
     if cwd and os.path.isdir(cwd):
         args += ["-C", cwd]  # 데몬이 대화를 다시 열 때 작업 폴더 (안 주면 이 프로세스 폴더일 수 있음)
     return run(args, timeout=30) is not None
@@ -544,7 +552,7 @@ def codex_queue_outcome(session_id: str, text: str, cwd: str | None = None) -> s
     exe = codex_cli()
     if not exe:
         return "not_run"
-    args = [exe, "queue", "--thread", session_id, "--message", text, "--resume"]
+    args = [exe, "queue", "--thread", session_id, f"--message={text}", "--resume"]  # 한 인자로: 따로 주면 '-' 로 시작하는 글을 옵션으로 읽음
     if cwd and os.path.isdir(cwd):
         args += ["-C", cwd]
     return run_outcome(args, timeout=30)
