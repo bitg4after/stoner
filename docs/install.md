@@ -232,6 +232,24 @@ The report HTML picks one of 20 color palettes at random each time; pin one with
 Weekly report reminder: on Mondays, the first agent session that starts gets one line suggesting `stoner report weekly --prev --open`, and the agent passes it on to you. It never makes the report itself. Nothing is shown if last week's report was already made, if `install-schedule --report weekly` is registered, or on any other day. Turn it off with `stoner config set report_nudge off`; change the day and time with `report_nudge_day` (`mon`–`sun`) and `report_nudge_at` (`HH:MM`, shown at the first session start after that time; default `00:00`).
 Output is Korean by default; set `stoner config set lang en` (or `STONER_LANG=en`) for English.
 
+## Keep the herdr server running
+
+Every herdr tab is a child of one herdr server, so when it dies the agents in all tabs end with it. herdr has no automatic restart of its own. On macOS, `stoner install-herdr` registers `herdr server` with launchd, which starts it at login and again whenever it stops.
+
+- A server you already started is left alone. launchd takes over within 30 seconds of it stopping
+- `herdr server stop` restarts the server rather than turning it off. To turn it off: `stoner install-herdr --uninstall`. If the server launchd started is running, that needs `--force`, because every tab closes with it
+- `stoner update` and `stoner uninstall` never stop a running server
+- After a restart herdr restores workspaces, tabs and folders, and reopens conversations it knows with `claude --resume` or `codex resume`. This needs the herdr integrations (`herdr integration install claude`, `herdr integration install codex`)
+- While it is registered, a worker that disappeared from a herdr tab gets 60 seconds to come back before its task is reassigned
+
+What a restart does not bring back (checked with herdr 0.9.5):
+
+- Tabs opened in the last 5 seconds or so, because herdr saves its state with a delay
+- The turn that was running. The conversation reopens idle and continues at its next message
+- Launch options. herdr runs plain `claude --resume <id>`, so a worker loses its model, effort and skipped permission prompts
+- Codex conversations that share one Codex daemon. They are all reported from the tab that first started the daemon, so only the last one returns, in that tab. Reopen the others with `codex resume <id>`
+- Shells, servers and tests that were running in a tab
+
 ## cmux socket password (Keychain)
 
 By default cmux (`automation.socketControlMode: "cmuxOnly"`) only accepts socket connections from processes started inside cmux. To let stoner, including the background `listen`, reach cmux with a password instead, keep the password in the macOS Keychain rather than in `cmux.json`, which is plain text.

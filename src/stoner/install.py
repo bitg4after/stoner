@@ -25,6 +25,15 @@ _EN = {
         "Failed to verify listen registration, new PID or version ({err}). Recover with stoner install-listen --channel {channel}",
     "등록 실패: {err}": "registration failed: {err}",
     "제거: {plist}": "removed: {plist}",
+    " (도는 herdr 서버는 탭이 꺼지지 않게 로그아웃할 때까지 둠)": " (a running herdr server stays until you log out, so its tabs are not closed)",
+    "herdr 실행 파일을 찾을 수 없음": "the herdr executable was not found",
+    "launchd 가 띄운 herdr 서버(PID {pid})가 도는 중 → 지금 해제하면 모든 탭의 에이전트가 함께 꺼짐. 그래도 하려면 --force":
+        "the herdr server started by launchd (PID {pid}) is running → removing it now ends the agents in all its tabs. To do it anyway: --force",
+    "설치: {plist} — 도는 서버(PID {pid})는 그대로 둠. 바뀐 내용은 다음 로그인부터 (지금 바꾸려면 --force, 모든 탭이 꺼짐)":
+        "installed: {plist} — the running server (PID {pid}) is left alone. Changes apply from the next login (--force applies them now and ends all tabs)",
+    "설치: {plist} (herdr 서버 상시 실행)": "installed: {plist} (keeps the herdr server running)",
+    "이미 켜 둔 herdr 서버가 있으면 그대로 두고, 그 서버가 꺼지면 30초 안에 이어받음":
+        "a herdr server you already started is left alone; launchd takes over within 30s of it stopping",
     "listen 실행 중 (PID {pid}), 새 설치본인지 확인 못 함": "listen is running (PID {pid}), but the new install could not be verified",
     "새 listen 이 시작되지 않음 ({err})": "the new listener did not start ({err})",
     "설치: {plist} (stoner listen {channel} 상시 실행)": "installed: {plist} (stoner listen {channel} always on)",
@@ -601,6 +610,96 @@ def install_watchdog(channel: str, dry_run: bool, uninstall: bool) -> None:
           if r.returncode == 0 else t("등록 실패: {err}", err=r.stderr.strip()))
 
 
+HERDR_LABEL = "dev.stoner.herdr"
+
+
+def herdr_plist_path() -> Path:
+    return LAUNCH_AGENTS / f"{HERDR_LABEL}.plist"
+
+
+def herdr_plist() -> tuple[Path, dict]:
+    """herdr 서버 상시 실행. herdr 에는 스스로 다시 켜지는 기능이 없음 (0.9.5). 죽으면 launchd 가 다시 띄우고, 탭과 저장된 대화는 herdr 가
+    되살림. 사용자가 켠 서버가 이미 있으면 `herdr server` 는 오류로 바로 끝남 → 30초마다 다시 해 보다가 그 서버가 꺼지면 이어받음.
+    탭의 에이전트가 이 서버의 환경·자원 한도를 물려받음 → 지금 셸의 환경은 넣지 않고 Interactive 로 둠. 기록은 herdr 가 자기 로그에 남김."""
+    exe = shutil.which("herdr")
+    if not exe:
+        raise OSError(t("herdr 실행 파일을 찾을 수 없음"))
+    dirs = schedule_plist(0)["EnvironmentVariables"]["PATH"].split(":")
+    if (folder := str(Path(exe).parent)) not in dirs:
+        dirs.insert(0, folder)
+    return herdr_plist_path(), {
+        "Label": HERDR_LABEL,
+        "ProgramArguments": [exe, "server"],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ProcessType": "Interactive",
+        "ThrottleInterval": 30,
+        "WorkingDirectory": str(Path.home()),
+        "EnvironmentVariables": {"PATH": ":".join(dirs), "LANG": os.environ.get("LANG") or "en_US.UTF-8"},
+        "StandardOutPath": "/dev/null",
+        "StandardErrorPath": "/dev/null",
+    }
+
+
+def _job_pid(target: str) -> tuple[bool, int | str | None]:
+    """launchd 항목 → (등록됨, 도는 pid). 도는데 pid 를 못 읽거나 도는지 알 수 없으면 '?' (도는 것으로 다룸), 안 돌면 None."""
+    r = subprocess.run(["launchctl", "print", target], capture_output=True, text=True)
+    pid = re.search(r"(?m)^\tpid = ([1-9][0-9]*)[ \t]*$", r.stdout or "")
+    if r.returncode:
+        return False, None
+    state = re.search(r"(?m)^\tstate = (.+?)[ \t]*$", r.stdout or "")
+    return True, int(pid[1]) if pid else None if state and state[1] != "running" else "?"
+
+
+def install_herdr(dry_run: bool, uninstall: bool, force: bool = False) -> bool:
+    """launchd 항목을 내리면 그 서버와 모든 탭의 에이전트가 함께 꺼짐 → 도는 서버는 force 일 때만 내림. 돌려줌: 성공 여부."""
+    target = f"gui/{os.getuid()}/{HERDR_LABEL}"
+    if uninstall:
+        plist = herdr_plist_path()
+        loaded, pid = _job_pid(target)
+        if pid and not force:
+            print(t("launchd 가 띄운 herdr 서버(PID {pid})가 도는 중 → 지금 해제하면 모든 탭의 에이전트가 함께 꺼짐. "
+                    "그래도 하려면 --force", pid=pid), file=sys.stderr)
+            return False
+        if dry_run:
+            print(t("제거: {plist}", plist=plist))
+            return True
+        if loaded:
+            subprocess.run(["launchctl", "bootout", target], capture_output=True)
+        plist.unlink(missing_ok=True)
+        print(t("제거: {plist}", plist=plist))
+        return True
+    try:
+        plist, data = herdr_plist()
+    except OSError as e:
+        print(t("등록 실패: {err}", err=e), file=sys.stderr)
+        return False
+    print(plistlib.dumps(data).decode())
+    if dry_run:
+        return True
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    loaded, pid = _job_pid(target)
+    previous = plist.read_bytes() if plist.exists() else None
+    plist.write_bytes(plistlib.dumps(data))
+    if pid and not force:
+        print(t("설치: {plist} — 도는 서버(PID {pid})는 그대로 둠. 바뀐 내용은 다음 로그인부터 (지금 바꾸려면 --force, 모든 탭이 꺼짐)",
+                plist=plist, pid=pid))
+        return True
+    if loaded:
+        subprocess.run(["launchctl", "bootout", target], capture_output=True)
+    r = bootstrap_agent(target.rsplit("/", 1)[0], HERDR_LABEL, plist)
+    if r.returncode:
+        if previous is None:
+            plist.unlink(missing_ok=True)
+        else:
+            plist.write_bytes(previous)
+        print(t("등록 실패: {err}", err=(r.stderr or "").strip()), file=sys.stderr)
+        return False
+    print(t("설치: {plist} (herdr 서버 상시 실행)", plist=plist))
+    print(t("이미 켜 둔 herdr 서버가 있으면 그대로 두고, 그 서버가 꺼지면 30초 안에 이어받음"))
+    return True
+
+
 REMINDERS_LABEL = "dev.stoner.reminders"
 REMINDERS_INTERVAL = 300
 
@@ -989,7 +1088,15 @@ def uninstall_skill(dry_run: bool) -> None:
 
 
 def uninstall_schedules(dry_run: bool) -> None:
-    """주기 sync·자동 report·디스패처 감시·미리알림 연동 launchd 등록 중 있는 것만 해제."""
+    """주기 sync·자동 report·디스패처 감시·미리알림 연동·herdr 서버 launchd 등록 중 있는 것만 해제."""
+    if (herdr := herdr_plist_path()).exists():
+        target = f"gui/{os.getuid()}/{HERDR_LABEL}"
+        loaded, pid = _job_pid(target)
+        print(t("제거: {plist}", plist=herdr) + (t(" (도는 herdr 서버는 탭이 꺼지지 않게 로그아웃할 때까지 둠)") if pid else ""))
+        if not dry_run:
+            if loaded and not pid:  # 도는 서버가 없음: 두면 launchd 가 30초마다 계속 켜려 함
+                subprocess.run(["launchctl", "bootout", target], capture_output=True)
+            herdr.unlink()
     for plist in [PLIST, LAUNCH_AGENTS / f"{WATCHDOG_LABEL}.plist", LAUNCH_AGENTS / f"{REMINDERS_LABEL}.plist"] + \
             [LAUNCH_AGENTS / f"dev.stoner.report.{kind}.plist" for kind in ("daily", "weekly")]:
         if not plist.exists():

@@ -10,6 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Continue an existing Codex or Herdr-managed Claude conversation from a task in Top. Switch chats on the board without losing drafts and read the results in the same pane.
 - `stoner top` lists scripts that wait for run approval (`stoner run request`) at the top of the Tasks tab. Enter shows the file content, sha256, expiry and who registered it, and pressing `x` twice denies it. A connected browser can do the same under **Needs you**. Approval still happens only in the run approval conversation.
+- `stoner install-herdr` keeps the herdr server running with launchd ([details and limits](docs/install.md#keep-the-herdr-server-running)). Once it is registered, a worker in a herdr tab gets 60 seconds to come back before its task is reassigned.
 
 ### Changed
 
