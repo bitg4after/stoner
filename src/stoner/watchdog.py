@@ -410,8 +410,8 @@ def wake(
     if s.agent == "codex":
         if in_herdr:
             outcome = adapters.wake_herdr_codex(conn, s.session_id, info, at, ids)
-            if outcome == "wait":
-                skipped = "herdr_wait_hook"
+            if outcome not in ("ok", "not_run", "unknown"):
+                skipped = outcome
                 return finish(skipped)
             attempt("codex-queue", outcome == "ok", "codex queue")
             return finish({"ok": None, "not_run": "queue_failed"}.get(outcome, "queue_unconfirmed"))
@@ -860,9 +860,14 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기 · stoner config set wake_terminal on (꺼 둔 자동 입력 다시 켜기)")
         if app_wake:
             hint += t(" · dispatcher 에게 Claude 앱 세션 메시지로 깨워 달라고 하기")
+        blocked = None
+        if alive and in_herdr and s.agent == "codex" and not unseen:
+            info = adapters.herdr_agents().get(sid) if terminal_on(conn) else None
+            blocked = adapters.herdr_codex_block(conn, sid, info, now)
         text = t("⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}",
                  name=s.name, n=len(msgs), ids=" ".join(f"#{m}" for m, _ in msgs[:5]), ago=_ago(now - oldest),
-                 reason=t("stoner 가 닫은 Codex 탭이라 깨우지 않음") if unseen else reason(s, alive, now, turn),
+                 reason=t("stoner 가 닫은 Codex 탭이라 깨우지 않음") if unseen
+                 else adapters.herdr_codex_text(blocked, sid) if blocked else reason(s, alive, now, turn),
                  tried=tried or t("깨울 수단 없음"), hint=hint)
         with conn:
             conn.execute("UPDATE watchdog SET alerted_at = ? WHERE kind = 'wake' AND ref = ?", (now, sid))

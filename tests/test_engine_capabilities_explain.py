@@ -221,7 +221,8 @@ def test_failed_codex_queue_can_notify_cmux_but_not_type_into_herdr(conn, monkey
         assert (cmux_sent, prompts) == (["surface-by-tty"], [])
         assert "notice delivered via cmux" in out
     else:
-        assert (cmux_sent, prompts) == ([], [])
+        reads = (["herdr", "agent", "list"], ["herdr", "pane", "process-info"])
+        assert (cmux_sent, [p for p in prompts if p[:3] not in reads]) == ([], [])
         assert delivered(conn) == []
     # 대기자는 codex queue 로 전달했을 때만 내림: 다른 방식으로 알린 뒤에도 '쉬는 중' 기록은 그대로
     assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = ?", (QUEUE,)).fetchone() == (
