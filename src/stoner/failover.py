@@ -167,6 +167,7 @@ SETTINGS = {
     "work_close_sec": (1800.0, "--to new 로 띄운 작업 세션이 일을 끝내고 이만큼 활동이 없으면 그 탭을 닫음 (초, 0 이면 안 닫음)"),
 }
 KIND = "failover"                  # watchdog 표의 사건 기록 (ref = 디스패처 세션, 없으면 "-")
+CLOSED_TAB = "closed-tab"          # watchdog 표: 닫고 아직 안 알린 작업 세션 (ref = 세션, tried = 실어 보낸 정기 보고 요청 ID)
 LEASE_KEY = "failover_lease"       # "<토큰> <만료 시각>"
 LEASE_SEC = 180.0
 REPLACED_KEY = "failover_replaced_at"
@@ -533,21 +534,42 @@ def close_old(conn: sqlite3.Connection, ch, now: float, live=None, log=None) -> 
 
 def close_done(conn: sqlite3.Connection, ch, now: float, live=None, log=None) -> list[str]:
     """--to new 로 띄운 작업 세션 가운데 일을 끝내고 work_close_sec 넘게 쉬는 세션의 탭을 닫음 (tabs.close_done). 닫은 세션 ID.
-    처음 한 번은 spawned_work 가 없던 버전에서 띄운 세션 기록을 채워 넣음 (tabs.backfill_work)."""
-    from stoner import remote, tabs
+    처음 한 번은 spawned_work 가 없던 버전에서 띄운 세션 기록을 채워 넣음 (tabs.backfill_work).
+    닫은 세션은 dispatcher 정기 보고 요청에 실림 (autonomy.remind). 정기 보고를 받을 dispatcher 가 없으면 채널로 바로 알림."""
+    from stoner import autonomy, ingress, tabs
     tabs.check_due_pr(conn, now)
     wait = setting(conn, "work_close_sec")
-    if wait <= 0:
-        return []
-    tabs.backfill_work(conn, now)
-    closed = tabs.close_done(conn, now, wait, live)
+    closed = []
+    if wait > 0:
+        tabs.backfill_work(conn, now)
+        closed = tabs.close_done(conn, now, wait, live)
+    log = log or _log
     if closed:
-        log = log or _log
         for sid in closed:
             log(f"worker-close {sid}")
-        _notify(conn, ch, None, t("🧹 끝난 작업 세션 탭 닫음") + "\n" + "\n".join(
-            f"· {remote._name(conn, sid)} — " + t("다시 열기: {cmd}", cmd=tabs.reopen(conn, sid)) for sid in closed), log)
+        with conn:
+            conn.executemany("INSERT OR REPLACE INTO watchdog (kind, ref, since) VALUES (?, ?, ?)",
+                             [(CLOSED_TAB, sid, now) for sid in closed])
+    if untold := untold_tabs(conn, now):
+        reporter = autonomy.reporting_dispatcher(conn)
+        if not reporter or not ingress.is_alive(conn, reporter, live):
+            _notify(conn, ch, None, t("🧹 끝난 작업 세션 탭 닫음") + "\n" + tab_lines(conn, untold), log)
+            with conn:
+                conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(CLOSED_TAB, sid) for sid in untold])
     return closed
+
+
+def untold_tabs(conn: sqlite3.Connection, now: float) -> list[str]:
+    """닫았지만 아직 알리지 않은 작업 세션. 정기 보고 요청(tried)에 실었어도 dispatcher 가 못 받고 만료됐으면 다시 포함."""
+    return [sid for (sid,) in conn.execute(
+        "SELECT ref FROM watchdog w WHERE kind = ? AND (tried IS NULL OR EXISTS (SELECT 1 FROM message m WHERE m.id = w.tried "
+        "AND m.expires_at <= ? AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id))) ORDER BY since, ref",
+        (CLOSED_TAB, now))]
+
+
+def tab_lines(conn: sqlite3.Connection, sids: list[str]) -> str:
+    from stoner import remote, tabs
+    return "\n".join(f"· {remote._name(conn, sid)} — " + t("다시 열기: {cmd}", cmd=tabs.reopen(conn, sid)) for sid in sids)
 
 
 # ---------- 알림 버튼 (누름은 listen 이 처리 — LLM 안 거침) ----------

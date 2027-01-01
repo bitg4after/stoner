@@ -341,8 +341,20 @@ def slack(old, now, *, digest=False, capture=False):
         proofs[hashlib.sha256(url.encode()).hexdigest()] = [
             float(ts), hashlib.sha256(f"{account}:{channel}:{root}".encode()).hexdigest(), own]
 
+    def own_bot(msg, info):
+        """The direct chat with the connected app. listen already receives what the user writes there."""
+        nonlocal bot
+        if bot is None:
+            try:
+                token = bot_token()
+                me = SlackWeb(token).call("auth.test") if token else {}
+            except ChannelError:
+                me = {}  # a broken bot token must not stop the watch of other DMs
+            bot = {me.get("user_id"), me.get("bot_id")} - {None, ""}
+        return not bot.isdisjoint((msg.get("user"), msg.get("bot_id"), info.get("user"), info.get("name")))
+
     def record(channel, msg, kind, cutoff, parent=None):
-        nonlocal bot, context
+        nonlocal context
         ts = msg["ts"]
         key = f"{channel}:{ts}"
         if msg.get("user") == uid or key in seen or not cutoff < float(ts) <= now:
@@ -352,7 +364,7 @@ def slack(old, now, *, digest=False, capture=False):
         dm = kind == "DM" or channel.startswith("D") or info.get("is_im", False)
         if dm:
             marker = hashlib.sha256(key.encode()).hexdigest()
-            if marker in seen:
+            if marker in seen or own_bot(msg, info):
                 return
         if digest:
             text = msg.get("text") or ""
@@ -360,11 +372,6 @@ def slack(old, now, *, digest=False, capture=False):
                 key = marker
                 kind = "DM"
                 if msg.get("bot_id") or msg.get("subtype") == "bot_message":
-                    return
-                if bot is None:
-                    token = bot_token()
-                    bot = SlackWeb(token).call("auth.test")["user_id"] if token else ""
-                if bot and msg.get("user") == bot:
                     return
             elif re.search(rf"<@{re.escape(uid)}(?:[|][^>]*)?>", text):
                 kind = "mention"

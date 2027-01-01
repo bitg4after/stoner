@@ -13,6 +13,12 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Changed
 
 - Denying a waiting run in the terminal `stoner top` now takes `x` then Enter instead of pressing `x` twice.
+- Closed tabs of finished work sessions are listed in the dispatcher's periodic report, with the command to reopen each one, instead of a channel alert per close. Without a dispatcher that receives periodic reports, the alert is still sent right away.
+- A dispatcher that was moved to the background and has no waiter no longer causes a channel alert per message; this is only logged. If messages stay undelivered for 10 minutes, one alert covers everything that is waiting.
+
+### Fixed
+
+- The Slack watch no longer reports stoner's own direct messages back to the dispatcher. It recognizes the connected app by its Slack ID, so direct messages from people and other bots are still watched.
 
 ## [0.2.35] - 2027-01-01
 
