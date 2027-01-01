@@ -32,7 +32,7 @@ import time
 
 import pytest
 
-from stoner import assignment, cli, hook, ingress, lease_failover, mailbox, mcp_server, shared, store, tabs, tasks
+from stoner import assignment, cli, hook, ingress, install, lease_failover, mailbox, mcp_server, shared, store, tabs, tasks
 
 DISP = "d" * 8 + "-0000-0000-0000-000000000001"
 WORK = "w" * 8 + "-0000-0000-0000-000000000002"
@@ -348,6 +348,66 @@ def test_herdr_session_gets_time_to_come_back_after_a_server_restart(conn, case)
     else:
         fake.check(conn, clock.wall + lease_failover.RESTORE_SEC)
         assert len(fake.launched) == 1
+
+
+def kept_herdr(conn):
+    """launchd 에 등록된 herdr 안에서 돌다가 방금 없어진 작업 세션."""
+    tid, _ = assigned(conn)
+    enable(conn)
+    install.herdr_plist_path().parent.mkdir(parents=True, exist_ok=True)
+    install.herdr_plist_path().write_text("")
+    with conn:
+        conn.execute("UPDATE agent_session SET env_stack = 'cmux>herdr' WHERE session_id = ?", (WORK,))
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall)
+    fake.check(conn, clock.wall)
+    assert fake.launched == []
+    return clock, fake
+
+
+@pytest.mark.parametrize("gap", [120, 300, 590])
+def test_second_herdr_crash_gets_its_own_wait(conn, gap):
+    """돌아온 뒤 10분 안에 서버가 또 죽으면 지난 기록 때문에 기다리지 않고 재배정했음."""
+    clock, fake = kept_herdr(conn)
+    start = clock.wall
+    clock.run(40)
+    fake.alive_set = {DISP, WORK}
+    fake.check(conn, clock.wall)
+    clock.run(start + gap - clock.wall)
+    fake.alive_set = {DISP}
+    fake.check(conn, clock.wall)
+    clock.run(lease_failover.RESTORE_SEC - 1)
+    fake.check(conn, clock.wall)
+    assert fake.launched == []
+    clock.run(1)
+    fake.check(conn, clock.wall)
+    assert len(fake.launched) == 1
+
+
+@pytest.mark.parametrize("slept", [300, 3600])
+def test_time_asleep_does_not_count_as_waiting_for_herdr(conn, slept):
+    clock, fake = kept_herdr(conn)
+    clock.run(20)
+    fake.check(conn, clock.wall)
+    clock.sleep(slept)
+    fake.check(conn, clock.wall)
+    clock.run(39)
+    fake.check(conn, clock.wall)
+    assert fake.launched == []
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    assert len(fake.launched) == 1
+
+
+def test_finished_wait_is_not_started_again(conn):
+    """재배정이 꺼져 있으면 끝난 세션이 그대로 남음: 10분마다 다시 60초씩 기다리지 않음."""
+    clock, fake = kept_herdr(conn)
+    with conn:
+        store.set_setting(conn, lease_failover.SETTING, "off")
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    clock.run(lease_failover.GONE_AGAIN_SEC + 60)
+    assert "herdr-restore" not in [r[2] for r in fake.check(conn, clock.wall)]
 
 
 def test_dispatcher_intake_tasks_are_not_failed_over(conn):

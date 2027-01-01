@@ -145,7 +145,7 @@ ALIVE_KIND = "lease-alive"          # 켜진 뒤 이 배정의 세션이 살아 
 APPROVED_AT = f"{SETTING}_approved_at"  # 켠(승인한) 시각 (store.approve_setting). 그 전에 끝난 배정만 '정리 필요'
 GONE_KIND = "herdr-gone"  # ref=세션: herdr 안 세션이 없어진 것을 처음 본 시각 (_restoring)
 RESTORE_SEC = 60.0        # herdr 서버가 다시 켜져 대화를 되살리기를 기다리는 시간 (launchd 재시작 최대 30초 + 세션 시작)
-GONE_AGAIN_SEC = 600.0    # 이보다 오래된 기록은 지난번 일 → 새로 셈
+GONE_AGAIN_SEC = 600.0    # 기다리던 중 회차가 이만큼 끊겼으면(listen 정지·긴 절전) 처음부터 다시 셈
 LAUNCH_GRACE = 600.0   # 기동 기록(spawned_work)도 없는 pending intent 를 failed 로 보기까지
 RETRY_SEC = 300.0      # 띄우기 실패 뒤 다시 재배정하기까지
 MAX_ATTEMPTS = 3       # 같은 배정에서 시도할 수 있는 기동 횟수
@@ -782,12 +782,27 @@ def _restoring(conn, sid: str, now: float) -> bool:
     if not install.herdr_plist_path().exists() or not store.session_in_herdr(conn, sid) or conn.execute(
             "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NOT NULL", (sid,)).fetchone():
         return False
-    seen = conn.execute("SELECT since FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid)).fetchone()
-    if not seen or now - seen[0] > GONE_AGAIN_SEC:
-        with conn:
-            conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts) VALUES (?, ?, ?, 0)", (GONE_KIND, sid, now))
-        return True
-    return now - seen[0] < RESTORE_SEC
+    # since: 기다리기 시작한 시각 (맥이 잔 만큼 뒤로 미룸). attempt_at: 지난 회차, 다 기다렸으면 비움. 돌아온 것을 보면 지움 (_returned)
+    seen = conn.execute("SELECT since, attempt_at FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid)).fetchone()
+    if seen and seen[1] is None:
+        return False
+    step = now - seen[1] if seen else 0.0
+    if not seen or not 0 <= step <= GONE_AGAIN_SEC:
+        since = now
+    else:  # 회차 사이가 이보다 벌어졌으면 잔 것 (assignment.tick 과 같은 기준)
+        gap = assignment._float_setting(conn, assignment.GAP_SETTING, assignment.GAP_DEFAULT) or assignment.GAP_DEFAULT
+        since = seen[0] + (step if step > gap else 0.0)
+    waiting = now - since < RESTORE_SEC
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, attempt_at) VALUES (?, ?, ?, 0, ?)",
+                     (GONE_KIND, sid, since, now if waiting else None))
+    return waiting
+
+
+def _returned(conn, sid: str) -> None:
+    """살아 있는 것을 봄: 다음에 또 없어지면 처음부터 기다리게 함."""
+    with conn:
+        conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid))
 
 
 def _resume_answered(conn, now: float) -> None:
@@ -838,6 +853,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
     unsure: list[tuple[Row, str]] = []
     blocked: list[tuple[Row, str]] = []
     launches = 0
+    gone = {ref for (ref,) in conn.execute("SELECT ref FROM watchdog WHERE kind = ?", (GONE_KIND,))}
     for row in rows:
         if not row.sender or row.sender.startswith("external:") or row.sid == disp:
             continue  # 채널 요청 접수·dispatcher 자신의 일은 dispatcher failover 쪽
@@ -901,6 +917,9 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
             if life is True and old:
                 seen.append(row)  # 켜진 뒤 살아 있음: 이제부터의 종료는 켜기 뒤의 실패
                 old = False
+            if life is True and row.sid in gone:
+                gone.discard(row.sid)
+                _returned(conn, row.sid)
             if life is False and not old and _restoring(conn, row.sid, now):
                 done.append((row.task_id, row.epoch, "herdr-restore"))
                 continue
