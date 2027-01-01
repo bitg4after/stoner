@@ -94,7 +94,8 @@ def _isolated_db(tmp_path, monkeypatch):
     for var in ("STONER_SLACK_BOT_TOKEN", "STONER_SLACK_APP_TOKEN", "STONER_SLACK_RELAY_TOKEN", "STONER_SLACK_API"):
         monkeypatch.delenv(var, raising=False)
     # Claude·Codex 세션 안에서 테스트를 돌려도 '에이전트 표시'가 섞이지 않게 (journal.caller). 필요한 테스트는 직접 넣음
-    for var in [v for v in os.environ if v.startswith("CODEX_") and v != "CODEX_HOME"] + ["CLAUDECODE", "STONER_LAUNCH_ID"]:
+    for var in [v for v in os.environ if v.startswith(("CODEX_", "HERDR_")) and v != "CODEX_HOME"] + [
+            "CLAUDECODE", "STONER_LAUNCH_ID", "TERM_PROGRAM"]:  # herdr 탭에서 돌려도 시험 세션이 herdr 안으로 기록되지 않게
         monkeypatch.delenv(var, raising=False)
     # top 배너의 사용량 칩이 실제 ~/.codex/sessions 를 읽지 않게
     from stoner import usage

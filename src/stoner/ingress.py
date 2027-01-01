@@ -206,6 +206,7 @@ _EN = {
         "with the rules above, the rules above win. The default sections \"Who the user is\", \"Never without approval\" "
         "and \"Security and stability\" cannot be weakened by that file (it can only make them stricter).",
     "dispatcher 띄움 경고: {warn}": "dispatcher spawn warning: {warn}",
+    "↪️ dispatcher 를 {tool} 로 대신 띄움: {why}": "↪️ started the dispatcher in {tool} instead: {why}",
     "↪️ {tool} 로 대신 띄움: {why}": "↪️ started in {tool} instead: {why}",
     "{tool} 실행 파일을 찾을 수 없음 → 설치하거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기":
         "{tool} executable was not found → install it, or switch with `stoner config set dispatcher_command preset:<tool>`",
@@ -1559,6 +1560,7 @@ WORKER_PERMISSION_MODES = ("auto", "explicit")
 CLAUDE_BYPASS_ARGS = ("--permission-mode", "bypassPermissions")
 # sandbox 는 유지: 작업 폴더 밖 쓰기·네트워크 제한은 그대로이고 확인창만 없음
 CODEX_BYPASS_ARGS = ("--ask-for-approval", "never", "--sandbox", "workspace-write")
+CODEX_ASK_ARGS = ("--ask-for-approval", "on-request", "--sandbox", "workspace-write")
 
 
 # root 밖이지만 새 작업 세션을 띄워도 되는 폴더 (하위 포함). 기본 빈 목록. 권한 생략 목록과 같은 터미널 숫자 승인 —
@@ -1670,7 +1672,8 @@ class LaunchProfile:
         return self.model
 
     def argv(self, session_id: str, prompt: str, name: str | None, absolute: bool = False,
-             worker: bool = False) -> list[str]:
+             worker: bool = False, resume: bool = False, ask: bool = False) -> list[str]:
+        """resume: 새로 띄우는 대신 그 세션을 같은 옵션으로 이어 엶 (안내문 없이). ask: Codex 에 확인하는 승인 정책을 명시함."""
         binary = (shutil.which(self.engine) if absolute else None) or self.engine
         model = self.model if worker else self.model or DEFAULT_MODELS[self.engine]
         args = [binary]
@@ -1680,17 +1683,21 @@ class LaunchProfile:
             if worker:  # PreToolUse 원격 답 기다리기(hookdecide)는 stoner 가 띄운 Claude 작업 세션에서만 켜짐
                 from stoner import hookdecide
                 args = ["env", f"{hookdecide.ENV}=1", *args]
-            args += ["--effort", self.effort or LAUNCH_EFFORT, "--session-id", session_id]
+            args += ["--effort", self.effort or LAUNCH_EFFORT, "--resume" if resume else "--session-id", session_id]
             if name:
                 args += ["--name", name]
             if self.bypass:
                 args += CLAUDE_BYPASS_ARGS
         else:
-            args = ["env", f"{LAUNCH_ID_ENV}={session_id}", *args, "-c",
-                    f"model_reasoning_effort={json.dumps(self.effort or LAUNCH_EFFORT)}"]
+            args = ["env", f"{LAUNCH_ID_ENV}={session_id}", binary, *(["resume"] if resume else []), *args[1:]]
+            args += ["-c", f"model_reasoning_effort={json.dumps(self.effort or LAUNCH_EFFORT)}"]
             if self.bypass:
                 args += CODEX_BYPASS_ARGS
-        return [*args, prompt]
+            elif ask:
+                args += CODEX_ASK_ARGS
+            if resume:
+                args.append(session_id)
+        return args if resume else [*args, prompt]
 
     def report(self, sid: str, *, worker: bool = False) -> str:
         label = t("새 작업 세션 기동 요청 ({sid})" if worker else "디스패처 기동 요청 ({sid})", sid=sid)
@@ -1795,8 +1802,10 @@ def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: s
     tab = _cmux_tab_line(title) if title else ""
     agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True, worker=worker))
     # 첫 줄이 실행 차례를 차지함: 파일을 옮기거나 지우는 데 성공한 쪽 하나만 시작함 (stoner 가 먼저 치웠으면 늦은 탭은 그냥 끝남).
-    # 작업 세션은 이름에 pid 를 남김 — 바로 뒤의 exec 로 에이전트가 같은 pid 를 쓰므로 launchcheck 가 살아 있는지 볼 수 있음
-    claim = 'mv -- "$0" "$0.$$"' if worker else 'rm -- "$0"'
+    # 이름에 pid 를 남김 — 바로 뒤의 exec 로 에이전트가 같은 pid 를 쓰므로 launchcheck 가 살아 있는지 볼 수 있음
+    claim = 'mv -- "$0" "$0.$$"'
+    # 도는 herdr 탭을 적어 둠 → listen 이 그 탭에 재개 명령을 맡김 (herdr_resume). Codex 의 hook 은 다른 탭의 환경으로 돌 수 있어 여기서
+    tab += '[ -n "${HERDR_PANE_ID:-}" ] && printf \'\\n# pane %s\\n\' "$HERDR_PANE_ID" >> "$0.$$"\n'
     path.write_text(f'#!/bin/sh\n{claim} 2>/dev/null || exit 1\ncd {shlex.quote(cwd)} || exit 1\n{tab}exec {agent}\n')
     path.chmod(0o700)
     return path
@@ -1870,7 +1879,7 @@ def require_launcher(template: str) -> None:
                         "preset:<도구>` 로 바꾸기", tool=tool, said=str(said)[:200]))
 
 
-FALLBACK = {"herdr": "cmux"}  # 작업 세션이 이 도구에서 안 뜨면 한 번만 대신 띄울 도구
+FALLBACK = {"herdr": "cmux"}  # 세션이 이 도구에서 안 뜨면 한 번만 대신 띄울 도구
 
 
 def work_tool(template: str) -> str | None:
@@ -1878,20 +1887,21 @@ def work_tool(template: str) -> str | None:
     return next((k for k, v in WORK_TEMPLATES.items() if v == template), None)
 
 
-def worker_launcher(template: str) -> tuple[str, str]:
-    """(작업 세션을 띄울 틀, 대신 고른 까닭). 정한 도구가 꺼져 있으면 FALLBACK 의 도구로. 둘 다 안 되면 OSError."""
+def usable_launcher(template: str) -> tuple[str, str]:
+    """(띄울 틀, 대신 고른 까닭). 정한 도구가 꺼져 있으면 FALLBACK 의 도구로 (아직 아무것도 띄우지 않아서 겹치지 않음). 둘 다 안 되면 OSError."""
+    family = DISPATCHER_TEMPLATES if template in DISPATCHER_TEMPLATES.values() else WORK_TEMPLATES
     try:
         require_launcher(template)
         return template, ""
     except OSError as e:
-        backup = FALLBACK.get(work_tool(template) or "")
+        backup = FALLBACK.get(next((k for k, v in family.items() if v == template), ""))
         if not backup or not shutil.which(backup, path=_launch_env().get("PATH")):
             raise
         try:
-            require_launcher(WORK_TEMPLATES[backup])
+            require_launcher(family[backup])
         except OSError as also:
             raise OSError(f"{e} · {also}") from e
-        return WORK_TEMPLATES[backup], str(e)
+        return family[backup], str(e)
 
 
 LAUNCH_WAIT_SEC = 3.0  # 작업 세션을 띄운 쪽이 띄우는 명령의 끝을 기다리는 시간 (보통 1초 안에 끝남)
@@ -2166,13 +2176,13 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     if not path.is_dir() or not (inside or str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=" · ".join(map(str, roots)), cwd=path),
                           path, profile)
-    from stoner import launchcheck
+    from stoner import herdr_resume, launchcheck
     sid = str(uuid.uuid4())
     # 두 소유권 옵션의 프로세스 계보는 첫 쓰기(Codex 예약) 전에 읽음 (mailbox.check_reassign)
     if lineage is None and (reassign or supersedes):
         lineage = mailbox._ancestors(os.getpid())
     try:
-        template, instead = worker_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
+        template, instead = usable_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
         with conn:
             if bypass and not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
@@ -2202,7 +2212,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             # 그때까지 이어받는 세션이 없으면 기동 실패 (예약 행이 지워진 뒤에도 같은 판정, assignment._launching)
             tabs.record_work(conn, sid, now, name,
                              launch_expires_at=now + store.CODEX_LAUNCH_TTL if engine == "codex" else None,
-                             engine=engine, cwd=str(path), handoff_id=msg_id, launcher=work_tool(template))
+                             engine=engine, cwd=str(path), handoff_id=msg_id, launcher=work_tool(template), options=herdr_resume.options(profile))
             if instead:
                 launchcheck.record(conn, sid, instead, now)
     except OSError as e:
@@ -2430,10 +2440,11 @@ def check_dispatcher_hook_review(conn: sqlite3.Connection, role: Role, now: floa
 
 def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState, live=None, log=_log) -> None:
     """dispatcher 확인 → (살아 있음) 기다리는 메시지 주소 바꿈·재촉 / (없음·죽음) 띄우기 또는 알림."""
-    from stoner import account
+    from stoner import account, launchcheck, lease_failover
     role = get_role(conn)
     _check_orphans(conn, role, now, live, log)
     if role and is_alive(conn, role.session_id, live):
+        lease_failover.returned(conn, role.session_id)
         state.spawn_failures = 0
         if state.spawn_error:  # 실패했다고 말한 뒤 다시 띄우는 동안은 조용했으므로
             state.spawn_error = None
@@ -2467,16 +2478,23 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
                   result=nudge(conn, role.session_id, len(stale))))
         return
     stuck = _waiting(conn, now) + (_undelivered(conn, role.session_id, now) if role else [])
-    if role and role.spawned_at and (err := launch_error(role.session_id)):  # 다시 띄우는 시각은 그대로 (아래 SPAWN_GRACE)
+    template, approved = dispatcher_template(conn)
+    moved, err = launchcheck.relaunch_dispatcher(conn, role, template if approved else "", now) if role and role.spawned_at else (False, None)
+    if moved:
+        text = t("↪️ dispatcher 를 {tool} 로 대신 띄움: {why}", tool=FALLBACK["herdr"], why=err)
+        log(text)
+        return notify(conn, ch, stuck[0][0] if stuck else None, text, log)
+    if err:  # 다시 띄우는 시각은 그대로 (아래 SPAWN_GRACE)
         log(t("dispatcher 띄우기 실패: {err}", err=err))
         if state.spawn_error != err:
             state.spawn_error = err
             notify(conn, ch, stuck[0][0] if stuck else None, t("⚠️ dispatcher 탭을 만들지 못함: {err} → 기다리는 요청이 있으면 다시 띄움", err=err), log)
     if not stuck:
         return
-    template, approved = dispatcher_template(conn)
+    if role and lease_failover.restoring(conn, role.session_id, now):
+        return  # herdr 서버가 다시 켜지면 이 디스패처가 되살아남 → 겹쳐 띄우지 않음
     if role and role.spawned_at and not store.session_exists(conn, role.session_id):
-        if approved and template == DISPATCHER_TEMPLATES["cmux"] \
+        if approved and (template == DISPATCHER_TEMPLATES["cmux"] or launchcheck.reason(conn, role.session_id)) \
                 and check_dispatcher_hook_review(conn, role, now, ch, stuck[0][0], log):
             return
         if now - role.spawned_at < SPAWN_GRACE:
@@ -2508,7 +2526,9 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
     cwd, prompt, warn = dispatcher_start(conn)
     profile = dispatcher_launch_profile(conn, role.session_id if role else None)
     try:
-        require_launcher(template)  # 쓰기를 시작하기 전에: 도구가 멎으면 그동안 hook 이 모두 DB 를 기다렸음
+        template, instead = usable_launcher(template)  # 쓰기를 시작하기 전에: 도구가 멎으면 그동안 hook 이 모두 DB 를 기다렸음
+        if role:
+            launchcheck.withdraw(role.session_id)  # 앞서 띄운 탭이 뒤늦게 시작하지 못하게
         with conn:
             with timing.measure("db_spawn_begin"):
                 conn.execute("BEGIN IMMEDIATE")
@@ -2516,6 +2536,9 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
                 return
             with timing.measure("dispatcher_spawn"):
                 report = spawn_dispatcher(conn, template, sid, cwd, prompt, now, profile, (mid for mid, _ in stuck))
+            if instead:
+                launchcheck.record(conn, sid, instead, now)
+                report += "\n" + t("↪️ dispatcher 를 {tool} 로 대신 띄움: {why}", tool=FALLBACK["herdr"], why=instead)
             conn.execute("INSERT OR REPLACE INTO spawned_session (session_id, spawned_at) VALUES (?, ?)", (sid, now))
             assign(conn, sid, now, spawned=True)
     except OSError as e:

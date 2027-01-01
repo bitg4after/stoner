@@ -13,7 +13,7 @@ stoner listen 관리 회차(ingress.watch)마다 한 번. 작업 세션이 맡�
 - lease 만료, 살아 있음, 턴을 끝내고 쉬는 목표 담당의 '담당을 준 할 일' → 깨우지 않고 같은 epoch 에 새 lease (goals.resting_lead).
   담당은 다음 일을 기다리는 것이 일이라 조용한 것이 실패가 아님. 턴 도중에 멈춘 담당과 담당의 다른 할 일은 아래 규칙 그대로.
 - 확정 종료 → 바로 확정 실패: resume@exited 를 지원하는 어댑터가 없음 (engine_capabilities).
-  예외: herdr 서버를 launchd 에 등록해 두면(install-herdr) herdr 안 세션은 RESTORE_SEC 동안 되살아나기를 기다림 (_restoring).
+  예외: herdr 서버를 launchd 에 등록해 두면(install-herdr) herdr 안 세션은 RESTORE_SEC 동안 되살아나기를 기다림 (restoring).
 - lease 만료, 확정 종료 아님 → resume 먼저: 같은 세션에 깨우는 알림 하나 + 어댑터 깨우기 한 번.
   · 응답 대기는 깨우기가 닿은 것을 확인한 때부터, listener 활성 시간(assignment.active_clock)으로 셈 — 맥이 자던 시간은 안 셈.
     닿음 = 어댑터가 턴을 일으킴(cmux 입력·herdr prompt) 또는 그 알림이 세션에 전달됨(delivery). cmux 메시지 전송 성공은
@@ -143,7 +143,7 @@ CANDIDATE_KIND = "lease-candidate"  # dispatcher 에 후보로 알린 것
 LEGACY_KIND = "lease-legacy"        # 켜기(승인) 전에 이미 주인이 끝난 배정: 재배정·후보 아님, 할 일표에 '정리 필요' (#265)
 ALIVE_KIND = "lease-alive"          # 켜진 뒤 이 배정의 세션이 살아 있는 것을 처음 본 시각 (since). 켜기 뒤의 생존 근거
 APPROVED_AT = f"{SETTING}_approved_at"  # 켠(승인한) 시각 (store.approve_setting). 그 전에 끝난 배정만 '정리 필요'
-GONE_KIND = "herdr-gone"  # ref=세션: herdr 안 세션이 없어진 것을 처음 본 시각 (_restoring)
+GONE_KIND = "herdr-gone"  # ref=세션: herdr 안 세션이 없어진 것을 처음 본 시각 (restoring)
 RESTORE_SEC = 60.0        # herdr 서버가 다시 켜져 대화를 되살리기를 기다리는 시간 (launchd 재시작 최대 30초 + 세션 시작)
 GONE_AGAIN_SEC = 600.0    # 기다리던 중 회차가 이만큼 끊겼으면(listen 정지·긴 절전) 처음부터 다시 셈
 LAUNCH_GRACE = 600.0   # 기동 기록(spawned_work)도 없는 pending intent 를 failed 로 보기까지
@@ -406,7 +406,7 @@ def _check_launcher(conn, task_id: int, epoch: int, now: float) -> tuple[str, st
     if attempt and (attempt[0] >= MAX_ATTEMPTS or attempt[1] or now < attempt[2]):
         return
     try:
-        return ingress.worker_launcher(ingress.work_template(conn))
+        return ingress.usable_launcher(ingress.work_template(conn))
     except ValueError:  # 띄울 도구가 정해지지 않음: _prepare_launch 가 다른 이유와 함께 판단함
         return
     except OSError as e:
@@ -434,7 +434,7 @@ def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
         "머리줄에 `{mark}` 표시가 붙은 handoff 를 수락하면 이번 턴에 바로 작업을 이어 가세요. "
         "표시가 없으면 참고 정보로 다루고, handoff 가 아직 없으면 전달될 때까지 기다리세요.",
         id=task_id, mark=shared.text("mailbox.dispatcher_assignment"))
-    profile = dataclasses.replace(profile, bypass=ingress.worker_bypass(conn, cwd))  # 재배정도 새 세션과 같은 폴더 기준
+    profile = dataclasses.replace(profile, bypass=ingress.worker_bypass(conn, cwd))  # 띄우기 직전에 다시 봄 (replace 가 기록한 뒤 승인이 바뀌었을 수 있음)
     ingress.spawn(template, sid, cwd, prompt, name=title, workspace=lanes.spawn_workspace(conn), profile=profile)
 
 
@@ -702,7 +702,7 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
 def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, launch, reason: str,
             log=lambda *_: None, expect: tuple | None = None, generation: str | None = None) -> str | None:
     """Reserve one attempt for the current epoch, leaving its owner in place until the worker registers."""
-    from stoner import ingress, launchcheck, tabs
+    from stoner import herdr_resume, ingress, launchcheck, tabs
     new = str(uuid.uuid4())
     chosen = _check_launcher(conn, task_id, epoch, now) if launch is None else None
     with conn:
@@ -718,12 +718,13 @@ def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, l
         if attempt and (attempt[0] >= MAX_ATTEMPTS or attempt[1] or now < attempt[2]):
             return None
         prepared = _prepare_launch(conn, task_id, now) if launch is None else None
-        if prepared and chosen:
-            prepared = (chosen[0], prepared[1])
         engine = prepared[1].engine if prepared else _engine(conn, task_id)
         if engine is None:
             raise LaunchUnavailable(t("이전 배정의 엔진을 확인할 수 없음"))
         cwd = _cwd(conn, task_id)
+        if prepared:  # 재배정도 새 세션과 같은 폴더 기준으로 권한 확인을 생략함
+            profile = dataclasses.replace(prepared[1], bypass=ingress.worker_bypass(conn, cwd))
+            prepared = (chosen[0] if chosen else prepared[0], profile)
         title = conn.execute("SELECT title FROM task WHERE id = ?", (task_id,)).fetchone()[0]
         deadline = now + (store.CODEX_LAUNCH_TTL if engine == "codex" else LAUNCH_GRACE)
         conn.execute(
@@ -738,7 +739,8 @@ def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, l
         if engine == "codex":
             store.reserve_codex_launch(conn, new, cwd, now)
         tabs.record_work(conn, new, now, title, launch_expires_at=deadline if engine == "codex" else None,
-                         engine=engine, cwd=cwd, launcher=ingress.work_tool(prepared[0]) if prepared else None)
+                         engine=engine, cwd=cwd, launcher=ingress.work_tool(prepared[0]) if prepared else None,
+                         options=herdr_resume.options(prepared[1]) if prepared else None)
         if chosen and chosen[1]:
             launchcheck.record(conn, new, chosen[1], now)
     try:
@@ -801,14 +803,14 @@ def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) 
     return None, t("lease 만료 · 깨워도 응답 없음")
 
 
-def _restoring(conn, sid: str, now: float) -> bool:
+def restoring(conn, sid: str, now: float) -> bool:
     """launchd 가 herdr 서버를 다시 켜면(stoner install-herdr) herdr 가 탭의 대화를 --resume 으로 되살림 → 그동안은 끝난 세션으로 보지 않음.
     바로 재배정하면 새 세션과 되살아난 세션이 같은 일을 두고 겹침. stoner 가 닫은 탭은 되살아나지 않으므로 기다리지 않음."""
     from stoner import install
     if not install.herdr_plist_path().exists() or not store.session_in_herdr(conn, sid) or conn.execute(
             "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NOT NULL", (sid,)).fetchone():
         return False
-    # since: 기다리기 시작한 시각 (맥이 잔 만큼 뒤로 미룸). attempt_at: 지난 회차, 다 기다렸으면 비움. 돌아온 것을 보면 지움 (_returned)
+    # since: 기다리기 시작한 시각 (맥이 잔 만큼 뒤로 미룸). attempt_at: 지난 회차, 다 기다렸으면 비움. 돌아온 것을 보면 지움 (returned)
     seen = conn.execute("SELECT since, attempt_at FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid)).fetchone()
     if seen and seen[1] is None:
         return False
@@ -825,10 +827,11 @@ def _restoring(conn, sid: str, now: float) -> bool:
     return waiting
 
 
-def _returned(conn, sid: str) -> None:
+def returned(conn, sid: str) -> None:
     """살아 있는 것을 봄: 다음에 또 없어지면 처음부터 기다리게 함."""
-    with conn:
-        conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid))
+    if conn.execute("SELECT 1 FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid)).fetchone():
+        with conn:
+            conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid))
 
 
 def _resume_answered(conn, now: float) -> None:
@@ -942,8 +945,8 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                 old = False
             if life is True and row.sid in gone:
                 gone.discard(row.sid)
-                _returned(conn, row.sid)
-            if life is False and not old and _restoring(conn, row.sid, now):
+                returned(conn, row.sid)
+            if life is False and not old and restoring(conn, row.sid, now):
                 done.append((row.task_id, row.epoch, "herdr-restore"))
                 continue
             if on and not old:
