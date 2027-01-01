@@ -99,6 +99,13 @@ def test_expansion_stops_at_a_limit(command):
     assert time.monotonic() - begin < 2
 
 
+def test_line_continuation_does_not_halve_the_limit():
+    """줄 끝의 \\ 가 있으면 원문과 이은 글을 모두 봄: 글마다 따로 셈."""
+    loop = "for s in " + " ".join(f"surface:{i}" for i in range(50)) + "; do\n" + 'cmux read-screen --surface "$s"\n' * 21 + "done"
+    assert guard_typing.find(loop) is None
+    assert guard_typing.find("echo a \\\n b\n" + loop) is None
+
+
 def test_over_the_limit_is_refused(monkeypatch):
     """변수로만 쓴 키 넣기는 글자로는 안 보임 → 상한을 넘기면 통과하던 것."""
     assert guard_typing.find("X=cmux; $X tree") is None

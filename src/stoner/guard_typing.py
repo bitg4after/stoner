@@ -46,10 +46,10 @@ class _TooMany(Exception):
 
 
 class _Work:
-    """명령 하나를 판정하는 동안 이미 본 글과 펼친 횟수."""
+    """판정하는 동안 이미 본 글(done)과, 글 하나에서 펼친 횟수."""
 
-    def __init__(self) -> None:
-        self.done: set = set()
+    def __init__(self, done: set) -> None:
+        self.done = done
         self.expansions = 0
 
     def expand(self, n: int = 1) -> None:
@@ -69,9 +69,9 @@ def find(command) -> str | None:
     if not isinstance(command, str):
         return None
     # 셸은 줄 끝의 \ 를 이어 붙이지만 작은따옴표·따옴표 친 heredoc 안에서는 아님 → 원문과 이어 붙인 글을 모두 봄
-    work = _Work()
+    done: set = set()
     try:
-        return next((hit for text in dict.fromkeys((command, command.replace("\\\n", ""))) if (hit := _find(text, 0, {}, work))), None)
+        return next((hit for text in dict.fromkeys((command, command.replace("\\\n", ""))) if (hit := _find(text, 0, {}, _Work(done)))), None)
     except _TooMany:  # 서로를 값으로 갖는 변수들: hook 제한 시간을 넘기기 전에 멈춤. 해석하지 못했으므로 거부
         plain = command.replace("\\\n", "").translate(_QUOTES).lower()
         return _by_letters(command) or f"{next(p for p in sorted(PROGRAMS) if p in plain)} $…"
