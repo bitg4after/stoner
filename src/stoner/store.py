@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS agent_session (
     ended_at        REAL,
     turn_ended_at   REAL
 );
+-- 안 끝난 세션 (top·제목 갱신·살아 있는 세션 보기). 끝난 세션이 계속 쌓임
+CREATE INDEX IF NOT EXISTS idx_agent_session_open ON agent_session(session_id) WHERE ended_at IS NULL;
 -- hook 이 본 PR 생성 (gh pr create 결과 URL 등). 세션 → 만든 PR
 CREATE TABLE IF NOT EXISTS session_pr (
     session_id      TEXT NOT NULL,
@@ -89,6 +91,8 @@ CREATE INDEX IF NOT EXISTS idx_message_reply_to ON message(reply_to) WHERE reply
 CREATE INDEX IF NOT EXISTS idx_message_addr ON message(to_type || ':' || to_value, created_at);
 -- user 주소 발송(flush_peer). to_type = 'user' 질의만 씀
 CREATE INDEX IF NOT EXISTS idx_message_user ON message(created_at) WHERE to_type = 'user';
+-- 미전달 메시지 세기 (top 배너). 만료된 것이 대부분이라 없으면 매번 message 전체를 훑음
+CREATE INDEX IF NOT EXISTS idx_message_expires ON message(expires_at);
 CREATE TABLE IF NOT EXISTS delivery (
     message_id      TEXT NOT NULL,
     session_id      TEXT NOT NULL,
@@ -98,6 +102,8 @@ CREATE TABLE IF NOT EXISTS delivery (
     acked_at        REAL,
     PRIMARY KEY (message_id, session_id)
 );
+-- 세션이 받은 메시지 (waittab.refused·answers.woken·tags.settle)
+CREATE INDEX IF NOT EXISTS idx_delivery_session ON delivery(session_id, delivered_at);
 CREATE TABLE IF NOT EXISTS work_unit (
     id              TEXT PRIMARY KEY,   -- 티켓 키, 티켓 없으면 'untracked:<worktree path>'
     ticket_key      TEXT,
@@ -649,6 +655,9 @@ CREATE TABLE IF NOT EXISTS task (
 );
 CREATE INDEX IF NOT EXISTS idx_task_handoff ON task(handoff_id);
 CREATE INDEX IF NOT EXISTS idx_task_owner ON task(owner, state);
+-- 할 일표: 열린 것과 최근 끝난 것만 (tasks.board)
+CREATE INDEX IF NOT EXISTS idx_task_state ON task(state);
+CREATE INDEX IF NOT EXISTS idx_task_done ON task(done_at);
 -- 사용자 응답을 기다리는 세션 (waittab.py): 권한 확인·질문 창이 뜬 때 기록, 다음 프롬프트·그 도구 실행·Stop 에 풂.
 -- 풀면 cleared_at 만 남김 (답한 뒤 늦게 온 Notification 이 다시 대기로 찍지 않게). 기다리는 중 = cleared_at IS NULL.
 -- mode: 탭을 어떻게 옮겼는지 (pending | cmux-move | cmux-title | herdr-title | tty-title | none), 풀 때 그대로 되돌림.
@@ -711,6 +720,7 @@ CREATE TABLE IF NOT EXISTS assignment (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_active ON assignment(task_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_assignment_session ON assignment(session_id);  -- 할 일 줄마다 맡은 세션의 배정 (lanes.handed_over)
 -- dispatcher 저널 (journal.py, docs/design/m5.md). 원본 기록(handoff·memo·grant)을 가리키는 포인터와 짧은 요약만.
 -- 상태는 원본이 정하고 렌더·check 때마다 다시 읽음. 검토된(reviewed) 현재 항목은 종류·출처마다 하나. 옛 코드는 무시하고 지우지 않음
 CREATE TABLE IF NOT EXISTS journal_entry (
@@ -772,6 +782,7 @@ CREATE TABLE IF NOT EXISTS task_followup (
     task_id         INTEGER NOT NULL,
     created_at      REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_task_followup_task ON task_followup(task_id);  -- 할 일의 후속 지시 (tasks._REPLIES)
 -- M1c 활성 시간 시계 (assignment.tick). 행 하나: stoner listen 이 깨어 있던 누적 초와 마지막 표본 시각.
 -- 표본 사이가 failover_sleep_gap_sec 이하일 때만 더함 (맥 절전·listen 정지·시계 되돌림은 안 셈). lease 는 이 값 기준
 CREATE TABLE IF NOT EXISTS active_clock (
@@ -907,6 +918,7 @@ MIGRATIONS = [("message", "batch_until", "REAL"), ("watchdog", "attempt_at", "RE
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = (
     "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_session_worktree_worked ON session_worktree(worked_at) WHERE worked_at IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_handoff_ack ON message(state_ack_at) WHERE kind='handoff' AND state_ack_at IS NOT NULL",
 )
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
@@ -1366,7 +1378,7 @@ def fix_continued_dispatcher_records(conn) -> int:
     한 번 옮기면 다음부터는 할 일 없음."""
     n = 0
     for table in DISPATCHER_TABLES:
-        rows = conn.execute(f"SELECT t.session_id FROM {table} t JOIN agent_session a ON a.session_id = t.session_id "
+        rows = conn.execute(f"SELECT t.session_id FROM {table} t CROSS JOIN agent_session a ON a.session_id = t.session_id "
                             "WHERE a.continued_in IS NOT NULL").fetchall()
         for (old,) in rows:
             new = resolve_session(conn, old)

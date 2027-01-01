@@ -1,9 +1,10 @@
 """top 갱신이 기록 양에 비례해 무거워지지 않는지. 시간은 바쁜 컴퓨터에서 흔들려 SQLite 가 한 일의 양(VM 단계)으로 봄."""
 import random
+import time
 
 import pytest
 
-from stoner import store, tasks
+from stoner import store, tags, tasks
 
 NOW = 1_800_000_000.0
 SIDS = [f"{i:08d}-0000-0000-0000-000000000000" for i in range(6)]
@@ -80,3 +81,88 @@ def test_finding_the_last_reply_does_not_read_the_whole_mailbox(conn, column):
     fill(conn, 3600, start=400)
     assert small > 0
     assert steps(conn, look) < small * 1.2
+
+
+def history(conn, start: int, stop: int, now: float) -> None:
+    """지난 기록: 끝난 세션·할 일, 만료된 메시지, 태그 붙은 handoff, 그 뒤의 작업."""
+    for i in range(start, stop):
+        sid, at, path = f"old{i}", now - 9 * 86400 - i, f"/w/old{i}"
+        conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, ended_at, title) VALUES (?, 'claude', ?, ?, ?, ?)",
+                     (sid, at - 60, at, at, f"old {i}"))
+        conn.execute("INSERT INTO worktree (path, repo, work_unit_id, tier, reasons, last_active_at, first_seen_at, last_seen_at, removed_at, is_base) "
+                     "VALUES (?, 'r', ?, 'x', '[]', ?, ?, ?, ?, 0)", (path, f"untracked:{path}", at, at, at, at))
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) VALUES (?, ?, ?, ?, ?)",
+                     (sid, path, at, at, at))
+        conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, state, tags, created_at, expires_at) "
+                     "VALUES (?, 'handoff', 'user', 'session', ?, 'b', 'completed', '[\"old\"]', ?, ?)", (f"h{i}", sid, at - 30, at + 60))
+        conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at) VALUES (?, ?, 'hook-inject', 'delivered', ?)",
+                     (f"h{i}", sid, at - 29))
+        conn.execute("INSERT INTO task (id, handoff_id, title, owner, state, created_at, updated_at, done_at) VALUES (?, ?, 't', ?, 'done', ?, ?, ?)",
+                     (1000 + i, f"h{i}", sid, at, at, at))
+        conn.execute("INSERT INTO task_tag (task_id, tag, created_at) VALUES (?, 'old', ?)", (1000 + i, at))
+        conn.execute("INSERT INTO assignment (task_id, epoch, session_id, handoff_id, assigned_at, ended_at) VALUES (?, 1, ?, ?, ?, ?)",
+                     (1000 + i, sid, f"h{i}", at, at))
+        conn.execute("INSERT INTO event_log (ts, kind, summary, source) VALUES (?, 'unit_created', 's', 'sync')", (at,))
+    conn.commit()
+
+
+def working(conn, now: float) -> None:
+    """지금 일하는 세션 셋과 그 할 일."""
+    for i in range(3):
+        sid, path = f"live{i}", f"/w/live{i}"
+        conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, last_prompt_at, title) VALUES (?, 'codex', ?, ?, ?, ?)",
+                     (sid, now - 900, now - 5, now - 300, f"live {i}"))
+        conn.execute("INSERT INTO worktree (path, repo, work_unit_id, tier, reasons, last_active_at, first_seen_at, last_seen_at, is_base) "
+                     "VALUES (?, 'r', ?, 'x', '[]', ?, ?, ?, 0)", (path, f"untracked:{path}", now, now, now))
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) VALUES (?, ?, ?, ?, ?)",
+                     (sid, path, now - 500, now - 5, now - 5))
+        conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, state, tags, created_at, expires_at) "
+                     "VALUES (?, 'handoff', 'user', 'session', ?, 'b', 'accepted', '[\"new\"]', ?, ?)", (f"n{i}", sid, now - 800, now + 900))
+        conn.execute("INSERT INTO task (id, handoff_id, title, owner, state, created_at, updated_at) VALUES (?, ?, 't', ?, 'working', ?, ?)",
+                     (i + 1, f"n{i}", sid, now - 800, now - 800))
+    conn.commit()
+
+
+def test_settle_writes_only_what_is_missing(conn):
+    now = time.time()
+    working(conn, now)
+    history(conn, 0, 20, now)
+    tags.settle(conn, now - 86400)  # 최근에 작업한 세션만
+    assert tags.read_by_unit(conn) == {f"untracked:/w/live{i}": ["new"] for i in range(3)}
+    tags.settle(conn)
+    assert len(tags.read_by_unit(conn)) == 23
+    assert tags.read_by_unit(conn, ["untracked:/w/old3"]) == {"untracked:/w/old3": ["old"]}
+    before = conn.total_changes
+    other = store.connect()
+    other.execute("BEGIN IMMEDIATE")  # 다른 프로세스가 쓰는 중이어도 붙일 것이 없으면 기다리지 않음
+    try:
+        conn.execute("PRAGMA busy_timeout = 0")
+        tags.settle(conn)
+    finally:
+        other.rollback()
+        other.close()
+    assert conn.total_changes == before
+
+
+def test_the_board_and_settle_do_not_grow_with_finished_work(conn):
+    now = time.time()
+    working(conn, now)
+
+    def look():
+        tasks.board(conn, now, recent=5)
+        tags.settle(conn, now - 86400)
+
+    history(conn, 0, 200, now)
+    look()
+    small = steps(conn, look)
+    history(conn, 200, 2000, now)
+    assert small > 0
+    assert steps(conn, look) - small < 1800 * 20  # 지난 기록 한 건마다 다시 찾으면 수백 단계
+
+
+def test_follow_ups_of_other_tasks_are_not_read(conn):
+    fill(conn, 50)
+    query = tasks._REPLIES.format(column="m.body")
+    small = steps(conn, lambda: [conn.execute(query, ("m1", SIDS[0])).fetchone() for _ in range(20)])
+    conn.executemany("INSERT INTO task_followup (message_id, task_id, created_at) VALUES (?, ?, 0)", [(f"f{i}", 5000 + i) for i in range(3000)])
+    assert steps(conn, lambda: [conn.execute(query, ("m1", SIDS[0])).fetchone() for _ in range(20)]) < small * 1.2
