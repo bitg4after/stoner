@@ -169,6 +169,7 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 | 세션·터미널 | `stoner run request <경로> --summary "<한 줄>" [--ttl 30m] [--no-output]` | 등록 (실행하지 않음). 실제 만료 시각을 찍고, `--ttl` 이 `run_ttl_sec` 로 줄었으면 그렇게 말함. `--no-output`: 등록한 세션에는 결과만 알리고 출력은 보내지 않음 |
 | | `stoner run list [--all]` · `stoner run show <ID>` | 상태·기록 보기 (코드는 안 보임) |
 | | `stoner run cancel <ID>` | 열린 요청 취소 |
+| `stoner top` (TUI·웹) | 요청을 열고 `x` 두 번 · **실행 거부** 두 번 | 내용 보기·거부. 승인은 못 함 (아래) |
 | 승인 전용 대화 | `/run <코드>` 또는 코드만 | 실행 |
 | | `/run` | 열린 요청 목록 |
 | | `/run again` | 만료된 요청을 새 요청으로 다시 받기 (실행은 새 코드로 따로 승인) |
@@ -176,7 +177,14 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 | | `/run <코드>` · `/run no <코드>` | 위험 권한 확인 허용 · 거부 ([remote-answer](remote-answer-v1.md#위험-작업--사용자-승인-전용-대화-runaskpy)) |
 | 승인 전용 대화·dispatcher 대화 | `/run off` | 기능 끄기 + 열린 요청 취소 (다시 켜기는 터미널에서) |
 
-실행을 시작하는 CLI·MCP 명령은 없다.
+실행을 시작하는 CLI·MCP·Top 명령은 없다.
+
+### Top 에서 보기·거부 (`top_run.py`)
+
+- 보이는 것은 DB 기록과 지금 디스크의 파일이다. 같은 사용자 권한의 프로세스가 고칠 수 있어서 승인 근거가 아니라고 화면에 적는다. 파일은 등록과 같은 검사(`userrun.inspect`: 허용 폴더·소유자·크기)를 거쳐 읽고, sha256 이 등록 때와 같을 때만 내용을 보인다. 비밀값 모양은 가린다. 코드는 listen 메모리에만 있어 보이지 않는다
+- 거부는 `stoner run cancel` 과 같은 DB 갱신이라 채널 승인과 겹쳐도 하나만 이긴다. 등록한 세션에는 "사용자가 거부" 로 알리고, `event_log` 에 `source=top|web`, `decided_by=top:top|top:web` 을 남긴다. listen 은 다음 회차에 승인 대화의 코드 글을 "Top 에서 거부" 로 고친다
+- 웹은 운영자 키가 있는 브라우저만 내용을 읽고 거부한다. 제어 파일의 token 만으로는 안 된다
+- TUI 는 누른 쪽이 사람인지 확인하지 않는다. 같은 권한의 프로세스가 터미널에 키를 넣어 거부하면 "사용자가 거부" 로 남는다. 실행이 시작되는 일은 없다
 
 ## 설정
 
