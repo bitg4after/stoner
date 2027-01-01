@@ -18,6 +18,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A Codex worker whose tab stoner closed is no longer woken by a new message. It used to run without a visible tab and stop at a permission prompt. The sender is told right away to hand off with `--to new` or reopen the tab with `codex resume`. Direct input in Top is not offered for such a worker either.
 - A message typed in Top beside a question that a finished Codex worker still shows is saved without waking the worker. The page says so.
 - On the board, dragging a card only puts the backlog in order or asks for an agent. Other columns do not take the card and say why, and the server refuses such a drop too. Finish a task, hand it out again or ask for a merge with **⋯** on the card or `M`.
+- Closed tabs of finished work sessions are listed in the dispatcher's periodic report, with the command to reopen each one, instead of a channel alert per close. Without a dispatcher that receives periodic reports, the alert is still sent right away.
+- A dispatcher that was moved to the background and has no waiter no longer causes a channel alert per message; this is only logged. If messages stay undelivered for 10 minutes, one alert covers everything that is waiting.
 
 ### Fixed
 

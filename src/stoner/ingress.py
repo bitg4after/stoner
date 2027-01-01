@@ -113,6 +113,8 @@ _EN = {
     "dispatcher 없음 (dispatcher_command 미설정) → #{id} 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨":
         "no dispatcher (dispatcher_command not set) → #{id} is waiting. Run stoner role set dispatcher in a session to deliver it",
     "dispatcher({sid}) 가 {min}분째 #{id} 를 가져가지 않음": "dispatcher ({sid}) has not picked up #{id} for {min} min",
+    "dispatcher({sid}) 가 {min}분째 메시지를 가져가지 않음 (#{id} 등 {n}건 대기 중)":
+        "dispatcher ({sid}) has not picked up messages for {min} min (#{id} and others, {n} waiting)",
     "dispatcher 를 띄웠지만 세션이 생기지 않음 → {log} 확인": "spawned a dispatcher but no session appeared → check {log}",
     "⚠️ Codex 훅 검토 대기 중 (Hooks need review). cmux의 {workspace}에서 훅을 직접 검토해 주세요.":
         "⚠️ Codex dispatcher is waiting at Hooks need review. Review the hooks in cmux workspace {workspace}.",
@@ -159,9 +161,9 @@ _EN = {
     "보냄: #{id} → {channel}": "sent: #{id} → {channel}",
     "보내기 실패: #{id} {err}": "send failed: #{id} {err}",
     "재촉: dispatcher {sid} {result}": "nudge: dispatcher {sid} {result}",
-    "dispatcher({sid}) 는 백그라운드로 옮겨진 뒤 아직 턴이 없어 깨울 대기자가 없음 → 다음 입력 전까지 #{id} 를 못 받음":
+    "dispatcher({sid}) 는 백그라운드로 옮겨진 뒤 아직 턴이 없어 깨울 대기자가 없음 → 다음 입력 전까지 {ids} 를 못 받음":
         "dispatcher ({sid}) was moved to the background and has had no turn since, so nothing can wake it "
-        "→ #{id} waits until the next input",
+        "→ {ids} waits until the next input",
     "stoner listen 이 이미 실행 중 ({path}) → 다시 띄우려면 stoner listen --restart":
         "stoner listen is already running ({path}) → stoner listen --restart to restart it",
     "dispatcher 가 이미 살아 있음: {sid} → 넘기려면 --force": "a dispatcher is already live: {sid} → use --force to take over",
@@ -2447,21 +2449,25 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
                 return
             # Claude 한도가 풀린 시각부터 지연을 계산한다.
             resumed = account.resolved_at(conn)
-        stale = []
+        stale, waiting = [], []
         stranded = _stranded_after_move(conn, role.session_id, now)
         for msg_id, created in _undelivered(conn, role.session_id, now):
             age = now - max(created, resumed)
             if (age >= STALE_SEC or stranded) and msg_id not in state.nudged:
                 state.nudged.add(msg_id)
                 stale.append(msg_id)
-            if stranded and msg_id not in state.alerted:
-                state.alerted.add(msg_id)
-                notify(conn, ch, msg_id, t("dispatcher({sid}) 는 백그라운드로 옮겨진 뒤 아직 턴이 없어 깨울 대기자가 없음 "
-                                           "→ 다음 입력 전까지 #{id} 를 못 받음", sid=role.session_id[:8], id=msg_id), log)
-            if age >= SILENT_ALERT_SEC and msg_id not in state.alerted:
-                state.alerted.add(msg_id)
-                notify(conn, ch, msg_id, t("dispatcher({sid}) 가 {min}분째 #{id} 를 가져가지 않음",
-                                           sid=role.session_id[:8], min=int(age // 60), id=msg_id), log)
+            if msg_id not in state.alerted:
+                waiting.append((age, msg_id))
+        if waiting and max(waiting)[0] >= SILENT_ALERT_SEC:
+            # 지금 기다리는 것을 모두 한 줄로 알림 → 뒤이어 온 메시지마다 따로 알리지 않음 (다음 알림은 빨라도 SILENT_ALERT_SEC 뒤)
+            state.alerted.update(msg_id for _, msg_id in waiting)
+            age, msg_id = max(waiting)
+            args = {"sid": role.session_id[:8], "min": int(age // 60), "id": msg_id}
+            notify(conn, ch, msg_id, t("dispatcher({sid}) 가 {min}분째 #{id} 를 가져가지 않음", **args) if len(waiting) == 1 else
+                   t("dispatcher({sid}) 가 {min}분째 메시지를 가져가지 않음 (#{id} 등 {n}건 대기 중)", n=len(waiting), **args), log)
+        if stale and stranded:  # 채널에는 SILENT_ALERT_SEC 넘게 그대로일 때만 알림
+            log(t("dispatcher({sid}) 는 백그라운드로 옮겨진 뒤 아직 턴이 없어 깨울 대기자가 없음 → 다음 입력 전까지 {ids} 를 못 받음",
+                  sid=role.session_id[:8], ids=", ".join(f"#{m}" for m in stale)))
         if stale:  # 한 회차에 한 번만 (Codex 입력창에 문구가 연달아 들어가지 않게)
             log(t("재촉: dispatcher {sid} {result}", sid=role.session_id[:8],
                   result=nudge(conn, role.session_id, len(stale))))

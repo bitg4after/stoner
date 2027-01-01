@@ -417,17 +417,34 @@ def _moved_dispatcher(conn, waiter_until=None, last_seen=10.0):
                      "'submitted', 100, 99999)")
 
 
-def test_moved_dispatcher_without_waiter_is_nudged_and_reported_without_waiting(conn, monkeypatch):
-    """--fork-session 으로 이어진 새 세션은 다음 턴까지 대기자가 없음 → STALE_SEC 을 기다리지 않고 재촉·채널 알림 (DP-1273)."""
-    ch, nudged = FakeChannel(), []
+def test_moved_dispatcher_without_waiter_is_nudged_at_once_and_alerted_only_when_it_lasts(conn, monkeypatch):
+    """--fork-session 으로 이어진 새 세션은 다음 턴까지 대기자가 없음 → STALE_SEC 을 기다리지 않고 재촉.
+    채널에는 바로 알리지 않고 로그만 남김. SILENT_ALERT_SEC 넘게 그대로면 기다리는 메시지를 한 줄로 알림."""
+    ch, nudged, logs = FakeChannel(), [], []
     _moved_dispatcher(conn)
     monkeypatch.setattr(ingress, "nudge", lambda c, sid, n: nudged.append(sid) or "none")
     state = ingress.ManageState()
-    ingress.manage(conn, ch, 105.0, state, log=lambda *_: None)
-    assert nudged == ["new"]
-    assert len(ch.sent) == 1 and "#w1" in ch.sent[0][1] and "백그라운드" in ch.sent[0][1]
-    ingress.manage(conn, ch, 100.0 + ingress.SILENT_ALERT_SEC, state, log=lambda *_: None)
-    assert nudged == ["new"] and len(ch.sent) == 1  # 메시지마다 한 번
+    ingress.manage(conn, ch, 105.0, state, log=logs.append)
+    assert nudged == ["new"] and ch.sent == []
+    assert any("백그라운드" in line and "#w1" in line for line in logs)
+
+    def more(mid, at):
+        with conn:
+            conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, priority, state, created_at, "
+                         "expires_at) VALUES (?, 'handoff', 'external:telegram', 'session', 'new', 'x', 'wake', "
+                         "'submitted', ?, 99999)", (mid, at))
+    more("w2", 160.0)
+    more("w3", 400.0)
+    last = 100.0 + ingress.SILENT_ALERT_SEC
+    ingress.manage(conn, ch, last - 1, state, log=logs.append)
+    assert ch.sent == []
+    ingress.manage(conn, ch, last, state, log=logs.append)
+    assert len(ch.sent) == 1 and "10분째" in ch.sent[0][1] and "#w1 등 3건" in ch.sent[0][1]
+    more("w4", last + 1)
+    ingress.manage(conn, ch, last + ingress.SILENT_ALERT_SEC, state, log=logs.append)
+    assert len(ch.sent) == 1  # 이미 알린 메시지는 다시 알리지 않음
+    ingress.manage(conn, ch, last + 1 + ingress.SILENT_ALERT_SEC, state, log=logs.append)
+    assert len(ch.sent) == 2 and "#w4" in ch.sent[1][1]  # 그 뒤에 온 것도 오래 그대로면 알림
 
 
 @pytest.mark.parametrize("waiter_until, last_seen", [(99999.0, 10.0), (None, 100.0)])

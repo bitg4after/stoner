@@ -621,6 +621,75 @@ def test_failover_close_done_notifies_and_can_be_turned_off(env, said):
     assert logs and "끝난 작업 세션 탭 닫음" in logs[-1]
 
 
+def _close_with_reports(env, monkeypatch, level="high"):
+    """정기 보고를 받는 dispatcher 가 있을 때 작업 세션 탭을 닫음. (연결, 프로세스 목록, 채널로 간 글, 닫은 시각)"""
+    from stoner import autonomy
+    conn = env["conn"]
+    _, live = work(conn)
+    with conn:
+        store.set_setting(conn, "autonomy.dispatcher", level)
+        conn.execute("UPDATE agent_session SET title = '로그인 수정' WHERE session_id = ?", (WORK,))
+        autonomy.remind(conn, T0)
+    sent = []
+    monkeypatch.setattr(ingress, "notify", lambda conn, ch, mid, text, *_: sent.append(text))
+    assert failover.close_done(conn, object(), T0 + WAIT, live, log=lambda *_: None) == [WORK]
+    return conn, live, sent
+
+
+def _report_requests(conn):
+    return conn.execute("SELECT id, body FROM message WHERE sender = 'stoner' AND body LIKE 'dispatcher 정기 보고 — %' "
+                        "ORDER BY created_at").fetchall()
+
+
+def test_closed_tab_goes_into_the_next_periodic_report_once(env, said, monkeypatch):
+    from stoner import autonomy
+    conn, live, sent = _close_with_reports(env, monkeypatch)
+    assert sent == [] and _report_requests(conn) == []
+    with conn:
+        autonomy.remind(conn, T0 + 3 * 3600)
+    (mid, body), = _report_requests(conn)
+    assert f"로그인 수정 ({WORK[:8]})" in body and f"claude --resume {WORK}" in body
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "disp", "hook-inject", T0 + 3 * 3600)
+        autonomy.remind(conn, T0 + 6 * 3600)
+    assert all(WORK not in body for _, body in _report_requests(conn)[1:])
+    failover.close_done(conn, object(), T0 + 6 * 3600, live, log=lambda *_: None)
+    assert sent == []
+
+
+def test_closed_tab_is_told_right_away_without_periodic_reports(env, said, monkeypatch):
+    conn, live, sent = _close_with_reports(env, monkeypatch, level="normal")
+    assert len(sent) == 1 and "끝난 작업 세션 탭 닫음" in sent[0] and f"claude --resume {WORK}" in sent[0]
+    failover.close_done(conn, object(), T0 + WAIT + MIN, live, log=lambda *_: None)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("gone", ["setting", "process", "role"])
+def test_closed_tab_waiting_for_a_report_is_told_when_reports_stop(env, said, monkeypatch, gone):
+    conn, live, sent = _close_with_reports(env, monkeypatch)
+    assert sent == []
+    with conn:
+        if gone == "setting":
+            store.set_setting(conn, "autonomy.dispatcher", "normal")
+        elif gone == "role":
+            conn.execute("DELETE FROM session_role WHERE role = 'dispatcher'")
+        else:
+            del live.pids["disp"]
+    failover.close_done(conn, object(), T0 + WAIT + MIN, live, log=lambda *_: None)
+    assert len(sent) == 1 and WORK in sent[0]
+
+
+def test_closed_tab_is_reported_again_when_the_request_expired_undelivered(env, said, monkeypatch):
+    from stoner import autonomy
+    conn, _, sent = _close_with_reports(env, monkeypatch)
+    with conn:
+        autonomy.remind(conn, T0 + 3 * 3600)
+        assert failover.untold_tabs(conn, T0 + 3 * 3600) == []
+        conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (T0 + 3 * 3600 + 1, _report_requests(conn)[0][0]))
+        autonomy.remind(conn, T0 + 6 * 3600)
+    assert WORK in _report_requests(conn)[1][1] and sent == []
+
+
 def test_watchdog_closes_worker_after_idle_threshold_and_logs_its_id(env, said, monkeypatch):
     from types import SimpleNamespace
 
