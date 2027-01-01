@@ -2308,6 +2308,33 @@ def test_many_later_messages_quote_the_newest_and_name_the_rest(conn):
     assert all(f"#{i}" in body for i in ids) and "> word 12." in body and "> word 3." in body and "> word 2." not in body
 
 
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("marked", ["source", "handoff", "reply", "later event"])
+def test_guard_mark_stays_on_the_reassigned_work(conn, agent, marked):
+    """Another person's request is quoted in the new handoff: the new session gets the same limits (Claude), or cannot receive it at
+    all (Codex, which has no hook to apply them)."""
+    tid, src, hid = _scoped(conn, ())
+    sid = "n" * 36
+    with conn:
+        store.insert_session(conn, sid, agent, None, [], "/tmp", None, NOW)
+        reply = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid, body="so far", now=NOW + 1)
+        event = mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body="Kim says", now=NOW + 1)
+        conn.execute("UPDATE message SET refs = '[]' WHERE id = ?", (hid,))
+        conn.execute("INSERT INTO message_guard (message_id, peer) VALUES (?, 'U9')",
+                     ({"source": src, "handoff": hid, "reply": reply, "later event": event}[marked],))
+    assert lease_failover._guarded_task(conn, tid, NOW + 2)
+    epoch, mid = assignment.reassign(conn, tid, 1, sid, NOW + 3)
+    assert conn.execute("SELECT peer FROM message_guard WHERE message_id = ?", (mid,)).fetchall() == [("U9",)]
+    got = [m.id for m in mailbox.pending_for(conn, sid, NOW + 4)]
+    assert (mid in got) is (agent == "claude")
+    if agent == "claude":
+        with conn:
+            mailbox.mark_delivered(conn, [mid], sid, "hook-inject", NOW + 4)
+        assert conn.execute("SELECT peer FROM session_guard WHERE session_id = ?", (sid,)).fetchall() == [("U9",)]
+    _, again = assignment.reassign(conn, tid, epoch, "o" * 36, NOW + 5)  # and on the next one
+    assert conn.execute("SELECT peer FROM message_guard WHERE message_id = ?", (again,)).fetchall() == [("U9",)]
+
+
 def test_unverified_handoff_gives_no_scope_to_its_replacement(conn):
     tid, _, hid = _scoped(conn, (), verified=False)
     with conn:

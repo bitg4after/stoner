@@ -803,8 +803,7 @@ def _reassign(conn, task_id: int, expected_epoch: int, session_id: str, now: flo
     target = store.resolve_session(conn, store.expand_session(conn, session_id))
     epoch = last[0] + 1
     body = _replacement_body(conn, task_id, epoch, last, t("lease 만료") if why == "expired" else t("재배정"))
-    previous = _previous_handoff(conn, task_id)
-    later = _later_messages(conn, task_id, previous and previous[0])
+    quoted = quoted_messages(conn, task_id)
     title = conn.execute("SELECT title FROM task WHERE id = ?", (task_id,)).fetchone()[0]
     _end(conn, task_id, now, why)
     # Carry the proof from the exact replaced epoch. Mailbox display marks and manual links do not create proof.
@@ -813,9 +812,9 @@ def _reassign(conn, task_id: int, expected_epoch: int, session_id: str, now: flo
     refs = conn.execute("SELECT refs FROM message WHERE id = ?", (origin,)).fetchone() if origin else None
     hid = mailbox.send(conn, kind="handoff", sender="stoner", to_type="session", to_value=target, body=body,
                        now=now, subject=title, body_limit=None, refs=json.loads(refs[0] or "[]") if refs else ())
-    # Later messages are quoted in the body: keep their marks
+    # Another person's request stays marked: the new session gets the same limits, and one without the hook (Codex) cannot receive it
     conn.executemany("INSERT OR IGNORE INTO message_guard (message_id, peer) SELECT ?, peer FROM message_guard WHERE message_id = ?",
-                     [(hid, mid) for mid, *_ in later])
+                     [(hid, mid) for mid in quoted])
     # The scope the dispatcher recorded on that handoff, as it is (none stays none). Later words may have narrowed it: ask again.
     if origin and not _later_messages(conn, task_id, origin):
         conn.execute("INSERT INTO handoff_scope (message_id, scope) SELECT ?, scope FROM handoff_scope WHERE message_id = ?",
