@@ -305,27 +305,94 @@ def test_run_changes_folder_and_leaves_its_tab_for_the_listener(conn, folder, mo
     assert herdr_resume.pane_of(left) == "w1:p4"
 
 
-def test_two_tabs_cannot_open_the_same_conversation(conn, folder, monkeypatch):
-    worker(conn, folder)
+@pytest.fixture
+def tab(monkeypatch):
+    """herdr 탭에서 resume-tab 을 부를 수 있는 상태. 실행하려던 명령을 모음."""
     monkeypatch.setattr(guard_exception, "blocker", lambda: None)
     monkeypatch.setenv("HERDR_ENV", "1")
     monkeypatch.setenv("HERDR_PANE_ID", "w1:p4")
     ran, here = [], os.getcwd()
     monkeypatch.setattr(herdr_resume.os, "execvp", lambda exe, args: ran.append(args))
+    yield ran
+    os.chdir(here)
+
+
+def told(conn):
+    return [b for (b,) in conn.execute("SELECT body FROM message WHERE to_value = ? AND sender = 'stoner'", (NEW,))]
+
+
+def test_second_restart_waits_for_the_resumed_process_to_end(conn, folder, tab):
+    """되살린 프로세스가 차례를 쥔 채 늦게 끝나면 두 번째 재시작은 기다리지 않고 거절했음."""
+    worker(conn, folder)
+    resumed = subprocess.Popen(["sleep", "1"])
+    herdr_resume.claim(conn, SID, resumed.pid)
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = ?, pid_start_id = ?", (resumed.pid, proc.start_id(resumed.pid)))
+    herdr_resume.run(store.connect(), SID)
+    resumed.wait()
+    assert len(tab) == 1 and "--resume" in tab[0]
+
+
+@pytest.mark.parametrize("case", ["held", "free"])
+def test_notice_never_offers_a_command_that_brings_the_bypass_back(conn, folder, codex, tab, monkeypatch, case):
+    dispatcher(conn, folder, NEW)
+    worker(conn, folder, "codex", bypass=True)
+    if case == "held":                             # 데몬이 쥠: 놓은 뒤에 쓰라고 적음
+        codex.hold("codex app-server", ours=True)
+    else:                                          # 다른 까닭으로 안 살려도 명령은 같음
+        monkeypatch.setattr(herdr_resume, "WAIT_SEC", 0)
+        codex.others.append(f"codex resume {SID}")
+    with pytest.raises(herdr_resume.NotResumed):
+        herdr_resume.run(store.connect(), SID)
+    body, = told(conn)
+    assert f"codex resume {' '.join(ASK)} {SID}" in body and "데몬이 이 대화를 놓은 뒤" in body
+
+
+@pytest.mark.parametrize("role", ["dispatcher", "goal:x"])
+def test_role_holder_returns_even_if_its_handoffs_are_finished(conn, folder, role):
+    finished(conn, folder)
+    with pytest.raises(herdr_resume.NotResumed):
+        argv(conn)
+    with conn:
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES (?, ?, 1)", (role, SID))
+    assert "--resume" in argv(conn)
+
+
+def finished(conn, folder):
+    worker(conn, folder)
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=SID, body="일", now=time.time())
+        conn.execute("UPDATE message SET state = 'completed' WHERE id = ?", (mid,))
+        conn.execute("UPDATE assignment SET ended_at = 2")
+        conn.execute("UPDATE task SET state = 'done', done_at = 2")
+
+
+def test_finished_worker_leaves_a_way_to_reopen_it(conn, folder, tab):
+    """일이 끝난 탭에서 사용자가 대화를 이어 가던 중일 수 있음."""
+    dispatcher(conn, folder, NEW)
+    finished(conn, folder)
+    with pytest.raises(ValueError, match="끝난"):
+        herdr_resume.run(store.connect(), SID)
+    body, = told(conn)
+    assert f"claude --resume {SID}" in body and "놓은 뒤" not in body and tab == []
+
+
+def test_two_tabs_cannot_open_the_same_conversation(conn, folder, tab, monkeypatch):
+    monkeypatch.setattr(herdr_resume, "WAIT_SEC", 0)
+    worker(conn, folder)
     first = subprocess.Popen(["sleep", "30"])
     try:
         herdr_resume.claim(conn, SID, first.pid)
         with pytest.raises(ValueError, match="다른 탭"):
             herdr_resume.run(store.connect(), SID)
-        assert ran == []
+        assert tab == []
         first.kill()
         first.wait()                               # 그 탭이 끝났으면 다시 열 수 있음
         herdr_resume.run(store.connect(), SID)
-        assert len(ran) == 1
+        assert len(tab) == 1
     finally:
         first.kill()
         first.wait()
-        os.chdir(here)
 
 
 def test_refusal_that_needs_a_decision_reaches_the_dispatcher(conn, folder, codex, monkeypatch):
