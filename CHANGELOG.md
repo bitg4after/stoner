@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `stoner top` lists scripts that wait for run approval (`stoner run request`) at the top of the Tasks tab. Enter shows the file content, sha256, expiry and who registered it, and pressing `x` twice denies it. A connected browser can do the same under **Needs you**. Approval still happens only in the run approval conversation.
+
 ### Changed
 
 - A Codex worker whose tab stoner closed is no longer woken by a new message. It used to run without a visible tab and stop at a permission prompt. The sender is told right away to hand off with `--to new` or reopen the tab with `codex resume`.

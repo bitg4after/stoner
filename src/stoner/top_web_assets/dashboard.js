@@ -44,7 +44,12 @@ const labels = {
     askNotes: {cut: "명령이 너무 길어 끝까지 보여 줄 수 없습니다. 그 세션의 탭에서 확인하고 답하세요.", connect: "이 브라우저는 연결되지 않아 답할 수 없습니다. 처음 열린 브라우저의 더보기 → 다른 브라우저 연결을 쓰세요. 그 창이 없으면 터미널에서 stoner top --web-stop 뒤 stoner top 을 실행하세요.", tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", tabMany: "이 탭에 확인창이 더 있을 수 있음 — 아래 '탭 화면 보기' 로 지금 뜬 명령을 확인하고 답하세요", codex: "화면을 확인한 뒤 아래 버튼으로 선택하세요.", reply: "답변을 기다리고 있습니다.",
       replyMissing: "원래 질문을 찾을 수 없습니다. 대화 열기에서 확인하세요.",
       action: "답할 질문은 없음 — 위 일을 하고 나면 메시지로 알려 주세요", actionMissing: "답할 질문도, 적어 둔 할 일도 없음 — 맡은 세션에 메시지로 무엇이 필요한지 물어보세요",
-      run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다."},
+      run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다.",
+      runHere: "승인은 실행 승인 대화에서 같은 번호의 글로 합니다. 여기서는 내용을 보고 거부할 수 있습니다."},
+    runShow: "내용 보기", runDeny: "실행 거부", runDenySure: "한 번 더 눌러 거부",
+    runCaution: "기록과 지금 파일을 읽은 것이라 승인 근거가 아닙니다. 승인할 때는 승인 대화의 글을 보세요.",
+    runFacts: {summary: "등록한 쪽의 설명 (확인 안 됨)", path: "파일", sha256: "sha256", who: "등록한 쪽 (스스로 적은 값)", created: "등록", expires: "만료"},
+    runContent: (lines, masked) => `파일 내용 · ${lines}줄 · 등록 때와 같음${masked ? " · 비밀값 모양은 가림" : ""}`, runClosed: "이미 끝난 요청입니다.",
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
     askUnknown: "❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요", responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", denyWhy: "거부하는 까닭 (선택)", typeAllow: "'허용' 입력",
@@ -147,7 +152,12 @@ const labels = {
     askNotes: {cut: "This command is too long to show in full. Check it and answer in the tab of that session.", connect: "This browser is not connected, so it cannot answer. In the browser that opened first, use More → Connect another browser. If it is gone, run stoner top --web-stop and then stoner top in a terminal.", tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", tabMany: "This tab may have more than one prompt — open 'Show tab screen' below and check the command before you answer", codex: "Review the Codex screen, then choose an option below.", reply: "Waiting for your reply.",
       replyMissing: "The original question is unavailable. Open the chat to check.",
       action: "No question to answer — do the above, then tell the session with a message", actionMissing: "No question and no recorded action — message the session to ask what it needs",
-      run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it."},
+      run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it.",
+      runHere: "Approve it in the run approval conversation, in the post with this number. Here you can read it and deny it."},
+    runShow: "Show content", runDeny: "Deny run", runDenySure: "Press again to deny",
+    runCaution: "This is the stored record and the file as it is now, not a basis for approval. To approve, read the post in the approval conversation.",
+    runFacts: {summary: "Description by the requester (unverified)", path: "File", sha256: "sha256", who: "Registered by (self-declared)", created: "Registered", expires: "Expires"},
+    runContent: (lines, masked) => `File content · ${lines} lines · same as registered${masked ? " · values that look like secrets are masked" : ""}`, runClosed: "This request is already closed.",
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
     askUnknown: "❔ Kind not recognized: read the command before you press", responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", denyWhy: "Reason to deny (optional)", typeAllow: "type 'allow'",
@@ -2538,7 +2548,8 @@ function askPanel(row) {
     if (ask.note === "tabMany" && !ask.screen) box.append(node("p", words().askMany));
     const elsewhere = ["tab", "tabMany"].includes(ask.note) && !ask.screen;  // read-only: there is no tab screen to open here
     const alone = ask.kind === "action" && paned && !row.message?.to;  // the button below says it all
-    if (!alone && (ask.note !== "reply" || !said)) box.append(node("p", elsewhere ? words().askElsewhere : words().askNotes[ask.note] || ask.note));
+    if (!alone && (ask.note !== "reply" || !said)) box.append(node("p", elsewhere ? words().askElsewhere : words().askNotes[ask.run ? "runHere" : ask.note] || ask.note));
+    if (ask.run && personal) box.append(runRequest(ask, result => { if (focused) responseNotice(target + " · " + result); }));
     if (ask.kind === "action" && paned && writable && row.stateEdit) {  // its own work: there is nobody to answer
       const actions = node("div"), done = node("button", "✓ " + words().taskDone);
       actions.className = "task-ask-actions";
@@ -2633,6 +2644,90 @@ function askPanel(row) {
   box.append(status);
   askPanels.clear();
   askPanels.set(key, box);
+  return box;
+}
+
+// Two separate presses. A double-click or a held key is one press: it only starts the wait again.
+function pressTwice(button, label, sure, act) {
+  let armed, pressed = 0;
+  const disarm = () => {
+    clearTimeout(armed);
+    armed = undefined;
+    button.textContent = label;
+  };
+  button.onclick = () => {
+    const quick = performance.now() - pressed < 600;
+    pressed = performance.now();
+    if (!armed || quick) {
+      clearTimeout(armed);
+      button.textContent = sure;
+      armed = setTimeout(disarm, 5000);
+      return;
+    }
+    disarm();
+    act();
+  };
+}
+
+// A script that waits for approval: read on demand, and denied with two presses. Nothing here can approve it.
+function runRequest(ask, denied) {
+  const box = node("div"), details = node("details"), body = node("div"), actions = node("div"), status = node("span");
+  const deny = node("button", words().runDeny);
+  box.className = "run-request";
+  details.className = "response-original";
+  details.append(node("summary", words().runShow), body);
+  actions.className = "task-ask-actions";
+  deny.type = "button";
+  deny.className = "approval-deny";
+  status.setAttribute("role", "status");
+  details.ontoggle = async () => {
+    if (!details.open) return;
+    body.replaceChildren(node("p", "…"));
+    try {
+      const response = await fetch(ask.run, {headers: apiHeaders(true), cache: "no-store"});
+      const run = await response.json();
+      if (!response.ok) {
+        body.replaceChildren(node("p", words()[run.error] || words().offline));
+        return;
+      }
+      const facts = node("dl");
+      for (const [key, label] of Object.entries(words().runFacts)) {
+        facts.append(node("dt", label), node("dd", ["created", "expires"].includes(key) ? new Date(run[key] * 1000).toLocaleString(language) : run[key]));
+      }
+      body.replaceChildren(facts);
+      if (!run.open) {
+        body.append(node("p", words().runClosed));
+        return;
+      }
+      body.append(node("p", words().runCaution));
+      if (run.problem) {
+        body.append(node("p", "⚠ " + run.problem));
+        return;
+      }
+      const brief = node("pre", run.brief.join("\n")), script = node("pre");
+      script.dir = "ltr";
+      script.append(node("code", run.content));
+      body.append(brief, node("small", words().runContent(run.lines, run.masked)), script);
+    } catch {
+      body.replaceChildren(node("p", words().offline));
+    }
+  };
+  pressTwice(deny, words().runDeny, words().runDenySure, async () => {
+    deny.disabled = true;
+    status.textContent = words().saving;
+    try {
+      const {ok, result} = await postWrite(ask.run + "/deny", {}, crypto.randomUUID());
+      status.textContent = ok ? result.result : result.error === "conflict" ? words().runClosed : words()[result.error] || words().saveFailed;
+      if (ok) denied(result.result);
+      stopPolling();
+      await poll();
+    } catch {
+      status.textContent = words().offline;
+    }
+    deny.disabled = false;
+  });
+  actions.append(deny, status);
+  box.append(details, actions);
   return box;
 }
 

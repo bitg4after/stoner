@@ -441,6 +441,11 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .task-ask-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
 .task-ask-actions input { flex: 0 1 9rem; }
 .task-ask.settling button { opacity: .5; }
+.run-request pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto; margin: .4rem 0; padding: .6rem; background: var(--sunken); }
+.run-request dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .2rem .8rem; margin: .5rem 0; }
+.run-request dt { color: var(--muted); }
+.run-request dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 560px) { .run-request dl { grid-template-columns: minmax(0, 1fr); } }
 .unsaved-note { display: flex; align-items: center; justify-content: space-between; gap: .6rem; margin: 0 0 .8rem; }
 .unsaved-note > span:last-child { display: flex; flex: none; gap: .4rem; }
 .unsaved-note button { padding: .35rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: transparent; color: inherit; font: inherit; }
