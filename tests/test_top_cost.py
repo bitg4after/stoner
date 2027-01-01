@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from stoner import agents, report, store, tags, tasks, top
+from stoner import agents, goals, report, store, tags, tasks, top, top_board
 
 NOW = 1_800_000_000.0
 SIDS = [f"{i:08d}-0000-0000-0000-000000000000" for i in range(6)]
@@ -308,3 +308,16 @@ def test_replies_of_finished_tasks_are_looked_up_only_where_they_show(conn, monk
     assert count == 8 and {f"result {i}" for i in range(8)} <= {(item.sub or "").rpartition(": ")[2] for item in section.items}
     data = json.loads(tasks.as_json(conn, now))
     assert sorted(task["note"] for task in data["recent_done"]) == [f"result {i}" for i in range(8)]
+
+
+def test_a_card_keeps_the_goal_of_a_task_finished_days_ago(conn, monkeypatch):
+    """할 일 태그를 보이는 할 일 것만 읽음. PR 이 열린 세션의 카드는 더 오래된 할 일을 가리킴."""
+    now = time.time()
+    working(conn, now)
+    with conn:
+        goals.add(conn, "aim", "a goal", "2999-12-31", ("r",), now)
+        conn.execute("UPDATE task SET state = 'done', done_at = ?, updated_at = ? WHERE id = 1", (now - 5 * 86400, now - 5 * 86400))
+        tags.add_task(conn, 1, ["aim"], now, None)
+    monkeypatch.setattr(top_board, "_open_prs", lambda *_: {"live0": [("https://github.com/o/r/pull/1", now - 60)]})
+    card = next(card for card in top_board.snapshot(conn, now, [])["cards"] if card.get("session") == "live0")
+    assert card["past"] and card["task"] == 1 and card["goals"] == ["aim"]
