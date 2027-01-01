@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.36] - 2027-01-01
+
 ### Added
 
 - With the new `run_top_approve` setting (off by default, needs approval in a terminal), a run request can be approved from Top. `button` runs it after you approve the opened request and confirm. `auth` runs it only after the Mac authentication window (Touch ID or the password) passes. `button` does not check who pressed, so an agent on the same Mac can press it for you. Every approval with the button is announced in the run approval conversation, later if the channel is down. [Details](docs/security.md#approving-runs-in-top)
