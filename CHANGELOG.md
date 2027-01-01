@@ -18,7 +18,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A goal handed to a new Claude session that exited while starting can be handed to another new session after 3 minutes instead of an hour.
 - The notice about the closed tab of a finished work session is no longer lost when the shared Codex daemon still holds the conversation, or when sending to the channel fails.
 
-## [0.2.36] - 2027-01-01
+## [0.2.36] - 2027-01-02
 
 ### Added
 
