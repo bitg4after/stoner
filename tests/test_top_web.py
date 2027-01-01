@@ -5215,6 +5215,7 @@ def test_a_memo_can_be_edited_after_a_message(browser_api, seeded, dispatcher_pa
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_task_history_filters_restore_without_pushing_each_keystroke(browser_api, seeded, dispatcher_page):
     page, expect = dispatcher_page
+    page.set_viewport_size({"width": 1440, "height": 900})  # the list filter must remain beside the open conversation
     find = page.locator
     conn, tid = seeded
     with conn:
@@ -5855,6 +5856,121 @@ def _post(api, path, data, operator=None, **headers):
         headers["X-Stoner-Operator"] = operator
     status, _, raw = api(path, same_origin=True, operator=False, method="POST", payload=data, **headers)
     return status, json.loads(raw) if raw else {}
+
+
+def _post_input(api, path, data, operator, **key):
+    for _ in range(40):
+        status, result = _post(api, path, data, operator, **key)
+        if status != 202:
+            return status, result
+        assert result == {"input": "pending"}
+        time.sleep(0.05)
+    pytest.fail("No receipt for the submitted prompt")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("outcome", ["ok", "unknown", "not_run"])
+def test_task_input_targets_the_existing_thread_once(browser_api, seeded, monkeypatch, outcome):
+    from stoner import adapters
+
+    conn, tid = seeded
+    sid = "01955555-2222-7777-9888-123456789000"
+    with conn:
+        store.insert_session(conn, sid, "codex", None, [], "/work", None, time.time())
+        tasks.update(conn, tid, time.time(), owner=sid)
+    calls = []
+    monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *args: calls.append(args) or outcome)
+    task = json.loads(browser_api(f"/api/linked/tasks/{tid}")[2])
+    path = f"/api/sessions/{sid}/input"
+    assert task["input"] == path
+    data = {"binding": task["binding"], "replyTo": None, "body": "Explain the last result"}
+    key = {"X-Stoner-Request": "a0011111-2222-4333-9555-000000000004"}
+    operator = browser_api.server.operator
+    assert _post(browser_api, path, data, **key)[0] == 403
+    assert _post(browser_api, path, data, operator)[0] == 400
+    assert _post(browser_api, path, {**data, "body": "token=abc_private_test_token"}, operator, **key)[0] == 400
+    assert "input" not in json.loads(browser_api(f"/api/linked/tasks/{tid}", operator=False)[2])
+    assert _post(browser_api, path, {**data, "binding": {**data["binding"], "epoch": 91}}, operator, **key)[0] == 409
+    assert not calls
+    status, result = _post_input(browser_api, path, data, operator, **key)
+    assert status == 200 and result["input"] == outcome
+    browser_api.server.saved_writes.clear()  # a restart must not submit the same text again
+    assert _post_input(browser_api, path, data, operator, **key) == (status, result)
+    assert _post(browser_api, path, {**data, "body": "Something else"}, operator, **key)[0] == 409
+    assert calls == [(sid, data["body"], "/work")]
+    assert not conn.execute("SELECT 1 FROM message WHERE to_value=?", (sid,)).fetchone()
+    assert not conn.execute("SELECT 1 FROM event_log WHERE payload LIKE '%Explain the last result%'").fetchone()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("case", ["exact", "blocked", "missing", "other", "ambiguous", "new-prompt", "different-agent"])
+def test_input_to_claude_uses_only_its_verified_herdr_agent(browser_api, seeded, monkeypatch, tmp_path, case):
+    from stoner import adapters
+
+    conn, tid = seeded
+    sid = "01955555-2222-7777-9888-123456789000"
+    with conn:
+        store.insert_session(conn, sid, "claude", None, ["cmux", "herdr"], "/work", os.getpid(), time.time())
+        tasks.update(conn, tid, time.time(), owner=sid)
+    # A stub is the only executable on this path. Capture each argument, including newlines in the prompt.
+    stub, output = tmp_path / "herdr", tmp_path / "prompt"
+    stub.write_text('#!/bin/sh\nprintf "%s\\0" "$@" >> "$TEST_PROMPT"\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("TEST_PROMPT", str(output))
+
+    def agents():
+        if case == "new-prompt":
+            with closing(store.connect()) as other, other:
+                _open_wait(other, sid, time.time())
+        info = {"agent_session": {"value": "old-session" if case == "other" else sid}, "pane_id": "w7B:pX",
+                "agent_status": "blocked" if case == "blocked" else "idle", "agent": "codex" if case == "different-agent" else "claude"}
+        return [] if case == "missing" else [info, {**info, "pane_id": "w1:p2"}] if case == "ambiguous" else [info]
+
+    monkeypatch.setattr(adapters, "herdr_agent_rows", agents)
+    row = json.loads(browser_api(f"/api/linked/tasks/{tid}")[2])
+    text = "이 결과도 확인\n'quoted' $HOME"
+    payload = {"binding": row["binding"], "replyTo": None, "body": text}
+    key = {"X-Stoner-Request": "a0011111-2222-4333-9555-000000000006"}
+    status, result = _post_input(browser_api, row["input"], payload, browser_api.server.operator, **key)
+    assert status == 200 and result["agent"] == "claude"
+    if case == "exact":
+        assert result["input"] == "ok"
+        assert output.read_bytes().decode().split("\0") == ["agent", "prompt", "w7B:pX", text, ""]
+    else:
+        assert result["input"] == "not_run" and not output.exists()
+    assert not conn.execute("SELECT 1 FROM message WHERE to_value=?", (sid,)).fetchone()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("change", ["approval", "guard", "reassigned", "ended", "ambiguous", "dispatcher"])
+def test_task_input_refuses_a_changed_destination(browser_api, seeded, monkeypatch, change):
+    from stoner import adapters
+
+    conn, tid = seeded
+    sid = "01955555-2222-7777-9888-123456789000"
+    with conn:
+        store.insert_session(conn, sid, "codex", None, [], "/work", None, time.time())
+        tasks.update(conn, tid, time.time(), owner=sid)
+    monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *a: pytest.fail("must not send"))
+    row = json.loads(browser_api(f"/api/linked/tasks/{tid}")[2])
+    with conn:
+        if change == "approval":
+            _open_wait(conn, sid, time.time())
+        elif change == "guard":
+            monkeypatch.setattr("stoner.guard.guarded", lambda *_: True)
+        elif change == "reassigned":
+            tasks.update(conn, tid, time.time(), owner="web-sid")
+        elif change == "ended":
+            conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id=?", (time.time(), sid))
+        elif change == "ambiguous":
+            tasks.add(conn, "Second task", time.time(), owner=sid)
+        else:
+            conn.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES('dispatcher',?,?)", (sid, time.time()))
+    payload = {"binding": row["binding"], "replyTo": None, "body": "Continue with tests"}
+    key = {"X-Stoner-Request": "a0011111-2222-4333-9555-000000000005"}
+    assert _post(browser_api, row["input"], payload, browser_api.server.operator, **key)[0] == 409
+    assert "input" not in json.loads(browser_api(f"/api/linked/tasks/{tid}")[2])
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

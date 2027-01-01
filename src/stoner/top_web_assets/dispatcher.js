@@ -511,8 +511,14 @@ const dispatcher = (() => {
   function ask() {
     if (expanded() && field === document.activeElement) return close();
     if (inline() && !source) selectRow(null);
-    if (source) {
-      pending = source;
+    openContext(source);
+  }
+  function askAbout(row) {
+    openContext({sid: row.message.to, task: row.binding.task, epoch: row.binding.epoch, handoff: row.message.replyTo});
+  }
+  function openContext(context) {
+    if (context) {
+      pending = context;
       if (data()) resolveContext();
       else update();
     }
@@ -589,5 +595,5 @@ const dispatcher = (() => {
   const catchingUp = () => current?.until > Date.now();
   const unsent = () => [...drafts.values()].some(draft => draft.sending || draft.body.trim());
   return {bind, render, key, pull, catchingUp, follow, worker, followed, statusText, refreshMarks, expanded, contextKey, leave, resume, show,
-    focus, taskActivity, ask, unsent};
+    focus, taskActivity, ask, askAbout, unsent};
 })();
