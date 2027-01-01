@@ -1252,7 +1252,7 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
             _event(conn, now, pin.id, "announced", path=pin.path, sha256=pin.sha256, requester=pin.requester,
                    expires_at=pin.expires_at)
     if n != 1:  # 보내는 사이 취소됨
-        _retire(ch, pin.thread_ref, pin.external_id, pin.id, t("취소됨"), log)
+        _retire(ch, pin.thread_ref, pin.external_id, pin.id, _gone_why(conn, pin.id), log)
         return
     with _lock:
         _pins[pin.id] = pin

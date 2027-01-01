@@ -355,6 +355,9 @@ def _run(conn, m, cfg, card: Card, item: Item, approver: str, now: float):
         if pin is None or pin.expires_at <= now or pin.armed:
             return t("⏭ 이미 처리됐거나 만료됨")
         if userrun._slot is not None:
+            # 상태는 그대로 두고 승인한 때만 남김: 다른 프로세스(Top)가 '승인을 기다리는 중' 으로 보이지 않게. 줄과 실행은 메모리로만 정함
+            if conn.execute("UPDATE user_run SET approved_at = ? WHERE id = ? AND state = 'announced'", (now, pin.id)).rowcount != 1:
+                return t("⏭ 이미 처리됐거나 만료됨")
             _queue.append((pin.id, approver, m.external_id, card.id))
             if pin.external_id:
                 _edits.append((pin.thread_ref, pin.external_id, _named(pin, t("📦 묶음 승인 — 차례를 기다림 (앞 실행이 끝나면 시작)"))))

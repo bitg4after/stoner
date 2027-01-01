@@ -2655,6 +2655,28 @@ function askPanel(row) {
   return box;
 }
 
+// Two separate presses. A double-click or a held key is one press: it only starts the wait again.
+function pressTwice(button, label, sure, act) {
+  let armed, pressed = 0;
+  const disarm = () => {
+    clearTimeout(armed);
+    armed = undefined;
+    button.textContent = label;
+  };
+  button.onclick = () => {
+    const quick = performance.now() - pressed < 600;
+    pressed = performance.now();
+    if (!armed || quick) {
+      clearTimeout(armed);
+      button.textContent = sure;
+      armed = setTimeout(disarm, 5000);
+      return;
+    }
+    disarm();
+    act();
+  };
+}
+
 // A script that waits for approval: read on demand, and denied with two presses. Approval takes two presses too, when it is turned on (top_approve).
 function runRequest(ask, answered) {
   const box = node("div"), details = node("details"), body = node("div"), actions = node("div"), status = node("span");
@@ -2666,12 +2688,6 @@ function runRequest(ask, answered) {
   deny.type = "button";
   deny.className = "approval-deny";
   status.setAttribute("role", "status");
-  let armed;
-  const disarm = () => {
-    clearTimeout(armed);
-    armed = undefined;
-    deny.textContent = words().runDeny;
-  };
   details.ontoggle = async () => {
     if (!details.open) return;
     body.replaceChildren(node("p", "…"));
@@ -2713,19 +2729,7 @@ function runRequest(ask, answered) {
     approve.type = "button";
     approve.className = "approval-once";
     hint.className = "run-hint";
-    let ready;
-    const relax = () => {
-      clearTimeout(ready);
-      ready = undefined;
-      approve.textContent = words().runApprove;
-    };
-    approve.onclick = async () => {
-      if (!ready) {
-        approve.textContent = words().runApproveSure;
-        ready = setTimeout(relax, 5000);
-        return;
-      }
-      relax();
+    pressTwice(approve, words().runApprove, words().runApproveSure, async () => {
       approve.disabled = true;
       status.textContent = words().saving;
       try {
@@ -2738,17 +2742,11 @@ function runRequest(ask, answered) {
         status.textContent = words().offline;
       }
       approve.disabled = false;
-    };
+    });
     actions.prepend(approve);
     actions.after(hint);
   }
-  deny.onclick = async () => {
-    if (!armed) {
-      deny.textContent = words().runDenySure;
-      armed = setTimeout(disarm, 5000);
-      return;
-    }
-    disarm();
+  pressTwice(deny, words().runDeny, words().runDenySure, async () => {
     deny.disabled = true;
     status.textContent = words().saving;
     try {
@@ -2761,7 +2759,7 @@ function runRequest(ask, answered) {
       status.textContent = words().offline;
     }
     deny.disabled = false;
-  };
+  });
   actions.append(deny, status);
   box.append(details, actions);
   return box;

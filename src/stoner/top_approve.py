@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 
-from stoner import agents, i18n, incident, private_socket, runsummary, store, userrun
+from stoner import agents, i18n, private_socket, runsummary, store, userrun
 
 _EN = {
     "실행 요청 #{id} 승인 — {name} · sha256 {sha} · 위험도 {level}": "approve run request #{id} — {name} · sha256 {sha} · risk {level}",
@@ -116,7 +116,8 @@ def authenticate(reason: str, *extra: str) -> bool:
 
 def hides(content: str) -> bool:
     """Top 화면에서 가려 보이는 부분이 있는지 (top_run.view 와 같은 가림)."""
-    return incident.scrub_credentials(content) != content
+    from stoner import top_run
+    return top_run.mask(content) != content
 
 
 def _blocked(run_id: str, sha256: str, now: float) -> tuple[object, str | None]:

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from stoner import channels, cli, store, top, top_approve, top_run, top_web_write, userrun
-from tests.test_top_run import waiting_run  # noqa: F401
+from tests.test_top_run import press, waiting_run  # noqa: F401
 from tests.test_top_web import browser_api, dispatcher_page, seeded  # noqa: F401
 from tests.test_userrun import _fresh_listen, announce, at_terminal, env, quiet, ran, register, row, script, told, type_code  # noqa: F401
 
@@ -300,9 +300,12 @@ def test_button_runs_only_what_was_on_the_screen(on):
     assert row(on, run_id)["state"] == "announced" and ran(on) == 0
 
 
-def test_masked_script_is_approved_in_the_chat_only(on):
+@pytest.mark.parametrize("body", ["API_TOKEN=abc_credential_that_hides_something\n",
+                                  ": '-----BEGIN PRIVATE KEY-----'\necho HIDDEN\n: '-----END PRIVATE KEY-----'\n"])
+def test_masked_script_is_approved_in_the_chat_only(on, body):
+    """가린 자리에 명령을 숨길 수 있음: 화면의 가림(top_run.mask)과 listen 의 판정(hides)이 같아야 함."""
     turn(on, "button")
-    path = script(on, body="API_TOKEN=abc_credential_that_hides_something\n")
+    path = script(on, body=body)
     now = time.time()
     run_id = register(on, path, now=now)
     announce(on, now)
@@ -330,8 +333,7 @@ def test_tui_approves_with_two_presses_of_what_it_showed(on, monkeypatch):
     app.open_detail("run", run_id)
     app.handle(ord("a"), 20)
     assert not sent and "한 번 더" in app.message
-    app.handle(ord("x"), 20)  # the other key does not finish it, and does not deny either
-    app.handle(ord("a"), 20)
+    press(app, ord("x"), ord("a"))  # the other key does not finish it, and does not deny either
     assert not sent and row(on, run_id)["state"] == "announced"
     script(on, body="echo CHANGED\n")
     app.open_detail("run", run_id)
@@ -339,8 +341,10 @@ def test_tui_approves_with_two_presses_of_what_it_showed(on, monkeypatch):
     assert not sent and "승인할 수 없음" in app.message
     script(on)
     app.open_detail("run", run_id)
-    app.handle(ord("a"), 20)
-    app.handle(ord("a"), 20)
+    for _ in range(40):  # holding the key is one press
+        app.handle(ord("a"), 20)
+    assert not sent
+    press(app, ord("a"))
     assert sent == [(run_id, userrun._pins[run_id].sha256, "tui")] and app.message == "SAID"
 
 
@@ -414,9 +418,13 @@ def test_page_approves_with_two_presses_after_the_content(waiting_run, dispatche
     expect(box).to_contain_text("The file above runs at once")
     page.set_viewport_size({"width": 390, "height": 844})
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    approve.click()
+    approve.dblclick()  # one press, however fast
     expect(approve).to_have_text("Press again to run")
+    approve.focus()
+    for _ in range(5):  # a held Enter repeats the click
+        page.keyboard.press("Enter")
     assert not sent
+    page.wait_for_timeout(700)
     approve.click()
     expect(box).to_contain_text("SAID")
     sha = conn.execute("SELECT sha256 FROM user_run WHERE id = ?", (run_id,)).fetchone()[0]
