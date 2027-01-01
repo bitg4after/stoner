@@ -239,15 +239,19 @@ Every herdr tab is a child of one herdr server, so when it dies the agents in al
 - A server you already started is left alone. launchd takes over within 30 seconds of it stopping
 - `herdr server stop` restarts the server rather than turning it off. To turn it off: `stoner install-herdr --uninstall`. If the server launchd started is running, that needs `--force`, because every tab closes with it
 - `stoner update` and `stoner uninstall` never stop a running server
-- After a restart herdr restores workspaces, tabs and folders, and reopens conversations it knows with `claude --resume` or `codex resume`. This needs the herdr integrations (`herdr integration install claude`, `herdr integration install codex`)
-- While it is registered, a worker that disappeared from a herdr tab gets 60 seconds to come back before its task is reassigned
+- After a restart herdr restores workspaces, tabs and folders, and reopens the conversations it knows
+- Workers and dispatchers that stoner launched come back through `stoner resume-tab`, each in its own tab with the model and effort it was launched with. Permission prompts are skipped only if the worker was launched that way and its folder is still approved in `worker_permission_bypass_dirs`. Without a readable record it returns with default options and prompts on. Codex saves its approval policy with the conversation, so stoner states the asking policy explicitly
+- They do not come back if stoner closed the session, all of its work is finished, another session took over the work, or another session is the dispatcher by then. For finished work the dispatcher is told how to reopen the conversation
+- A conversation is never opened twice. If another tab, the old process (after a 10-second wait) or a Codex daemon that stoner did not start still has it open, it stays closed and the dispatcher is told why. The same happens when a daemon still holds a Codex conversation that ran without prompts and its folder is no longer approved, because a loaded conversation may ignore the new policy
+- Other conversations are reopened by herdr itself with `claude --resume` or `codex resume`. This needs the herdr integrations (`herdr integration install claude`, `herdr integration install codex`)
+- While it is registered, a worker or dispatcher that disappeared from a herdr tab gets 60 seconds to come back before its task is reassigned or a new dispatcher is started
 
 What a restart does not bring back (checked with herdr 0.9.5):
 
 - Tabs opened in the last 5 seconds or so, because herdr saves its state with a delay
 - The turn that was running. The conversation reopens idle and continues at its next message
-- Launch options. herdr runs plain `claude --resume <id>`, so a worker loses its model, effort and skipped permission prompts
-- Codex conversations that share one Codex daemon. They are all reported from the tab that first started the daemon, so only the last one returns, in that tab. Reopen the others with `codex resume <id>`
+- Launch options of conversations you opened yourself, because herdr runs plain `claude --resume <id>`
+- Codex conversations you opened yourself that share one Codex daemon. They are all reported from the tab that first started the daemon, so only the last one returns, in that tab. Reopen the others with `codex resume <id>`
 - Shells, servers and tests that were running in a tab
 
 ## cmux socket password (Keychain)

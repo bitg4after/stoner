@@ -911,6 +911,8 @@ MIGRATIONS = [("message", "batch_until", "REAL"), ("watchdog", "attempt_at", "RE
               ("agent_session", "choice_turn_request", "TEXT"), ("spawned_work", "handoff_id", "TEXT"),
               # 작업 세션을 띄운 도구 (launchcheck: 안 떴으면 cmux 로 한 번 다시). 비면 확인하지 않음
               ("spawned_work", "launcher", "TEXT"),
+              # 기동 옵션 (herdr_resume.options: 엔진·모델·추론 강도·권한 확인 생략). herdr 서버가 다시 켜질 때 같은 옵션으로 되살림
+              ("spawned_work", "options", "TEXT"),
               ("agent_session", "claude_stop_pending", "INTEGER NOT NULL DEFAULT 0"),
               # 처음 실제 작업(파일 수정·커밋 등)을 본 시각 (hook.did_work) → 직접 연 세션의 할 일 줄 (tasks.add_direct)
               ("agent_session", "work_at", "REAL")]

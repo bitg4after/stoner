@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -471,6 +472,8 @@ _EN = {
     "미리알림에서 지운 메모를 다음 회차에 다시 만듦": "create the reminder again on the next round for a memo deleted in Reminders",
     "launchd 로 사용자 메모 → 미리알림 연동 켜기 (기본 5분마다 + 메모를 바꿀 때 바로)":
         "turn on user memos → Reminders via launchd (every 5 minutes by default, plus right after a memo changes)",
+    "herdr 탭에서 stoner 가 띄운 세션을 처음 옵션으로 되살림 (herdr 가 다시 켜질 때 부름)":
+        "reopen a session stoner launched in a herdr tab with its original options (herdr calls it after a restart)",
     "launchd 로 herdr 서버 상시 실행 등록 (죽으면 다시 켜짐)": "keep the herdr server running with launchd (restarts it if it dies)",
     "도는 서버도 내리고 적용 (모든 herdr 탭이 꺼짐)": "apply even to a running server (ends all herdr tabs)",
     "--uninstall 과 함께: 연결된 미리알림 항목만 지움 (목록·직접 넣은 항목은 그대로)":
@@ -1842,6 +1845,8 @@ def _main() -> None:
     listen_p.add_argument("--restart", action="store_true", help=t("상시 실행 중인 listen 을 다시 띄움 (업데이트 반영)"))
     resume_help = t("원래 작업 폴더에서 종료된 Codex 또는 Claude dispatcher 재개")
     sub.add_parser("resume-dispatcher", help=resume_help, description=resume_help)
+    rw = sub.add_parser("resume-tab", help=t("herdr 탭에서 stoner 가 띄운 세션을 처음 옵션으로 되살림 (herdr 가 다시 켜질 때 부름)"))
+    rw.add_argument("session")
     role_p = sub.add_parser("role", help=t("세션 역할 보기·맡기·내려놓기 (dispatcher)"))
     role_p.add_argument("action", nargs="?", choices=["show", "set", "unset"], default="show")
     role_p.add_argument("role", nargs="?", metavar="dispatcher|goal-orchestrator|goal:NAME", default="dispatcher")
@@ -2270,6 +2275,12 @@ def _main() -> None:
         try:
             dispatcher_resume.run(store.connect())
         except (ValueError, OSError) as e:
+            raise SystemExit(str(e))
+    elif args.command == "resume-tab":
+        from stoner import herdr_resume
+        try:
+            herdr_resume.run(store.connect(), args.session)
+        except (ValueError, OSError, sqlite3.Error) as e:
             raise SystemExit(str(e))
     elif args.command == "codex-telegram":
         from stoner import codex_telegram

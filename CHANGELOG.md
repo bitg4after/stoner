@@ -11,6 +11,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Continue an existing Codex or Herdr-managed Claude conversation from a task in Top. Switch chats on the board without losing drafts and read the results in the same pane.
 - `stoner top` lists scripts that wait for run approval (`stoner run request`) at the top of the Tasks tab. Enter shows the file content, sha256, expiry and who registered it, and pressing `x` twice denies it. A connected browser can do the same under **Needs you**. Approval still happens only in the run approval conversation.
 - `stoner install-herdr` keeps the herdr server running with launchd ([details and limits](docs/install.md#keep-the-herdr-server-running)). Once it is registered, a worker in a herdr tab gets 60 seconds to come back before its task is reassigned.
+- When the herdr server restarts, workers and dispatchers that stoner launched return in their own tabs with the model and effort they were launched with, including Codex sessions that share one daemon. Permission prompts are skipped again only if the worker was launched that way and its folder is still approved.
 
 ### Changed
 
@@ -29,6 +30,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - The task list and work tags no longer slow down as finished work piles up. Opening the database once after the update builds the new indexes (about 0.1 seconds with 16,000 messages). Tidying work tags takes the write lock only when there is a tag to add.
 - When the code for a risky action in the approval conversation has expired and the prompt is still open, `/pending` sends a new code. Lines that can only be answered at the computer name the tab.
 - A worker launched in herdr that never starts is started once more in cmux, with the same session ID and task, so a late herdr tab cannot do the work twice. This happens at once when herdr is off or refuses the tab, and after 30 seconds (`watchdog_launch_sec`, 0 turns this check off) when the launch reported success but nothing ran. A worker that began and ended within 30 seconds is started again too. One that ran longer may have done work, so the dispatcher is only told. If cmux fails too, the dispatcher is woken with both reasons.
+- A dispatcher that does not start in herdr is also started once in cmux. stoner does this only when the first tab is certainly not running, and waits while a restarting herdr may still bring the old dispatcher back, so there are never two.
 
 ## [0.2.34] - 2026-12-31
 
