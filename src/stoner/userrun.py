@@ -39,6 +39,8 @@ from stoner import i18n, runprofile, runsummary, store
 from stoner.channels import ChannelError, Inbound, redact
 
 _EN = {
+    "Top 에서 거부": "denied in Top",
+    "웹 Top 에서 거부": "denied in Top on the web",
     "실행 환경 검사 시간 초과": "run environment preflight timed out",
     "시스템 Python 버전을 확인할 수 없음": "could not determine the system Python version",
     "Python {version} 구문 오류 (줄 {line})": "Python {version} syntax error (line {line})",
@@ -412,6 +414,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 REDACTED = "/run ••••••"
 UNSENT = "unsent"                   # 승인 글을 못 올려 닫은 요청의 error 앞부분 (rerun.py 가 다시 받을 수 있게 함)
+DENIED_AT = {"top": "Top 에서 거부", "web": "웹 Top 에서 거부"}  # Top 에서 거부한 요청의 error (top_run.deny). 채널 글도 이 말로 고침
 GONE = "listen 이 다시 시작돼 코드가 사라짐 → 다시 받기 `/run again`"  # 이 이유로 닫힌 요청은 다시 받을 수 있음 (rerun.py)
 BUTTON = "rb"                       # 승인 대화 버튼 데이터 'rb:<r|a>:<요청 ID·token>:<1회용 nonce>:<y|Y|n>' (64바이트 안)
 BUTTONS_KEY = "run_buttons"            # 받은 글 기록(inbound.text)에 코드 대신 남기는 글
@@ -843,10 +846,11 @@ def request(conn: sqlite3.Connection, path: str, summary: str, requester: str, n
 
 
 def cancel(conn: sqlite3.Connection, run_id: str, now: float, why: str | None = None, tell: bool = False,
-           source: str = "listen", refused: bool = False, told: str | None = None, wake: bool = True) -> bool:
+           source: str = "listen", refused: bool = False, told: str | None = None, wake: bool = True, **audit) -> bool:
     """열린 요청을 닫음 (누구나: 줄이는 쪽이라 안전). 커밋은 부른 쪽.
     listen 안에서 부르면 그 코드를 바로 버리고, 다른 프로세스(CLI)에서 부르면 listen 이 다음 회차에 버림.
-    tell: 등록한 세션에 알림. refused: 사용자가 이 요청을 거부·취소함 (아니면 사용자 뜻이 아님을 적음). told: 알릴 글을 직접 정함."""
+    tell: 등록한 세션에 알림. refused: 사용자가 이 요청을 거부·취소함 (아니면 사용자 뜻이 아님을 적음). told: 알릴 글을 직접 정함.
+    audit: 기록(event_log)에 더할 값."""
     run_id = run_id.lstrip("#")
     why = why or t("세션·CLI 에서 취소")
     marks = ",".join("?" * len(OPEN))
@@ -857,7 +861,7 @@ def cancel(conn: sqlite3.Connection, run_id: str, now: float, why: str | None = 
         if pin:
             _retired.append(pin)
     if done:
-        _event(conn, now, run_id, "canceled", source=source, why=why)
+        _event(conn, now, run_id, "canceled", source=source, why=why, **audit)
     if done and tell:
         row = conn.execute("SELECT requester FROM user_run WHERE id = ?", (run_id,)).fetchone()
         told = told or (t("사용자가 거부·취소함: {why} → 같은 스크립트를 다시 등록하지 말고, 다른 방법을 찾거나 사용자에게 물을 것", why=why)
@@ -1241,7 +1245,7 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
             _event(conn, now, pin.id, "announced", path=pin.path, sha256=pin.sha256, requester=pin.requester,
                    expires_at=pin.expires_at)
     if n != 1:  # 보내는 사이 취소됨
-        _retire(ch, pin.thread_ref, pin.external_id, pin.id, t("취소됨"), log)
+        _retire(ch, pin.thread_ref, pin.external_id, pin.id, _gone_why(conn, pin.id), log)
         return
     with _lock:
         _pins[pin.id] = pin
@@ -1359,6 +1363,13 @@ def _sweep_unstarted(conn: sqlite3.Connection, ch, now: float, log) -> None:
             _post_or_keep(conn, ch, now, log, row["id"], row["thread_ref"], t("⚠️ #{id} 실행 못 함: {why}", id=row["id"], why=why), None)
 
 
+def _gone_why(conn: sqlite3.Connection, run_id: str) -> str:
+    """다른 프로세스가 닫은 요청의 코드 글에 적을 말. DB 의 글은 그대로 옮기지 않고 정해 둔 말과 같을 때만 그 말을 씀."""
+    row = conn.execute("SELECT error FROM user_run WHERE id = ? AND state = 'canceled'", (run_id,)).fetchone()
+    said = next((why for why in DENIED_AT.values() if row and row[0] in (why, _EN[why])), None)
+    return t(said) if said else t("취소됨")
+
+
 def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
     """listen 관리 흐름 한 회차: 새 요청 알림, 만료·취소 정리. 기능이 꺼졌으면 열린 요청을 모두 닫음.
     알린 요청인데 메모리에 코드가 없으면 (listen 이 다시 뜸) 다시 알리지 않고 닫음 — 다시 알리려면 DB 의 해시를 믿어야 하고,
@@ -1380,7 +1391,7 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
         gone += _retired  # 채널에서 닫은 요청 (코드는 그때 이미 버림)
         _retired.clear()
     for p in gone:
-        _retire(ch, p.thread_ref, p.external_id, p.id, t("취소됨"), log)
+        _retire(ch, p.thread_ref, p.external_id, p.id, _gone_why(conn, p.id), log)
     from stoner import batch, rerun
     waiting = batch.queued()
     for row in rows:
