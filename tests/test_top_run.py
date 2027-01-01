@@ -168,7 +168,7 @@ def test_approval_in_the_channel_and_denial_in_top_only_one_wins(env):
 # ---------- 웹 ----------
 
 @pytest.fixture
-def waiting_run(seeded, tmp_path):  # noqa: F811
+def waiting_run(seeded, tmp_path):
     conn, _ = seeded
     folder = tmp_path / "scripts"
     folder.mkdir()
@@ -189,7 +189,7 @@ def state(conn, run_id):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
-def test_web_reads_and_denies_only_with_an_operator_key(browser_api, waiting_run):  # noqa: F811
+def test_web_reads_and_denies_only_with_an_operator_key(browser_api, waiting_run):
     conn, run_id = waiting_run
     path = f"/api/runs/{run_id}"
     listed = browser_api("/api/responses")[2]
@@ -215,7 +215,7 @@ def test_web_reads_and_denies_only_with_an_operator_key(browser_api, waiting_run
     assert browser_api(path + "/deny", **post)[0] == 409
 
 
-def test_read_only_web_has_no_way_in(browser_api, waiting_run):  # noqa: F811
+def test_read_only_web_has_no_way_in(browser_api, waiting_run):
     conn, run_id = waiting_run
     assert all("run" not in r["ask"] for r in json.loads(browser_api("/api/responses")[2])["rows"] if r["id"].startswith("run:"))
     assert browser_api(f"/api/runs/{run_id}")[0] == 405
@@ -232,7 +232,7 @@ def test_there_is_no_route_that_approves(waiting_run, word):
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
-def test_page_shows_the_script_and_denies_with_two_presses(waiting_run, dispatcher_page):  # noqa: F811
+def test_page_shows_the_script_and_denies_with_two_presses(waiting_run, dispatcher_page):
     page, expect = dispatcher_page
     conn, run_id = waiting_run
     page.goto(page.url.split("#")[0] + "?view=responses")
