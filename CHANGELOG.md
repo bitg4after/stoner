@@ -12,7 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- A handoff that stoner moves to a new session keeps the original handoff's `--ref` references and approval scope, exactly as the dispatcher gave them. If a session that held the task has received anything since, the scope is left out and the new session asks again. Recent words of the dispatcher or you about the task are quoted.
+- A handoff that stoner moves to a new session keeps the original handoff's `--ref` references and quotes recent words of the dispatcher or you about the task. Its approval scope is never carried over, and the notice to the dispatcher says how to give it again.
 - Security: when work that carries another person's request moves to a new session, the new session now keeps the same limits. The mark used to be lost, so a Claude session could work on it without them.
 - When a session has ended and one of its tasks was declined or superseded afterwards, its other open tasks no longer start a new session by themselves. The dispatcher is told that they are still open. The alert for a session that never began lists its other open tasks.
 - A goal handed to a new Claude session that exited while starting can be handed to another new session after 3 minutes instead of an hour.

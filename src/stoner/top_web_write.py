@@ -335,7 +335,7 @@ def _input(conn, sid, payload, now, request_id):
         raise Rejected(400, "protected")
     cwd = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id=?", (sid,)).fetchone()[0]
     # Reserve before leaving the transaction. A timeout or restart must never cause a second submit.
-    receipt = {"digest": digest, "input": "unknown", "agent": agent, "to": sid}  # to: assignment._scope_stands
+    receipt = {"digest": digest, "input": "unknown", "agent": agent}
     event = conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source) VALUES(?,'top_input',?,?,'web')",
                          (now, request_id, json.dumps(receipt))).lastrowid
     conn.commit()

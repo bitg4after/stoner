@@ -2170,7 +2170,7 @@ def test_staged_trust_never_extends_a_replaced_epoch(conn, monkeypatch):
     assert conn.execute("SELECT retry_at FROM assignment_launch_attempt").fetchone() == (expiry,)
 
 
-# ---------------------------------------------------------------- approval scope and the user's original on a reassigned handoff
+# ---------------------------------------------------------------- no approval scope, but the user's original and later words, on a reassigned handoff
 
 def _scoped(conn, scope, verified=True):
     """(task, original request, original handoff) handed over with an approval scope."""
@@ -2190,49 +2190,56 @@ def _shown(conn, mid):
 
 
 @pytest.mark.parametrize("scope", [(), ("push",), ("push", "pr")])
-def test_reassigned_handoff_keeps_exactly_the_original_scope_and_refs(conn, scope):
-    tid, src, hid = _scoped(conn, scope)
-    want = _shown(conn, hid)[1]
-    assert bool(want) is bool(scope)
-    for epoch, sid in ((1, "n" * 36), (2, "o" * 36)):  # a second replacement too
-        _, new = assignment.reassign(conn, tid, epoch, sid, NOW)
+@pytest.mark.parametrize("given", ["handoff", "follow-up", "forged row"])
+def test_a_reassigned_handoff_never_has_a_scope_but_keeps_the_refs(conn, scope, given):
+    """Whatever narrowed it may have left no record, such as words typed into the tab: the dispatcher has to give it again."""
+    tid, src, hid = _scoped(conn, scope if given == "handoff" else (), verified=given != "forged row")
+    trust_dispatcher(conn)
+    epoch, owner = 1, WORK
+    for sid in ("n" * 36, "o" * 36):  # a second replacement too
+        with conn:
+            store.insert_session(conn, sid, "claude", None, [], "/tmp", None, NOW)
+            if given == "follow-up":  # also one given again to the session that took the task over
+                again = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=owner, now=NOW, follow_up=tid, body="go",
+                                     sender_verified=True, refs=[f"#{src}"], scope=scope)
+                assert bool(_shown(conn, again)[1]) is bool(scope)
+            elif given == "forged row" and owner == WORK:
+                conn.execute("INSERT INTO handoff_scope (message_id, scope) VALUES (?, 'push,pr')", (hid,))
+        epoch, new = assignment.reassign(conn, tid, epoch, sid, NOW)
+        owner = sid
         m, line = _shown(conn, new)
-        assert m.refs == [f"#{src}"] and line == want
-        assert (want in mailbox.render([m], conn).splitlines()) if want else True
+        assert line is None and "approval scope" not in mailbox.render([m], conn).split(f"#{new}", 1)[1].split("\n[", 1)[0]
+        assert m.refs == ([] if given == "forged row" else [f"#{src}"])
+        assert not conn.execute("SELECT 1 FROM handoff_scope WHERE message_id = ?", (new,)).fetchone()
+    assert assignment.scope_left_behind(conn, tid) is (bool(scope) and given != "forged row")
     assert conn.execute("SELECT COUNT(*) FROM task").fetchone() == (1,)
 
 
-def test_scope_of_another_handoff_is_not_carried(conn):
-    """Only the handoff behind the replaced epoch counts: not a later task of the same session, nor an unverified sender."""
-    tid, _, _ = _scoped(conn, ())
+@pytest.mark.parametrize("scope", [(), ("push",)])
+def test_dispatcher_is_told_that_the_scope_was_left_behind(conn, scope):
+    tid, _, _ = _scoped(conn, scope)
+    enable(conn)
     with conn:
-        conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES ('p1', ?, 'push it', ?)", (DISP, NOW - 60))
-        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="another", now=NOW - 50,
-                     refs=["#p1"], sender_verified=True, scope=("push", "pr"))
-    _, new = assignment.reassign(conn, tid, 1, "n" * 36, NOW)
-    assert _shown(conn, new)[1] is None
+        store.set_setting(conn, lease_failover.APPROVED_AT, repr(NOW - 5000))
+        conn.execute("UPDATE agent_session SET last_seen_at = ?, ended_at = ? WHERE session_id = ?", (NOW, NOW, WORK))
+    fake = FakeAdapter(alive=(DISP,))
+    fake.check(conn, NOW + 20)
+    new, = fake.launched
+    note, = [b for b in events_to(conn, DISP) if b.startswith("🔁")]
+    assert (f"--to session:{new} --follow-up {tid} --scope" in note) is bool(scope)
 
 
-@pytest.mark.parametrize("when", ["before", "after-first-replacement"])
-def test_follow_up_drops_the_scope_and_is_quoted(conn, when):
-    """A follow-up can narrow the scope ("report only"). Its worker answered and the note was overwritten, so the next
-    session saw the scope line and nothing of the follow-up."""
+def test_follow_up_is_quoted(conn):
     tid, src, _ = _scoped(conn, ("push", "pr"))
-    epoch, owner = 1, WORK
-    if when != "before":
-        epoch, mid = assignment.reassign(conn, tid, 1, NEW, NOW)
-        assert _shown(conn, mid)[1]
-        owner = NEW
     trust_dispatcher(conn)
     with conn:
-        note = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=owner, now=NOW + 1, follow_up=tid,
+        note = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, now=NOW + 1, follow_up=tid,
                             body="Do not push or open a PR.\nReport only.", sender_verified=True)
-        mailbox.send(conn, kind="reply", sender=owner, to_type="session", to_value=DISP, reply_to=note, body="ok", now=NOW + 2)
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=note, body="ok", now=NOW + 2)
+    epoch = 1
     for sid in ("n" * 36, "o" * 36):
         epoch, mid = assignment.reassign(conn, tid, epoch, sid, NOW + 3)
-        m, line = _shown(conn, mid)
-        assert line is None and m.refs == [f"#{src}"]
-        assert f"follow-up instruction (#{note}):\n> Do not push or open a PR.\n> Report only." in m.body
+        assert f"follow-up instruction (#{note}):\n> Do not push or open a PR.\n> Report only." in _shown(conn, mid)[0].body
 
 
 def test_guarded_follow_up_keeps_its_guard_when_quoted(conn):
@@ -2250,13 +2257,13 @@ def test_guarded_follow_up_keeps_its_guard_when_quoted(conn):
 
 
 HEARD = ["event", "reply", "reply to its reply", "event to the first owner", "delivered by ticket", "user event", "event with a ref",
-         "handoff as a reply", "plain handoff", "direct from a channel", "replaced dispatcher", "another worker", "unknown address",
+         "handoff as a reply", "plain handoff", "direct from a channel", "replaced dispatcher", "another worker",
          "sent before, delivered after"]
 
 
 @pytest.mark.parametrize("how", HEARD)
-def test_anything_the_holder_received_later_drops_the_scope(conn, how):
-    """No list of the kinds that count: whatever reached the session may have narrowed the scope, and the new one can ask again."""
+def test_what_the_holder_received_later_is_quoted_or_named(conn, how):
+    """Words of the dispatcher or the user about the task are quoted. The rest is named by ID."""
     tid, src, hid = _scoped(conn, ("push", "pr"))
     trust_dispatcher(conn)
     epoch, other = 1, "b" * 36
@@ -2267,7 +2274,7 @@ def test_anything_the_holder_received_later_drops_the_scope(conn, how):
         elif how == "reply to its reply":
             kw.update(kind="reply", reply_to=mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid,
                                                           body="ready?", now=NOW + 1))
-        elif how in ("delivered by ticket", "unknown address"):
+        elif how == "delivered by ticket":
             kw.update(to_type="ticket", to_value="AB-1")
         elif how == "user event":
             kw["sender"] = "user"
@@ -2288,8 +2295,7 @@ def test_anything_the_holder_received_later_drops_the_scope(conn, how):
         elif how == "sent before, delivered after":
             kw["now"] = NOW - 700
     if how == "event to the first owner":
-        epoch, mid = assignment.reassign(conn, tid, 1, NEW, NOW + 1)
-        assert _shown(conn, mid)[1]
+        epoch, _ = assignment.reassign(conn, tid, 1, NEW, NOW + 1)
     with conn:
         said = mailbox.send(conn, **kw)
         if how == "direct from a channel":
@@ -2300,8 +2306,6 @@ def test_anything_the_holder_received_later_drops_the_scope(conn, how):
             ingress.assign(conn, "c" * 36, NOW + 2)
         elif how in ("delivered by ticket", "sent before, delivered after"):
             mailbox.mark_delivered(conn, [said], WORK, "hook-inject", NOW + 2)
-        elif how == "unknown address":  # the session record is gone: cannot tell whether the ticket was its own
-            conn.execute("DELETE FROM agent_session WHERE session_id = ?", (WORK,))
     quoted = how not in ("plain handoff", "replaced dispatcher", "another worker")
     for sid in ("n" * 36, "o" * 36):
         epoch, mid = assignment.reassign(conn, tid, epoch, sid, NOW + 3)
@@ -2311,44 +2315,17 @@ def test_anything_the_holder_received_later_drops_the_scope(conn, how):
 
 
 @pytest.mark.parametrize("case", ["before the handoff", "worker's own reply", "stoner notice", "other session", "other ticket"])
-def test_what_the_holder_did_not_receive_keeps_the_scope(conn, case):
+def test_what_the_holder_did_not_receive_is_left_out(conn, case):
     tid, _, hid = _scoped(conn, ("push",))
     kw = dict(kind="event", sender=DISP, to_type="session", to_value=WORK, body="unrelated words", now=NOW + 2)
     kw.update({"before the handoff": {"now": NOW - 501}, "worker's own reply": {"sender": WORK, "to_value": DISP, "kind": "reply", "reply_to": hid},
                "stoner notice": {"sender": "stoner"}, "other session": {"to_value": NEW},
                "other ticket": {"to_type": "ticket", "to_value": "AB-1"}}[case])
     with conn:
-        mailbox.send(conn, **kw)
+        said = mailbox.send(conn, **kw)
     _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
-    m, line = _shown(conn, mid)
-    assert line and ("unrelated words" in m.body) is (case == "worker's own reply")
-
-
-@pytest.mark.parametrize("how", ["channel answer", "web input", "old web input", "missing original"])
-def test_words_outside_the_mailbox_drop_the_scope_too(conn, how):
-    """Typed into the session by stoner for the user: an answer from the channel, or input from the web Top."""
-    tid, _, hid = _scoped(conn, ("push",))
-    with conn:
-        if how == "channel answer":
-            conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at, answered_at, answer) "
-                         "VALUES ('t1', ?, 'question', 'q', 'done', ?, ?, 'no PR')", (WORK, NOW, NOW + 1))
-        elif how == "missing original":
-            conn.execute("DELETE FROM message WHERE id = ?", (hid,))
-        else:
-            payload = {"digest": "d", "input": "ok", "agent": "claude"} | ({"to": WORK} if how == "web input" else {})
-            conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'top_input', 'r1', ?, 'web')",
-                         (NOW + 1, json.dumps(payload)))
-    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
-    assert _shown(conn, mid)[1] is None
-
-
-def test_web_input_to_another_session_keeps_the_scope(conn):
-    tid, _, _ = _scoped(conn, ("push",))
-    with conn:
-        conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'top_input', 'r1', ?, 'web')",
-                     (NOW + 1, json.dumps({"input": "ok", "to": NEW})))
-    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
-    assert _shown(conn, mid)[1]
+    body = _shown(conn, mid)[0].body
+    assert ("unrelated words" in body) is (f"#{said}" in body) is (case == "worker's own reply")  # as the latest reply
 
 
 @pytest.mark.parametrize("follow_up", [False, True])
@@ -2404,16 +2381,6 @@ def test_guard_mark_stays_on_the_reassigned_work(conn, agent, marked):
         assert conn.execute("SELECT peer FROM session_guard WHERE session_id = ?", (sid,)).fetchall() == [("U9",)]
     _, again = assignment.reassign(conn, tid, epoch, "o" * 36, NOW + 5)  # and on the next one
     assert conn.execute("SELECT peer FROM message_guard WHERE message_id = ?", (again,)).fetchall() == [("U9",)]
-
-
-def test_unverified_handoff_gives_no_scope_to_its_replacement(conn):
-    tid, _, hid = _scoped(conn, (), verified=False)
-    with conn:
-        conn.execute("INSERT INTO handoff_scope (message_id, scope) VALUES (?, 'push,pr')", (hid,))
-    _, new = assignment.reassign(conn, tid, 1, "n" * 36, NOW)
-    m, line = _shown(conn, new)
-    assert line is None and m.refs == []
-    assert conn.execute("SELECT COUNT(*) FROM handoff_scope WHERE message_id = ?", (new,)).fetchone() == (0,)
 
 
 # ---------------------------------------------------------------- work left on a dead session after its other task was closed by hand

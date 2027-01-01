@@ -124,8 +124,8 @@ def test_scope_with_launch_outside_root_is_refused_before_a_card(conn, monkeypat
     assert "scope" in str(e.value) and cards == []
 
 
-def test_reassigned_scope_line_same_in_native_hook(native_dir, tmp_path):
-    """stoner 가 새 세션으로 옮긴 handoff 의 배정 표시·ref·승인 범위 줄: Rust hook 이 Python 과 같은 글을 넣음."""
+def test_reassigned_handoff_has_refs_but_no_scope_in_native_hook(native_dir, tmp_path):
+    """stoner 가 새 세션으로 옮긴 handoff 의 Rust hook 에서도 배정 표시와 ref 는 있고 승인 범위 줄은 없음."""
     import json
     import subprocess
     import time
@@ -151,6 +151,5 @@ def test_reassigned_scope_line_same_in_native_hook(native_dir, tmp_path):
     out = subprocess.run([str(native_dir / "stoner-hook"), "codex"], input=event, capture_output=True, text=True, cwd=tmp_path, check=True,
                          timeout=30, env=base_env(tmp_path, STONER_PYTHON="/missing-python", STONER_NO_REPORT_NUDGE="1")).stdout
     lines = json.loads(out)["hookSpecificOutput"]["additionalContext"].splitlines()
-    scope = shared.STRINGS["mailbox.scope_line"]["ko"].format(scope=shared.STRINGS["mailbox.scope_push"]["ko"])
-    assert "    refs: #p1" in lines and [x for x in lines if x.startswith("    승인 범위:")] == [scope]
+    assert "    refs: #p1" in lines and not [x for x in lines if x.startswith("    승인 범위:")]
     assert shared.STRINGS["mailbox.dispatcher_assignment"]["ko"] in next(x for x in lines if x.startswith("- #"))
