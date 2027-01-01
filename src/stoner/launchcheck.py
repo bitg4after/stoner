@@ -56,6 +56,11 @@ def state(sid: str) -> tuple[str, Path | None]:
     return "unknown", None
 
 
+def _worked(kind: str, path: Path, now: float) -> bool:
+    """기록 없이 끝났지만 일을 했을 만큼 돌았는지. 시작한 시각 = 실행 파일 이름을 바꾼 시각. 끝난 시각은 모르므로 지금까지를 돈 시간으로 봄."""
+    return kind == "ended" and now - path.stat().st_ctime > QUICK_SEC
+
+
 def reason(conn, sid: str) -> str:
     """처음 도구에서 안 떠서 다른 도구로 띄웠으면 그 까닭, 아니면 빈 글."""
     row = conn.execute("SELECT tried FROM watchdog WHERE kind = ? AND ref = ?", (KIND, sid)).fetchone()
@@ -156,7 +161,7 @@ def withdraw(sid: str) -> None:
 
 
 def relaunch_dispatcher(conn: sqlite3.Connection, role, template: str, now: float) -> tuple[bool, str | None]:
-    """띄운 디스패처가 아직 등록되지 않았을 때: (다른 도구로 다시 띄웠음, 첫 도구에서 안 된 까닭). 첫 탭이 시작하지 않은 것이 확실할 때만,
+    """띄운 디스패처가 아직 등록되지 않았을 때: (다른 도구로 다시 띄웠음, 첫 도구에서 안 된 까닭). 첫 탭이 시작하지 않았거나 시작하자마자 끝난 것이 확실할 때만,
     같은 세션 ID 로 한 번 → 역할도 프로세스도 하나뿐임. 확실하지 않으면 그대로 두고 기다림 (ingress.SPAWN_GRACE 뒤 다시 띄움)."""
     from stoner import ingress
     sid = role.session_id
@@ -165,7 +170,12 @@ def relaunch_dispatcher(conn: sqlite3.Connection, role, template: str, now: floa
         return False, ingress.launch_error(sid)
     err, after = ingress.launch_error(sid, keep=True), watchdog.setting(conn, SETTING)
     kind, path = state(sid)
-    if kind not in ("waiting", "ended") or not err and (after <= 0 or now - role.spawned_at < after):
+    if kind not in ("waiting", "ended") or not err and (after <= 0 or kind == "waiting" and now - role.spawned_at < after):
+        return False, err
+    try:
+        if _worked(kind, path, now):  # 이미 대화가 있을 수 있어 같은 세션 ID 로 시작하지 않음
+            return False, err
+    except FileNotFoundError:
         return False, err
     err = err or (t("{tool} 에 띄웠지만 {n}초 안에 시작하지 않음", tool="herdr", n=int(now - role.spawned_at)) if kind == "waiting"
                   else t("{tool} 에서 시작하다 끝남", tool="herdr"))
@@ -236,8 +246,8 @@ def check(conn: sqlite3.Connection, now: float, log=lambda *_: None) -> list[wat
             continue
         if kind == "waiting" and now - since < after:
             continue
-        try:  # 시작한 시각 = 실행 파일 이름을 바꾼 시각. 끝난 시각은 모르므로 지금까지를 돈 시간으로 봄
-            worked = kind == "ended" and now - path.stat().st_ctime > QUICK_SEC
+        try:
+            worked = _worked(kind, path, now)
         except FileNotFoundError:
             continue
         why = (t("{tool} 에 띄웠지만 {n}초 안에 시작하지 않음", tool=launcher, n=int(now - since)) if kind == "waiting"

@@ -568,3 +568,46 @@ def test_nothing_is_left_behind_when_there_is_nothing_to_mark(conn, folder, herd
             conn.execute("UPDATE spawned_work SET closed_at = 1")
     launchcheck.check(conn, time.time() + (launchcheck.MARK_SEC + 1 if case == "gave up" else 0))
     assert not path.exists() and herdr["calls"] == []
+
+
+# ---------- 다시 띄우기(launchcheck)와 되살리기가 같은 워커를 둘로 만들지 않음 ----------
+
+def launched(conn, folder, *, registered):
+    """herdr 에 띄운 지 5초 만에 끝난 워커. registered: 세션 시작이 기록됐는지."""
+    now = time.time()
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=SID, body="일", now=now)
+        tabs.record_work(conn, SID, now, "일", engine="claude", cwd=str(folder), launcher="herdr", handoff_id=mid,
+                         options=herdr_resume.options(ingress.LaunchProfile("claude")))
+        if registered:
+            store.insert_session(conn, SID, "claude", "1", ["herdr"], str(folder), None, now)
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    begun(SID, pid=gone.pid)
+    return now + 5
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_exactly_one_of_relaunch_and_resume_applies(conn, folder, herdr, monkeypatch, registered):
+    now, spawned = launched(conn, folder, registered=registered), []
+    monkeypatch.setattr(launchcheck, "_unusable", lambda tool: None)
+    monkeypatch.setattr(ingress, "spawn", lambda *a, **k: spawned.append(a[1]))
+    launchcheck.check(conn, now)
+    assert spawned == ([] if registered else [SID])
+    if registered:
+        assert "--resume" in argv(conn)
+    else:
+        with pytest.raises(ValueError):
+            argv(conn)
+
+
+def test_worker_moved_to_cmux_is_not_resumed_in_its_old_herdr_tab(conn, folder, herdr, monkeypatch):
+    monkeypatch.setattr(herdr_resume, "WAIT_SEC", 0)
+    now = launched(conn, folder, registered=False)
+    monkeypatch.setattr(launchcheck, "_unusable", lambda tool: None)
+    monkeypatch.setattr(ingress, "spawn", lambda *a, **k: None)
+    launchcheck.check(conn, now)
+    with conn:   # cmux 에서 시작해 등록됨
+        store.insert_session(conn, SID, "claude", "1", ["cmux"], str(folder), os.getppid(), now)
+    with pytest.raises(herdr_resume.StillOpen):
+        argv(conn)

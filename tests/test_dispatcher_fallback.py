@@ -161,3 +161,23 @@ def test_second_herdr_crash_waits_for_the_dispatcher_again(box, monkeypatch):
     live.clear()
     assert manage(now + 120) == "old" and manage(now + 179) == "old" and starts() == 0
     assert manage(now + 180) != "old" and starts() == 1
+
+
+def ended(sid, ago):
+    """시작한 지 ago 초 된 첫 탭의 프로세스가 등록 없이 끝남."""
+    path = ingress.launcher_path(sid)
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    path.rename(path.with_name(f"{path.name}.{gone.pid}"))
+    return time.time() + ago
+
+
+@pytest.mark.parametrize("ago, again", [(5, True), (launchcheck.QUICK_SEC + 5, False)])
+def test_dispatcher_that_ran_for_a_while_is_not_started_again_with_the_same_session(box, ago, again):
+    """워커와 같은 규칙: 기록 없이 오래 돈 것은 일을 했을 수 있음 → SPAWN_GRACE 뒤 새 세션으로."""
+    conn, tool, manage, said, starts = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_RUNS)
+    sid = manage(time.time())
+    assert manage(ended(sid, ago)) == sid and starts() == int(again)
+    assert bool(launchcheck.reason(conn, sid)) is again

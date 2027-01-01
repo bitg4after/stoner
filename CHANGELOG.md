@@ -29,7 +29,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - The task list and work tags no longer slow down as finished work piles up. Opening the database once after the update builds the new indexes (about 0.1 seconds with 16,000 messages). Tidying work tags takes the write lock only when there is a tag to add.
 - When the code for a risky action in the approval conversation has expired and the prompt is still open, `/pending` sends a new code. Lines that can only be answered at the computer name the tab.
 - A worker launched in herdr that never starts is started once more in cmux, with the same session ID and task, so a late herdr tab cannot do the work twice. This happens at once when herdr is off or refuses the tab, and after 30 seconds (`watchdog_launch_sec`, 0 turns this check off) when the launch reported success but nothing ran. A worker that began and ended within 30 seconds is started again too. One that ran longer may have done work, so the dispatcher is only told. If cmux fails too, the dispatcher is woken with both reasons.
-- A dispatcher that does not start in herdr is also started once in cmux. stoner does this only when the first tab certainly never ran, and waits while a restarting herdr may still bring the old dispatcher back, so there are never two.
+- A dispatcher that does not start in herdr is also started once in cmux. stoner does this only when the first tab is certainly not running, and waits while a restarting herdr may still bring the old dispatcher back, so there are never two.
 
 ## [0.2.34] - 2026-12-31
 
