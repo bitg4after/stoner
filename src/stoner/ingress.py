@@ -2592,9 +2592,14 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
     if account.blocked(conn):
         exclude.update(row[0] for row in conn.execute("SELECT session_id FROM agent_session WHERE agent = 'claude'"))
     alerts = watchdog.check(conn, now, live, frozenset(exclude), log)
+    try:  # 안 뜬 작업 세션을 다른 도구로 한 번 다시 띄움 (안내보다 먼저)
+        from stoner import launchcheck
+        alerts += launchcheck.check(conn, now, log)
+    except Exception:  # 실패해도 아래 안내와 감시 회차는 계속
+        from stoner import incident
+        incident.record_exc("launchcheck")
     try:  # Codex 신뢰 창이면 재배정 판정 전에 기존 탭의 기동 예약을 연장
-        from stoner import launchcheck, unstarted
-        alerts += launchcheck.check(conn, now, log)  # 안 뜬 작업 세션을 다른 도구로 한 번 다시 띄움 (안내보다 먼저)
+        from stoner import unstarted
         alerts += unstarted.check(conn, now)
     except Exception:  # 실패해도 감시 회차는 계속
         from stoner import incident

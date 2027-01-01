@@ -654,6 +654,31 @@ def _alert_messages_behind_cmux_write(conn, s: Session, msgs, reserved_ids: set[
     return Alert(text, new_ids[0])
 
 
+def _finished_codex_waits(conn, now):
+    """A missing PostToolUse must not keep completed commands on the board. A more recent hook alone proves nothing."""
+    from stoner import remote, waittab
+    waits = conn.execute(
+        "SELECT w.session_id,w.since,w.tool_use_id,p.created_at FROM session_wait w JOIN agent_session s USING(session_id) "
+        "JOIN codex_pending_command p ON p.session_id=w.session_id AND p.tool_key=w.tool_use_id "
+        "WHERE w.cleared_at IS NULL AND w.reason='permission' AND w.tool_use_id LIKE 'in:%' AND s.agent='codex' "
+        "AND s.ended_at IS NULL AND s.continued_in IS NULL AND w.since>=? AND p.created_at BETWEEN w.since AND ? "
+        "AND NOT EXISTS(SELECT 1 FROM session_guard WHERE session_id=w.session_id)", (now - remote.PENDING_KEEP, now - 10)).fetchall()
+    for sid, since, key, latest in waits:
+        if mailbox.is_dispatcher(conn, sid):
+            continue
+        from stoner import top_history
+        commands = conn.execute("SELECT command,created_at FROM codex_pending_command WHERE session_id=? AND created_at>=? "
+                                "ORDER BY created_at", (sid, since)).fetchall()
+        if not commands or commands[0][1] != since or commands[-1][1] != latest or not top_history.commands_finished(sid, commands, now):
+            continue
+        # A new approval can arrive while the file is read, even for the exact same command.
+        with conn:
+            conn.execute(waittab.DEFER_RESTORE_SQL + " AND since=? AND tool_use_id=? AND reason='permission' "
+                         "AND NOT EXISTS (SELECT 1 FROM session_guard WHERE session_id=session_wait.session_id) "
+                         "AND NOT EXISTS (SELECT 1 FROM codex_pending_command WHERE session_id=? AND created_at>?)",
+                         (now, sid, since, key, sid, latest))
+
+
 def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), log=lambda *_: None) -> list[Alert]:
     """한 회차. 채널로 보낼 알림 목록 반환 (보낸 세션에 알리는 것은 여기서 함).
     live: agents.live_sessions() 결과 (프로세스 기준 생존 판정). 없으면 판정할 세션이 있을 때만 만듦."""
@@ -673,6 +698,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
     from stoner import autonomy
     with conn:
         autonomy.remind(conn, now)
+    _finished_codex_waits(conn, now)
     remote.notify_dispatcher_of_waits(conn, now, wake_sec + alert_sec, WINDOW)
     alerts: list[Alert] = []
     pending = undelivered(conn, now, exclude)

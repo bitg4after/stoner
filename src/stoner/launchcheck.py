@@ -5,7 +5,8 @@
   <ID>.sh · <ID>.retry.sh     아직 아무도 시작하지 않음
   <위 이름>.<pid>             그 pid 로 시작함 (exec 라 에이전트의 pid 와 같음)
 그래서 다시 띄우기 전에 파일 이름을 바꾸면 늦게 뜬 첫 탭은 시작하지 못하고, 첫 탭이 먼저 시작했으면 이름 바꾸기가 실패해 다시 띄우지 않음.
-세션 ID·handoff·배정은 그대로라 일이 둘로 나뉘지 않음. 프로세스가 살아 있으면(시작 창에서 멈춤 등) 건드리지 않음 → unstarted 가 알림."""
+세션 ID·handoff·배정은 그대로라 일이 둘로 나뉘지 않음. 프로세스가 살아 있으면(시작 창에서 멈춤 등) 건드리지 않음 → unstarted 가 알림.
+시작한 지 QUICK_SEC 안에 끝난 것만 다시 띄움. 그보다 오래 돈 것은 hook 기록 없이 일을 했을 수 있어 알리기만 함."""
 import sqlite3
 from pathlib import Path
 
@@ -16,6 +17,9 @@ _EN = {
     "{tool} 에서 시작하다 끝남": "exited while starting in {tool}",
     "↪️ 작업 세션 {name}: {why} → {tool} 로 다시 띄움 (같은 세션 ID, 할 일 그대로)":
         "↪️ worker {name}: {why} → started again in {tool} (same session ID and task)",
+    "{tool} 에서 시작한 뒤 끝남 → 일을 했을 수 있어 다시 띄우지 않음. 한 일이 있는지 먼저 확인할 것":
+        "it began in {tool} and ended → it may have done work, so it is not started again. Check for its work first",
+    "⚠️ 띄운 작업 세션이 기록 없이 끝남: {name}": "⚠️ A worker stoner launched ended without a record: {name}",
     "⚠️ 띄운 작업 세션이 시작하지 않음: {name}": "⚠️ A worker stoner launched did not start: {name}",
     "맡긴 일 #{id} 를 맡은 세션이 없음. 늦게 시작하지도 않음": "Nobody is working on #{id}, and that launch can no longer begin late",
     "다시 넘기기 (옛 할 일을 함께 닫음): stoner send … --kind handoff --supersedes {task}":
@@ -29,6 +33,7 @@ KIND = "relaunch"                    # watchdog 기록: 세션마다 한 번. tr
 SETTING = "watchdog_launch_sec"
 GIVE_UP_SEC = 180.0                  # 대신 띄울 도구도 못 쓰면 첫 탭이 늦게라도 뜨기를 이만큼까지 기다림
 MARK_SEC = 600.0                     # herdr 가 탭의 에이전트를 알아보기를 이만큼까지 기다림 (herdr_resume.mark)
+QUICK_SEC = 30.0                     # 시작한 지 이 안에 끝난 것만 다시 띄움. 더 지난 것은 일을 했을 수 있음
 KEEP_SEC = 86400.0                   # 남은 실행 파일을 지우기까지
 
 
@@ -223,23 +228,30 @@ def check(conn: sqlite3.Connection, now: float, log=lambda *_: None) -> list[wat
         "SELECT w.session_id, w.launcher, COALESCE(w.title, ''), w.spawned_at, w.handoff_id FROM spawned_work w "
         "WHERE w.launcher IS NOT NULL AND w.closed_at IS NULL AND w.spawned_at BETWEEN ? AND ? "
         "AND NOT EXISTS (SELECT 1 FROM agent_session s WHERE s.session_id = w.session_id) ORDER BY w.spawned_at",
-        (now - store.CODEX_LAUNCH_TTL, now - after)).fetchall()
+        (now - store.CODEX_LAUNCH_TTL, now)).fetchall()
     for sid, launcher, title, since, mid in rows:
         kind, path = state(sid)
         first = reason(conn, sid)
         if kind in ("running", "unknown") or not (first or launcher in ingress.FALLBACK) or not _wanted(conn, sid, mid, now):
             continue
+        if kind == "waiting" and now - since < after:
+            continue
+        try:  # 시작한 시각 = 실행 파일 이름을 바꾼 시각. 끝난 시각은 모르므로 지금까지를 돈 시간으로 봄
+            worked = kind == "ended" and now - path.stat().st_ctime > QUICK_SEC
+        except FileNotFoundError:
+            continue
         why = (t("{tool} 에 띄웠지만 {n}초 안에 시작하지 않음", tool=launcher, n=int(now - since)) if kind == "waiting"
+               else t("{tool} 에서 시작한 뒤 끝남 → 일을 했을 수 있어 다시 띄우지 않음. 한 일이 있는지 먼저 확인할 것", tool=launcher) if worked
                else t("{tool} 에서 시작하다 끝남", tool=launcher))
         name = f"{title} ({sid[:8]})" if title else sid[:8]
-        if first:
+        if first or worked:
             if now - since < GIVE_UP_SEC and kind == "waiting":
                 continue
             if not _drop(path):
                 continue
-            why = f"{first} · {why}"
+            why = f"{first} · {why}" if first else why
         else:
-            if now - since < GIVE_UP_SEC and _unusable(ingress.FALLBACK[launcher]) is not None:
+            if kind == "waiting" and now - since < GIVE_UP_SEC and _unusable(ingress.FALLBACK[launcher]) is not None:
                 continue
             if not (error := retry(conn, sid, why, now)):
                 if reason(conn, sid):
@@ -250,11 +262,17 @@ def check(conn: sqlite3.Connection, now: float, log=lambda *_: None) -> list[wat
                         lease_failover._tell_dispatcher(conn, text, now)
                 continue
             why = error
+        head = (t("⚠️ 띄운 작업 세션이 기록 없이 끝남: {name}", name=name) if worked
+                else t("⚠️ 띄운 작업 세션이 시작하지 않음: {name}", name=name))
+        if not mid and worked:  # 시도를 끝내면 곧 새 세션이 같은 일을 또 함 → 기동 창이 지날 때까지 둠
+            with conn:
+                lease_failover._tell_dispatcher(conn, f"{head}\n{why}", now, priority="wake")
+            continue
         if not mid:
             lease_failover.launch_failed(conn, sid, why, now)
             log(f"launch check: {name}: {why}")
             continue
-        lines = [t("⚠️ 띄운 작업 세션이 시작하지 않음: {name}", name=name), why,
+        lines = [head, why,
                  t("맡긴 일 #{id} 를 맡은 세션이 없음. 늦게 시작하지도 않음", id=mid)]
         text = "\n".join(lines)
         task = conn.execute("SELECT id FROM task WHERE handoff_id = ? ORDER BY id DESC LIMIT 1", (mid,)).fetchone()

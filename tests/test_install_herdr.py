@@ -13,6 +13,7 @@ def launchd(monkeypatch, tmp_path):
     class Launchd:
         pid = None
         bootstrap = 0
+        shown = None  # print 가 돌려줄 글 (None 이면 pid 대로)
         calls: list = []
 
     state = Launchd()
@@ -24,7 +25,8 @@ def launchd(monkeypatch, tmp_path):
         code, out = 0, ""
         if args[1] == "print":
             code = 113 if state.pid is None else 0
-            out = f"{args[2]} = {{\n" + (f"\tpid = {state.pid}\n" if state.pid else "") + "}\n"
+            out = f"{args[2]} = {{\n" + (f"\tstate = running\n\tpid = {state.pid}\n" if state.pid else "\tstate = not running\n") + "}\n"
+            out = state.shown or out
         elif args[1] == "bootstrap":
             code = state.bootstrap
         return subprocess.CompletedProcess(args, code, out, "nope" if code else "")
@@ -80,4 +82,26 @@ def test_stoner_update_and_uninstall_do_not_stop_the_server(launchd, tmp_path):
     install.uninstall_schedules(dry_run=True)
     assert install.herdr_plist_path().exists()
     install.uninstall_schedules(dry_run=False)
-    assert launchd.calls == [] and not install.herdr_plist_path().exists()
+    assert set(launchd.calls) <= {"print"} and not install.herdr_plist_path().exists()
+
+
+@pytest.mark.parametrize("shown", ["\tstate = running\n\tprocess = 77\n", "\tsomething new\n"])
+def test_server_that_may_be_running_is_not_stopped_without_force(launchd, capsys, shown):
+    """launchctl print 의 형식은 바뀔 수 있음: pid 를 못 읽으면 안 도는 것으로 보고 --force 없이 내렸음."""
+    install.install_herdr(False, False)
+    launchd.pid, launchd.shown, launchd.calls[:] = 77, "x = {\n" + shown + "}\n", []
+    assert install.install_herdr(False, False) and not install.install_herdr(False, True)
+    assert install.herdr_plist_path().exists() and "--force" in capsys.readouterr().err
+    install.uninstall_schedules(dry_run=False)
+    assert set(launchd.calls) == {"print"}
+
+
+def test_stoner_uninstall_removes_a_registration_that_runs_nothing(launchd, capsys):
+    """파일만 지워서, 로그아웃할 때까지 launchd 가 30초마다 herdr 서버를 켜려 했음."""
+    install.install_herdr(False, False)
+    launchd.pid, launchd.calls[:] = 0, []
+    install.uninstall_schedules(dry_run=True)
+    assert "bootout" not in launchd.calls and install.herdr_plist_path().exists()
+    install.uninstall_schedules(dry_run=False)
+    assert launchd.calls[-1] == "bootout" and not install.herdr_plist_path().exists()
+    assert "로그아웃" not in capsys.readouterr().out

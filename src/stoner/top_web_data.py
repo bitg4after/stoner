@@ -3,6 +3,7 @@ import functools
 import json
 import os
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -656,6 +657,8 @@ def _task_row(conn, r, now, jira_base, writable):
             row["message"] = {"to": task.owner, "replyTo": task.handoff_id}
             row["binding"] = top_message.binding(conn, task)
             row["canNote"] = not mailbox.is_dispatcher(conn, task.owner)
+            if not ask and can_input(conn, task.owner, now):
+                row["input"] = f"/api/sessions/{task.owner}/input"
         else:
             row["message"] = {"reason": "ownerEnded" if task.owner else "noOwner", **past}
     return row
@@ -701,6 +704,7 @@ def unanswerable(data):
     if not isinstance(data, dict):
         return data
     data = {key: unanswerable(value) for key, value in data.items()}
+    data.pop("input", None)
     ask = data.get("ask")
     if isinstance(ask, dict) and ask.keys() & {"token", "keys", "screen"}:
         data["ask"] = {**{k: v for k, v in ask.items() if k not in ("token", "keys", "screen", "reissued", "listed")},
@@ -743,7 +747,7 @@ def _taskless_waits(conn, now, writable):
 
 
 def _tasks(conn, now, _root, *, writable=False):
-    opened, recent = tasks.board(conn, now, include_reply=False)
+    opened, recent = tasks.board(conn, now, include_reply=False, recent=None)
     jira_base = (os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")).rstrip("/")
     return [top.t(s) for s in ("상태", "번호", "제목", "맡은 세션", "마지막")], (
         _taskless_waits(conn, now, writable) + [_task_row(conn, row, now, jira_base, writable) for row in (opened + recent)[:100]]
@@ -862,6 +866,8 @@ def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None, now=
                 row["cells"][4] = t("내 답 필요")
         elif tone == "warn":
             _attach_reply(conn, row, sid, open_tasks, now, writable)
+        elif writable and row.get("binding") and can_input(conn, sid, now):
+            row["input"] = f"/api/sessions/{sid}/input"
     elif writable:
         row["message"] = {"reason": "ownerEnded"}
     return row, related
@@ -1035,6 +1041,21 @@ def _run_row(conn, now, request, writable):
     return row
 
 
+def can_input(conn, sid, now):
+    """An agent prompt belongs to a thread. Only an unambiguous, live task can use it."""
+    from stoner import adapters, codextab, guard
+    if not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", sid):
+        return False
+    if (conn.execute("SELECT count(*), min(state) FROM task WHERE owner=? AND done_at IS NULL", (sid,)).fetchone()
+            not in ((1, "working"), (1, "review"), (1, "waiting-session")) or mailbox.is_dispatcher(conn, sid)
+            or guard.guarded(conn, sid) or asking(conn, sid, now) or top_message.at_prompt(conn, sid)):
+        return False
+    agent = top_message.live(conn, sid)
+    if agent == ("codex",):
+        return bool(adapters.codex_cli()) and not codextab.closed(conn, sid)  # it would go on where no tab shows it
+    return agent == ("claude",) and store.session_in_herdr(conn, sid) and bool(shutil.which("herdr"))
+
+
 def asking(conn, sid, now) -> bool:
     """Whether the agent waits for the user, by the same requests as on its card and in "Needs you"."""
     wait = conn.execute("SELECT reason FROM session_wait WHERE session_id=? AND cleared_at IS NULL", (sid,)).fetchone()
@@ -1044,7 +1065,7 @@ def asking(conn, sid, now) -> bool:
 
 def _responses(conn, now, _root, *, writable=False):
     """Join by session, then count actual requests before any list limits. No approval authority here."""
-    from stoner import remote
+    from stoner import codextab, remote
     labels = {"permission": "권한", "choice": "선택", "question": "질문", "reply": "답장"}
     rows = []
     for sid, title, role, agent, pid, since, reason in conn.execute(
@@ -1056,6 +1077,10 @@ def _responses(conn, now, _root, *, writable=False):
         (now - max(remote.ttl(conn), remote.QUESTION_TTL),),
     ):
         if agent != "codex" and pid and not store._alive(pid):
+            continue
+        # Nobody can answer a finished session whose tab is closed. /pending leaves it out by the same rule.
+        if (agent == "codex" and reason == "permission" and not remote.waits_on_channel(conn, sid, since)
+                and not tasks.unfinished(conn, sid, now) and codextab.closed(conn, sid)):
             continue
         name = top.session_name(title, role)
         _, _, owned = _session_now(conn, sid, now)
@@ -1683,7 +1708,7 @@ def views(conn, view, now, root, processes, *, writable=False):
         if view in ("tasks", "sessions", "work"):
             from stoner import top_board
             if view == "tasks":
-                top_board.agree(conn, now, results["tasks"][1], results["responses"][1])
+                counts = top_board.agree(conn, now, results["tasks"][1], results["responses"][1])
             else:
                 top_board.agree_sessions(conn, now, results["sessions"][1], results["responses"][1])
         answered = _just_answered(conn, now) if "responses" in results else []  # 걸린 시간의 말도 이 언어로
@@ -1693,7 +1718,7 @@ def views(conn, view, now, root, processes, *, writable=False):
         extras["responses"] = {"answered": answered}
     if view == "tasks":
         count, leads = goals.role_summary(conn)
-        extras["tasks"] = {"goalCount": count}
+        extras["tasks"] = {"goalCount": count, "counts": counts}
         # Both task rows and taskless waits link to the session. Keep its name
         # and the message recipient intact, even if a role changes mid-draft.
         for row in results["tasks"][1]:
