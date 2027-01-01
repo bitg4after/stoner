@@ -6,7 +6,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
-## [0.2.36] - 2027-01-01
+## [0.2.36] - 2027-01-02
 
 ### Added
 
