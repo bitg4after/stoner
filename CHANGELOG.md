@@ -22,6 +22,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Relay: pressing Approve on a person-to-person message after its approval deadline (24 hours by default) now closes it as expired and tells the sender, even if no PC has checked the relay since.
 - An idle Codex tab opened with `codex` inside herdr now wakes for new messages. Such a tab attaches to the shared Codex daemon, so herdr does not know its session. stoner links the two only when the conversation name in the screen title matches exactly one tab. It types nothing into the tab and sends the request to `codex queue` by conversation ID.
 - When a Codex session in herdr cannot be woken, stoner now shows the actual reason and what to do, instead of always saying "Codex input protected". Reasons include an unconfirmed tab, a running turn, a pending answer, a wake already requested and automatic waking turned off. The no-response alert shows the same reason.
+- `stoner top` reads the database again only when something in it changed, and every 30 seconds to update times. An idle screen used about 23% of a CPU core and now uses about 0.3%.
+- `stoner top` no longer slows down as finished work piles up. It tidies only the work tags that can have changed, and all of them every 10 minutes.
 
 ## [0.2.35] - 2027-01-01
 

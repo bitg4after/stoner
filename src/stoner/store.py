@@ -91,6 +91,9 @@ CREATE INDEX IF NOT EXISTS idx_message_reply_to ON message(reply_to) WHERE reply
 CREATE INDEX IF NOT EXISTS idx_message_addr ON message(to_type || ':' || to_value, created_at);
 -- user 주소 발송(flush_peer). to_type = 'user' 질의만 씀
 CREATE INDEX IF NOT EXISTS idx_message_user ON message(created_at) WHERE to_type = 'user';
+-- 미전달 메시지 세기 (top 배너). 만료된 것이 대부분이라 없으면 매번 message 전체를 훑음.
+-- 식으로 걸어 둠: expires_at 에 바로 걸면 listen 의 만료 질의가 이것을 골라 처리 순서가 바뀜
+CREATE INDEX IF NOT EXISTS idx_message_open_until ON message(COALESCE(expires_at, 1e18));
 CREATE TABLE IF NOT EXISTS delivery (
     message_id      TEXT NOT NULL,
     session_id      TEXT NOT NULL,
@@ -236,6 +239,7 @@ CREATE TABLE IF NOT EXISTS task_tag (
     PRIMARY KEY (task_id, tag)
 );
 CREATE INDEX IF NOT EXISTS idx_task_tag_tag ON task_tag(tag);
+CREATE INDEX IF NOT EXISTS idx_task_tag_created ON task_tag(created_at);  -- 최근에 붙은 것 (tags.settle since)
 -- 목표 (goals.py): 정의된 태그 하나에 바라는 상태·기한·핵심 결과를 붙인 것. name = tag_def.name (rename·merge 때 따라감).
 -- epic_key: Jira 에픽 (선택). state: open·done·dropped (done·dropped 해도 태그는 남음). decided_via: dispatcher·terminal
 CREATE TABLE IF NOT EXISTS goal (
