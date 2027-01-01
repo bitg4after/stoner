@@ -112,6 +112,37 @@ def test_slack_overlap_and_own_messages(monkeypatch):
     assert "secret" not in body and "mention" not in body
 
 
+@pytest.mark.parametrize("bot_auth", ["ok", "no-token", "error"])
+def test_slack_skips_only_the_dm_with_the_connected_app(monkeypatch, bot_auth):
+    from stoner.channels import ChannelError
+    from stoner.channels.slack import app
+    monkeypatch.setattr(keychain, "get", lambda service: None)
+    monkeypatch.setattr(app, "bot_token", lambda: None if bot_auth == "no-token" else "bot")
+
+    def dm(n, channel, **msg):
+        return {"ts": str(NOW + n), "channel": {"id": channel, "is_im": True}, **msg}
+    hits = [dm(1, "DOWN1", user="UBOT", bot_id="BOWN", username="stoner"),
+            dm(2, "DOWN2", bot_id="BOWN", subtype="bot_message"),
+            {**dm(3, "DOWN3"), "channel": {"id": "DOWN3", "is_im": True, "name": "UBOT"}},
+            dm(4, "DPERSON", user="A"),
+            dm(5, "DOTHER", user="UOTHER", bot_id="BOTHER", username="stoner")]
+
+    def call(self, method, params=None):
+        if method == "auth.test":
+            if self._label == "user":
+                return {"user_id": "U", "team_id": "T", "url": "https://example.slack.com/"}
+            if bot_auth == "error":
+                raise ChannelError("invalid_auth")
+            return {"user_id": "UBOT", "bot_id": "BOWN"}
+        return {"messages": {"matches": hits if params["query"].startswith("to:me") else []}}
+
+    monkeypatch.setattr(SlackWeb, "call", call)
+    old = {"account": "T:U", "start": NOW, "until": NOW, "seen": {}, "threads": {}}
+    lines = "\n".join(watcher.slack(old, NOW + 10)[1])
+    assert "/DPERSON/" in lines and "/DOTHER/" in lines
+    assert ("/DOWN" in lines) is (bot_auth != "ok")
+
+
 def test_disabled(monkeypatch):
     monkeypatch.setenv("STONER_WATCH", "")
     monkeypatch.setattr(watcher.threading, "Thread", lambda **kwargs: pytest.fail())
