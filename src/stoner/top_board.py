@@ -308,6 +308,11 @@ def snapshot(conn, now, responses) -> dict:
     }
 
 
+def in_backlog(conn, now, key) -> bool:
+    """Whether the board shows the card in the backlog now, by the rules of the page."""
+    return any(made["id"] == key and made["column"] == BACKLOG for made in snapshot(conn, now, web._responses(conn, now, None, writable=True)[1])["cards"])
+
+
 HALTED = ("stopped", "unread")  # a message starts nothing until it is read
 
 
