@@ -816,6 +816,10 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
         return Err(Fail::Delegate);
     };
     if payload.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse") {
+        // 넓게 프로세스 끄기(pkill·killall·kill -1·pgrep → kill)는 Claude·Codex 모두 Python(guard_broadkill)이 거부
+        if broad_kill_candidate(&payload) {
+            return Err(Fail::Delegate);
+        }
         if agent == "codex" {
             return codex_pre_tool_use(&payload, stoner_native::now());
         }
@@ -2252,6 +2256,20 @@ fn lazy_assign(word: &str) -> bool {
         !k.is_empty() && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
+}
+
+/// guard_broadkill.mentions 와 같음: 따옴표·역슬래시를 지운 명령 글자로 넓게 고름 (실행되는 자리·대상인지는 Python 이 봄)
+fn broad_kill_candidate(payload: &Map<String, Value>) -> bool {
+    matches!(payload.get("tool_name").and_then(Value::as_str), Some("Bash" | "Monitor"))
+        && payload
+            .get("tool_input")
+            .and_then(|v| v.get("command"))
+            .and_then(Value::as_str)
+            .is_some_and(|cmd| {
+                let plain = cmd.replace(['\\', '\'', '"'], "");
+                let has = |word: &str| plain.contains(word);
+                has("pkill") || has("killall") || (has("kill") && (has("pgrep") || has("pidof") || has("-1") || has("-0")))
+            })
 }
 
 /// scope.candidate 와 같은 조건: Bash 명령에서 'git' 낱말 뒤 어딘가에 'push' 낱말 (넓게 넘기고 판정은 Python)

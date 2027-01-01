@@ -15,6 +15,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 
+- `pkill`, `killall`, `kill` with target -1 and killing pgrep output directly are denied in Claude and Codex sessions in every permission mode, with advice to use `kill <PID>` with a saved PID. A broad pattern could end other sessions and apps. `pkill -P <PID>` without a pattern still works.
 - A Codex worker whose tab stoner closed is no longer woken by a new message. It used to run without a visible tab and stop at a permission prompt. The sender is told right away to hand off with `--to new` or reopen the tab with `codex resume`. Direct input in Top is not offered for such a worker either.
 - A message typed in Top beside a question that a finished Codex worker still shows is saved without waking the worker. The page says so.
 - On the board, dragging a card only puts the backlog in order or asks for an agent. Other columns do not take the card and say why, and the server refuses such a drop too. Finish a task, hand it out again or ask for a merge with **⋯** on the card or `M`.

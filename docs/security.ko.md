@@ -39,9 +39,10 @@ stoner 는 내 에이전트, 내 채널, 그리고 (선택으로) 다른 사람 
 | 세션 worktree 밖 파일 | 확인 | 파일 도구의 경로가 worktree 밖 |
 
 - 표시는 일을 따라감: dispatcher → 일을 넘겨받은 세션 → 그다음 세션. 배달·보내기 때 SQLite 트리거가 옮김. `--from`·`CLAUDE_CODE_SESSION_ID`·MCP `session` 바꾸기는 차단하고, 표시가 붙은 세션이 stoner 를 부른 뒤 10초 안에 생긴 메시지는 그 표시를 이어받음
-- Codex 에는 이 hook 이 없어서 표시가 붙은 일은 Codex 세션에 넘기지 못함
+- Codex 의 `PreToolUse` hook 은 이 제한을 판정하지 않아서(메일 전달과 아래 넓게 프로세스 끄기 거부만) 표시가 붙은 일은 Codex 세션에 넘기지 못함
 - 푸는 건 사용자만: `stoner guard --off <세션|all>`. 표시가 붙은 세션은 이 명령을 못 씀
 - **모든 세션의 자기 보호** (표시와 상관없이, 0.2.9 부터 확인창 없음): 아래 판정은 hook 이 확인(ask)·거부(deny)를 띄우지 않고 자동 허용(읽기 전용 빠른 허용·같은 종류 허용)에서만 뺌 — 걸린 호출은 Claude Code 평소 권한 판정에 맡김. stoner 데이터 폴더·DB 건드리기, 설치 폴더 쓰기, `stoner config set`·`role set`·`channel`·`guard --off`. 명령 이름이 변수·치환인 명령(`$c -rf x`)과, 파일·프로세스를 다루면서 경로를 실행 중에 만들어 쓰는 인터프리터 코드(`python -c`·`node -e`·`ruby -e`·`perl -e`·`php -r`)도 같음. 그런 코드 안의 문자열은 셸 명령처럼 다시 판정 (기준: [M4 설계](design/m4.md#follow-up-dynamic-command-names-and-interpreter-code-policy-m42))
+- **넓게 프로세스 끄기 거부** (모든 Claude·Codex 세션, 표시·권한 모드와 상관없이): `pkill`·`killall`, 대상이 -1 인 `kill`(`kill -9 -1`), pgrep 결과를 바로 끄는 `kill $(pgrep …)`·`pgrep … | xargs kill` 은 다른 세션·앱까지 끌 수 있어 거부하고, 띄울 때 저장한 PID 로 `kill <PID>` 하라고 안내함 (`guard_broadkill.py`). macOS `pkill` 은 패턴 뒤의 옵션을 패턴으로 읽음. 패턴 없는 `pkill [-신호] -P <PID>` 는 PID 가 1 보다 큰 숫자, 단순 변수(`$run`·`$!`·`$$`), `$(cat <파일>)` 일 때만 됨 (`$PPID`·pgrep·ps 결과는 거부). 스크립트·인터프리터 코드·ssh 안, 변수에 담은 이름·PID(`P=1; pkill -P $P` 포함), Codex 가 이미 띄운 셸에 입력하는 글은 못 막음
 - 한계: 실제로 실행되는 명령 글자로 판정(`shellscan.py`)하므로 변수·글롭·인코딩으로 감춘 명령은 못 잡음 (`| sh`·`eval`·`base64 -d`·인터프리터 한 줄 실행은 확인). 스크립트를 써 두고 나중에 실행하는 2단계, Bash 명령 안의 worktree 밖 경로, 파일을 읽는 다른 MCP 도구는 판정하지 않음. 네트워크·파일 격리(샌드박스)는 아직 없음
 
 ## 권한 확인 생략 작업 폴더
@@ -67,7 +68,7 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 - 한 줄 코드의 우회 표현: `__builtins__.__dict__['open'](…)`·`posix.replace(…)` 처럼 판정 목록에 없는 이름
 - `osascript -l JavaScript` 의 `doShellScript`·Terminal `do script`, `gawk --source=…`, GNU `sed` 의 `e` 명령
 
-**Codex 세션**: Codex 에는 stoner guard hook 이 없음. 막아 주는 것은 Codex sandbox(`workspace-write`: 작업 폴더 밖 쓰기·네트워크 제한)뿐이고 확인 창은 뜨지 않음 — sandbox 를 넘는 명령은 확인 대신 실패함.
+**Codex 세션**: Codex 의 stoner `PreToolUse` hook 은 메일을 전달하고 넓게 프로세스 끄기(`pkill`·`killall`·`kill -1`·pgrep 결과 끄기)만 거부함. 그 밖의 guard 판정은 없음. 나머지를 막아 주는 것은 Codex sandbox(`workspace-write`: 작업 폴더 밖 쓰기·네트워크 제한)뿐이고 확인 창은 뜨지 않음 — sandbox 를 넘는 명령은 확인 대신 실패함.
 
 **위험과 범위**: 목록 안 세션은 파일 수정·삭제·`git push`·`gh pr create` 등을 묻지 않고 실행함. 그래서 목록에는 "PR 까지 자율" 로 맡겨도 되는 저장소만 넣고, 운영 서버·돈이 걸린 코드·비밀값이 있는 폴더는 넣지 말 것. Claude 세션은 merge·릴리스·기본 브랜치 push 를 guard 가 거부하고, Codex 세션은 지시서와 저장소 보호 규칙(branch protection)으로 지킴. 남의 요청을 받은(표시가 붙은) 세션의 제한은 그대로 적용됨.
 
