@@ -641,11 +641,14 @@ def herdr_plist() -> tuple[Path, dict]:
     }
 
 
-def _job_pid(target: str) -> tuple[bool, int | None]:
-    """launchd 항목 → (등록됨, 도는 pid)."""
+def _job_pid(target: str) -> tuple[bool, int | str | None]:
+    """launchd 항목 → (등록됨, 도는 pid). 도는데 pid 를 못 읽거나 도는지 알 수 없으면 '?' (도는 것으로 다룸), 안 돌면 None."""
     r = subprocess.run(["launchctl", "print", target], capture_output=True, text=True)
     pid = re.search(r"(?m)^\tpid = ([1-9][0-9]*)[ \t]*$", r.stdout or "")
-    return r.returncode == 0, int(pid[1]) if pid and not r.returncode else None
+    if r.returncode:
+        return False, None
+    state = re.search(r"(?m)^\tstate = (.+?)[ \t]*$", r.stdout or "")
+    return True, int(pid[1]) if pid else None if state and state[1] != "running" else "?"
 
 
 def install_herdr(dry_run: bool, uninstall: bool, force: bool = False) -> bool:
@@ -1087,8 +1090,12 @@ def uninstall_skill(dry_run: bool) -> None:
 def uninstall_schedules(dry_run: bool) -> None:
     """주기 sync·자동 report·디스패처 감시·미리알림 연동·herdr 서버 launchd 등록 중 있는 것만 해제."""
     if (herdr := herdr_plist_path()).exists():
-        print(t("제거: {plist}", plist=herdr) + t(" (도는 herdr 서버는 탭이 꺼지지 않게 로그아웃할 때까지 둠)"))
+        target = f"gui/{os.getuid()}/{HERDR_LABEL}"
+        loaded, pid = _job_pid(target)
+        print(t("제거: {plist}", plist=herdr) + (t(" (도는 herdr 서버는 탭이 꺼지지 않게 로그아웃할 때까지 둠)") if pid else ""))
         if not dry_run:
+            if loaded and not pid:  # 도는 서버가 없음: 두면 launchd 가 30초마다 계속 켜려 함
+                subprocess.run(["launchctl", "bootout", target], capture_output=True)
             herdr.unlink()
     for plist in [PLIST, LAUNCH_AGENTS / f"{WATCHDOG_LABEL}.plist", LAUNCH_AGENTS / f"{REMINDERS_LABEL}.plist"] + \
             [LAUNCH_AGENTS / f"dev.stoner.report.{kind}.plist" for kind in ("daily", "weekly")]:
