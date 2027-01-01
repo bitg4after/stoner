@@ -14,6 +14,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - `/pending` no longer lists a Codex approval that has no tab to answer it in as "respond in the Codex prompt". When the tab is confirmed to be gone, a finished session is left out, and a session with unfinished work shows "no open tab" with the handoffs to reassign.
 - When the code for a risky action in the approval conversation has expired and the prompt is still open, `/pending` sends a new code. Lines that can only be answered at the computer name the tab.
+- Relay: pressing Approve on a person-to-person message after its approval deadline (24 hours by default) now closes it as expired and tells the sender, even if no PC has checked the relay since.
 
 ## [0.2.34] - 2026-12-31
 

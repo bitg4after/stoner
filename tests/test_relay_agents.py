@@ -707,6 +707,30 @@ def test_deadline_that_passes_right_before_a_pc_approves(net, monkeypatch):
     assert (status, r["message"]) == (409, "expired") and rows(net) == [("held",)]
 
 
+@pytest.mark.parametrize("passes", ["before", "during"])
+@pytest.mark.parametrize("place", ["relay", "local"])
+def test_person_message_is_not_approved_after_the_deadline(net, monkeypatch, place, passes):
+    """누르기 전에 기한이 지났으면 만료로 닫고 알림. 처리하는 사이에 지났으면 그대로 두고 다음 만료 정리가 닫음."""
+    ta, tb = net.link(UA), net.link(UB)
+    net.ok("POST", "/v1/send", ta, {"to": UB, "text": "리뷰 부탁"})
+    net.ok("POST", "/v1/approval", tb, {"place": place})
+    hold = net.slack.posts[-1][2][0].split(":")[1]
+    real = net.relay.expire_holds
+
+    def expire():
+        real()
+        net.now += relay_server.ITEM_TTL + 1
+    if passes == "before":
+        net.now += relay_server.ITEM_TTL + 1
+    else:
+        monkeypatch.setattr(net.relay, "expire_holds", expire)
+    net.relay.answer_hold(UB, hold, "a", "DUBOB")
+    monkeypatch.setattr(net.relay, "expire_holds", real)
+    assert net.inbox(tb) == [] and rows(net) == []
+    assert [text for _, text in net.slack.edits] == ["⌛ 답이 없어 자동 거절함"]
+    assert "넘기지 않음" in net.slack.posts[-1][1] and net.slack.posts[-1][0] == f"D{UA}"
+
+
 def test_answer_from_an_earlier_delivery_is_refused(net):
     """A → B → A 로 옮긴 글: 처음 배달분의 승인·거절은 안 통하고, 다시 배달된 것만 통함."""
     ta, tb, tb2 = net.link(UA), net.link(UB), net.link(UB)

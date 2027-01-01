@@ -807,8 +807,9 @@ class Relay:
         name, text, moved = item.get("author_name") or sender, item.get("text") or "", None
         if choice == "b":  # 먼저 막음 → 여기서 멈춰도 메시지는 그대로 남아 다시 누를 수 있음
             self.peer(rid, {"deny_add": [sender], "allow_remove": [sender]})
+        self.expire_holds()  # 기한이 지난 버튼은 여기서 거절로 닫힘
         with self.cond, self.db.tx():
-            if not self.db.execute("DELETE FROM hold WHERE id = ?", (hold_id,)).rowcount:
+            if not self.db.execute("DELETE FROM hold WHERE id = ? AND created_at >= ?", (hold_id, self.clock() - self.item_ttl)).rowcount:
                 return
             if choice == "a" and not (moved := self.messages.hold_local(sender, rid, text, name)):
                 m = Inbound(channel="slack", **item)
