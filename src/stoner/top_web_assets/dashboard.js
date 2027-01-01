@@ -53,7 +53,8 @@ const labels = {
     runShow: "내용 보기", runDeny: "실행 거부", runDenySure: "한 번 더 눌러 거부",
     runCaution: "기록과 지금 파일을 읽은 것이라 승인 근거가 아닙니다. 승인할 때는 승인 대화의 글을 보세요.",
     runFacts: {summary: "등록한 쪽의 설명 (확인 안 됨)", path: "파일", sha256: "sha256", who: "등록한 쪽 (스스로 적은 값)", created: "등록", expires: "만료"},
-    runContent: (lines, masked) => `파일 내용 · ${lines}줄 · 등록 때와 같음${masked ? " · 비밀값 모양은 가림" : ""}`, runClosed: "이미 끝난 요청입니다.",
+    runContent: lines => `파일 내용 · ${lines}줄 · 등록 때와 같음`,
+    runMasked: n => `⚠ 아래 내용에서 ${n}줄을 가렸습니다. 가린 곳에 명령이 있을 수 있으니, 원문은 실행 승인 대화에서 보고 승인하세요.`, runClosed: "이미 끝난 요청입니다.",
     askReissued: (since, tokens) => `버튼 시간이 지나 다시 연 창 — 처음 ${since}${tokens ? ` · 이전 token ${tokens}` : ""}`,
     askMany: "이 탭에 확인창이 더 있을 수 있음. 답하기 전에 탭에서 명령을 확인하세요.",
     askUnknown: "❔ 종류를 알아보지 못함: 명령을 읽고 눌러 주세요", responseClosed: "질문이 끝나 목록으로 돌아왔습니다", askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", denyWhy: "거부하는 까닭 (선택)", typeAllow: "'허용' 입력",
@@ -165,7 +166,8 @@ const labels = {
     runShow: "Show content", runDeny: "Deny run", runDenySure: "Press again to deny",
     runCaution: "This is the stored record and the file as it is now, not a basis for approval. To approve, read the post in the approval conversation.",
     runFacts: {summary: "Description by the requester (unverified)", path: "File", sha256: "sha256", who: "Registered by (self-declared)", created: "Registered", expires: "Expires"},
-    runContent: (lines, masked) => `File content · ${lines} lines · same as registered${masked ? " · values that look like secrets are masked" : ""}`, runClosed: "This request is already closed.",
+    runContent: lines => `File content · ${lines} lines · same as registered`,
+    runMasked: n => `⚠ Masked lines below: ${n}. They may hold commands, so read the original and approve in the run approval conversation.`, runClosed: "This request is already closed.",
     askReissued: (since, tokens) => `Reopened after its button expired — first shown ${since}${tokens ? ` · earlier token ${tokens}` : ""}`,
     askMany: "This tab may have more than one prompt. Check the command in the tab before you answer.",
     askUnknown: "❔ Kind not recognized: read the command before you press", responseClosed: "This question is closed, so you are back at the list", askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", denyWhy: "Reason to deny (optional)", typeAllow: "type 'allow'",
@@ -2715,7 +2717,13 @@ function runRequest(ask, answered) {
       const brief = node("pre", run.brief.join("\n")), script = node("pre");
       script.dir = "ltr";
       script.append(node("code", run.content));
-      body.append(brief, node("small", words().runContent(run.lines, run.masked)), script);
+      body.append(brief);
+      if (run.masked) {
+        const hidden = node("p", words().runMasked(run.masked));
+        hidden.className = "run-masked";
+        body.append(hidden);
+      }
+      body.append(node("small", words().runContent(run.lines)), script);
       if (run.approve) offerApproval(run);  // only after its content was on this screen
     } catch {
       body.replaceChildren(node("p", words().offline));

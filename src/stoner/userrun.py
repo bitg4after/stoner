@@ -430,9 +430,11 @@ _BLANKISH = re.compile("[\u00a0\u034f\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f
                        "\u2800\u3000\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
 # 출력 끝부분에서 가리는 흔한 비밀값 모양 (전부는 못 가림 → 규격: 출력은 가려지지 않는다고 볼 것)
 SECRET = "[비밀값 가림]"
-_SECRETS = [
+_CUT_KEYS = [  # 끝부분만 남은 출력에는 키의 시작이나 끝이 잘려 있을 수 있음 → 짝이 없어도 가림
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S), SECRET),
     (re.compile(r"\A.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S), SECRET),  # 시작 줄이 잘린 키의 나머지
+]
+_SHAPES = [
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), SECRET),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*"), SECRET),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 " + SECRET),
@@ -1992,9 +1994,10 @@ def child_env(pin: Pin, staging: Path | None = None) -> dict[str, str]:
     return env
 
 
-def redact_output(text: str) -> str:
-    """출력에서 채널 토큰과 흔한 비밀값 모양을 가림. 모양이 정해진 것만 가릴 수 있음."""
-    for pattern, shown in _SECRETS:
+def redact_output(text: str, cut: bool = True) -> str:
+    """출력에서 채널 토큰과 흔한 비밀값 모양을 가림. 모양이 정해진 것만 가릴 수 있음.
+    cut: 잘렸을 수 있는 글 (개인 키의 시작·끝 표시가 하나만 있어도 그 앞이나 뒤를 모두 가림)."""
+    for pattern, shown in (*(_CUT_KEYS if cut else ()), *_SHAPES):
         text = pattern.sub(shown, text)
     return redact(text)
 

@@ -18,6 +18,9 @@ _EN = {
     "{when} 만료": "expires {when}",
     "실행 요청 #{id}": "Run request #{id}",
     "기록 없음": "No record",
+    "[비밀값 {n}줄 가림]": "[{n} lines of a secret masked]",
+    "⚠ 아래 내용에서 {n}줄을 가림 · 가린 곳에 명령이 있을 수 있음 → 원문은 승인 전용 대화에서 보고 승인":
+        "⚠ {n} lines below are masked · they may hold commands → read the original and approve in the run approval chat",
     "승인됨 · 차례 대기": "approved · waiting its turn",
     "승인됨 · 차례 대기 (앞 실행이 끝나면 시작) · 거두려면 x": "Approved · waiting its turn (starts when the run before it ends) · x withdraws it",
     "#{id} 는 이미 승인한 요청. 거두려면 x 를 한 번 더": "#{id} is already approved. Press x again to withdraw it",
@@ -37,7 +40,6 @@ _EN = {
     "크기 {size} · sha256 {sha}": "Size {size} · sha256 {sha}",
     "등록 {made} · 만료 {until}": "Registered {made} · expires {until}",
     "파일 내용 ({n}줄, 등록 때와 같음)": "File content ({n} lines, same as registered)",
-    "비밀값 모양은 가림": "values that look like secrets are masked",
     "파일 내용을 보일 수 없음: {why}": "Cannot show the file: {why}",
     "등록 뒤 파일이 바뀜 → 승인해도 실행되지 않음": "The file changed after it was registered → it will not run even if approved",
     "#{id} 를 거부하려면 x 를 한 번 더": "Press x again to deny #{id}",
@@ -57,9 +59,21 @@ def waiting(conn, now: float) -> list[dict]:
     return userrun._rows(conn, f"state IN ({marks}) AND expires_at > ? ORDER BY created_at, id", (*userrun.OPEN, now))
 
 
+_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S)
+
+
+def masked(text: str) -> tuple[str, int]:
+    """화면에 내보낼 글과 가린 줄 수. 개인 키는 시작과 끝이 다 있는 블록만 가림: 표시 한 줄만 적어 나머지 명령을 숨기지 못하게."""
+    blocks = [m.group().count("\n") + 1 for m in _KEY_BLOCK.finditer(text)]
+    text = _KEY_BLOCK.sub(lambda m: t("[비밀값 {n}줄 가림]", n=m.group().count("\n") + 1), text)
+    shown = userrun.redact_output(incident.scrub_credentials(text), cut=False)
+    before, after = text.split("\n"), shown.split("\n")
+    changed = sum(a != b for a, b in zip(before, after)) + abs(len(before) - len(after))
+    return shown, sum(blocks) + changed
+
+
 def mask(text: str) -> str:
-    """화면에 내보내기 전에 비밀값 모양을 가림 (개인 키 블록은 실행 출력의 규칙에만 있어 둘을 함께 씀)."""
-    return userrun.redact_output(incident.scrub_credentials(text))
+    return masked(text)[0]
 
 
 def _line(text: str | None, limit: int = userrun.SUMMARY_MAX) -> str:
@@ -81,7 +95,7 @@ def view(conn, run_id: str, now: float) -> dict | None:
     shown = {"id": row["id"], "open": row["state"] in userrun.OPEN and row["expires_at"] > now, "state": row["state"], "queued": queued(row),
              "summary": _line(row["summary"]), "path": _line(row["path"], 1000), "sha256": row["sha256"], "size": row["size"],
              "who": _line(ingress._sender_label(conn, row["requester"])), "created": row["created_at"], "expires": row["expires_at"],
-             "approve": None, "content": None, "masked": False, "lines": 0, "brief": [], "problem": None}
+             "approve": None, "content": None, "masked": 0, "lines": 0, "brief": [], "problem": None}
     if not shown["open"]:
         return shown
     cfg, why = userrun.load(conn, approved=store.command_approved_view)
@@ -95,8 +109,7 @@ def view(conn, run_id: str, now: float) -> dict | None:
         shown["problem"] = t("파일 내용을 보일 수 없음: {why}", why=_line(str(e), 600))
         return shown
     text = data.decode("utf-8")
-    shown["content"] = mask(text)
-    shown["masked"] = shown["content"] != text
+    shown["content"], shown["masked"] = masked(text)
     shown["lines"] = len(text.splitlines())
     if row["state"] == "announced" and not shown["queued"] and not shown["masked"]:  # 가린 자리에 명령을 숨길 수 있음 → 원문이 보이는 승인 대화에서만
         shown["approve"] = top_approve.method(conn)
@@ -158,8 +171,10 @@ def detail(conn, run_id: str, now: float, cols: int = 0) -> tuple[str, list]:
                          else t("아래는 DB 기록과 지금 파일이라 승인 근거가 아님. 승인할 때는 승인 대화의 글을 볼 것"))]
     if shown["problem"]:
         return title, [*lines, "", *body("⚠ " + shown["problem"])]
+    warning = body(t("⚠ 아래 내용에서 {n}줄을 가림 · 가린 곳에 명령이 있을 수 있음 → 원문은 승인 전용 대화에서 보고 승인", n=shown["masked"])) if shown["masked"] else []
     lines += ["", *(part for line in shown["brief"] for part in body(line)), ""]
-    head = t("파일 내용 ({n}줄, 등록 때와 같음)", n=shown["lines"]) + (" · " + t("비밀값 모양은 가림") if shown["masked"] else "")
+    lines += [*(top.heading(line) for line in warning), *([""] if warning else [])]
+    head = t("파일 내용 ({n}줄, 등록 때와 같음)", n=shown["lines"])
     title_line = top.heading(head, CONTENT, shown["sha256"]) if shown["approve"] else top.heading(head)
     return title, [*lines, title_line, *body(shown["content"].rstrip("\n").expandtabs(4), "  ")]
 

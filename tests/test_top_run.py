@@ -99,6 +99,37 @@ def test_private_key_block_is_masked(env, kind):
     assert shown["masked"] and "TOPSECRET" not in json.dumps(shown) and "echo after" in shown["content"]
 
 
+@pytest.mark.parametrize("body", ["rm -rf ~/work\n# -----END PRIVATE KEY-----\necho hi\n", "echo hi\n# -----BEGIN PRIVATE KEY-----\nrm -rf ~/work\n"])
+def test_a_lone_key_marker_hides_nothing(env, body):
+    now = time.time()
+    shown = top_run.view(env.conn, register(env, script(env, body=body), now=now), now)
+    assert "rm -rf" in shown["content"] and not shown["masked"]
+
+
+def test_masked_lines_are_counted_and_announced(env):
+    body = "echo one\n: '-----BEGIN PRIVATE KEY-----\nrm -rf ~/work\n-----END PRIVATE KEY-----'\nAPI_TOKEN=abc_credential_to_mask\n"
+    now = time.time()
+    run_id = register(env, script(env, body=body), now=now)
+    assert top_run.view(env.conn, run_id, now)["masked"] == 4
+    warning, = [line for line in top_run.detail(env.conn, run_id, now)[1] if "가린 곳에 명령이" in getattr(line, "text", "")]
+    assert "4줄을 가림" in warning.text and warning.bold
+
+
+def test_request_that_lost_its_turn_waits_for_approval_again(env, monkeypatch):
+    now = time.time()
+    run_id = register(env, script(env), now=now)
+    announce(env, now)
+    queue_up(env, run_id, now)
+    userrun._slot, begin = None, userrun.begin
+    def taken(*args, **kw):
+        userrun._slot = userrun._Slot("bbbbbb", time.monotonic())
+        return begin(*args, **kw)
+    monkeypatch.setattr(userrun, "begin", taken)
+    batch._advance(env.conn, env.ch, now, quiet)
+    assert run_id not in batch.queued() and not top_run.view(env.conn, run_id, now)["queued"]
+    assert len(top_web_data._run_requests(env.conn, now)) == 1 and ran(env) == 0
+
+
 def queue_up(env, run_id, now):
     """묶음 승인을 눌렀지만 앞 실행이 아직 도는 상태."""
     userrun._slot = userrun._Slot("aaaaaa", time.monotonic())

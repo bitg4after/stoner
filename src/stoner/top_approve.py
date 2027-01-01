@@ -117,7 +117,7 @@ def authenticate(reason: str, *extra: str) -> bool:
 def hides(content: str) -> bool:
     """Top 화면에서 가려 보이는 부분이 있는지 (top_run.view 와 같은 가림)."""
     from stoner import top_run
-    return top_run.mask(content) != content
+    return top_run.masked(content)[1] > 0
 
 
 def _blocked(run_id: str, sha256: str, now: float) -> tuple[object, str | None]:

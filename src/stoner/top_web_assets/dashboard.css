@@ -443,6 +443,7 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .task-ask.settling button { opacity: .5; }
 .run-request pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto; margin: .4rem 0; padding: .6rem; background: var(--sunken); }
 .run-request dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .2rem .8rem; margin: .5rem 0; }
+.run-request .run-masked { border-inline-start: .25rem solid var(--wait); padding-inline-start: .6rem; color: var(--wait-ink); font-weight: 650; }
 .run-request dt { color: var(--muted); }
 .run-request dd { margin: 0; overflow-wrap: anywhere; }
 @media (max-width: 560px) { .run-request dl { grid-template-columns: minmax(0, 1fr); } }
