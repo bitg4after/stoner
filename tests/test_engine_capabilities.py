@@ -91,7 +91,8 @@ def test_disconnected_queue_keeps_the_assigned_herdr_worker_pending(conn, monkey
     calls = []
 
     monkeypatch.setattr(adapters, "codex_queue_outcome", lambda sid, *_: calls.append(sid) or "not_run")
-    monkeypatch.setattr(adapters, "run", lambda *a, **kw: pytest.fail("unexpected terminal input"))
+    reads = (["herdr", "agent", "list"], ["herdr", "pane", "process-info"])
+    monkeypatch.setattr(adapters, "run", lambda args, **kw: None if args[:3] in reads else pytest.fail("unexpected terminal input"))
     for _ in range(2):
         adapters.push(conn, time.time(), panes)
     assert calls == [QUEUE, QUEUE]

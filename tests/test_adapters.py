@@ -103,7 +103,8 @@ def test_herdr_codex_does_not_type_and_only_hook_claims_mail(db, monkeypatch, st
     queued = []
     monkeypatch.setattr(adapters, "herdr_agents", lambda: info)
     monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *args: queued.append(args) or "ok")
-    monkeypatch.setattr(adapters, "run", lambda *a, **kw: pytest.fail("must not type into Herdr"))
+    reads = (["herdr", "agent", "list"], ["herdr", "pane", "process-info"])
+    monkeypatch.setattr(adapters, "run", lambda args, **kw: None if args[:3] in reads else pytest.fail("must not type into Herdr"))
     monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: pytest.fail("must not use an inherited tab"))
     adapters.push(conn, now + 1)
     ingress.nudge(conn, "x1", 1)

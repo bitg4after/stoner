@@ -6,6 +6,13 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- An idle Codex tab opened with `codex` inside herdr now wakes for new messages. Such a tab attaches to the shared Codex daemon, so herdr does not know its session. stoner links the two only when the conversation name in the screen title matches exactly one tab. It types nothing into the tab and sends the request to `codex queue` by conversation ID.
+- When a Codex session in herdr cannot be woken, stoner now shows the actual reason and what to do, instead of always saying "Codex input protected". Reasons include an unconfirmed tab, a running turn, a pending answer, a wake already requested and automatic waking turned off. The no-response alert shows the same reason.
+
+## [0.2.35] - 2027-01-01
+
 ### Added
 
 - Continue an existing Codex or Herdr-managed Claude conversation from a task in Top. Switch chats on the board without losing drafts and read the results in the same pane.

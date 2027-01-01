@@ -174,8 +174,11 @@ def test_adapters_texts_english(conn):
         mailbox.send(conn, kind="handoff", sender="s1", to_type="agent", to_value="codex", body="b", now=2.0)
     results = adapters.push(conn, 3.0, herdr={})
     assert results == [("x1", "session outside herdr → waiting")]
-    results = adapters.push(conn, 3.0, herdr={"x1": {"agent_status": "working"}})
-    assert results == [("x1", "Codex input protected → awaiting hook delivery")]
+    results = adapters.push(conn, 3.0, herdr={"x1": {"agent_status": "working", "pane_id": "p"}})
+    assert results == [("x1", adapters.herdr_codex_text("herdr_status=working", "x1"))] and results[0][1].startswith("busy → ")
+    for code in ("ok", "not_run", "unknown", "wake_terminal_off", "codex_tab_closed", "codex_approval_wait", "codex_busy",
+                 "herdr_unmapped", "codex_no_pending", "codex_wake_requested", "codex_no_waiter", "codex_waiter_expired", "herdr_status=odd"):
+        no_hangul(adapters.herdr_codex_text(code, "x1"))
     with conn:
         conn.execute("UPDATE agent_session SET agent='gemini' WHERE session_id='x1'")
         mailbox.send(conn, kind="handoff", sender="s1", to_type="session", to_value="x1", body="b", now=3.0)
