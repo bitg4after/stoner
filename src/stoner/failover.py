@@ -167,6 +167,8 @@ SETTINGS = {
     "work_close_sec": (1800.0, "--to new 로 띄운 작업 세션이 일을 끝내고 이만큼 활동이 없으면 그 탭을 닫음 (초, 0 이면 안 닫음)"),
 }
 KIND = "failover"                  # watchdog 표의 사건 기록 (ref = 디스패처 세션, 없으면 "-")
+TELL_TRIES = 8                     # 닫은 탭 알림을 채널로 보내다 실패하면 TELL_RETRY_SEC 부터 두 배씩 늘려 이만큼까지 (약 10시간)
+TELL_RETRY_SEC = 300.0
 CLOSED_TAB = "closed-tab"          # watchdog 표: 닫고 아직 안 알린 작업 세션 (ref = 세션, tried = 실어 보낸 정기 보고 요청 ID)
 REOPENED_SEC = 300.0              # 닫고 이만큼 지나도 그 세션의 프로세스가 있으면 사용자가 다시 연 탭 (닫은 직후에는 끝나는 중일 수 있음)
 LEASE_KEY = "failover_lease"       # "<토큰> <만료 시각>"
@@ -558,10 +560,25 @@ def close_done(conn: sqlite3.Connection, ch, now: float, live=None, log=None) ->
     if untold:
         reporter = autonomy.reporting_dispatcher(conn)
         if not reporter or not ingress.is_alive(conn, reporter, live):
-            if _notify(conn, ch, None, t("🧹 끝난 작업 세션 탭 닫음") + "\n" + tab_lines(conn, untold), log):  # 실패하면 다음 회차에 다시
-                with conn:
-                    conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(CLOSED_TAB, sid) for sid in untold])
+            _tell_closed(conn, ch, untold, now, log)
     return closed
+
+
+def _tell_closed(conn: sqlite3.Connection, ch, untold: list[str], now: float, log) -> None:
+    """닫은 탭을 채널로 알리고 기록을 지움. 실패하면 기록을 남기고 간격을 늘려 다시 보냄. TELL_TRIES 번 실패하면 채널로는 그만 보냄
+    (기록은 남아 정기 보고를 받는 dispatcher 가 생기면 거기에 실림)."""
+    tried = {sid: (n, at) for sid, n, at in conn.execute("SELECT ref, attempts, attempt_at FROM watchdog WHERE kind = ?", (CLOSED_TAB,))}
+    due = [sid for sid in untold if (n := tried[sid][0]) < TELL_TRIES
+           and (not n or now - tried[sid][1] >= TELL_RETRY_SEC * 2 ** (n - 1))]
+    if not due:
+        return
+    sent = _notify(conn, ch, None, t("🧹 끝난 작업 세션 탭 닫음") + "\n" + tab_lines(conn, due), log)
+    with conn:
+        if sent:
+            conn.executemany("DELETE FROM watchdog WHERE kind = ? AND ref = ?", [(CLOSED_TAB, sid) for sid in due])
+        else:
+            conn.executemany("UPDATE watchdog SET attempts = attempts + 1, attempt_at = ? WHERE kind = ? AND ref = ?",
+                             [(now, CLOSED_TAB, sid) for sid in due])
 
 
 def _drop_reopened(conn: sqlite3.Connection, untold: list[str], now: float, live) -> list[str]:

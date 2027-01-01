@@ -740,8 +740,9 @@ def test_closed_codex_tab_held_by_the_shared_daemon_is_not_taken_as_reopened(env
     assert failover.untold_tabs(conn, now) == ([WORK] if told else []) and sent == []
 
 
-def test_closed_tab_is_kept_when_the_channel_fails(env, said, monkeypatch):
-    """채널로 보내기가 실패하면 기록을 남겨 다음 회차에 다시 알림."""
+@pytest.mark.parametrize("outage", ["ends", "permanent"])
+def test_closed_tab_is_kept_when_the_channel_fails(env, said, monkeypatch, outage):
+    """채널로 보내기가 실패하면 기록을 남겨 간격을 두고 다시 알림. 계속 실패하면 그만 보냄."""
     from stoner.channels import ChannelError
     real = ingress.notify
     conn, live, _ = _close_with_reports(env, monkeypatch)
@@ -749,22 +750,32 @@ def test_closed_tab_is_kept_when_the_channel_fails(env, said, monkeypatch):
     monkeypatch.setattr(ingress, "default_thread", lambda conn, name: "T1")
     with conn:
         store.set_setting(conn, "autonomy.dispatcher", "normal")
-    sent, broken = [], [True]
+    sent, broken, tries = [], [True], []
 
     class Channel:
         name = "telegram"
 
         def reply(self, thread, text, reply_to=None):
             if broken[0]:
+                tries.append(1)
                 raise ChannelError("down")
             sent.append(text)
-    for n in (1, 2):
-        failover.close_done(conn, Channel(), T0 + WAIT + n * MIN, live, log=lambda *_: None)
-        assert failover.untold_tabs(conn, T0 + WAIT + n * MIN) == [WORK] and sent == []
-    broken[0] = False
-    for n in (3, 4):
-        failover.close_done(conn, Channel(), T0 + WAIT + n * MIN, live, log=lambda *_: None)
-    assert len(sent) == 1 and WORK in sent[0] and failover.untold_tabs(conn, T0 + WAIT + 4 * MIN) == []
+
+    del live.pids[WORK]  # 탭을 닫아 끝난 세션
+
+    def rounds(first, last):
+        for n in range(first, last):
+            failover.close_done(conn, Channel(), T0 + WAIT + n * MIN, live, log=lambda *_: None)
+    if outage == "ends":
+        rounds(1, 4)
+        assert failover.untold_tabs(conn, T0 + WAIT + 4 * MIN) == [WORK] and tries == [1]
+        broken[0] = False
+        rounds(4, 10)
+        assert len(sent) == 1 and WORK in sent[0] and failover.untold_tabs(conn, T0 + WAIT + 10 * MIN) == []
+    else:
+        rounds(1, 2000)
+        assert len(tries) == failover.TELL_TRIES and sent == []
+        assert failover.untold_tabs(conn, T0 + WAIT + 2000 * MIN) == [WORK]  # 정기 보고를 받는 dispatcher 가 생기면 거기에 실림
 
 
 def test_watchdog_closes_worker_after_idle_threshold_and_logs_its_id(env, said, monkeypatch):
