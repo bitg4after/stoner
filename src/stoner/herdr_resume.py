@@ -36,8 +36,8 @@ _EN = {
         "a Codex daemon that stoner did not start has this conversation open, so it is not resumed",
     "권한 확인 없이 돌던 대화를 Codex 데몬이 아직 열고 있어, 확인을 다시 켤 수 있는지 몰라 되살리지 않음":
         "a Codex daemon still has this conversation open without permission prompts and may ignore turning them back on, so it is not resumed",
-    "⚠️ herdr 가 다시 켜졌지만 세션 {name} 을 되살리지 않음: {why}\n이어서 쓰려면: {cmd}":
-        "⚠️ herdr restarted but session {name} was not resumed: {why}\nTo continue it: {cmd}",
+    "⚠️ herdr 가 다시 켜졌지만 세션 {name} 을 되살리지 않음: {why}": "⚠️ herdr restarted but session {name} was not resumed: {why}",
+    "이어서 쓰려면: {cmd}": "To continue it: {cmd}",
     "Codex 데몬이 이 대화를 놓은 뒤에 쓸 것 (다른 화면을 모두 닫고 1분쯤 뒤). 그 전에는 확인 없이 돌 수 있음":
         "Use it after the Codex daemon lets go of this conversation (about a minute after every other view is closed). Before that it may run without prompts",
     "작업 폴더가 없어 되살리지 않음: {cwd}": "its folder is missing, so it is not resumed: {cwd}",
@@ -54,6 +54,10 @@ _OURS = re.compile(r"(?:^|\s)STONER_LAUNCH_ID=")
 
 class NotResumed(ValueError):
     """되살리지 않았고 이어서 쓸 사람이 있을 수 있음 → dispatcher 에 까닭과 여는 명령을 알림."""
+
+
+class StillOpen(NotResumed):
+    """대화가 다른 곳에 열려 있거나 그럴 수 있음 → 여는 명령을 알리면 같은 대화가 둘이 되므로 까닭만 알림."""
 
 _PANE = re.compile(r"(?m)^# pane (\S+)$")
 
@@ -132,7 +136,7 @@ def _codex_running(sid: str, must_ask: bool) -> bool:
     """다른 화면이 이 대화를 열고 있는지. 데몬만 쥐고 있으면 `codex resume` 이 거기에 다시 붙음 → 그래도 되는 때만 False."""
     live, commands = agents._codex_live(), _commands()
     if live is None or commands is None:
-        raise NotResumed(t("이미 실행 중이거나 확인할 수 없어 되살리지 않음"))
+        raise StillOpen(t("이미 실행 중이거나 확인할 수 없어 되살리지 않음"))
     if any(sid in command and _CODEX.search(command) for pid, command in commands if pid != os.getpid()):
         return True
     if not (holder := live.get(sid)):
@@ -147,11 +151,11 @@ def _codex_running(sid: str, must_ask: bool) -> bool:
 
 
 def _wait(running, why: str) -> None:
-    """herdr 가 곧바로 다시 켜지면 옛 프로세스가 아직 끝나는 중일 수 있음."""
+    """running() 이 거짓이 될 때까지. herdr 가 곧바로 다시 켜지면 옛 프로세스가 아직 끝나는 중일 수 있음."""
     until = time.monotonic() + WAIT_SEC
     while running():
         if time.monotonic() >= until:
-            raise NotResumed(why)
+            raise StillOpen(why)
         time.sleep(0.5)
 
 
@@ -170,7 +174,7 @@ def _claimed(conn: sqlite3.Connection, sid: str, pid: int) -> bool:
 
 
 def claim(conn: sqlite3.Connection, sid: str, pid: int) -> None:
-    """이 프로세스가 그 세션을 되살릴 차례를 가짐. 앞서 되살린 프로세스가 끝나는 중이면 기다리고, 계속 살아 있으면 NotResumed."""
+    """이 프로세스가 그 세션을 되살릴 차례를 가짐. 앞서 되살린 프로세스가 끝나는 중이면 기다리고, 계속 살아 있으면 StillOpen."""
     _wait(lambda: not _claimed(conn, sid, pid), t("다른 탭이 이 세션을 되살리고 있거나 이미 되살림"))
 
 
@@ -183,11 +187,30 @@ def _finished(conn, sid: str) -> bool:
             or tasks.unfinished(conn, sid, time.time()):
         return False
     return conn.execute("SELECT 1 FROM assignment WHERE session_id = ?1 UNION ALL SELECT 1 FROM message "
-                        "WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ?1", (sid,)).fetchone() is not None
+                        "WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ?1 "
+                        # 디스패처였다가 역할을 넘기면 끝난 handoff 의 주소가 새 디스패처로 바뀜
+                        "UNION ALL SELECT 1 FROM spawned_work w JOIN message m ON m.id = w.handoff_id WHERE w.session_id = ?1 "
+                        "AND m.state IN ('completed', 'failed', 'declined')", (sid,)).fetchone() is not None
 
 
 def plan(conn: sqlite3.Connection, key: str) -> tuple[str, Path, list[str]]:
-    """(세션 ID, 작업 폴더, 실행할 명령). 되살리면 안 되면 ValueError."""
+    """(세션 ID, 작업 폴더, 실행할 명령). 되살리면 안 되면 ValueError.
+    옛 프로세스를 기다리는 사이에 역할·닫힘·폴더 승인이 바뀔 수 있음 → 열려 있지 않은 것을 본 뒤에 다시 검사해, 그대로일 때만 정함."""
+    found = None
+
+    def unsettled() -> bool:
+        nonlocal found
+        found, (sid, agent, must_ask, pid, started) = _check(conn, key)
+        if _codex_running(sid, must_ask) if agent == "codex" else _claude_running(sid, pid, started):
+            return True
+        before, found = found, _check(conn, key)[0]
+        return found != before
+    _wait(unsettled, t("이미 실행 중이거나 확인할 수 없어 되살리지 않음"))
+    return found
+
+
+def _check(conn: sqlite3.Connection, key: str) -> tuple[tuple[str, Path, list[str]], tuple]:
+    """지금 기록으로 본 (plan 의 결과, 실행 중인지 볼 때 쓸 값). 되살리면 안 되면 ValueError."""
     from stoner import ingress
     sid = store.resolve_session(conn, key)
     worker = True
@@ -216,12 +239,11 @@ def plan(conn: sqlite3.Connection, key: str) -> tuple[str, Path, list[str]]:
         raise ValueError(t("작업 폴더가 없어 되살리지 않음: {cwd}", cwd=cwd or "-"))
     # 디스패처는 늘 엔진의 기본 옵션으로 띄움 (ingress.dispatcher_launch_profile)
     profile, must_ask = _profile(conn, sid, agent, raw, path) if worker else (ingress.LaunchProfile(agent), False)
-    _wait(lambda: _codex_running(sid, must_ask) if agent == "codex" else _claude_running(sid, pid, started),
-          t("이미 실행 중이거나 확인할 수 없어 되살리지 않음"))
-    return sid, path, profile.argv(sid, "", title, absolute=True, worker=worker, resume=True, ask=must_ask)
+    argv = profile.argv(sid, "", title, absolute=True, worker=worker, resume=True, ask=must_ask)
+    return (sid, path, argv), (sid, agent, must_ask, pid, started)
 
 
-def _tell(conn, sid: str, why: str) -> None:
+def _tell(conn, sid: str, refused: NotResumed) -> None:
     from stoner import ingress, lease_failover, tabs
     row = conn.execute("SELECT w.title, w.options, w.cwd, s.agent FROM spawned_work w JOIN agent_session s USING (session_id) "
                        "WHERE w.session_id = ?", (sid,)).fetchone()
@@ -230,9 +252,11 @@ def _tell(conn, sid: str, why: str) -> None:
     if agent == "codex" and _profile(conn, sid, agent, raw, Path(cwd or ""))[1]:  # 그냥 열면 저장된 정책대로 확인 없이 돎
         cmd = (f"codex resume {' '.join(ingress.CODEX_ASK_ARGS)} {sid}\n"
                + t("Codex 데몬이 이 대화를 놓은 뒤에 쓸 것 (다른 화면을 모두 닫고 1분쯤 뒤). 그 전에는 확인 없이 돌 수 있음"))
+    text = t("⚠️ herdr 가 다시 켜졌지만 세션 {name} 을 되살리지 않음: {why}", name=f"{title} ({sid[:8]})" if title else sid[:8], why=refused)
+    if not isinstance(refused, StillOpen):
+        text += "\n" + t("이어서 쓰려면: {cmd}", cmd=cmd)
     with conn:
-        lease_failover._tell_dispatcher(conn, t("⚠️ herdr 가 다시 켜졌지만 세션 {name} 을 되살리지 않음: {why}\n이어서 쓰려면: {cmd}",
-                                                name=f"{title} ({sid[:8]})" if title else sid[:8], why=why, cmd=cmd), time.time())
+        lease_failover._tell_dispatcher(conn, text, time.time())
 
 
 def run(conn: sqlite3.Connection, key: str) -> None:
@@ -247,7 +271,7 @@ def run(conn: sqlite3.Connection, key: str) -> None:
         claim(conn, store.resolve_session(conn, key), os.getpid())
         sid, cwd, argv = plan(conn, key)
     except NotResumed as e:
-        _tell(conn, store.resolve_session(conn, key), str(e))
+        _tell(conn, store.resolve_session(conn, key), e)
         raise
     conn.close()
     begun = ingress.launcher_path(sid)

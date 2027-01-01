@@ -333,19 +333,91 @@ def test_second_restart_waits_for_the_resumed_process_to_end(conn, folder, tab):
     assert len(tab) == 1 and "--resume" in tab[0]
 
 
-@pytest.mark.parametrize("case", ["held", "free"])
-def test_notice_never_offers_a_command_that_brings_the_bypass_back(conn, folder, codex, tab, monkeypatch, case):
+@pytest.mark.parametrize("case", ["held", "finished"])
+def test_notice_never_offers_a_command_that_brings_the_bypass_back(conn, folder, codex, tab, case):
     dispatcher(conn, folder, NEW)
-    worker(conn, folder, "codex", bypass=True)
-    if case == "held":                             # 데몬이 쥠: 놓은 뒤에 쓰라고 적음
+    if case == "held":
+        worker(conn, folder, "codex", bypass=True)
         codex.hold("codex app-server", ours=True)
     else:                                          # 다른 까닭으로 안 살려도 명령은 같음
-        monkeypatch.setattr(herdr_resume, "WAIT_SEC", 0)
-        codex.others.append(f"codex resume {SID}")
+        finished(conn, folder, "codex", bypass=True)
     with pytest.raises(herdr_resume.NotResumed):
         herdr_resume.run(store.connect(), SID)
     body, = told(conn)
     assert f"codex resume {' '.join(ASK)} {SID}" in body and "데몬이 이 대화를 놓은 뒤" in body
+
+
+@pytest.mark.parametrize("case", ["another tab", "still running"])
+def test_notice_has_no_command_while_the_conversation_is_open(conn, folder, tab, monkeypatch, case):
+    """따라 하면 같은 대화가 둘이 됨."""
+    monkeypatch.setattr(herdr_resume, "WAIT_SEC", 0)
+    dispatcher(conn, folder, NEW)
+    worker(conn, folder)
+    if case == "another tab":
+        herdr_resume.claim(conn, SID, os.getppid())
+    else:
+        with conn:
+            conn.execute("UPDATE agent_session SET pid = ? WHERE session_id = ?", (os.getppid(), SID))
+    with pytest.raises(herdr_resume.NotResumed):
+        herdr_resume.run(store.connect(), SID)
+    body, = told(conn)
+    assert SID[:8] in body and "--resume" not in body and tab == []
+
+
+@pytest.mark.parametrize("held_by", ["old process", "claim"])
+@pytest.mark.parametrize("change", ["role", "closed", "approval"])
+def test_what_changed_while_waiting_counts(conn, folder, tab, monkeypatch, change, held_by):
+    """검사를 먼저 하고 10초까지 기다린 뒤 처음 판단대로 실행했음."""
+    if change == "role":
+        dispatcher(conn, folder)
+    else:
+        worker(conn, folder, bypass=True)
+        approve(conn, folder)
+    old = subprocess.Popen(["sleep", "30"])
+    if held_by == "claim":
+        herdr_resume.claim(conn, SID, old.pid)
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = ?, pid_start_id = ?", (old.pid, proc.start_id(old.pid)))
+
+    def meanwhile(_):
+        if old.poll() is not None:
+            return
+        with conn:
+            if change == "role":
+                ingress.assign(conn, NEW, time.time(), spawned=True)
+            elif change == "closed":
+                conn.execute("UPDATE spawned_work SET closed_at = 1")
+            else:
+                store.set_setting(conn, ingress.WORKER_BYPASS, "")
+        old.kill()
+        old.wait()
+    monkeypatch.setattr(herdr_resume.time, "sleep", meanwhile)
+    if change == "approval":
+        herdr_resume.run(store.connect(), SID)
+        assert len(tab) == 1 and "bypassPermissions" not in tab[0]
+    else:
+        with pytest.raises(ValueError, match="디스패처" if change == "role" else "닫은"):
+            herdr_resume.run(store.connect(), SID)
+        assert tab == []
+    assert old.returncode is not None
+
+
+def test_approval_withdrawn_during_the_last_look_at_codex(conn, folder, codex, tab, monkeypatch):
+    """데몬이 쥔 대화를 승인된 것으로 보고 이으려는 순간 승인을 거둠."""
+    worker(conn, folder, "codex", bypass=True)
+    approve(conn, folder)
+    codex.hold("codex app-server", ours=True)
+    real = herdr_resume._codex_running
+
+    def look(sid, must_ask):
+        found = real(sid, must_ask)
+        with conn:
+            store.set_setting(conn, ingress.WORKER_BYPASS, "")
+        return found
+    monkeypatch.setattr(herdr_resume, "_codex_running", look)
+    with pytest.raises(herdr_resume.NotResumed):
+        herdr_resume.run(store.connect(), SID)
+    assert tab == []
 
 
 @pytest.mark.parametrize("role", ["dispatcher", "goal:x"])
@@ -358,8 +430,22 @@ def test_role_holder_returns_even_if_its_handoffs_are_finished(conn, folder, rol
     assert "--resume" in argv(conn)
 
 
-def finished(conn, folder):
-    worker(conn, folder)
+def test_replaced_dispatcher_with_finished_work_stays_closed(conn, folder):
+    """역할을 넘기면 끝난 handoff 의 주소도 새 디스패처로 바뀌어, 맡은 일이 있었다는 흔적이 메시지에 안 남음."""
+    finished(conn, folder)
+    with conn:
+        conn.execute("UPDATE spawned_work SET handoff_id = (SELECT id FROM message WHERE kind = 'handoff')")
+        store.insert_session(conn, NEW, "claude", "1", ["herdr"], str(folder), None, time.time())
+        ingress.assign(conn, SID, time.time())
+    assert "--resume" in argv(conn)
+    with conn:
+        ingress.assign(conn, NEW, time.time())
+    with pytest.raises(ValueError, match="끝난"):
+        argv(conn)
+
+
+def finished(conn, folder, engine="claude", **options):
+    worker(conn, folder, engine, **options)
     with conn:
         mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=SID, body="일", now=time.time())
         conn.execute("UPDATE message SET state = 'completed' WHERE id = ?", (mid,))
