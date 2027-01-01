@@ -1000,7 +1000,7 @@ def _run_requests(conn, now):
     out of the lists, because the ledger's copy of them is unverified text. A connected browser can open one and deny it (top_run)."""
     return conn.execute(
         "SELECT 'run', id, requester, COALESCE(announced_at, created_at), expires_at FROM user_run "
-        "WHERE state = 'announced' AND expires_at > ? UNION ALL "
+        "WHERE state = 'announced' AND approved_at IS NULL AND expires_at > ? UNION ALL "  # 승인하고 차례를 기다리는 것은 답할 일이 아님
         "SELECT 'operation', id, requester, created_at, expires_at FROM operation_request "
         "WHERE state = 'presented' AND expires_at > ? ORDER BY 4, 2", (now, now)).fetchall()
 

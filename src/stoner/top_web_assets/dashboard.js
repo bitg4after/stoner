@@ -2647,6 +2647,28 @@ function askPanel(row) {
   return box;
 }
 
+// Two separate presses. A double-click or a held key is one press: it only starts the wait again.
+function pressTwice(button, label, sure, act) {
+  let armed, pressed = 0;
+  const disarm = () => {
+    clearTimeout(armed);
+    armed = undefined;
+    button.textContent = label;
+  };
+  button.onclick = () => {
+    const quick = performance.now() - pressed < 600;
+    pressed = performance.now();
+    if (!armed || quick) {
+      clearTimeout(armed);
+      button.textContent = sure;
+      armed = setTimeout(disarm, 5000);
+      return;
+    }
+    disarm();
+    act();
+  };
+}
+
 // A script that waits for approval: read on demand, and denied with two presses. Nothing here can approve it.
 function runRequest(ask, denied) {
   const box = node("div"), details = node("details"), body = node("div"), actions = node("div"), status = node("span");
@@ -2658,12 +2680,6 @@ function runRequest(ask, denied) {
   deny.type = "button";
   deny.className = "approval-deny";
   status.setAttribute("role", "status");
-  let armed;
-  const disarm = () => {
-    clearTimeout(armed);
-    armed = undefined;
-    deny.textContent = words().runDeny;
-  };
   details.ontoggle = async () => {
     if (!details.open) return;
     body.replaceChildren(node("p", "…"));
@@ -2696,13 +2712,7 @@ function runRequest(ask, denied) {
       body.replaceChildren(node("p", words().offline));
     }
   };
-  deny.onclick = async () => {
-    if (!armed) {
-      deny.textContent = words().runDenySure;
-      armed = setTimeout(disarm, 5000);
-      return;
-    }
-    disarm();
+  pressTwice(deny, words().runDeny, words().runDenySure, async () => {
     deny.disabled = true;
     status.textContent = words().saving;
     try {
@@ -2715,7 +2725,7 @@ function runRequest(ask, denied) {
       status.textContent = words().offline;
     }
     deny.disabled = false;
-  };
+  });
   actions.append(deny, status);
   box.append(details, actions);
   return box;

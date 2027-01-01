@@ -1,14 +1,17 @@
 """Top 에서 기다리는 실행 요청 보기·거부 (top_run)."""
 import json
+import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from stoner import store, top, top_run, top_web_write, userrun
+from stoner import batch, store, top, top_run, top_web_data, top_web_write, userrun
 from tests.test_top_web import browser_api, dispatcher_page, seeded  # noqa: F401
-from tests.test_userrun import _fresh_listen, announce, env, execute, quiet, ran, register, row, script, told, type_code  # noqa: F401
+from tests.test_userrun import (  # noqa: F401
+    OWNER, _fresh_listen, announce, env, execute, group, quiet, ran, register, row, script, told, type_code, wait_for)
 
 X = ord("x")
 
@@ -26,7 +29,10 @@ def app_on(run_id, monkeypatch, now=None):
 
 
 def press(app, *keys):
+    """따로 누른 것: 누르고 있는 것으로 보이지 않게 앞 누름을 조금 전으로 돌림."""
     for key in keys:
+        if app.run_deny:
+            app.run_deny = app.run_deny[0], app.run_deny[1] - 1
         app.handle(key, 20)
 
 
@@ -85,6 +91,49 @@ def test_view_never_has_the_code_and_masks_secrets(env):
     assert code not in json.dumps(shown, ensure_ascii=False).replace(shown["sha256"], "")
 
 
+@pytest.mark.parametrize("kind", ["OPENSSH ", "RSA ", ""])
+def test_private_key_block_is_masked(env, kind):
+    body = f"cat > k <<'EOF'\n-----BEGIN {kind}PRIVATE KEY-----\nTOPSECRETKEYBODY\n-----END {kind}PRIVATE KEY-----\nEOF\necho after\n"
+    now = time.time()
+    shown = top_run.view(env.conn, register(env, script(env, body=body), now=now), now)
+    assert shown["masked"] and "TOPSECRET" not in json.dumps(shown) and "echo after" in shown["content"]
+
+
+def queue_up(env, run_id, now):
+    """묶음 승인을 눌렀지만 앞 실행이 아직 도는 상태."""
+    userrun._slot = userrun._Slot("aaaaaa", time.monotonic())
+    with env.conn:
+        return batch._run(env.conn, group(5, ""), userrun.load(env.conn)[0], SimpleNamespace(id="c1"), SimpleNamespace(ref=run_id),
+                          f"telegram:{OWNER}", now)
+
+
+def test_approved_request_that_waits_its_turn_is_not_shown_as_waiting(env, monkeypatch):
+    now = time.time()
+    run_id = register(env, script(env), now=now)
+    announce(env, now)
+    assert len(top_web_data._run_requests(env.conn, now)) == 1
+    assert "줄 섬" in queue_up(env, run_id, now)
+    item, = frame_rows(env, now)
+    assert "승인됨 · 차례 대기" in item.text and "만료" not in item.text
+    assert not top_web_data._run_requests(env.conn, now)  # nothing to answer
+    app = app_on(run_id, monkeypatch)
+    assert "승인됨 · 차례 대기" in app.detail[1][0].text
+    press(app, X)
+    assert "이미 승인한 요청" in app.message and row(env, run_id)["state"] == "announced"
+    userrun._slot = None
+    batch._advance(env.conn, env.ch, now, quiet)
+    assert wait_for(lambda: userrun._slot is None) and row(env, run_id)["state"] == "done" and ran(env) == 1
+
+
+def test_request_denied_just_before_it_queues_does_not_queue(env):
+    now = time.time()
+    run_id = register(env, script(env), now=now)
+    announce(env, now)
+    with env.conn:  # as another process would: listen still holds the pin
+        env.conn.execute("UPDATE user_run SET state = 'canceled' WHERE id = ?", (run_id,))
+    assert queue_up(env, run_id, now).startswith("⏭") and run_id not in batch.queued()
+
+
 def test_view_reads_only(env):
     now = time.time()
     run_id = register(env, script(env), now=now)
@@ -129,6 +178,37 @@ def test_second_press_after_a_while_starts_over(env, monkeypatch):
     app.run_deny = run_id, time.time() - top_run.CONFIRM_SEC - 1
     press(app, X)
     assert row(env, run_id)["state"] == "requested"
+
+
+def test_holding_the_key_is_one_press(env, monkeypatch):
+    run_id = register(env, script(env), now=time.time())
+    app = app_on(run_id, monkeypatch)
+    for _ in range(40):
+        app.handle(X, 20)
+    assert row(env, run_id)["state"] == "requested"
+
+
+def test_busy_database_does_not_close_the_screen(env, monkeypatch):
+    run_id = register(env, script(env), now=time.time())
+    app = app_on(run_id, monkeypatch)
+    def locked(*_):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(top_run, "deny", locked)
+    press(app, X, X)
+    assert "바빠" in app.message and row(env, run_id)["state"] == "requested"
+
+
+def test_denied_while_the_code_is_being_posted_says_where(env, monkeypatch):
+    now = time.time()
+    run_id = register(env, script(env), now=now)
+    send = env.ch.send_document
+    def denied_meanwhile(*args, **kw):
+        with env.conn:
+            assert top_run.deny(env.conn, run_id, now, "top")
+        return send(*args, **kw)
+    monkeypatch.setattr(env.ch, "send_document", denied_meanwhile)
+    userrun.flush(env.conn, env.ch, now, log=quiet)
+    assert any("Top 에서 거부" in text for _, _, text in env.ch.edits) and run_id not in userrun._pins
 
 
 def test_channel_post_takes_no_text_from_the_record(env):
@@ -252,6 +332,10 @@ def test_page_shows_the_script_and_denies_with_two_presses(waiting_run, dispatch
     deny.click()
     expect(deny).to_have_text("Press again to deny")
     assert state(conn, run_id) == "announced"
+    deny.dblclick()  # right after the first: still one press
+    expect(deny).to_have_text("Press again to deny")
+    assert state(conn, run_id) == "announced"
+    page.wait_for_timeout(700)
     deny.click()
     expect(page.locator(f'#rows [data-id="run:{run_id}"]')).to_have_count(0)
     assert state(conn, run_id) == "canceled"
