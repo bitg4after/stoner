@@ -2215,18 +2215,25 @@ def test_a_reassigned_handoff_never_has_a_scope_but_keeps_the_refs(conn, scope, 
     assert conn.execute("SELECT COUNT(*) FROM task").fetchone() == (1,)
 
 
-@pytest.mark.parametrize("scope", [(), ("push",)])
-def test_dispatcher_is_told_that_the_scope_was_left_behind(conn, scope):
+@pytest.mark.parametrize("lang, check, blank", [("ko", "불확실하면 사용자에게 물을 것", "<확인한 범위>"),
+                                                ("en", "ask the user if unsure", "<the scope you confirmed>")])
+@pytest.mark.parametrize("scope", [(), ("push",), ("push", "pr")])
+def test_dispatcher_is_told_that_the_scope_was_left_behind(conn, scope, lang, check, blank):
+    """The command has no scope filled in: copied as it is, it must not approve more than the user did."""
+    from stoner import i18n
     tid, _, _ = _scoped(conn, scope)
     enable(conn)
     with conn:
         store.set_setting(conn, lease_failover.APPROVED_AT, repr(NOW - 5000))
         conn.execute("UPDATE agent_session SET last_seen_at = ?, ended_at = ? WHERE session_id = ?", (NOW, NOW, WORK))
     fake = FakeAdapter(alive=(DISP,))
-    fake.check(conn, NOW + 20)
+    with i18n.using_language(lang):
+        fake.check(conn, NOW + 20)
     new, = fake.launched
     note, = [b for b in events_to(conn, DISP) if b.startswith("🔁")]
-    assert (f"--to session:{new} --follow-up {tid} --scope" in note) is bool(scope)
+    command = f"--to session:{new} --follow-up {tid} --scope {blank} --ref"
+    assert (command in note) is (check in note) is bool(scope)
+    assert "push" not in note and (not scope or note.index(check) < note.index(command))
 
 
 def test_follow_up_is_quoted(conn):

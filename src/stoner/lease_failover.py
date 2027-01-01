@@ -96,9 +96,10 @@ _EN = {
         "that work. There is nothing else to do here, so the tab can be closed.",
     "할 일 #{id}: 이어받으려고 띄운 세션 {sid} 은 필요 없어짐 → 그 탭을 닫을 것":
         "task #{id}: the session {sid} that was started to take it over is no longer needed → close its tab",
-    "승인 범위는 이어받지 않음. 필요하면 다시 주기: stoner send --kind handoff --to session:{sid} --follow-up {id} --scope push,pr --ref '#<사용자 원문>'":
-        "its approval scope was not carried over. To give it again: stoner send --kind handoff --to session:{sid} --follow-up {id} "
-        "--scope push,pr --ref '#<the user's message>'",
+    "승인 범위는 이어받지 않음. 이전 담당에게 범위가 바뀌었을 수 있음. 사용자 원문과 뒤에 온 말을 확인하고, 불확실하면 사용자에게 물을 것. 다시 주기: stoner send --kind handoff --to session:{sid} --follow-up {id} --scope <확인한 범위> --ref '#<사용자 원문>'":
+        "its approval scope was not carried over. It may have been changed with the previous session. Check the user's message and what "
+        "came after it, and ask the user if unsure. To give it again: stoner send --kind handoff --to session:{sid} --follow-up {id} "
+        "--scope <the scope you confirmed> --ref '#<the user's message>'",
     "이전 배정의 엔진을 확인할 수 없음": "could not identify the previous assignment's engine",
     "{engine} 실행 파일을 찾을 수 없음": "{engine} executable was not found",
     "보호 중인 요청은 Claude 세션에만 넘길 수 있음": "guarded requests can only be handed off to a Claude session",
@@ -708,7 +709,7 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
     text = t("🔁 할 일 #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} 새 세션 {new}", id=task_id, old=epoch,
              owner=owner[:8], why=t("기동 확인"), epoch=new_epoch, new=session_id[:8])
     if assignment.scope_left_behind(conn, task_id):
-        text += "\n" + t("승인 범위는 이어받지 않음. 필요하면 다시 주기: stoner send --kind handoff --to session:{sid} --follow-up {id} --scope push,pr --ref '#<사용자 원문>'",
+        text += "\n" + t("승인 범위는 이어받지 않음. 이전 담당에게 범위가 바뀌었을 수 있음. 사용자 원문과 뒤에 온 말을 확인하고, 불확실하면 사용자에게 물을 것. 다시 주기: stoner send --kind handoff --to session:{sid} --follow-up {id} --scope <확인한 범위> --ref '#<사용자 원문>'",
                          sid=session_id, id=task_id)
     _tell_dispatcher(conn, text, now)
     return True
