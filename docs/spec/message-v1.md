@@ -67,9 +67,14 @@ Claude dispatcher의 Stop 대기자만 단순 경과를 묶는다. 현재 배정
 | `claude-rewake` | Claude | 가능 | Stop hook(`asyncRewake`)의 대기자(`stoner hook-wait claude`, 설치돼 있으면 같은 동작의 Rust `stoner-wait`)가 우편함을 보다가 깨울 메시지가 오면 exit 2 → 쉬는 세션이 깨어남. 새 프롬프트·세션 종료 시 대기 종료. 최대 7일 |
 | `codex-queue` | Codex | 가능 | Stop hook 이 쉬는 중으로 기록(대기자 칸, 최대 7일)한 세션에 `codex queue --thread <id> --resume` 로 **고정 문구 알림**을 넣음. Codex 데몬이 열린 화면이 있으면 거기서, 없으면 데몬에서 새 턴을 시작 (턴 중이면 끝난 뒤). 터미널·tty 를 찾지 않음. 단, stoner 가 탭을 닫았고 다시 열리지 않은 것이 확인된 작업 세션(`codextab.closed`)은 보이지 않게 돌다 권한 확인에서 멈추므로 깨우지 않고 보낸 쪽에 알림. 새 프롬프트·전달 시 대기 종료 |
 | `cmux-paste` | cmux 안의 쉬는 Codex 워커 | 가능 | [watchdog](watchdog-v1.md)가 프로세스·tty와 빈 에이전트 입력창을 확인하고 고정 안내를 제출. 실제 메시지는 다음 hook이 가져감 |
-| `herdr-prompt` | herdr 안의 Claude 외 에이전트 (Codex 등) | 가능 | herdr 가 idle 로 보는 pane 에만 **고정 문구 알림**("`stoner inbox --session <id>` 로 확인")을 입력. 다른 에이전트가 쓴 본문을 사용자 프롬프트로 넣지 않음 |
+| `herdr-prompt` | herdr 안의 Claude·Codex 외 에이전트 | 가능 | herdr 가 idle 로 보는 pane 에만 **고정 문구 알림**("`stoner inbox --session <id>` 로 확인")을 입력. 다른 에이전트가 쓴 본문을 사용자 프롬프트로 넣지 않음 |
 | `claude-inbox` | Claude | 가능 | 보류. 세션 inbox 소켓의 본문 형식이 공개 계약이 아님 (인증 줄만 문서화) |
 | `claude-channel` | Claude | 가능 | 보류. 조직 설정에서 Channels 를 켜야 하고, 직접 만든 서버는 개발용 플래그 필요 |
+
+herdr 안의 Codex 는 pane 에 입력하지 않고 `codex-queue` 로만 깨움. herdr 가 쉬는 중(idle·done)으로 보는 pane 이 확인돼야 함. `codex` 로 연 화면은
+공용 데몬에 붙어 herdr 가 세션 ID 를 모르므로, 화면 제목 `<대화 이름> | <프로젝트>` 가 그 대화 하나·pane 하나와 정확히 맞을 때만 연결함
+(이름이 잘렸거나 겹치면 연결하지 않음). 이 연결은 깨우기 판정에만 쓰고 키를 입력할 pane 을 고르는 데는 쓰지 않음.
+못 깨우면 이유 코드(`herdr_unmapped`·`herdr_status=<값>`·`codex_wake_requested` 등, `adapters.herdr_codex_block`)를 깨우기 기록에 남기고 이유와 할 일을 표시함.
 
 `herdr-prompt` 는 `stoner send`·`stoner sync`·`stoner deliver` 실행 때 시도. herdr 가 아니거나 상대가 작업 중이면 대기.
 

@@ -52,7 +52,23 @@ _EN = {
         "It may not have started the work. Tell it again to start, or hand the work to another session.",
     "Codex 깨우기 요청 → hook 수신 대기": "Codex wake requested → awaiting hook delivery",
     "닫힌 Codex 탭 → 깨우지 않음": "closed Codex tab → not woken",
-    "Codex 입력 보호 → hook 수신 대기": "Codex input protected → awaiting hook delivery",
+    "자동 깨우기가 꺼져 있음 → 켜기: stoner config set wake_terminal on":
+        "automatic waking is off → turn it on: stoner config set wake_terminal on",
+    "Codex 가 답을 기다림 → 그 탭에서 답하면 받음": "Codex is waiting for an answer → delivered once you answer in that tab",
+    "작업 중 → 다음 도구 호출이나 턴 끝에 받음 (이미 멈췄으면 그 탭에 한 번 입력)":
+        "busy → delivered at the next tool call or turn end (if it already stopped, type once in that tab)",
+    "이 대화를 보여 주는 herdr 탭을 확인하지 못해 깨우지 않음 → 그 탭에 한 번 입력하면 받음 (탭이 없으면: codex resume {sid})":
+        "not woken: could not confirm which herdr tab shows this conversation → type once in that tab to receive it "
+        "(no tab: codex resume {sid})",
+    "이미 깨우기를 요청함 → 계속 안 받으면 그 탭에 한 번 입력":
+        "wake already requested → if it is still not received, type once in that tab",
+    "턴이 끝난 기록이 없어 깨우지 않음 → 그 탭에 한 번 입력하면 받음":
+        "not woken: no record that its turn ended → type once in that tab to receive it",
+    "쉰 지 오래돼 자동으로 못 깨움 → 그 탭에 한 번 입력하면 받음":
+        "idle too long to wake automatically → type once in that tab to receive it",
+    "codex queue 를 실행하지 못함 → 다음 차례에 다시 시도": "could not run codex queue → retried next round",
+    "깨우기 결과를 확인하지 못함 → 계속 안 받으면 그 탭에 한 번 입력":
+        "wake result unconfirmed → if it is still not received, type once in that tab",
     "herdr 밖 세션 → 대기": "session outside herdr → waiting",
     "작업 중 → 턴 끝에 codex queue 로 전달": "busy → delivered via codex queue at turn end",
     "[stoner 자동 전달 — 작업 세션이 회신 대신 터미널에 질문을 남기고 턴을 끝냄] 답은 이 메시지에 --reply\n\n{question}":
@@ -189,14 +205,18 @@ def stop_waiter(conn: sqlite3.Connection, session_id: str) -> None:
 
 # ---------- herdr-prompt ----------
 
+def _herdr_list() -> list[dict]:
+    out = run(["herdr", "agent", "list"], timeout=5)
+    try:
+        return json.loads(out)["result"]["agents"] if out else []
+    except (json.JSONDecodeError, KeyError):
+        return []
+
+
 def herdr_agents() -> dict[str, dict]:
     """세션 ID → herdr 에이전트 정보. herdr 가 없거나 실패하면 빈 값."""
-    out = run(["herdr", "agent", "list"], timeout=5)
-    if not out:
-        return {}
-    try:
-        agents = json.loads(out)["result"]["agents"]
-    except (json.JSONDecodeError, KeyError):
+    agents = _herdr_list()
+    if not agents:
         return {}
     found = {a["agent_session"]["value"]: a for a in agents if a.get("agent_session", {}).get("value")}
     conn = store.connect()
@@ -235,6 +255,33 @@ def _herdr_pane_session(conn, pane_id: str) -> str | None:
         if row:
             return row[0]
     return None
+
+
+def _herdr_codex_by_title(conn, sid: str) -> dict | None:
+    """공용 데몬에 붙은 Codex 화면(`codex` 로 연 탭)의 herdr 정보. 하나로 확실하지 않으면 None.
+    hook 이 데몬에서 돌아 herdr 는 세션 ID 를 모르고 기록된 pid 도 데몬 것 → 화면 제목 `<대화 이름> | <프로젝트>` 로 찾음.
+    대화 이름과 pane 이 각각 하나뿐이고, 프로젝트가 세션 폴더에 있고, 다른 세션의 pane 으로 알려지지 않았을 때만.
+    깨우기 판정에만 씀: 알림은 대화 ID 로 큐에 넣음. 키를 입력할 pane 을 고르는 herdr_agents 에는 넣지 않음."""
+    from stoner import titles
+    names = titles._codex_titles()
+    name = names.get(sid)
+    if not name or list(names.values()).count(name) != 1:
+        return None
+    row = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    folders = [x for x in ((row and row[0]) or "").split(os.sep) if x]
+
+    def shows(title: str) -> bool:
+        shown, sep, project = title.rpartition(" | ")
+        if not sep or shown != name:
+            return False
+        cut = project.removesuffix("...")  # 긴 프로젝트 이름은 Codex 가 잘라서 보여 줌
+        return any(f == project or cut and cut != project and f.startswith(cut) for f in folders)
+
+    panes = [a for a in _herdr_list() if a.get("agent") == "codex" and shows(a.get("terminal_title_stripped") or "")]
+    if len(panes) != 1 or not panes[0].get("pane_id") or (panes[0].get("agent_session") or {}).get("value") \
+            or _herdr_pane_session(conn, panes[0]["pane_id"]):
+        return None
+    return panes[0]
 
 
 def herdr_notice(session_id: str, count: int, handoffs: int = 0, assigned: int = 0, others: bool = True,
@@ -550,22 +597,71 @@ def codex_queue_outcome(session_id: str, text: str, cwd: str | None = None) -> s
     return run_outcome(args, timeout=30)
 
 
+def herdr_codex_block(conn, sid: str, info: dict | None, now: float) -> str | None:
+    """herdr 안의 Codex 를 지금 깨울 수 없는 이유 코드 (깨울 수 있으면 None). 글은 herdr_codex_text. 읽기만 함."""
+    from stoner import codextab, watchdog
+    if not watchdog.terminal_on(conn):
+        return "wake_terminal_off"
+    if codextab.closed(conn, sid):  # 데몬이 이은 대화는 herdr 가 엉뚱한 pane 의 쉬는 세션으로 보임
+        return "codex_tab_closed"
+    if watchdog.codex_approval_wait(conn, sid):
+        return "codex_approval_wait"
+    waiter, until, prompted = conn.execute(
+        "SELECT waiter_token, waiter_until, last_prompt_at FROM agent_session WHERE session_id = ?",
+        (sid,)).fetchone() or (None, None, None)
+    if not waiter and until and until > now:  # wake_herdr_codex 는 token 만 비움 (프롬프트·종료는 둘 다 비움)
+        return "codex_wake_requested"
+    info = info or _herdr_codex_by_title(conn, sid)
+    if not info or not info.get("pane_id"):
+        return "codex_busy" if not waiter and prompted else "herdr_unmapped"
+    if info.get("agent_status") not in ("idle", "done"):
+        return f"herdr_status={info.get('agent_status')}"
+    if not codex_waiting("codex", waiter, until, now):
+        return "codex_waiter_expired" if waiter else "codex_no_waiter"
+    return None
+
+
+def herdr_codex_text(code: str, sid: str) -> str:
+    """wake_herdr_codex 결과·이유 코드 → 사용자에게 보일 글 (이유 → 할 일)."""
+    match code:
+        case "ok":
+            return t("Codex 깨우기 요청 → hook 수신 대기")
+        case "not_run":
+            return t("codex queue 를 실행하지 못함 → 다음 차례에 다시 시도")
+        case "unknown":
+            return t("깨우기 결과를 확인하지 못함 → 계속 안 받으면 그 탭에 한 번 입력")
+        case "wake_terminal_off":
+            return t("자동 깨우기가 꺼져 있음 → 켜기: stoner config set wake_terminal on")
+        case "codex_tab_closed":
+            return t("닫힌 Codex 탭 → 깨우지 않음")
+        case "codex_approval_wait" | "herdr_status=blocked":
+            return t("Codex 가 답을 기다림 → 그 탭에서 답하면 받음")
+        case "codex_busy" | "herdr_status=working":
+            return t("작업 중 → 다음 도구 호출이나 턴 끝에 받음 (이미 멈췄으면 그 탭에 한 번 입력)")
+        case "herdr_unmapped":
+            return t("이 대화를 보여 주는 herdr 탭을 확인하지 못해 깨우지 않음 → 그 탭에 한 번 입력하면 받음 "
+                     "(탭이 없으면: codex resume {sid})", sid=sid)
+        case "codex_wake_requested":
+            return t("이미 깨우기를 요청함 → 계속 안 받으면 그 탭에 한 번 입력")
+        case "codex_no_waiter":
+            return t("턴이 끝난 기록이 없어 깨우지 않음 → 그 탭에 한 번 입력하면 받음")
+        case "codex_waiter_expired":
+            return t("쉰 지 오래돼 자동으로 못 깨움 → 그 탭에 한 번 입력하면 받음")
+    return t("{status} 상태 → 대기", status=code.removeprefix("herdr_status="))
+
+
 def wake_herdr_codex(conn, sid: str, info: dict | None, now: float, ids=None) -> str:
     """Herdr idle/done은 초안이 없다는 증명이 아님. Stop 한 번에 큐 알림 한 번만 요청함.
 
     큐 접수는 본문 수신이 아니므로 delivery는 hook 또는 inbox가 직접 가져갈 때만 기록함.
+    결과: 큐를 불렀으면 ok · not_run · unknown, 부르지 않았으면 herdr_codex_block 의 이유 코드.
     """
-    from stoner import codextab, watchdog
-    if not info or not info.get("pane_id") or info.get("agent_status") not in ("idle", "done"):
-        return "wait"
-    if codextab.closed(conn, sid):  # 데몬이 이은 대화는 herdr 가 엉뚱한 pane 의 쉬는 세션으로 보임
-        return "wait"
-    if not watchdog.terminal_on(conn) or watchdog.codex_approval_wait(conn, sid):
-        return "wait"
+    if code := herdr_codex_block(conn, sid, info, now):
+        return code
     pending = [m for m in mailbox.pending_for(conn, sid, now)
                if mailbox.wake_eligible(m) and (ids is None or m.id in ids)]
     if not pending:
-        return "wait"
+        return "codex_wake_requested"  # 판정하는 사이 다른 경로가 전달함
     # push·watchdog·dispatcher 재촉이 겹쳐도 한 곳만 대기자를 가져감. 외부 명령 중 쓰기 잠금 금지.
     with conn:
         row = conn.execute(
@@ -573,7 +669,7 @@ def wake_herdr_codex(conn, sid: str, info: dict | None, now: float, ids=None) ->
             "AND ended_at IS NULL AND waiter_token = ? AND waiter_until > ? RETURNING start_cwd, waiter_until",
             (sid, CODEX_WAITER, now)).fetchone()
     if not row:
-        return "wait"
+        return "codex_wake_requested"
     result = codex_queue_outcome(sid, pending_notice(conn, sid, pending), row[0])
     if result == "not_run":
         # 프롬프트 입력·종료가 waiter_until도 지웠으면 옛 대기자를 되살리지 않음.
@@ -831,12 +927,11 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, hol
             if watchdog.codex_cmux_write_pending(conn, sid, (m.id for m in pending)):
                 results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
                 continue
-        if in_herdr and not watchdog.terminal_on(conn):
+        if in_herdr and agent != "codex" and not watchdog.terminal_on(conn):
             continue
         if in_herdr and agent == "codex":
             result = wake_herdr_codex(conn, sid, herdr_list().get(sid), now, {m.id for m in pending})
-            results.append((sid, t("Codex 깨우기 요청 → hook 수신 대기" if result == "ok"
-                                   else "Codex 입력 보호 → hook 수신 대기")))
+            results.append((sid, herdr_codex_text(result, sid)))
             continue
         if idle_queue:
             # Queue acceptance does not start a turn in every interactive Codex tab.
