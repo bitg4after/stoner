@@ -19,7 +19,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - `stoner top`, the task list and `stoner status` no longer read every message for each task to find its last reply. With 16,000 messages a refresh of `stoner top` took about 3 seconds of CPU and now takes about 0.1.
-- A worker launched in herdr that never starts is started once more in cmux, with the same session ID and task, so a late herdr tab cannot do the work twice. This happens at once when herdr is off or refuses the tab, and after 30 seconds (`watchdog_launch_sec`, 0 turns this check off) when the launch reported success but nothing ran. If cmux fails too, the dispatcher is woken with both reasons.
+- A worker launched in herdr that never starts is started once more in cmux, with the same session ID and task, so a late herdr tab cannot do the work twice. This happens at once when herdr is off or refuses the tab, and after 30 seconds (`watchdog_launch_sec`, 0 turns this check off) when the launch reported success but nothing ran. A worker that began and ended within 30 seconds is started again too. One that ran longer may have done work, so the dispatcher is only told. If cmux fails too, the dispatcher is woken with both reasons.
 - `/pending` no longer lists a Codex approval that has no tab to answer it in as "respond in the Codex prompt". When the tab is confirmed to be gone, a finished session is left out, and a session with unfinished work shows "no open tab" with the handoffs to reassign.
 - When the code for a risky action in the approval conversation has expired and the prompt is still open, `/pending` sends a new code. Lines that can only be answered at the computer name the tab.
 

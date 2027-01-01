@@ -102,9 +102,9 @@ def test_running_agent_without_a_record_is_left_alone(box):
     finally:
         agent.kill()
         agent.wait()
-    assert launchcheck.check(conn, now + 50) == []  # 그 뒤 herdr 서버가 죽어 함께 끝남
+    alert, = launchcheck.check(conn, now + 50)  # 그 뒤 herdr 서버가 죽어 함께 끝남: 얼마나 일했는지 모르므로 알리기만
     settle(sid)
-    assert starts(ran) == 1 and "시작하다 끝남" in launchcheck.reason(conn, sid)
+    assert "기록 없이 끝남" in alert.text and starts(ran) == 0 and launchcheck.reason(conn, sid) == ""
 
 
 def test_both_tools_failing_wakes_the_dispatcher_once(box):
@@ -273,3 +273,60 @@ def test_reassignment_reports_when_the_second_tool_fails_too(box, monkeypatch):
         launchcheck.record(conn, "launch", "herdr off", time.time())
     monkeypatch.setattr(ingress, "launch_error", lambda sid, wait=0.0, keep=False: None if keep else "cmux off")
     assert lease_failover._launch_error(conn, "launch", time.time()) == "cmux off"
+
+
+@pytest.mark.parametrize("ran_for, again", [(5, True), (40, False), (3000, False)])
+def test_only_a_worker_that_ended_at_once_is_started_again(box, ran_for, again):
+    """hook 기록 없이 일하고 끝난 Codex 를 '시작하다 끝남' 으로 보고 cmux 에 다시 띄워서, 같은 일을 두 번 했음."""
+    conn, tool, ran = box
+    tool("codex", f"echo work >> {ran}")
+    tool("herdr", RUNS)
+    tool("cmux", CMUX_RUNS)
+    now = time.time()
+    mid, _ = ingress.handoff_new(conn, "disp", "", "일", now, sender_verified=True, engine="codex")
+    sid, = conn.execute("SELECT to_value FROM message WHERE id = ?", (mid,)).fetchone()
+    settle(sid)
+    assert launchcheck.state(sid)[0] == "ended"
+    alerts = launchcheck.check(conn, now + ran_for)
+    settle(sid)
+    assert ran.read_text().split() == ["work"] * (2 if again else 1)
+    if not again:
+        assert [a.message_id for a in alerts] == [mid] and "일을 했을 수 있어" in alerts[0].text
+        assert "supersedes" in events(conn)[-1]
+        assert launchcheck.check(conn, now + ran_for + 5) == [] and unstarted.find(conn, now + ran_for + 200, untold=True) == []  # 한 번만
+
+
+def test_replacement_that_ran_for_a_while_is_reported_and_left_to_its_launch_window(box):
+    """재배정으로 띄운 세션도 같음: 시도를 바로 끝내면 곧 새 세션이 같은 일을 또 함."""
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_RUNS)
+    now = time.time()
+    mid, owner, _ = hand(conn, now)
+    with conn:
+        store.insert_session(conn, owner, "claude", None, "", "/tmp", 1, now)
+    task, epoch = conn.execute("SELECT task_id, epoch FROM assignment WHERE handoff_id = ?", (mid,)).fetchone()
+    seen, lease = conn.execute("SELECT s.last_seen_at, a.lease_until_active_tick FROM agent_session s JOIN assignment a USING (session_id) "
+                               "WHERE s.session_id = ?", (owner,)).fetchone()
+    lease_failover.replace(conn, task, epoch, now, launch=None, reason="x", expect=(owner, seen, lease))
+    attempt = conn.execute("SELECT launch_id, attempts, retry_at FROM assignment_launch_attempt").fetchone()
+    settle(attempt[0])
+    subprocess.run(["sh", str(ingress.launcher_path(attempt[0]))], check=True)
+    launchcheck.check(conn, now + 300)
+    settle(attempt[0])
+    assert starts(ran) == 1 and "일을 했을 수 있어" in events(conn)[-1]
+    assert conn.execute("SELECT launch_id, attempts, retry_at FROM assignment_launch_attempt").fetchone() == attempt
+
+
+def test_error_here_does_not_silence_the_unstarted_notice(box, monkeypatch):
+    """한 try 안에서 먼저 불러서, 여기서 오류가 나면 그 회차의 '시작하지 못함' 안내가 사라졌음."""
+    from tests.test_ingress import FakeChannel
+    conn, *_ = box
+    called = []
+
+    def broken(*_):
+        raise PermissionError("x")
+    monkeypatch.setattr(launchcheck, "check", broken)
+    monkeypatch.setattr(unstarted, "check", lambda *_: called.append(1) or [])
+    ingress.watch(conn, FakeChannel(), time.time())
+    assert called
