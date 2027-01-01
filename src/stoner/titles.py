@@ -130,9 +130,10 @@ def first_prompt(session_id: str, agent: str) -> str | None:
         return next((r[2] for r in (parse(line, state) for line in f) if r and r[0] == "user"), None)
 
 
-def _work_titles(conn) -> dict[str, str]:
+def _work_titles(conn, live_only: bool = False) -> dict[str, str]:
     """stoner 가 띄운 작업 세션 ID → 넘긴 일의 제목."""
-    return dict(conn.execute("SELECT session_id, title FROM spawned_work WHERE title IS NOT NULL AND title != ''"))
+    only = " AND session_id IN (SELECT session_id FROM agent_session WHERE ended_at IS NULL)" if live_only else ""
+    return dict(conn.execute("SELECT session_id, title FROM spawned_work WHERE title IS NOT NULL AND title != ''" + only))
 
 
 def _title_for(sid: str, agent: str, work: dict[str, str]) -> tuple[str | None, tuple[str, float] | None]:
@@ -146,7 +147,7 @@ def refresh(conn) -> None:
     """살아 있는 세션의 제목을 갱신하고, 다른 세션으로 이어진 세션은 새 세션으로 합침.
     바뀐 파일만 읽으므로 자주 불러도 됨."""
     rows = conn.execute("SELECT session_id, agent, title FROM agent_session WHERE ended_at IS NULL").fetchall()
-    work = _work_titles(conn)
+    work = _work_titles(conn, live_only=True)
     # 대화 기록 읽기(glob·끝부분 2MB·때로 수백 MB 전체)는 쓰기 트랜잭션 밖에서 먼저 함. 첫 UPDATE 뒤에 읽으면 그동안
     # 쓰기 잠금을 쥐고 있어 다른 프로세스(listen·send·ack)가 busy_timeout 을 넘겨 'database is locked' 로 죽음 (2026-12-06)
     found = [(sid, old, *_title_for(sid, agent, work)) for sid, agent, old in rows]

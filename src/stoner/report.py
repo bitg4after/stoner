@@ -54,8 +54,13 @@ def ago(ts: float | None, now: float) -> str:
     return shared.text("ago.now")
 
 
-def _load(conn: sqlite3.Connection, live=None):
-    """live: agents.live_sessions() 결과를 이미 구했으면 넘김 (프로세스 조회를 두 번 하지 않게)."""
+# store.is_live 가 참일 수 있는 세션: 프로세스 목록에 있거나 종료 기록이 없음
+_MAYBE_LIVE = "SELECT session_id FROM agent_session WHERE ended_at IS NULL UNION SELECT value FROM json_each(?)"
+
+
+def _load(conn: sqlite3.Connection, live=None, *, live_only: bool = False):
+    """live: agents.live_sessions() 결과를 이미 구했으면 넘김 (프로세스 조회를 두 번 하지 않게).
+    live_only: 살아 있는 세션만 (top 처럼 끝난 세션의 worktree 기록을 안 쓰는 화면)."""
     units = {r[0]: dict(zip(("id", "ticket_key", "parent_key", "parent_type", "title", "jira_status", "origin",
                              "jira_category"), r))
              for r in conn.execute("SELECT id, ticket_key, parent_key, parent_type, title, jira_status, origin, "
@@ -75,10 +80,15 @@ def _load(conn: sqlite3.Connection, live=None):
     ids = store.live_ids(conn, live)
     for path, sid, agent, version, env, pid, ended, seen, worked in conn.execute(
             "SELECT w.worktree_path, s.session_id, s.agent, s.agent_version, s.env_stack, s.pid, s.ended_at, "
-            "w.last_seen_at, w.worked_at FROM session_worktree w JOIN agent_session s USING (session_id)"):
-        sessions[path][sid] = dict(agent=agent, version=version, env=env,
-                                   live=store.is_live(live, ids, agent, sid, ended, pid),
-                                   seen=seen, worked=worked is not None)
+            "w.last_seen_at, w.worked_at FROM " + (
+                f"({_MAYBE_LIVE}) c CROSS JOIN session_worktree w ON w.session_id = c.session_id JOIN agent_session s ON s.session_id = c.session_id "
+                # 모든 세션을 읽을 때와 같은 순서 (경로가 처음 기록된 차례)
+                "ORDER BY (SELECT MIN(o.rowid) FROM session_worktree o WHERE o.worktree_path = w.worktree_path), w.rowid"
+                if live_only else "session_worktree w JOIN agent_session s USING (session_id)"),
+            (json.dumps(list(ids)),) if live_only else ()):
+        alive = store.is_live(live, ids, agent, sid, ended, pid)
+        if alive or not live_only:
+            sessions[path][sid] = dict(agent=agent, version=version, env=env, live=alive, seen=seen, worked=worked is not None)
     return units, wts, prs, sessions
 
 
@@ -89,8 +99,8 @@ def pathless_live(conn: sqlite3.Connection, live) -> dict[str, dict]:
     out = {}
     for sid, agent, version, env, pid, ended, seen in conn.execute(
             "SELECT session_id, agent, agent_version, env_stack, pid, ended_at, last_seen_at FROM agent_session s "
-            "WHERE continued_in IS NULL "
-            "AND NOT EXISTS (SELECT 1 FROM session_worktree w WHERE w.session_id = s.session_id)"):
+            f"WHERE s.session_id IN ({_MAYBE_LIVE}) AND continued_in IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM session_worktree w WHERE w.session_id = s.session_id) ORDER BY s.rowid", (json.dumps(list(ids)),)):
         if store.is_live(live, ids, agent, sid, ended, pid):
             out[sid] = dict(agent=agent, version=version, env=env, live=True, seen=seen, worked=False)
     return out

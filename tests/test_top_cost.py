@@ -1,10 +1,11 @@
 """top 갱신이 기록 양에 비례해 무거워지지 않는지. 시간은 바쁜 컴퓨터에서 흔들려 SQLite 가 한 일의 양(VM 단계)으로 봄."""
+import json
 import random
 import time
 
 import pytest
 
-from stoner import store, tags, tasks
+from stoner import agents, report, store, tags, tasks, top
 
 NOW = 1_800_000_000.0
 SIDS = [f"{i:08d}-0000-0000-0000-000000000000" for i in range(6)]
@@ -166,3 +167,92 @@ def test_follow_ups_of_other_tasks_are_not_read(conn):
     small = steps(conn, lambda: [conn.execute(query, ("m1", SIDS[0])).fetchone() for _ in range(20)])
     conn.executemany("INSERT INTO task_followup (message_id, task_id, created_at) VALUES (?, ?, 0)", [(f"f{i}", 5000 + i) for i in range(3000)])
     assert steps(conn, lambda: [conn.execute(query, ("m1", SIDS[0])).fetchone() for _ in range(20)]) < small * 1.2
+
+
+@pytest.fixture
+def app(conn, monkeypatch):
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({f"live{i}": 0 for i in range(3)}, {"claude", "codex"}))
+    working(conn, time.time())
+    return top.App("/w", 5)
+
+
+def counted(monkeypatch, run) -> int:
+    """run 이 여는 모든 연결의 VM 단계."""
+    count, connect = [0], store.connect
+
+    def tick():
+        count[0] += 1
+
+    def opened(*args, **kwargs):
+        c = connect(*args, **kwargs)
+        c.set_progress_handler(tick, STEP)
+        return c
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "connect", opened)
+        run()
+    return count[0] * STEP
+
+
+def test_a_refresh_does_not_grow_with_finished_work(conn, app, monkeypatch):
+    history(conn, 0, 200, time.time())
+    app.reload()
+    app.reload()  # 태그를 처음부터 맞추는 것은 여기서 끝남
+    small = counted(monkeypatch, app.reload)
+    history(conn, 200, 2000, time.time())
+    grown = counted(monkeypatch, app.reload)
+    # 지난 기록 한 건에 몇 단계(표를 한 번 지나가는 정도)까지만. 건마다 다시 찾거나 쓰면 수백 단계
+    assert 0 < grown - small < 1800 * 40, (small, grown)
+
+
+def test_nothing_is_read_again_until_the_database_changes(conn, app, monkeypatch):
+    app.reload()
+    app.reload()
+    reads = []
+    reload = app.reload
+    monkeypatch.setattr(app, "reload", lambda: (reads.append(1), reload()))
+    for _ in range(3):
+        app.last = 0.0
+        app.refresh()
+        assert app.last > 0  # 아래 줄의 시각은 계속 감
+    assert reads == []
+    conn.execute("UPDATE task SET title = 'renamed' WHERE id = 1")
+    conn.commit()
+    app.refresh()
+    assert len(reads) == 1 and any("renamed" in item.text for item in app.sections[1].items)
+    app.refresh()
+    assert len(reads) == 1
+    app.read_at -= app.QUIET_RELOAD  # '3분 전'·기한·끝난 프로세스는 DB 가 그대로여도 달라짐
+    app.refresh()
+    assert len(reads) == 2
+
+
+def test_a_replaced_database_file_is_read_again(conn, app, tmp_path):
+    app.reload()
+    app.reload()
+    path = store.db_path()
+    import sqlite3
+    copy = sqlite3.connect(tmp_path / "copy.sqlite")
+    conn.backup(copy)
+    copy.execute("UPDATE task SET title = 'restored' WHERE id = 1")
+    copy.commit()
+    copy.close()
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    (tmp_path / "copy.sqlite").replace(path)
+    app.refresh()
+    assert any("restored" in item.text for item in app.sections[1].items)
+
+
+def test_live_only_drops_just_the_finished_sessions(conn):
+    now = time.time()
+    working(conn, now)
+    history(conn, 0, 20, now)
+    conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at) VALUES ('live1', '/w/old4', ?, ?)", (now, now))
+    live = agents.LiveSessions({"live0": 0, "live1": 0, "old7": 0}, {"claude", "codex"})  # old7: 종료 기록이 있어도 프로세스가 있음
+    *rest, every = report._load(conn, live)
+    *same, only = report._load(conn, live, live_only=True)
+    assert same == rest
+    assert json.dumps(only) == json.dumps({path: found for path, by_sid in every.items()
+                                           if (found := {sid: s for sid, s in by_sid.items() if s["live"]})})
+    assert sorted(only) == ["/w/live0", "/w/live1", "/w/old4", "/w/old7"]

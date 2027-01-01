@@ -974,11 +974,11 @@ def _session_seen(seen, prompt, turn_end):
 
 
 def session_work_sections(conn, now: float, root: str, session_limit: int | None, work_limit: int, *,
-                          read_only: bool = False, processes=None):
+                          read_only: bool = False, processes=None, settle_since: float | None = None):
     """Session and work lists shared by the terminal and browser."""
     root = root.rstrip("/") + "/"
     procs = agents.live_sessions() if processes is None else processes
-    units, wts, prs, sessions = report._load(conn, procs)
+    units, wts, prs, sessions = report._load(conn, procs, live_only=True)
     categories = dict(conn.execute("SELECT id, jira_category FROM work_unit"))
     live = _live_sessions(sessions)
     # worktree 기록이 없는 세션(git 저장소 밖에서 뜬 dispatcher 등)도 살아 있으면 보여 줌
@@ -991,7 +991,7 @@ def session_work_sections(conn, now: float, root: str, session_limit: int | None
         if sid in live:
             live[sid]["seen"] = _session_seen(live[sid]["seen"], prompt, turn_end)
     roles = dict(conn.execute("SELECT session_id, role FROM session_role WHERE role NOT GLOB 'goal:*'"))
-    unit_tags = tags.read_by_unit(conn) if read_only else tags.by_unit(conn)
+    unit_tags = tags.read_by_unit(conn, wts) if read_only else tags.by_unit(conn, settle_since, wts)
     path_unit = {w["path"]: u for u, ws in wts.items() for w in ws if not w["is_base"]}
 
     groups = goals.session_groups(conn, live, now)
@@ -1079,10 +1079,10 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
           settings_page: str | None = None, task_filter: str | None = None,
           task_tag: str | None = None, event_filter: str | None = "all",
           memo_filter: str = "open", memo_query: str = "", msg_audience: str = "all",
-          memo_audience: str = "all") -> list[Section]:
-    """목록 화면 구역들. curses 와 --once 출력이 공유."""
+          memo_audience: str = "all", settle_since: float | None = None) -> list[Section]:
+    """목록 화면 구역들. curses 와 --once 출력이 공유. settle_since: 작업 태그를 이 뒤에 작업한 세션 것만 정리 (tags.settle)."""
     limits = {"세션": None, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
-    session_section, work_section, live, active, units, wts = session_work_sections(conn, now, root, limits["세션"], limits["작업"])
+    session_section, work_section, live, active, units, wts = session_work_sections(conn, now, root, limits["세션"], limits["작업"], settle_since=settle_since)
 
     events, messages, memos = feed_sections(conn, now, root, limits, event_filter, memo_filter, memo_query,
                                             msg_audience, memo_audience)
@@ -1097,7 +1097,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         agents[s["agent"]] += 1
     last_sync = conn.execute("SELECT MAX(last_seen_at) FROM worktree").fetchone()[0]
     pending = conn.execute(
-        "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
+        "SELECT COUNT(*) FROM message m WHERE COALESCE(expires_at, 1e18) > ? AND NOT EXISTS "
         "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (now,)).fetchone()[0]
     summary = cell_item([
         ("stoner", "brand"),
@@ -1315,12 +1315,19 @@ def session_name(title: str | None, role: str | None = None) -> str:
     return role or " ".join((title or "").split())
 
 
-def party_names(conn) -> dict[str, str]:
-    """세션 ID → 사람이 읽는 이름: 역할(dispatcher 등) > 세션 제목. 계보·메시지 목록의 '누가 → 누구에게'."""
+def session_titles(conn, ids) -> dict[str, str]:
+    """이 세션들의 제목 (없으면 빠짐). 지난 세션이 수천 개라 보일 것만 읽음."""
+    return dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL AND title != '' "
+                             "AND session_id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(i for i in ids if i)),)))
+
+
+def party_names(conn, ids=None) -> dict[str, str]:
+    """세션 ID → 사람이 읽는 이름: 역할(dispatcher 등) > 세션 제목. 계보·메시지 목록의 '누가 → 누구에게'. ids: 이 세션들만."""
     names = {}
     try:
-        names.update((sid, fit(session_name(title), 16)) for sid, title in conn.execute(
-            "SELECT session_id, title FROM agent_session WHERE title IS NOT NULL AND title != ''"))
+        titles = conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL AND title != ''") \
+            if ids is None else session_titles(conn, ids).items()
+        names.update((sid, fit(session_name(title), 16)) for sid, title in titles)
     except sqlite3.OperationalError:  # title 열이 없는 옛 DB
         pass
     names.update(conn.execute("SELECT session_id, role FROM session_role"))
@@ -1388,9 +1395,9 @@ def message_items(conn, now: float, limit: int, audience: str = "all") -> list[I
         "(SELECT COUNT(*) FROM delivery d WHERE d.message_id = m.id AND d.acked_at IS NOT NULL), "
         "(SELECT MAX(i.forwarded) FROM inbound i WHERE i.message_id = m.id), "
         "(SELECT o.status FROM outbound o WHERE o.message_id = m.id) "
-        f"FROM message m WHERE {audience_sql(audience)} ORDER BY m.created_at DESC, m.id DESC LIMIT ?", (limit,))
+        f"FROM message m WHERE {audience_sql(audience)} ORDER BY m.created_at DESC, m.id DESC LIMIT ?", (limit,)).fetchall()
     items = []
-    names = party_names(conn)
+    names = party_names(conn, {party for row in rows for party in (row[3], row[5])})
     for mid, ts, kind, sender, to_type, to_value, subject, body, expires, delivered, acked, forwarded, sent in rows:
         glyph, direction = message_direction(sender, to_type, body, forwarded)
         status, role = (t("도착"), "ok") if to_type == "top" else message_status(now, expires, delivered, acked, sent)
@@ -1542,7 +1549,6 @@ def _memo_status(m, now: float) -> tuple[str, str]:
 
 
 def memo_section(conn, now: float, root: str, limit: int, state: str, query: str, audience: str = "all") -> Section:
-    titles = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL"))
     if state == "approved":  # 모두 사용자 허락이라 위 대상자 탭은 안 걸림
         rows = memo.find(conn, include_done=True, query=query, literal_query=True, limit=limit,
                          where_sql=memo.APPROVED_SQL)
@@ -1550,6 +1556,7 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
         where = " AND ".join(w for w in (f"NOT {memo.APPROVED_SQL}", memo_audience_sql(audience)) if w)
         rows = memo.find(conn, include_done=state != "open", done_only=state == "done",
                          query=query, literal_query=True, limit=limit, where_sql=where)
+    titles = session_titles(conn, {m.author for m in rows})
     # 승인은 사용자 채널 메시지가 근거라 top 에서 새로 남기지 않음 → '＋ 새 메모' 줄 없음
     items = [] if state == "approved" else [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")]
     for m in rows:
@@ -2473,7 +2480,13 @@ class App:
         self.code_time = stale.code_mtime()
         self.last_input = time.time()
         self.restart = False
+        self.watch: sqlite3.Connection | None = None  # DB 가 바뀌었는지만 묻는 연결 (_db_mark)
+        self.read_mark: tuple | None = None  # 마지막으로 다 읽기 직전의 표시와 시각
+        self.read_at = self.settled_at = 0.0
         self._resume()
+
+    QUIET_RELOAD = 30    # DB 가 그대로여도 이만큼(초)마다 다시 읽음: '3분 전', 기한, 프로세스 종료처럼 시간이 지나면 달라지는 것
+    SETTLE_EVERY = 600   # 작업 태그를 처음부터 다시 맞추는 간격(초). 그 사이에는 최근 하루 안에 작업한 세션만
 
     RESUME_ENV = "STONER_TOP_RESUME"
     RESTART_IDLE = 5       # 마지막 입력 뒤 이만큼(초) 지나야 다시 실행
@@ -2510,6 +2523,27 @@ class App:
             return False
         return True
 
+    def _db_mark(self) -> tuple | None:
+        """DB 가 바뀌면 달라지는 값. 다른 연결이 커밋할 때만 바뀌는 PRAGMA data_version 과 파일 자체(되돌리기로 갈아 끼움). 모르면 None."""
+        try:
+            stat = os.stat(store.db_path())
+            file = (stat.st_dev, stat.st_ino)
+            if self.watch is None or not self.read_mark or self.read_mark[0] != file:
+                if self.watch is not None:
+                    self.watch.close()
+                self.watch = store.connect()
+            return file, self.watch.execute("PRAGMA data_version").fetchone()[0]
+        except (OSError, sqlite3.Error):
+            return None
+
+    def refresh(self) -> None:
+        """주기 갱신: 지난번 읽은 뒤 DB 가 그대로면 시각만 고침."""
+        mark = self._db_mark()
+        if mark is None or mark != self.read_mark or not 0 <= time.time() - self.read_at < self.QUIET_RELOAD:
+            self.reload()
+        else:
+            self.last = time.time()
+
     def reload_feeds(self) -> None:
         """위 탭·거르기를 바꿨을 때: 이벤트·메시지·메모 구역만 다시 읽음 (커서는 호출한 쪽이 맞춰 둠)."""
         if not self.sections:
@@ -2532,6 +2566,8 @@ class App:
 
     def reload(self, reset_cursor: bool = False) -> None:
         self.preview = None  # 새 메시지·답장이 붙었을 수 있어 미리보기도 다시
+        self.read_mark, self.read_at = self._db_mark(), time.time()  # 읽기 전에 남겨야 읽는 동안 바뀐 것을 다음에 다시 읽음
+        whole = bool(self.sections) and not 0 <= self.read_at - self.settled_at < self.SETTLE_EVERY  # 첫 화면은 기다리지 않게
         conn = store.connect()
         try:
             self.style = store.get_setting(conn, "tui_style", "badge")
@@ -2545,7 +2581,10 @@ class App:
                                               settings_page=self.settings_page, task_filter=self.task_filter,
                                               task_tag=self.task_tag, memo_filter=self.memo_filter,
                                               memo_query=self.memo_query, msg_audience=self.audience,
-                                              memo_audience=self.audience) if not s.meta.get("events")]
+                                              memo_audience=self.audience,
+                                              settle_since=None if whole else self.read_at - 86400) if not s.meta.get("events")]
+            if whole:
+                self.settled_at = self.read_at
             self.sections[0].meta["today"] = self.today_line(conn)
             self.stream = stream_section(conn, self.root, self.audience)
             for index, before in enumerate(previous):
@@ -2553,9 +2592,7 @@ class App:
                 if not keeps or not before.items or (reset_cursor and index == self.active):
                     continue
                 self.cursor[index] = same_row(before.items, self.cursor[index], self.sections[index].items)
-            self.pending = conn.execute(
-                "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
-                "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (time.time(),)).fetchone()[0]
+            self.pending = self.sections[0].meta["pending"]
             if self.detail and self.detail[2] != "report":
                 _, before, kind, ref = self.detail
                 title, lines = detail(conn, kind, ref, time.time(), self.root, self.herdr, frozenset(self.expanded),
@@ -4013,7 +4050,7 @@ class App:
                 if self.restart_due(time.time()):
                     self.restart = True
                     return
-                self.reload()
+                self.refresh()
                 redraw = True
             if (self.compose is not None) != self.kitty:  # 입력창 열고 닫을 때 kitty 프로토콜 켜고 끔
                 self.kitty = self.compose is not None
