@@ -300,6 +300,10 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         return None
     event = payload.get("hook_event_name", "")
     if event == "PreToolUse" and agent == "codex":
+        # 넓게 프로세스 끄기만 Claude 와 같이 거부 (메일은 다음 hook 에서 전달). 그 밖의 권한 판정은 Codex 에 맡김
+        from stoner import guard_broadkill
+        if denied := guard_broadkill.denial(payload):
+            return denied
         # Check mail before a potentially long command. Leave tool permissions and wait state to their own hooks.
         with timing.measure("db_open"):
             conn = store.connect()
@@ -488,7 +492,7 @@ def _skimmed(raw: str) -> dict:
 
 
 def _prompts_skipped(agent: str, payload) -> bool:
-    """권한 확인 생략(bypassPermissions) 세션의 PreToolUse 인지 (codex 의 PreToolUse 는 메일만 봄)."""
+    """권한 확인 생략(bypassPermissions) 세션의 PreToolUse 인지 (codex 의 PreToolUse 는 메일과 guard_broadkill 만 봄)."""
     return (agent != "codex" and isinstance(payload, dict) and payload.get("hook_event_name") == "PreToolUse"
             and payload.get("permission_mode") == "bypassPermissions")
 

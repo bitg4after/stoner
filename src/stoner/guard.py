@@ -1728,6 +1728,10 @@ def check(payload: dict) -> str | None:
     if not session_id:
         return None
     tool, tool_input, cwd = payload.get("tool_name") or "", payload.get("tool_input") or {}, payload.get("cwd")
+    # 넓게 프로세스 끄기(pkill·killall·kill -1 …)는 모든 세션에서 거부. DB 가 잠겨도 빠지지 않게 DB 보다 먼저
+    from stoner import guard_broadkill
+    if denied := guard_broadkill.denial(payload):
+        return denied
     conn = store.connect()
     try:
         sid = store.resolve_session(conn, session_id)
