@@ -1,11 +1,13 @@
 """top 갱신이 기록 양에 비례해 무거워지지 않는지. 시간은 바쁜 컴퓨터에서 흔들려 SQLite 가 한 일의 양(VM 단계)으로 봄."""
 import json
+import os
 import random
+import threading
 import time
 
 import pytest
 
-from stoner import agents, goals, report, store, tags, tasks, top, top_board
+from stoner import agents, goals, report, store, tags, tasks, top, top_board, top_clean, top_tools
 
 NOW = 1_800_000_000.0
 SIDS = [f"{i:08d}-0000-0000-0000-000000000000" for i in range(6)]
@@ -321,3 +323,48 @@ def test_a_card_keeps_the_goal_of_a_task_finished_days_ago(conn, monkeypatch):
     monkeypatch.setattr(top_board, "_open_prs", lambda *_: {"live0": [("https://github.com/o/r/pull/1", now - 60)]})
     card = next(card for card in top_board.snapshot(conn, now, [])["cards"] if card.get("session") == "live0")
     assert card["past"] and card["task"] == 1 and card["goals"] == ["aim"]
+
+
+def shown(app) -> str:
+    return "\n".join(line if isinstance(line, str) else line.text for line in app.detail[1])
+
+
+def test_the_cleanup_screen_follows_its_judgment(app):
+    """판정은 다른 프로세스가 파일에만 적음. DB 만 보면 '판정 중… N초' 에 최대 30초 멈춰 있었음."""
+    started = time.time() - 7
+    top_clean.save({"state": "running", "started_at": started, "pid": os.getpid(), "items": [], "selected": [], "results": []})
+    app.reload()
+    app.open_detail("clean", "")
+    app.refresh()
+    assert top_clean.t("판정 중… {n}초", n=7) in shown(app)
+    top_clean.save({"state": "running", "started_at": started - 5, "pid": os.getpid(), "items": [], "selected": [], "results": []})
+    app.refresh()
+    assert top_clean.t("판정 중… {n}초", n=12) in shown(app)  # 초도 계속 감
+    top_clean.save({"state": "failed", "started_at": started, "error": "boom", "items": [], "selected": [], "results": []})
+    app.refresh()
+    assert top_clean.t("실패: {msg}", msg="boom") in shown(app)
+
+
+@pytest.mark.parametrize("name", ["doctor", "ai"])
+def test_a_finished_tool_shows_at_the_next_refresh(app, monkeypatch, name):
+    monkeypatch.setattr(top_tools, "RESULTS", {name: "old result"})
+    monkeypatch.setattr(top_tools, "RUNNING", set())
+    app.settings_page = "tools"
+    app.reload()
+    app.open_detail("tool", name)
+    go = threading.Event()
+    top_tools.start(name, lambda: (go.wait(5), "new result")[1])
+    app.refresh()
+    settings = next(section for section in app.sections if any(item.ref == name for item in section.items))
+    assert "old result" in shown(app) and any(top.t("실행 중…") in item.text for item in settings.items)
+    go.set()
+    while name in top_tools.RUNNING:
+        time.sleep(.01)
+    app.refresh()
+    assert "new result" in shown(app)
+    settings = next(section for section in app.sections if any(item.ref == name for item in section.items))
+    assert not any(top.t("실행 중…") in item.text for item in settings.items)  # 상세를 닫으면 보이는 목록도
+    reads = []
+    monkeypatch.setattr(app, "reload", lambda: reads.append(1))
+    app.refresh()
+    assert reads == []  # 결과를 펼쳐 둔 것만으로는 다시 읽지 않음

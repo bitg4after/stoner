@@ -2480,7 +2480,7 @@ class App:
         self.code_time = stale.code_mtime()
         self.last_input = time.time()
         self.restart = False
-        self.watch: sqlite3.Connection | None = None  # DB 가 바뀌었는지만 묻는 연결 (_db_mark)
+        self.watch: sqlite3.Connection | None = None  # DB 가 바뀌었는지만 묻는 연결 (_mark)
         self.read_mark: tuple | None = None  # 마지막으로 다 읽기 직전의 표시와 시각
         self.read_at = self.settled_at = 0.0
         self._resume()
@@ -2523,8 +2523,9 @@ class App:
             return False
         return True
 
-    def _db_mark(self) -> tuple | None:
-        """DB 가 바뀌면 달라지는 값. 다른 연결이 커밋할 때만 바뀌는 PRAGMA data_version 과 파일 자체(되돌리기로 갈아 끼움). 모르면 None."""
+    def _mark(self) -> tuple | None:
+        """화면 내용이 바뀌면 달라지는 값. 다른 연결이 커밋할 때만 바뀌는 PRAGMA data_version 과 파일 자체(되돌리기로 갈아 끼움),
+        DB 에 안 남는 도구(doctor·AI 진단)의 실행 중 표시와 결과. 모르면 None."""
         try:
             stat = os.stat(store.db_path())
             file = (stat.st_dev, stat.st_ino)
@@ -2532,14 +2533,14 @@ class App:
                 if self.watch is not None:
                     self.watch.close()
                 self.watch = store.connect()
-            return file, self.watch.execute("PRAGMA data_version").fetchone()[0]
+            return file, self.watch.execute("PRAGMA data_version").fetchone()[0], frozenset(top_tools.RUNNING), dict(top_tools.RESULTS)
         except (OSError, sqlite3.Error):
             return None
 
     def refresh(self) -> None:
-        """주기 갱신: 지난번 읽은 뒤 DB 가 그대로면 시각만 고침."""
-        mark = self._db_mark()
-        if mark is None or mark != self.read_mark or not 0 <= time.time() - self.read_at < self.QUIET_RELOAD:
+        """주기 갱신: 지난번 읽은 뒤 바뀐 것이 없으면 시각만 고침. 정리(AI)는 상태가 파일에 있고 초를 세므로 열려 있으면 늘 읽음."""
+        mark = self._mark()
+        if mark is None or mark != self.read_mark or (self.detail and self.detail[2] == "clean") or not 0 <= time.time() - self.read_at < self.QUIET_RELOAD:
             self.reload()
         else:
             self.last = time.time()
@@ -2566,7 +2567,7 @@ class App:
 
     def reload(self, reset_cursor: bool = False) -> None:
         self.preview = None  # 새 메시지·답장이 붙었을 수 있어 미리보기도 다시
-        self.read_mark, self.read_at = self._db_mark(), time.time()  # 읽기 전에 남겨야 읽는 동안 바뀐 것을 다음에 다시 읽음
+        self.read_mark, self.read_at = self._mark(), time.time()  # 읽기 전에 남겨야 읽는 동안 바뀐 것을 다음에 다시 읽음
         whole = bool(self.sections) and not 0 <= self.read_at - self.settled_at < self.SETTLE_EVERY  # 첫 화면은 기다리지 않게
         conn = store.connect()
         try:
