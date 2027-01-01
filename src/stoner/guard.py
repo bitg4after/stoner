@@ -1740,6 +1740,10 @@ def check(payload: dict) -> str | None:
     if not session_id:
         return None
     tool, tool_input, cwd = payload.get("tool_name") or "", payload.get("tool_input") or {}, payload.get("cwd")
+    # 넓게 프로세스 끄기(pkill·killall·kill -1 …)는 모든 세션에서 거부. DB 가 잠겨도 빠지지 않게 DB 보다 먼저
+    from stoner import guard_broadkill
+    if denied := guard_broadkill.denial(payload):
+        return denied
     conn = store.connect()
     try:
         sid = store.resolve_session(conn, session_id)
@@ -1785,7 +1789,7 @@ def check(payload: dict) -> str | None:
                 "SELECT worktree_path FROM session_worktree WHERE session_id IN (?, ?)", (sid, session_id))]
             bypass_work += [Path(cwd)] if isinstance(cwd, str) and cwd else []
         typing = None
-        if tool == "Bash" and (dispatcher or not marked and bypass_mode(payload)) and store.get_setting(conn, "run_top_approve", "").strip().lower() == "button":
+        if tool in ("Bash", "Monitor") and (dispatcher or not marked and bypass_mode(payload)) and store.get_setting(conn, "run_top_approve", "").strip().lower() == "button":
             typing = _types_into_terminal(raw_command)
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())

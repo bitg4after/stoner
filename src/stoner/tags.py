@@ -16,6 +16,7 @@ handoff 는 받는 곳·글·refs 에서 레포·PR 번호·티켓 키(for_messa
 할 일 태그 (task_tag): 할 일표 줄(요청 하나)에 붙는 손 태그 → worktree 없이 끝난 일도 태그를 가짐. send --tag 가 그 handoff 의
 할 일 줄에 같이 붙이고, settle 이 할 일 태그도 받은 세션이 만진 작업으로 전파 (더하기만, 떼기는 전파 안 함).
 stoner 는 저장·검증·표시만 하고 어떤 태그를 고를지는 dispatcher 가 판단 (할 일표 'LLM 판단 없음' 원칙)."""
+import bisect
 import difflib
 import json
 import re
@@ -200,62 +201,85 @@ def remove(conn, unit: str, tags, now: float | None = None) -> list[str]:
     return names
 
 
-def settle(conn) -> None:
-    """handoff 태그 → 받은 세션이 그 뒤 작업한 작업 단위. 티켓 없던 작업의 태그 → 같은 worktree 의 지금 작업 단위."""
-    # Materialize recipients only for handoffs with tags to propagate. A direct recipient
-    # can also have a delivery row, so keep the union distinct.
+def settle(conn, since: float | None = None) -> None:
+    """handoff 태그 → 받은 세션이 그 뒤 작업한 작업 단위. 티켓 없던 작업의 태그 → 같은 worktree 의 지금 작업 단위.
+    since: 이 시각 뒤에 작업한 세션만 봄 (top 이 몇 초마다 부를 때). 새로 붙을 것이 없으면 쓰기 잠금을 잡지 않음."""
+    works: dict[str, list[tuple]] = {}
+    for sid, unit, worked, first in conn.execute(
+            "SELECT sw.session_id, w.work_unit_id, sw.worked_at, sw.first_seen_at FROM session_worktree sw "
+            "JOIN worktree w ON w.path = sw.worktree_path WHERE +sw.worked_at IS NOT NULL AND w.is_base = 0"
+            + ("" if since is None else " AND sw.session_id IN (SELECT session_id FROM session_worktree WHERE worked_at >= ?)"),
+            () if since is None else (since,)):
+        works.setdefault(sid, []).append((unit, worked, first))
+    sids = json.dumps(list(works))
+    # A direct recipient can also have a delivery row, so keep the union distinct.
     handoffs = conn.execute(
-        "WITH task_tags AS ("
-        "SELECT k.handoff_id, json_group_array(g.tag) AS tags FROM task_tag g JOIN task k ON k.id = g.task_id "
-        "WHERE g.removed_at IS NULL AND k.handoff_id IS NOT NULL GROUP BY k.handoff_id"
-        "), tagged AS ("
-        "SELECT m.id, m.tags, t.tags AS task_tags, m.created_at, m.to_type, m.to_value FROM message m "
-        "LEFT JOIN task_tags t ON t.handoff_id = m.id "
-        "WHERE m.kind = 'handoff' AND (m.tags IS NOT NULL OR t.tags IS NOT NULL)"
-        "), recipients AS ("
-        "SELECT h.id, d.session_id FROM tagged h JOIN delivery d ON d.message_id = h.id "
-        "UNION SELECT id, to_value FROM tagged WHERE to_type = 'session'"
-        ") "
-        "SELECT h.id, h.tags, h.task_tags, h.created_at, r.session_id FROM tagged h JOIN recipients r USING (id) "
-        "WHERE EXISTS (SELECT 1 FROM session_worktree sw WHERE sw.session_id = r.session_id "
-        "AND sw.worked_at >= h.created_at) ORDER BY h.id, r.session_id").fetchall()
+        "WITH got(id, sid) AS ("
+        "SELECT d.message_id, j.value FROM json_each(?1) j CROSS JOIN delivery d ON d.session_id = j.value "
+        "UNION SELECT m.id, j.value FROM json_each(?1) j CROSS JOIN message m ON m.to_type || ':' || m.to_value = 'session:' || j.value "
+        "WHERE +m.kind = 'handoff') "
+        "SELECT h.id, h.tags, (SELECT json_group_array(g.tag) FROM task k JOIN task_tag g ON g.task_id = k.id "
+        "WHERE k.handoff_id = h.id AND g.removed_at IS NULL), h.created_at, got.sid, h.to_type, h.to_value "
+        "FROM got CROSS JOIN message h ON h.id = got.id WHERE +h.kind = 'handoff' ORDER BY h.id, got.sid", (sids,)).fetchall()
+    received: dict[str, list[float]] = {}
+    for _, _, _, created, sid, to_type, to_value in handoffs:
+        if to_type == "session" and to_value == sid:
+            received.setdefault(sid, []).append(created)
+    for times in received.values():
+        times.sort()
     merged = aliases(conn)
-    # Apply message tags first, then tags added to the task. INSERT OR IGNORE retains the first source.
-    rows = [(mid, raw, created, sid) for mid, raw, _, created, sid in handoffs if raw is not None]
-    rows += [(mid, raw, created, sid) for mid, _, raw, created, sid in handoffs if raw is not None]
+    have = {(unit, tag) for unit, tag in conn.execute(
+        "SELECT work_unit_id, tag FROM work_tag WHERE work_unit_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(list({unit for done in works.values() for unit, _, _ in done})),))}
+    # Apply message tags first, then tags added to the task. The first source is retained.
+    rows = [(mid, raw, created, sid) for mid, raw, _, created, sid, _, _ in handoffs if raw is not None]
+    rows += [(mid, raw, created, sid) for mid, _, raw, created, sid, _, _ in handoffs if raw != "[]"]
+    new = []
+    for mid, raw, created, sid in rows:
+        times = received.get(sid, [])
+        at = bisect.bisect_right(times, created)
+        # 같은 세션이 다음 handoff 를 받은 뒤에 처음 손댄 worktree 는 그 다음 일 → 이 메시지 태그는 안 붙임
+        until = times[at] if at < len(times) else float("inf")
+        units = dict.fromkeys(unit for unit, worked, first in works[sid] if worked >= created and first < until)
+        if not units:
+            continue
+        for name in dict.fromkeys(merged.get(n, n) for n in json.loads(raw)):
+            for unit in units:
+                if (unit, name) not in have and _ascii_lower(unit) != name:  # 티켓 키 태그를 그 티켓 작업에는 안 붙임
+                    have.add((unit, name))
+                    new.append((unit, name, f"msg:{mid}", created))
+    moved = (
+        "SELECT w.work_unit_id, g.tag, g.work_unit_id, g.created_at, g.removed_at FROM worktree w "
+        "CROSS JOIN work_tag g ON g.work_unit_id = 'untracked:' || w.path WHERE w.work_unit_id <> g.work_unit_id "
+        + ("" if since is None else "AND +w.removed_at IS NULL ") +
+        "AND NOT EXISTS (SELECT 1 FROM work_tag o WHERE o.work_unit_id = w.work_unit_id AND o.tag = g.tag)")
+    if not new and not conn.execute(moved + " LIMIT 1").fetchone():
+        return
     with conn:
-        for mid, raw, created, sid in rows:
-            for name in dict.fromkeys(merged.get(n, n) for n in json.loads(raw)):
-                conn.execute(
-                    "INSERT OR IGNORE INTO work_tag (work_unit_id, tag, source, created_at) "
-                    "SELECT DISTINCT w.work_unit_id, :tag, :src, :at FROM session_worktree sw "
-                    "JOIN worktree w ON w.path = sw.worktree_path "
-                    "WHERE sw.session_id = :sid AND sw.worked_at >= :at AND w.is_base = 0 "
-                    "AND lower(w.work_unit_id) <> :tag "  # 티켓 키 태그를 그 티켓 작업에는 안 붙임
-                    # 같은 세션이 다음 handoff 를 받은 뒤에 처음 손댄 worktree 는 그 다음 일 → 이 메시지 태그는 안 붙임
-                    "AND sw.first_seen_at < COALESCE((SELECT MIN(n.created_at) FROM message n WHERE n.kind = 'handoff' "
-                    "AND n.to_type = 'session' AND n.to_type || ':' || n.to_value = 'session:' || :sid "
-                    "AND n.created_at > :at), 1e18)",
-                    {"tag": name, "src": f"msg:{mid}", "at": created, "sid": sid})
-        conn.execute(
-            "INSERT OR IGNORE INTO work_tag (work_unit_id, tag, source, created_at, removed_at) "
-            "SELECT w.work_unit_id, g.tag, g.work_unit_id, g.created_at, g.removed_at FROM work_tag g "
-            "JOIN worktree w ON g.work_unit_id = 'untracked:' || w.path WHERE w.work_unit_id <> g.work_unit_id")
+        conn.executemany("INSERT OR IGNORE INTO work_tag (work_unit_id, tag, source, created_at) VALUES (?, ?, ?, ?)", new)
+        conn.execute("INSERT OR IGNORE INTO work_tag (work_unit_id, tag, source, created_at, removed_at) " + moved)
 
 
-def by_unit(conn) -> dict[str, list[str]]:
-    settle(conn)
-    return read_by_unit(conn)
+def _ascii_lower(text: str) -> str:
+    """SQLite lower() 와 같음 (영문자만)."""
+    return text.lower() if text.isascii() else "".join(c.lower() if c.isascii() else c for c in text)
 
 
-def read_by_unit(conn) -> dict[str, list[str]]:
+def by_unit(conn, since: float | None = None, units=None) -> dict[str, list[str]]:
+    settle(conn, since)
+    return read_by_unit(conn, units)
+
+
+def read_by_unit(conn, units=None) -> dict[str, list[str]]:
+    """작업 단위 → 태그. units: 이 작업들만."""
     out: dict[str, list[str]] = {}
     # 티켓 작업이 된 worktree 의 옛 untracked 작업은 settle 이 태그를 옮겼으니 뺌 (목록에 두 번 나오지 않게)
     for unit, name in conn.execute(
             "SELECT g.work_unit_id, g.tag FROM work_tag g WHERE g.removed_at IS NULL AND NOT EXISTS ("
             "SELECT 1 FROM worktree w WHERE substr(g.work_unit_id, 1, 10) = 'untracked:' "
             "AND w.path = substr(g.work_unit_id, 11) AND w.work_unit_id <> g.work_unit_id) "
-            "ORDER BY g.tag"):
+            + ("" if units is None else "AND g.work_unit_id IN (SELECT value FROM json_each(?)) ") +
+            "ORDER BY g.tag", () if units is None else (json.dumps(list(units)),)):
         out.setdefault(unit, []).append(name)
     return out
 
@@ -554,9 +578,12 @@ def tag_task(conn, ref: str, tags, now: float, source: str | None, remove: bool 
     return task_id, names
 
 
-def by_task(conn) -> dict[int, list[str]]:
+def by_task(conn, ids=None) -> dict[int, list[str]]:
+    """할 일 번호 → 태그. ids: 이 할 일들만 (끝난 할 일까지 다 읽지 않게)."""
     out: dict[int, list[str]] = {}
-    for tid, name in conn.execute("SELECT task_id, tag FROM task_tag WHERE removed_at IS NULL ORDER BY tag"):
+    only = "" if ids is None else "AND task_id IN (SELECT value FROM json_each(?)) "
+    for tid, name in conn.execute(f"SELECT task_id, tag FROM task_tag WHERE removed_at IS NULL {only}ORDER BY tag",
+                                  () if ids is None else (json.dumps(list(ids)),)):
         out.setdefault(tid, []).append(name)
     return out
 

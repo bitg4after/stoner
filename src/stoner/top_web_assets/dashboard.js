@@ -1664,6 +1664,14 @@ function render() {
   const finished = element("finished-open");
   if (finished) finished.hidden = !personal || !["tasks", "board", "work", "sessions"].includes(active);
   ui.heading.textContent = words().views[views.indexOf(active)];
+  if (["tasks", "board"].includes(active) && state.data?.counts) {
+    const counts = state.data.counts;
+    const summary = node("small", inLanguage("미완료 " + counts.open, counts.open + " open"));
+    summary.className = "task-total";
+    summary.title = ["working", "idle", "waiting-user", "review", "backlog"].map(key =>
+      (words().stateLabels[key === "review" ? "to-review" : key]) + " " + counts[key]).join(" · ");
+    ui.heading.append(summary);
+  }
   const goals = element("show-goals");
   const goalCount = active === "tasks" ? state.data?.goalCount : active === "board" ? state.data?.goals.length : 0;
   goals.hidden = !goalCount;

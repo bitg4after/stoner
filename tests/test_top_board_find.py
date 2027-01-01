@@ -205,7 +205,7 @@ def test_the_numbers_add_up_with_what_only_the_user_can_do(named):
         own = tasks.add(conn, "Echo work", time.time(), owner="e")
         tasks.update(conn, getattr(own, "id", own), time.time(), state="waiting-user", next_step="Sign in for bravo")
     _refresh(page)
-    assert _count(page, "mine") == "1"
+    assert _count(page, "mine") == "2"  # the same question and chore before and during a search
     _find(page, "bravo")  # a question, and work for the user: two cards
     assert _shown(page) == ["session:b", "session:e"] and _count(page, "mine") == "2/2"
     _find(page, "echo")

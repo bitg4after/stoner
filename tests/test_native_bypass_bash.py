@@ -110,6 +110,7 @@ def test_typing_into_tabs_is_refused_only_while_top_approves_with_a_button(comma
         conn.execute("INSERT OR REPLACE INTO setting (key, value) VALUES ('run_top_approve', 'button')")
     conn.close()
     assert _decision(run_hook(hook, env, payload)) == ("deny" if typing else None)
+    assert _decision(run_hook(hook, env, {**payload, "tool_name": "Monitor"})) == ("deny" if typing else None)
     payload["permission_mode"] = "default"
     assert run_hook(hook, env, payload) == ""
     conn = sqlite3.connect(tmp / "h/app/data/db.sqlite")

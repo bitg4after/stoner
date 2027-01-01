@@ -816,6 +816,10 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
         return Err(Fail::Delegate);
     };
     if payload.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse") {
+        // 넓게 프로세스 끄기(pkill·killall·kill -1·pgrep → kill)는 Claude·Codex 모두 Python(guard_broadkill)이 거부
+        if broad_kill_candidate(&payload) {
+            return Err(Fail::Delegate);
+        }
         if agent == "codex" {
             return codex_pre_tool_use(&payload, stoner_native::now());
         }
@@ -1547,21 +1551,24 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     if bypass && tool.is_none() {
         return Err(Fail::Delegate);
     }
+    // Top 버튼 승인이 켜진 동안 다른 탭에 키를 넣는 명령(Bash·Monitor)은 Python 이 거부 (guard._types_into_terminal):
+    // 권한 생략 세션과, 권한 모드와 상관없이 dispatcher
+    if let (Some("Bash" | "Monitor"), Some(Value::String(command))) =
+        (tool, payload.get("tool_input").and_then(|t| t.get("command")))
+    {
+        let lower = command.to_lowercase();
+        if TERMINALS.iter().any(|t| lower.contains(t)) {
+            let conn = db::open()?;
+            let button = db::get_setting(&conn, "run_top_approve")?.is_some_and(|v| v.trim().eq_ignore_ascii_case("button"));
+            if button && (bypass || mailbox::is_dispatcher(&conn, session_id)?) {
+                return Err(Fail::Delegate);
+            }
+        }
+    }
     // 권한 생략이 아닌 세션의 Bash 아닌 도구: guard.check 가 판정에 쓰는 것은 보호 표시·같은 종류 허용뿐 (자기 보호·읽기 빠른
     // 허용·판정 표·범위 승인은 Bash 만, 일상 MCP 는 위에서 넘김) → stoner 글자·데이터 폴더 경로가 있어도 Python 을 부르지 않음
     if !bypass && tool != Some("Bash") {
         return session_marks(session_id);
-    }
-    // Top 버튼 승인이 켜진 동안 dispatcher 가 다른 탭에 키를 넣는 것은 권한 모드와 상관없이 Python 이 거부 (guard._types_into_terminal)
-    if let Some(Value::String(command)) = payload.get("tool_input").and_then(|t| t.get("command")) {
-        let lower = command.to_lowercase();
-        if tool == Some("Bash") && TERMINALS.iter().any(|t| lower.contains(t)) {
-            let conn = db::open()?;
-            let button = db::get_setting(&conn, "run_top_approve")?.is_some_and(|v| v.trim().eq_ignore_ascii_case("button"));
-            if button && mailbox::is_dispatcher(&conn, session_id)? {
-                return Err(Fail::Delegate);
-            }
-        }
     }
     // 권한 생략이 아닌 세션의 Bash: stoner 글자가 있어도 guard.check 가 낼 수 있는 답은 읽기 빠른 허용(fast_read)뿐.
     // 그 허용이 확실히 안 되는 명령(readonly.command 가 None)이면 자기 보호 판정도 결과에 안 쓰이므로 여기서 끝냄
@@ -2272,6 +2279,20 @@ fn lazy_assign(word: &str) -> bool {
         !k.is_empty() && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
+}
+
+/// guard_broadkill.mentions 와 같음: 따옴표·역슬래시를 지운 명령 글자로 넓게 고름 (실행되는 자리·대상인지는 Python 이 봄)
+fn broad_kill_candidate(payload: &Map<String, Value>) -> bool {
+    matches!(payload.get("tool_name").and_then(Value::as_str), Some("Bash" | "Monitor"))
+        && payload
+            .get("tool_input")
+            .and_then(|v| v.get("command"))
+            .and_then(Value::as_str)
+            .is_some_and(|cmd| {
+                let plain = cmd.replace(['\\', '\'', '"'], "");
+                let has = |word: &str| plain.contains(word);
+                has("pkill") || has("killall") || (has("kill") && (has("pgrep") || has("pidof") || has("-1") || has("-0")))
+            })
 }
 
 /// scope.candidate 와 같은 조건: Bash 명령에서 'git' 낱말 뒤 어딘가에 'push' 낱말 (넓게 넘기고 판정은 Python)

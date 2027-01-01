@@ -13,6 +13,7 @@ stoner listen 관리 회차(ingress.watch)마다 한 번. 작업 세션이 맡�
 - lease 만료, 살아 있음, 턴을 끝내고 쉬는 목표 담당의 '담당을 준 할 일' → 깨우지 않고 같은 epoch 에 새 lease (goals.resting_lead).
   담당은 다음 일을 기다리는 것이 일이라 조용한 것이 실패가 아님. 턴 도중에 멈춘 담당과 담당의 다른 할 일은 아래 규칙 그대로.
 - 확정 종료 → 바로 확정 실패: resume@exited 를 지원하는 어댑터가 없음 (engine_capabilities).
+  예외: herdr 서버를 launchd 에 등록해 두면(install-herdr) herdr 안 세션은 RESTORE_SEC 동안 되살아나기를 기다림 (_restoring).
 - lease 만료, 확정 종료 아님 → resume 먼저: 같은 세션에 깨우는 알림 하나 + 어댑터 깨우기 한 번.
   · 응답 대기는 깨우기가 닿은 것을 확인한 때부터, listener 활성 시간(assignment.active_clock)으로 셈 — 맥이 자던 시간은 안 셈.
     닿음 = 어댑터가 턴을 일으킴(cmux 입력·herdr prompt) 또는 그 알림이 세션에 전달됨(delivery). cmux 메시지 전송 성공은
@@ -142,6 +143,9 @@ CANDIDATE_KIND = "lease-candidate"  # dispatcher 에 후보로 알린 것
 LEGACY_KIND = "lease-legacy"        # 켜기(승인) 전에 이미 주인이 끝난 배정: 재배정·후보 아님, 할 일표에 '정리 필요' (#265)
 ALIVE_KIND = "lease-alive"          # 켜진 뒤 이 배정의 세션이 살아 있는 것을 처음 본 시각 (since). 켜기 뒤의 생존 근거
 APPROVED_AT = f"{SETTING}_approved_at"  # 켠(승인한) 시각 (store.approve_setting). 그 전에 끝난 배정만 '정리 필요'
+GONE_KIND = "herdr-gone"  # ref=세션: herdr 안 세션이 없어진 것을 처음 본 시각 (_restoring)
+RESTORE_SEC = 60.0        # herdr 서버가 다시 켜져 대화를 되살리기를 기다리는 시간 (launchd 재시작 최대 30초 + 세션 시작)
+GONE_AGAIN_SEC = 600.0    # 기다리던 중 회차가 이만큼 끊겼으면(listen 정지·긴 절전) 처음부터 다시 셈
 LAUNCH_GRACE = 600.0   # 기동 기록(spawned_work)도 없는 pending intent 를 failed 로 보기까지
 RETRY_SEC = 300.0      # 띄우기 실패 뒤 다시 재배정하기까지
 MAX_ATTEMPTS = 3       # 같은 배정에서 시도할 수 있는 기동 횟수
@@ -393,15 +397,16 @@ def _prepare_launch(conn, task_id: int, now: float):
         raise LaunchUnavailable(str(e)) from e
 
 
-def _check_launcher(conn, task_id: int, epoch: int, now: float) -> None:
-    """터미널 도구가 꺼져 있으면 시도 횟수를 쓰지 않고 다음 회차에 다시 봄 (켜지면 바로 이어감). 트랜잭션 밖에서, 띄울 차례일 때만 물음."""
+def _check_launcher(conn, task_id: int, epoch: int, now: float) -> tuple[str, str] | None:
+    """터미널 도구가 꺼져 있으면 시도 횟수를 쓰지 않고 다음 회차에 다시 봄 (켜지면 바로 이어감). 트랜잭션 밖에서, 띄울 차례일 때만 물음.
+    (띄울 틀, 정한 도구 대신 고른 까닭). 물을 때가 아니면 None."""
     from stoner import ingress
     attempt = conn.execute("SELECT attempts, launch_id, retry_at FROM assignment_launch_attempt WHERE task_id = ? AND epoch = ?",
                            (task_id, epoch)).fetchone()
     if attempt and (attempt[0] >= MAX_ATTEMPTS or attempt[1] or now < attempt[2]):
         return
     try:
-        ingress.require_launcher(ingress.work_template(conn))
+        return ingress.worker_launcher(ingress.work_template(conn))
     except ValueError:  # 띄울 도구가 정해지지 않음: _prepare_launch 가 다른 이유와 함께 판단함
         return
     except OSError as e:
@@ -433,9 +438,13 @@ def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
     ingress.spawn(template, sid, cwd, prompt, name=title, workspace=lanes.spawn_workspace(conn), profile=profile)
 
 
-def _launch_error(launch_id: str) -> str | None:
-    from stoner import ingress
-    return ingress.launch_error(launch_id)
+def _launch_error(conn, launch_id: str, now: float) -> str | None:
+    """탭을 만들지 못했고 다른 도구로도 다시 띄우지 못했으면 그 까닭."""
+    from stoner import ingress, launchcheck
+    if launchcheck.reason(conn, launch_id):  # 이미 다시 띄운 것: 그 도구도 실패했으면 끝
+        return ingress.launch_error(launch_id)
+    error = ingress.launch_error(launch_id, keep=True)
+    return error and launchcheck.retry(conn, launch_id, error, now)
 
 
 def _dispatcher(conn) -> str | None:
@@ -443,11 +452,11 @@ def _dispatcher(conn) -> str | None:
     return store.resolve_session(conn, row[0]) if row else None
 
 
-def _tell_dispatcher(conn, text: str, now: float) -> bool:
+def _tell_dispatcher(conn, text: str, now: float, priority: str = "normal") -> bool:
     disp = _dispatcher(conn)
     if not disp:
         return False
-    mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, body=text, now=now)
+    mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, body=text, now=now, priority=priority)
     return True
 
 
@@ -611,6 +620,24 @@ def _fail_attempt(conn, launch_id: str, now: float, *, rejected: bool = False) -
     return row is not None
 
 
+def launch_failed(conn, launch_id: str, why: str | None, now: float) -> bool:
+    """이어받을 세션의 기동 시도를 끝내고 다음 시도를 잡음. why: 시작하지 못한 것이 확실한 까닭 (기다리는 시간만 지났으면 None).
+    다른 도구로도 안 떴으면(launchcheck) 첫 번에 dispatcher 를 깨워 말하고, 그 뒤는 MAX_ATTEMPTS 에 닿았을 때 후보 알림으로 말함."""
+    from stoner import launchcheck
+    with conn:
+        assignment.begin(conn)
+        row = conn.execute("SELECT task_id, attempts FROM assignment_launch_attempt WHERE launch_id = ?", (launch_id,)).fetchone()
+        if not row or not _fail_attempt(conn, launch_id, now):
+            return False
+        if why is None:
+            return True
+        conn.execute("UPDATE spawned_work SET closed_at = ? WHERE session_id = ?", (now, launch_id))
+        if row[1] == 1 and launchcheck.reason(conn, launch_id):
+            _tell_dispatcher(conn, launchcheck.t("⚠️ 할 일 #{task} 을 이어받을 세션이 시작하지 않음: {why} → 잠시 뒤 다시 시도함",
+                                                 task=row[0], why=why), now, priority="wake")
+    return True
+
+
 def _forward_held_results(conn, task_id: int, epoch: int, owner: str, now: float) -> None:
     for sender, body in conn.execute("SELECT session_id, body FROM held_reply WHERE task_id = ? AND epoch = ? "
                                      "ORDER BY held_at, rowid", (task_id, epoch)):
@@ -675,10 +702,9 @@ def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: s
 def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, launch, reason: str,
             log=lambda *_: None, expect: tuple | None = None, generation: str | None = None) -> str | None:
     """Reserve one attempt for the current epoch, leaving its owner in place until the worker registers."""
-    from stoner import tabs
+    from stoner import ingress, launchcheck, tabs
     new = str(uuid.uuid4())
-    if launch is None:
-        _check_launcher(conn, task_id, epoch, now)
+    chosen = _check_launcher(conn, task_id, epoch, now) if launch is None else None
     with conn:
         assignment.begin(conn)
         last = assignment.latest(conn, task_id)
@@ -692,6 +718,8 @@ def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, l
         if attempt and (attempt[0] >= MAX_ATTEMPTS or attempt[1] or now < attempt[2]):
             return None
         prepared = _prepare_launch(conn, task_id, now) if launch is None else None
+        if prepared and chosen:
+            prepared = (chosen[0], prepared[1])
         engine = prepared[1].engine if prepared else _engine(conn, task_id)
         if engine is None:
             raise LaunchUnavailable(t("이전 배정의 엔진을 확인할 수 없음"))
@@ -710,7 +738,9 @@ def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, l
         if engine == "codex":
             store.reserve_codex_launch(conn, new, cwd, now)
         tabs.record_work(conn, new, now, title, launch_expires_at=deadline if engine == "codex" else None,
-                         engine=engine, cwd=cwd)
+                         engine=engine, cwd=cwd, launcher=ingress.work_tool(prepared[0]) if prepared else None)
+        if chosen and chosen[1]:
+            launchcheck.record(conn, new, chosen[1], now)
     try:
         if prepared is None:
             launch(conn, new, cwd, title)
@@ -771,6 +801,36 @@ def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) 
     return None, t("lease 만료 · 깨워도 응답 없음")
 
 
+def _restoring(conn, sid: str, now: float) -> bool:
+    """launchd 가 herdr 서버를 다시 켜면(stoner install-herdr) herdr 가 탭의 대화를 --resume 으로 되살림 → 그동안은 끝난 세션으로 보지 않음.
+    바로 재배정하면 새 세션과 되살아난 세션이 같은 일을 두고 겹침. stoner 가 닫은 탭은 되살아나지 않으므로 기다리지 않음."""
+    from stoner import install
+    if not install.herdr_plist_path().exists() or not store.session_in_herdr(conn, sid) or conn.execute(
+            "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NOT NULL", (sid,)).fetchone():
+        return False
+    # since: 기다리기 시작한 시각 (맥이 잔 만큼 뒤로 미룸). attempt_at: 지난 회차, 다 기다렸으면 비움. 돌아온 것을 보면 지움 (_returned)
+    seen = conn.execute("SELECT since, attempt_at FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid)).fetchone()
+    if seen and seen[1] is None:
+        return False
+    step = now - seen[1] if seen else 0.0
+    if not seen or not 0 <= step <= GONE_AGAIN_SEC:
+        since = now
+    else:  # 회차 사이가 이보다 벌어졌으면 잔 것 (assignment.tick 과 같은 기준)
+        gap = assignment._float_setting(conn, assignment.GAP_SETTING, assignment.GAP_DEFAULT) or assignment.GAP_DEFAULT
+        since = seen[0] + (step if step > gap else 0.0)
+    waiting = now - since < RESTORE_SEC
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, attempt_at) VALUES (?, ?, ?, 0, ?)",
+                     (GONE_KIND, sid, since, now if waiting else None))
+    return waiting
+
+
+def _returned(conn, sid: str) -> None:
+    """살아 있는 것을 봄: 다음에 또 없어지면 처음부터 기다리게 함."""
+    with conn:
+        conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid))
+
+
 def _resume_answered(conn, now: float) -> None:
     """Only a delivered answer to this worker's reply on the current handoff ends a manual wait."""
     answered = (
@@ -819,6 +879,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
     unsure: list[tuple[Row, str]] = []
     blocked: list[tuple[Row, str]] = []
     launches = 0
+    gone = {ref for (ref,) in conn.execute("SELECT ref FROM watchdog WHERE kind = ?", (GONE_KIND,))}
     for row in rows:
         if not row.sender or row.sender.startswith("external:") or row.sid == disp:
             continue  # 채널 요청 접수·dispatcher 자신의 일은 dispatcher failover 쪽
@@ -835,13 +896,10 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                 assignment.pause_lease(conn, row.task_id, row.epoch, row.wait, now)
                 row.lease_until = assignment._lease_of(conn, row.task_id, row.epoch)
         if on and row.launch and (pending := row.launch[1]):
-            if now <= row.launch[2] and not (error := _launch_error(pending)):
+            if now <= row.launch[2] and not (error := _launch_error(conn, pending, now)):
                 done.append((row.task_id, row.epoch, "launch-pending"))
                 continue
-            with conn:
-                assignment.begin(conn)
-                failed = _fail_attempt(conn, pending, now)
-            if not failed:
+            if not launch_failed(conn, pending, error if now <= row.launch[2] else None, now):
                 continue
             if now <= row.launch[2]:
                 log(f"lease failover: task #{row.task_id} epoch {row.epoch}: {error}")
@@ -882,6 +940,12 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
             if life is True and old:
                 seen.append(row)  # 켜진 뒤 살아 있음: 이제부터의 종료는 켜기 뒤의 실패
                 old = False
+            if life is True and row.sid in gone:
+                gone.discard(row.sid)
+                _returned(conn, row.sid)
+            if life is False and not old and _restoring(conn, row.sid, now):
+                done.append((row.task_id, row.epoch, "herdr-restore"))
+                continue
             if on and not old:
                 fresh.append(row)
             if life is False and old:

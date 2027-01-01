@@ -38,6 +38,7 @@
 :is(.side-pane, #_) .request + .request, :is(.side-pane, #_) .said + .request { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
 :is(.side-pane, #_) .ask { display: block; font-size: 1.08rem; white-space: pre-line; }
 :is(.side-pane, #_) .request .ask { overflow-wrap: anywhere; }
+.side-pane .request > code { scroll-margin-block-start: .5rem; }
 /* The field for the answer stays in view under a long question, so that nobody answers in the message box below it. */
 :is(.side-pane, #_) .answer:has(.write) { position: sticky; bottom: -1rem; margin-bottom: -1rem; padding-block: .3rem 1rem; background: var(--tray); }
 /* The conversation, the request and the message box read from top to bottom as one chat. */
@@ -74,6 +75,19 @@
 :is(.side-pane, #_) #reply-filters { display: none; }  /* where a message came from is on the page of the session */
 :is(.side-pane, #_) #history-tools { flex: none; padding: .35rem 1.2rem 0; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .45rem; }
 :is(.side-pane, #_) #reply-history { flex: 1 1 0; min-height: 3.4rem; max-height: none; margin: 0; padding: .3rem 1.2rem; overflow: auto; }
+:is(.side-pane, #_):has(.request) #reply-history { min-height: 2.4rem; }
+.side-pane .task-switch { display: flex; gap: .35rem; overflow-x: auto; padding: .15rem; }
+.side-pane .chat-switch { width: 8rem; max-width: 100%; margin-inline-start: auto; padding: .3rem .5rem; font-size: var(--small); color: var(--strong); }
+.side-pane .task-switch button { flex: none; max-width: 82%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--line); border-radius: .45rem; background: var(--surface); color: var(--soft); padding: .45rem .6rem; font-size: var(--small); }
+.side-pane .task-switch button[aria-pressed="true"] { border-color: var(--strong); color: var(--strong); background: var(--sunken); font-weight: 650; }
+.side-pane #reply-history article { border: 0; padding: .3rem 0; margin: .7rem 0; }
+.side-pane #reply-history article[data-mine="true"] { max-width: 95%; margin-inline-start: auto; }
+.side-pane #reply-history article > div { color: var(--soft); font-size: var(--small); }
+.side-pane #reply-history article strong { color: var(--strong); font-weight: 650; }
+.side-pane #reply-history article p { margin: .25rem 0 0; font-size: 1rem; line-height: 1.55; }
+.side-pane #reply-history details { color: var(--soft); font-size: var(--small); }
+.side-pane #reply-history summary { cursor: pointer; padding: .3rem 0; }
+.side-pane #reply-history .reply-tool { margin: 0 0 0 .75rem; overflow-wrap: anywhere; }
 :is(.side-pane, #_) #reply-latest { order: 1; align-self: end; margin: .2rem 1.2rem; }
 :is(.side-pane, #_) #reply-compose { order: 2; flex: none; margin: .7rem 1.2rem .9rem; }
 :is(.side-pane, #_) :is(#reply-status, #reply-move) { order: 2; flex: none; margin: 0 1.2rem .7rem; }
@@ -89,7 +103,13 @@
   :is(.side-pane, #_):has(.request) :is(#history-tools, #reply-history) { order: 2; }
   :is(.side-pane, #_):has(.request) #reply-history { flex: none; max-height: 20rem; overscroll-behavior: auto; }
 }
+@media (min-width: 1200px) and (max-width: 1450px) {
+  :is(.side-pane, #_):not(:has(.request)) #reply-body { grid-column: 1 / -1; }
+  :is(.side-pane, #_):not(:has(.request)) #reply-mode { justify-self: start; }
+}
 @media (max-width: 700px) {
+  /* Reserve the second row before the chat arrives so an approval stays under the same pointer. */
+  :is(.side-pane, #_).loading:has(.request)::after { height: 10rem; }
   :is(.side-pane, #_) #reply-body { grid-column: 1 / -1; }
   :is(.side-pane, #_) #reply-mode { justify-self: start; }
 }

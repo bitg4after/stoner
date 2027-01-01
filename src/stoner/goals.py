@@ -251,8 +251,9 @@ def session_groups(conn, live, now: float, *, include_registered=False) -> list[
 
     # A removed task tag or an old assignment must not come back via the original handoff.
     linked = set()
-    task_tags = tags.by_task(conn)
-    for row in tasks.goal_rows(conn, now):
+    goal_rows = list(tasks.goal_rows(conn, now))
+    task_tags = tags.by_task(conn, [row.task.id for row in goal_rows])
+    for row in goal_rows:
         for name in task_tags.get(row.task.id, ()):
             group = groups.get(name)
             if not group:

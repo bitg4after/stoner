@@ -273,6 +273,12 @@ def check(conn, sid, reply_to=None, bound=None, quote=None, aside=False):
     return agent[0]
 
 
+def rests(conn, sid, agent, now):
+    """A Codex worker that stoner started and that has nothing left to do. Woken, it may go on where no tab shows it."""
+    return (agent == "codex" and not mailbox.is_dispatcher(conn, sid) and not tasks.unfinished(conn, sid, now)
+            and conn.execute("SELECT 1 FROM spawned_work WHERE session_id=?", (sid,)).fetchone() is not None)
+
+
 def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None,
          dispatch=None, wait_since=None, aside=False, prompted=False, sure=False):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
@@ -294,6 +300,8 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         if said:
             own = own_subject(subject)
             subject = f"{said} · {own}" if own else said
+    # Words beside an old question are kept for the next time it runs. They start no turn of their own.
+    quiet = note or dispatch is None and (subject or "").startswith(not_the_answer()) and rests(conn, sid, agent, now)
     question = (quote or bound.get("question")) if bound else None
     # The terminal and the task page bind the question without naming the wait. Their thread stays under the handoff.
     # aside: the board shows the question in its own box, and says that this text is not the answer.
@@ -330,7 +338,7 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         now=now,
         reply_to=parent,
         refs=["#" + reference] if reference and reference != parent else [],
-        priority="normal" if note else "wake",
+        priority="normal" if quiet else "wake",
     )
     request, digest = receipt or (mid, None)
     payload = {"id": mid, "digest": digest}
@@ -343,4 +351,4 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         "INSERT INTO event_log(ts,kind,summary,payload,source) VALUES (?,'top_message',?,?,?)",
         (now, request, json.dumps(payload), "web" if receipt else "top"),
     )
-    return mid, not note and agent != "claude"
+    return mid, not quiet and agent != "claude"

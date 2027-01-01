@@ -4,6 +4,7 @@
 const boardWords = {
   ko: {
     list: "목록", board: "보드", layout: "보는 방법", loading: "불러오는 중입니다.",
+    switchChat: "다른 대화", draft: "작성 중", askDesk: "이 작업으로 디스패처와 대화",
     columns: {backlog: "백로그", work: "진행 중", mine: "내 답 필요", review: "검토·머지 대기", done: "끝"},
     empty: {backlog: "맡길 일이 없습니다.", work: "맡은 일을 하는 에이전트가 없습니다.", mine: "나를 기다리는 에이전트가 없습니다.",
       review: "검토를 기다리는 PR이 없습니다.", done: "하루 안에 끝난 일이 없습니다."},
@@ -12,9 +13,10 @@ const boardWords = {
       review: "검토 기다리는 중", ended: "맡았던 에이전트가 끝남", dispatcher: "디스패처가 맡고 있음", unassigned: "맡은 에이전트 없음",
       goal: "담당 없음", done: "끝냄", failed: "실패", declined: "하지 않음", free: "쉬는 중", busy: "할 일 없이 일하는 중"},
     awaiting: "다음 활동 대기", back: "다시 일하는 중", clear: "다 답했습니다.", busy: n => `에이전트 ${n}명이 일하고 있습니다.`, skip: n => `내 답 필요 ${n}건으로 가기`,
-    groups: {elsewhere: "다른 곳에서 답할 것", chores: "직접 할 일", stopped: "멈춤", going: "일하는 중", waits: "기다리는 중", stale: "3일 넘게 멈춤",
+    groups: {openPRs: "미완료 작업 외 열린 PR", completed: "끝난 작업 중 PR 검토 대기", agents: "작업에 연결되지 않은 에이전트",
+      elsewhere: "다른 곳에서 답할 것", chores: "직접 할 일", stopped: "멈춤", going: "일하는 중", waits: "기다리는 중", stale: "3일 넘게 멈춤",
       again: "다시 맡길 일", goals: "담당 없는 목표", free: "맡은 일 없이 열려 있는 에이전트"},
-    open: n => n > 1 ? `열린 PR ${n}개` : "열린 PR", chores: n => `직접 할 일 ${n}`, risky: n => `위험한 명령 ${n}`, halted: n => `멈춤 ${n}`, more: n => `${n}개 더 보기`, show: n => `${n}개 보기`, less: "줄이기",
+    open: n => n > 1 ? `열린 PR ${n}개` : "열린 PR", chores: n => `직접 할 일 ${n}건 포함`, risky: n => `위험한 명령 ${n}`, halted: n => `멈춤 ${n}`, more: n => `${n}개 더 보기`, show: n => `${n}개 보기`, less: "줄이기",
     rail: (name, n) => `${name} ${n}건, 펴기`, others: n => `다른 일 ${n}개`, asks: n => `질문 ${n}개 중 1`, another: n => `이 에이전트의 다음 질문 보기 (${n})`, lead: "목표 담당",
     crew: ({total, asking}) => asking ? `맡긴 일 ${total}개 중 ${asking}개가 내 답을 기다립니다.` : `맡긴 일 ${total}개의 결과를 기다립니다.`,
     results: ([done, total]) => `핵심 결과 ${done}/${total}`, left: n => n < 0 ? `${-n}일 지남` : n ? `${n}일 남음` : "오늘까지",
@@ -47,6 +49,7 @@ const boardWords = {
   },
   en: {
     list: "List", board: "Board", layout: "Layout", loading: "Loading…",
+    switchChat: "Switch chat", draft: "Draft", askDesk: "Discuss this task with the dispatcher",
     columns: {backlog: "Backlog", work: "Working", mine: "Needs you", review: "Review or merge", done: "Finished"},
     empty: {backlog: "Nothing to hand out.", work: "No agent is working on a task.", mine: "No agent is waiting for you.",
       review: "No pull request is waiting for review.", done: "Nothing finished in the last day."},
@@ -55,9 +58,10 @@ const boardWords = {
       review: "Waiting for review", ended: "Its agent ended", dispatcher: "With the dispatcher", unassigned: "No agent",
       goal: "No lead", done: "Done", failed: "Failed", declined: "Not done", free: "Resting", busy: "Working without a task"},
     awaiting: "Waiting for activity", back: "Working again", clear: "All answered.", busy: n => `${n} agent${n > 1 ? "s are" : " is"} working.`, skip: n => `Go to the ${n} that need${n > 1 ? "" : "s"} you`,
-    groups: {elsewhere: "Answer elsewhere", chores: "For you to do", stopped: "Stopped", going: "Working", waits: "Waiting", stale: "Stopped for over 3 days",
+    groups: {openPRs: "Other open PRs", completed: "Finished work with open PRs", agents: "Agents without a linked task",
+      elsewhere: "Answer elsewhere", chores: "For you to do", stopped: "Stopped", going: "Working", waits: "Waiting", stale: "Stopped for over 3 days",
       again: "Hand out again", goals: "Goals without a lead", free: "Open agents without work"},
-    open: n => n > 1 ? `${n} open pull requests` : "Open pull request", chores: n => `${n} to do`, risky: n => `${n} risky`, halted: n => `${n} stopped`, more: n => `Show ${n} more`, show: n => `Show ${n}`, less: "Show fewer",
+    open: n => n > 1 ? `${n} open pull requests` : "Open pull request", chores: n => `Incl. ${n} to do`, risky: n => `${n} risky`, halted: n => `${n} stopped`, more: n => `Show ${n} more`, show: n => `Show ${n}`, less: "Show fewer",
     rail: (name, n) => `Open ${name}, ${n}`, others: n => `${n} other task${n > 1 ? "s" : ""}`, asks: n => `Question 1 of ${n}`, another: n => `Show its next question (${n})`,
     lead: "goal lead",
     crew: ({total, asking}) => asking ? `${asking} of its ${total} agents need${asking > 1 ? "" : "s"} you.` :
