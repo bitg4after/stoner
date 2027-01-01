@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `stoner install-herdr` keeps the herdr server running with launchd ([details and limits](docs/install.md#keep-the-herdr-server-running)). Once it is registered, a worker in a herdr tab gets 60 seconds to come back before its task is reassigned.
+
 ### Changed
 
 - A Codex worker whose tab stoner closed is no longer woken by a new message. It used to run without a visible tab and stop at a permission prompt. The sender is told right away to hand off with `--to new` or reopen the tab with `codex resume`.

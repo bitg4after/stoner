@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 추가
+
+- `stoner install-herdr`로 herdr 서버를 launchd에 등록해 죽으면 다시 켜지게 함 ([설명과 한계](docs/install.ko.md#herdr-서버-계속-켜-두기)). 등록해 두면 herdr 탭의 작업 세션이 사라졌을 때 60초 동안 되살아나기를 기다린 뒤 재배정함.
+
 ### 변경
 
 - stoner가 탭을 닫은 Codex 작업 세션은 새 메시지가 와도 깨우지 않음. 보이는 탭 없이 돌다 권한 확인에서 멈추는 일을 막음. 보낸 쪽에는 `--to new`로 넘기거나 `codex resume`으로 탭을 다시 열라고 바로 알림.
