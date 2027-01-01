@@ -113,6 +113,19 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
 ORDER_MAX = 2000  # cards of the backlog that keep the place that the user gave them
 
 
+# A card that was dropped with the mouse is sent with its id as "drag" (board-move.js). A drop only puts the backlog in order or asks
+# for an agent. What else can be done with a card is a choice in its menu, which sends no "drag".
+DROPS = ("/api/board/order", "/api/dispatcher")
+
+
+def _dropped(conn, card, now: float) -> None:
+    if not isinstance(card, str):
+        raise ValueError
+    from stoner import top_board
+    if not top_board.in_backlog(conn, now, card):
+        raise Rejected(409, "conflict")
+
+
 def _board_order(conn, payload: dict) -> dict:
     """What to do first, as the user put it. An order only: nothing is handed out and no task changes."""
     ids = payload.get("order")
@@ -473,6 +486,10 @@ def _focus(sid: str, payload: dict) -> dict:
 def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
+    dragged, card = "drag" in payload, payload.get("drag")
+    if dragged and path not in DROPS:
+        raise Rejected(409, "dragRefused")
+    payload = {key: value for key, value in payload.items() if key != "drag"}
     keys = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/keys", path)
     if keys:
         return _screen_keys(keys.group(1), payload)
@@ -485,7 +502,8 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
         path = "/api/memos"
     match = re.fullmatch(r"/api/(tasks|memos|messages|settings|dispatcher)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
     board = path == "/api/board/order"
-    if not match and not session and not board:
+    run = re.fullmatch(r"/api/runs/([0-9a-f]{6})/deny", path)
+    if not match and not session and not board and not run:
         raise Rejected(404, "missingRow")
     view, row_id, state_route = match.groups() if match else ("sessions", None, None)
     if (view == "tasks" and row_id is None) or (view in ("messages", "settings", "dispatcher") and row_id) or (state_route and view != "tasks"):
@@ -498,7 +516,17 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
         now = time.time()
+        if run:  # 거부만. 승인은 승인 전용 대화에서 (top_run)
+            from stoner import top_run, top_web_data
+            if payload:
+                raise ValueError
+            with i18n.using_language(top_web_data.language(conn)):
+                if not top_run.deny(conn, run[1], now, "web"):
+                    raise Rejected(409, "conflict")
+                return {"id": run[1], "result": top_run.t("#{id} 거부함 · 등록한 세션에 알림", id=run[1])}
         if board:
+            if dragged:
+                _dropped(conn, card, now)
             return _board_order(conn, payload)
         if session and session[2] == "review":
             from stoner import remote
@@ -525,8 +553,13 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
             saved = _memo(conn, ref, payload, now)
         elif view == "dispatcher":
             from stoner import top_dispatch
-            saved, wake = _enqueue(conn, payload, now, request_id,
-                                   lambda receipt: top_dispatch.send(conn, payload, now, receipt), True)
+
+            def send(receipt):  # not for a message that has arrived before: its card may have left the backlog since
+                if dragged:
+                    _dropped(conn, card, now)
+                return top_dispatch.send(conn, payload, now, receipt)
+
+            saved, wake = _enqueue(conn, payload, now, request_id, send, True)
         elif view == "messages":
             saved, wake = _message(conn, payload, now, request_id)
         else:
