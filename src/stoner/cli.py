@@ -1347,7 +1347,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
 WORKER_BYPASS = "worker_permission_bypass_dirs"  # ingress.WORKER_BYPASS (cli 는 ingress 를 늦게 읽음)
 TRUSTED_ROOTS = "trusted_roots"  # ingress.TRUSTED_ROOTS: 같은 터미널 숫자 승인
 DIR_LISTS = (WORKER_BYPASS, TRUSTED_ROOTS)
-APPROVED_KEYS = (*store.APPROVED_COMMANDS, "news_summarizer", *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
+APPROVED_KEYS = (*store.APPROVED_COMMANDS, "news_summarizer", *userrun.NUMBERED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
                  *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING, *workapprove.ENABLING,
                  *DIR_LISTS)
 # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
@@ -1485,7 +1485,7 @@ def _approve(conn, key: str) -> None:
     if not sys.stdin.isatty():
         raise SystemExit(t("config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)"))
     value = store.get_setting(conn, key, "")
-    if key in userrun.APPROVED:  # 값을 보여 주고 화면의 숫자를 따라 치게 함 (숫자를 기다리는 동안 쓰기 잠금 없음)
+    if key in userrun.NUMBERED:  # 값을 보여 주고 화면의 숫자를 따라 치게 함 (숫자를 기다리는 동안 쓰기 잠금 없음)
         if not userrun.approve_at_terminal(conn, key, value):
             raise SystemExit(t("승인 안 함"))
         print(t("{key} 승인", key=key))
@@ -1619,11 +1619,12 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if args.key in APPROVED_KEYS:
                     store.init_approvals(conn)
                 store.set_setting(conn, args.key, args.value)
-                if args.key in userrun.APPROVED:
+                if args.key in userrun.NUMBERED:
                     # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이
                     # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨.
                     # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal, #152 와 같은 방식)
-                    off = args.key == userrun.ENABLED and args.value.strip().lower() not in ("on", "1", "true", "yes")
+                    off = args.key == userrun.ENABLED and args.value.strip().lower() not in ("on", "1", "true", "yes") \
+                        or args.key == userrun.TOP_APPROVE and args.value.strip().lower() not in ("button", "auth")
                     userrun.forget_approval(conn, args.key)
                     if not off and not userrun.approve_at_terminal(conn, args.key, args.value):
                         print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
@@ -1636,7 +1637,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             _approve(conn, args.key)
         elif args.action == "unset":
             conn.execute("DELETE FROM setting WHERE key = ?", (args.key,))
-            if args.key in userrun.APPROVED:  # 승인 기록도 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게)
+            if args.key in userrun.NUMBERED:  # 승인 기록도 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게)
                 userrun.forget_approval(conn, args.key)
             if args.key in NUMBER_APPROVED:
                 exception_mod.forget(conn, args.key)

@@ -103,6 +103,12 @@ stoner config set trusted_roots '["~/stoner", "~/stoner-wt"]'   # 또는 쉼표
 
 Slack relay 모드에서는 권한 버튼·답장 입력이 기본 꺼짐(`slack_relay_remote`) — 장악된 relay 가 위조할 수 있어서. 그리고 relay 로 온 사용자 본인 메시지에도 guard 표시가 붙음(`slack_relay_guard`). 개인 앱이나 Telegram 과 relay 를 함께 쓰면(`relay_link`) relay 로 온 본인 메시지·명령·권한 버튼은 아예 처리하지 않음.
 
+## Top 에서 실행 승인
+
+`stoner run` 으로 등록한 스크립트는 원래 승인 전용 대화에서만 승인함. `run_top_approve` 를 `button` 으로 켜면 `stoner top` 에서도 버튼으로 승인할 수 있음 (기본 꺼짐, 터미널에서만 켬).
+
+편한 대신 남는 위험이 있음. **버튼은 누가 눌렀는지 모름.** 이 컴퓨터에서 도는 에이전트가 Top 이 열린 탭에 키를 보내면, 사용자가 보지 않은 스크립트가 사용자 권한으로 실행될 수 있음. stoner 는 에이전트가 자기 셸에서 직접 승인하는 것과 권한 생략 Claude 세션이 다른 탭에 키를 넣는 것을 막지만, 전부 막지는 못함. 그래서 승인될 때마다 승인 전용 대화에 알림을 보냄. 누르지 않은 알림을 받으면 `/run stop` 으로 멈추고 `/run off` 로 끌 것. 이미 실행된 부분은 되돌릴 수 없음. 이 위험이 싫으면 Mac 인증 창을 거치는 `auth` 를 쓰거나 꺼 둘 것. [자세한 규칙](spec/user-run-v1.md#top-에서-승인-top_approvepy-run_top_approve-기본-off)
+
 ## 승인 메모
 
 `approved` 메모("사용자가 괜찮다고 함")는 근거가 있어야 저장됨: 허용된 사용자가 채널로 보낸 24시간 안의 메시지, 그리고 14일 이내의 `--until`. 고치거나 다시 열려면 더 새 근거 메시지가 필요하고, 근거 하나는 메모 하나에만 씀. 이 한도는 설정으로 줄이기만 됨.

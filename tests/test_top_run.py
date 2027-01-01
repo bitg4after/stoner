@@ -126,7 +126,7 @@ def test_second_press_after_a_while_starts_over(env, monkeypatch):
     run_id = register(env, script(env), now=time.time())
     app = app_on(run_id, monkeypatch)
     press(app, X)
-    app.run_deny = run_id, time.time() - top_run.CONFIRM_SEC - 1
+    app.run_armed = (*app.run_armed[:3], time.time() - top_run.CONFIRM_SEC - 1)
     press(app, X)
     assert row(env, run_id)["state"] == "requested"
 
@@ -223,7 +223,7 @@ def test_read_only_web_has_no_way_in(browser_api, waiting_run):
     assert state(conn, run_id) == "announced"
 
 
-@pytest.mark.parametrize("word", ["approve", "run", "allow", "", "deny/approve"])
+@pytest.mark.parametrize("word", ["run", "allow", "", "deny/approve"])
 def test_there_is_no_route_that_approves(waiting_run, word):
     conn, run_id = waiting_run
     with pytest.raises(top_web_write.Rejected):

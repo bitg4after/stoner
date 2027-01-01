@@ -132,6 +132,14 @@ _TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|
                          r"|\bscreen\b[^\n;|&]*\s-X\s+stuff\b|\borca\b[^\n;|&]*\bterminal\s+send\b", re.I)
 
 
+def _types_into_terminal(command) -> str | None:
+    """실제로 실행되는 글자에 터미널에 키를 넣는 명령이 있으면 그 부분 (메시지 본문·검색어 속 낱말은 아님)."""
+    if not isinstance(command, str) or not _TERM_INPUT.search(command):
+        return None
+    ran = shellscan.executed(command)
+    return next((m.group(0).strip()[:120] for text in (ran.command_text, *ran.exec_texts) if (m := _TERM_INPUT.search(text))), None)
+
+
 def _shell_marks(cmd: str) -> tuple[list[tuple[str, ...]], list[int]]:
     """글자마다 감싼 문맥(' " $( <( ` 의 쌓임)과, 맨 바깥에서 문장을 나누는 자리(; && || & 줄바꿈)."""
     stack: list[str] = []
@@ -1772,6 +1780,9 @@ def check(payload: dict) -> str | None:
             bypass_work = [Path(r[0]) for r in conn.execute(
                 "SELECT worktree_path FROM session_worktree WHERE session_id IN (?, ?)", (sid, session_id))]
             bypass_work += [Path(cwd)] if isinstance(cwd, str) and cwd else []
+        typing = None
+        if bypass_work is not None and tool == "Bash" and store.get_setting(conn, "run_top_approve", "").strip().lower() == "button":
+            typing = _types_into_terminal(raw_command)
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
             relay_only = peers_of(conn, sid) == {RELAY}  # 본인 요청이지만 relay 를 거쳐 온 것 (문구만 다름)
@@ -1805,6 +1816,11 @@ def check(payload: dict) -> str | None:
         return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
                                                   "permissionDecisionReason": t("차단 (권한 확인 생략 세션): {what}",
                                                                                 what=secret)}}, ensure_ascii=False)
+    if typing:
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
+                                                  "permissionDecisionReason": t(
+                                                      "차단 (권한 확인 생략 세션): 다른 탭에 키 넣기 — Top 버튼 승인이 켜져 있어 승인을 대신 누를 수 있음. "
+                                                      "다른 세션에는 stoner send 를 쓸 것: {what}", what=typing)}}, ensure_ascii=False)
     # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
     # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
     public = isinstance(command, str) and _PUBLIC_LOOKUP.fullmatch(command.strip())

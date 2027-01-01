@@ -39,6 +39,12 @@ from stoner import i18n, runprofile, runsummary, store
 from stoner.channels import ChannelError, Inbound, redact
 
 _EN = {
+    "Top 에서 실행 승인: button(누르면 실행, 누가 눌렀는지 확인 안 함) | auth(지문 또는 Mac 암호) (기본 off, 켜기는 터미널에서 승인 필요)":
+        "approve runs in Top: button (runs when pressed, without checking who pressed) | auth (Touch ID or the Mac password) (default off, turning it on needs terminal approval)",
+    "Top 버튼으로 승인돼 실행함 (누가 눌렀는지는 확인 안 됨): {result}": "run after approval with the button in Top (who pressed it was not checked): {result}",
+    "사용자가 승인해 실행함: {result}": "run after the user's approval: {result}",
+    "출력 끝부분:\n{tail}\n전체 출력: {log}": "end of output:\n{tail}\nfull output: {log}",
+    "(출력은 이 세션에 보내지 않음: --no-output 으로 등록함)": "(output is not sent to this session: registered with --no-output)",
     "Top 에서 거부": "denied in Top",
     "웹 Top 에서 거부": "denied in Top on the web",
     "실행 환경 검사 시간 초과": "run environment preflight timed out",
@@ -153,8 +159,6 @@ _EN = {
     "승인됨 · 차례 대기": "approved · waiting its turn",
     "#{id} 처리됨": "#{id} handled",
     "출력은 올리지 않음: {why}": "output not posted: {why}",
-    "사용자가 승인해 실행함: {result}\n(출력은 이 세션에 보내지 않음: --no-output 으로 등록함)":
-        "run after the user's approval: {result}\n(output is not sent to this session: registered with --no-output)",
     "결과(종료 코드)만 이 세션에 알리고 출력은 보내지 않음 (출력에 비밀값이 나올 수 있을 때)":
         "tell this session only the result (exit code), not the output (when the output may contain secrets)",
     "이 값으로 원격 실행 설정을 승인하려면 {number} 입력: ": "To approve this value for remote runs, type {number}: ",
@@ -218,8 +222,6 @@ _EN = {
     "실행 안 됨 — {why} (사용자가 거부한 것은 아님) → 원인을 고친 뒤 다시 등록": "not run — {why} (the user did not refuse it) → fix the cause, then register it again",
     "실행 안 됨 — 만료 (사용자가 코드를 입력하지 않음)": "not run — expired (the user did not enter the code)",
     "실행 안 됨 — 취소: {why}": "not run — cancelled: {why}",
-    "사용자가 승인해 실행함: {result}\n출력 끝부분:\n{tail}\n전체 출력: {log}":
-        "run after the user's approval: {result}\nend of output:\n{tail}\nfull output: {log}",
     "실행 결과를 확인하지 못함 (listen 이 다시 시작됨). 출력: {log}":
         "result unknown (listen restarted). output: {log}",
     "⚠️ #{id}: listen 이 다시 시작돼 실행 결과를 확인하지 못함. 실행 중이었으면 계속 돌고 있을 수 있음. 출력: {log}":
@@ -363,6 +365,8 @@ ENABLED, CHAT, DIRS, USERS = "run_enabled", "run_chat", "run_dirs", "run_allowed
 TTL_KEY, TIMEOUT_KEY = "run_ttl_sec", "run_timeout_sec"
 # 터미널에서 사람이 승인한 값일 때만 쓰는 설정 (store.command_approved). cli 의 config set·approve 가 같이 봄
 APPROVED = (ENABLED, CHAT, DIRS, USERS)
+TOP_APPROVE = "run_top_approve"     # Top 에서 승인 (top_approve.py). 없어도 원격 실행은 되므로 APPROVED(load 가 모두 요구)와 따로 둠
+NUMBERED = (*APPROVED, TOP_APPROVE)  # 터미널에서 숫자를 따라 쳐야 승인되는 설정
 SETTINGS = {
     ENABLED: "on 이면 사용자 승인 원격 실행을 씀 (기본 off, 터미널에서 승인 필요)",
     CHAT: "실행 승인 전용 대화 telegram:<대화 ID> (dispatcher 와 쓰는 대화와 달라야 함, 터미널에서 승인 필요)",
@@ -372,6 +376,7 @@ SETTINGS = {
     TTL_KEY: "실행 요청 유효 시간 (초, 기본 1800)",
     TIMEOUT_KEY: "실행 제한 시간 (초, 기본 600. 넘으면 중단)",
     "run_buttons": "on 이면 승인 대화의 실행 승인 글에 [✅ 실행][❌ 거부] 버튼을 닮 (기본 on, 끄면 코드 입력만)",
+    TOP_APPROVE: "Top 에서 실행 승인: button(누르면 실행, 누가 눌렀는지 확인 안 함) | auth(지문 또는 Mac 암호) (기본 off, 켜기는 터미널에서 승인 필요)",
     "run_ai_explain": "on 이면 승인 글 다음에 AI 참고 설명을 별도 글로 붙임 (기본 off, 켜기는 터미널에서 승인 필요)",
     "run_explain_command": "AI 참고 설명 명령 (stdin → stdout, 도구 없이: claude -p --tools \"\" --strict-mcp-config, 터미널 승인 필요)",
 }
@@ -470,6 +475,7 @@ class Pin:
     shown: str = field(default="", repr=False)  # 지금 코드 글에 단 버튼 (markup_of). 누를 때 채널이 알려 준 버튼과 같아야 함
 
     expiry_warned: bool = False
+    confirmed: bool = True              # 사용자임을 확인한 승인 (채널·인증). Top 버튼은 False: '사용자가 승인' 이라고 적지 않음
     posts: list[str] = field(default_factory=list)  # 내용을 올린 글들 (코드 글은 external_id)
     first: tuple[str, str] | None = field(default=None, repr=False)  # 확인 단계로 넘어가기 전의 (nonce, 버튼 모양)
     env: runprofile.Pins | None = field(default=None, repr=False)  # M7: 알릴 때 고정한 실행기·도우미·표준 라이브러리
@@ -531,8 +537,9 @@ def reset() -> None:
         _retired.clear()
         _fails.clear()
         _slot, _swept, _shown, _recalled = None, False, None, False
-    from stoner import batch, explain, oprequest, rerun, runask
+    from stoner import batch, explain, oprequest, rerun, runask, top_approve
     rerun.reset()
+    top_approve.reset()
     runask.reset()
     explain.reset()
     batch.reset()
@@ -2280,11 +2287,12 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
                 say("\n".join([line, _fence(shown), where]))
         if many:  # 알린 뒤 대화에 다른 사람이 들어옴 → 출력은 올리지 않음
             say("\n".join([line, t("출력은 올리지 않음: {why}", why=many), where]))
+        approved = t("사용자가 승인해 실행함: {result}", result=line) if pin.confirmed \
+            else t("Top 버튼으로 승인돼 실행함 (누가 눌렀는지는 확인 안 됨): {result}", result=line)
         if pin.tell_output:
-            tell(t("사용자가 승인해 실행함: {result}\n출력 끝부분:\n{tail}\n전체 출력: {log}", result=line, tail=shown[-1200:],
-                   log=output))
+            tell(approved + "\n" + t("출력 끝부분:\n{tail}\n전체 출력: {log}", tail=shown[-1200:], log=output))
         else:
-            tell(t("사용자가 승인해 실행함: {result}\n(출력은 이 세션에 보내지 않음: --no-output 으로 등록함)", result=line))
+            tell(approved + "\n" + t("(출력은 이 세션에 보내지 않음: --no-output 으로 등록함)"))
         log(f"run #{pin.id} → {state} (exit {code})")
         return state
     finally:

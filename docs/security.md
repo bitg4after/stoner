@@ -103,6 +103,12 @@ Q&A search requires the same browser key. Search terms stay out of URLs and the 
 
 In Slack relay mode, permission buttons and typed replies are off by default (`slack_relay_remote`), because a compromised relay could forge them, and your own relayed messages get the guard mark too (`slack_relay_guard`). When the relay is used together with your own Slack app or Telegram (`relay_link`), your own messages, commands and permission buttons that arrive over the relay are not processed at all.
 
+## Approving runs in Top
+
+A script registered with `stoner run` is normally approved only in the run approval conversation. Setting `run_top_approve` to `button` adds an approve button to `stoner top`. It is off by default and can be turned on only in a terminal.
+
+The convenience leaves a risk. **The button does not know who pressed it.** If an agent on this computer sends keys to the tab where Top is open, a script you never looked at can run with your permissions. Stoner refuses an approval that an agent sends from its own shell, and stops Claude sessions that skip permission prompts from typing into other tabs, but it cannot stop every way. So every approval is announced in the run approval conversation. If you get one you did not press, stop the script with `/run stop` and turn the feature off with `/run off`. What has already run cannot be undone. To avoid this risk, use `auth`, which asks through the Mac authentication window, or leave the setting off. [Full rules (Korean)](spec/user-run-v1.md#top-에서-승인-top_approvepy-run_top_approve-기본-off)
+
 ## Approved memos
 
 An `approved` memo ("the user said this is fine") is saved only with a source: a message an allowed user sent on a channel, at most 24 hours old, and an `--until` at most 14 days ahead. Changing or reopening one needs a newer source message; one source backs one memo. The settings can only shorten these limits.

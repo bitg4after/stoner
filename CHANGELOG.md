@@ -8,7 +8,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
-- `stoner top` lists scripts that wait for run approval (`stoner run request`) at the top of the Tasks tab. Enter shows the file content, sha256, expiry and who registered it, and pressing `x` twice denies it. A connected browser can do the same under **Needs you**. Approval still happens only in the run approval conversation.
+- `stoner top` lists scripts that wait for run approval (`stoner run request`) at the top of the Tasks tab. Enter shows the file content, sha256, expiry and who registered it, and pressing `x` twice denies it. A connected browser can do the same under **Needs you**. Approval happens in the run approval conversation.
+- With the new `run_top_approve` setting (off by default, needs approval in a terminal), a run request can be approved from Top. `button` runs it after two presses on the opened request. `auth` runs it only after the Mac authentication window (Touch ID or the password) passes. `button` does not check who pressed, so an agent on the same Mac can press it for you. Every approval is announced in the run approval conversation. [Details](docs/security.md#approving-runs-in-top)
 
 ### Changed
 

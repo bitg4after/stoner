@@ -169,7 +169,7 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 | 세션·터미널 | `stoner run request <경로> --summary "<한 줄>" [--ttl 30m] [--no-output]` | 등록 (실행하지 않음). 실제 만료 시각을 찍고, `--ttl` 이 `run_ttl_sec` 로 줄었으면 그렇게 말함. `--no-output`: 등록한 세션에는 결과만 알리고 출력은 보내지 않음 |
 | | `stoner run list [--all]` · `stoner run show <ID>` | 상태·기록 보기 (코드는 안 보임) |
 | | `stoner run cancel <ID>` | 열린 요청 취소 |
-| `stoner top` (TUI·웹) | 요청을 열고 `x` 두 번 · **실행 거부** 두 번 | 내용 보기·거부. 승인은 못 함 (아래) |
+| `stoner top` (TUI·웹) | 요청을 열고 `x` 두 번 · **실행 거부** 두 번 | 내용 보기·거부. `run_top_approve` 를 켰으면 승인도 (아래) |
 | 승인 전용 대화 | `/run <코드>` 또는 코드만 | 실행 |
 | | `/run` | 열린 요청 목록 |
 | | `/run again` | 만료된 요청을 새 요청으로 다시 받기 (실행은 새 코드로 따로 승인) |
@@ -177,7 +177,7 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 | | `/run <코드>` · `/run no <코드>` | 위험 권한 확인 허용 · 거부 ([remote-answer](remote-answer-v1.md#위험-작업--사용자-승인-전용-대화-runaskpy)) |
 | 승인 전용 대화·dispatcher 대화 | `/run off` | 기능 끄기 + 열린 요청 취소 (다시 켜기는 터미널에서) |
 
-실행을 시작하는 CLI·MCP·Top 명령은 없다.
+실행을 시작하는 CLI·MCP 명령은 없다. Top 의 승인은 `run_top_approve` 를 켰을 때만 된다.
 
 ### Top 에서 보기·거부 (`top_run.py`)
 
@@ -185,6 +185,27 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 - 거부는 `stoner run cancel` 과 같은 DB 갱신이라 채널 승인과 겹쳐도 하나만 이긴다. 등록한 세션에는 "사용자가 거부" 로 알리고, `event_log` 에 `source=top|web`, `decided_by=top:top|top:web` 을 남긴다. listen 은 다음 회차에 승인 대화의 코드 글을 "Top 에서 거부" 로 고친다
 - 웹은 운영자 키가 있는 브라우저만 내용을 읽고 거부한다. 제어 파일의 token 만으로는 안 된다
 - TUI 는 누른 쪽이 사람인지 확인하지 않는다. 같은 권한의 프로세스가 터미널에 키를 넣어 거부하면 "사용자가 거부" 로 남는다. 실행이 시작되는 일은 없다
+
+### Top 에서 승인 (`top_approve.py`, `run_top_approve`, 기본 off)
+
+값은 터미널에서 숫자를 따라 쳐 승인한 것만 쓴다.
+
+- `button`: 내용을 연 뒤 두 번 누르면 바로 실행된다
+- `auth`: 누르면 listen 이 macOS 인증 창(지문, 못 쓰면 Mac 로그인 암호)을 직접 띄우고, 통과했을 때만 실행한다. 창은 한 번에 하나, 60초. 취소하거나 실패한 요청은 5분 동안 다시 띄우지 않는다
+
+**남는 위험 (`button`)**: 누른 쪽이 사람인지 확인하지 않는다. 이 Mac 에서 도는 에이전트가 Top 이 열린 탭에 키를 보내거나, 에이전트와의 관계를 끊은 프로그램으로 listen 을 부르면 사용자 대신 스크립트를 실행시킬 수 있다. 그래서 승인될 때마다 승인 대화에 새 글로 알린다. 직접 누르지 않은 알림이 오면 `/run stop` 으로 멈추고 `/run off` 로 끈다. 이미 실행된 부분은 되돌릴 수 없다. 이 위험을 피하려면 `auth` 나 채널 승인을 쓴다.
+
+둘 다 지키는 것:
+
+- Top 은 listen 소켓(`run-approve.sock`, 0600)에 요청 ID 와 화면에 보인 파일의 sha256 을 보낸다. 실행하는 것은 listen 이 메모리에 고정한 바이트이고, sha256 이 그것과 다르면 거부한다. DB 와 파일을 함께 꾸며 다른 내용을 보여 줘도 실행되지 않는다
+- 비밀값 모양을 가려 보이는 파일은 Top 에서 승인할 수 없다. 가린 자리에 명령을 숨길 수 있다. 원문이 보이는 승인 대화에서 승인한다
+- 채널 승인과 같은 길(`userrun.begin`)이라 1회용·만료·한 번에 하나·실행 직전 sha256 확인이 그대로다
+- 소켓을 부른 프로세스를 운영체제에 물어, 그 조상에 에이전트가 있거나 계보를 끝까지 읽지 못하면 거부한다. 에이전트 세션의 환경 변수가 있는 Top 도 거부한다. 에이전트가 자기 셸에서 부르는 것은 이것으로 막힌다
+- `button` 을 켠 동안 권한 확인 생략 세션(Claude)이 `cmux send`·`herdr pane send-keys`·`tmux send-keys` 등으로 다른 탭에 키를 넣는 명령은 거부한다. 그 밖의 Claude 세션은 Claude Code 의 권한 확인에 맡기고, Codex 세션과 글자로 드러나지 않는 명령은 막지 못한다
+
+기록: `approved_by` 는 `top:button`·`top:auth` (채널은 `telegram:<user_id>`), `event_log` 에 `via=top:tui|top:web`. `top:button` 은 "사용자가 승인" 으로 적지 않고 이벤트 화면에서도 사용자로 분류하지 않는다.
+
+`auth` 가 막지 못하는 것: 에이전트가 띄운 창을 다른 창으로 착각해 통과시키는 것(번호와 sha256 을 비교할 것), Mac 암호를 아는 프로세스. 둘 다 [한계](#한계)에 적은 것들은 그대로다.
 
 ## 설정
 
@@ -197,6 +218,7 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 | `run_batch_window_sec` | 120 | 낮음·중간 승인 모으기 시간 (초). /pending은 바로 표시 |
 | `run_ttl_sec` | 1800 | 요청 유효 시간 (60~86400) |
 | `run_timeout_sec` | 600 | 실행 제한 시간 (5~14400) |
+| `run_top_approve` | off | Top 에서 승인: `button`(누르면 실행, 누가 눌렀는지 확인 안 함)·`auth`(지문 또는 Mac 암호). 터미널에서 승인 필요 |
 | `run_buttons` | on | 승인 대화 코드 글에 `[✅ 실행][❌ 거부]` 버튼 (off 면 코드 입력만) |
 | `run_ai_explain` | off | 승인 글 다음에 AI 참고 설명 글. 켜기는 터미널 승인 필요 (끄기는 자유) |
 | `run_explain_command` | 없음 | AI 참고 설명 명령 (stdin → stdout, 터미널 승인 필요). 도구 없이: `claude -p --tools "" --strict-mcp-config` |
