@@ -1555,7 +1555,7 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     if bypass && tool.is_none() {
         return Err(Fail::Delegate);
     }
-    // Top 버튼 승인이 켜진 동안 다른 탭에 키를 넣는 명령(Bash·Monitor)은 Python 이 거부 (guard._types_into_terminal):
+    // Top 버튼 승인이 켜진 동안 다른 탭에 키를 넣는 명령(Bash·Monitor)은 Python 이 거부 (guard_typing.find):
     // 권한 생략 세션과, 권한 모드와 상관없이 dispatcher
     if names_terminal(payload) {
         let conn = db::open()?;
@@ -2279,7 +2279,7 @@ fn lazy_assign(word: &str) -> bool {
     })
 }
 
-/// 셸 명령에 터미널 프로그램 이름이 있는지 (넓게. 키를 넣는 명령인지는 Python 이 봄). 줄 끝의 \\ 는 셸처럼 이어 붙임
+/// 셸 명령에 터미널 프로그램 이름이 있는지 (넓게. 키를 넣는 명령인지는 Python 이 봄). 줄 끝의 \\ 는 셸처럼 이어 붙임, 따옴표·역슬래시는 지움 (guard_typing.mentions 와 같음)
 fn names_terminal(payload: &Map<String, Value>) -> bool {
     matches!(payload.get("tool_name").and_then(Value::as_str), Some("Bash" | "Monitor"))
         && payload
@@ -2287,7 +2287,7 @@ fn names_terminal(payload: &Map<String, Value>) -> bool {
             .and_then(|v| v.get("command"))
             .and_then(Value::as_str)
             .is_some_and(|command| {
-                let lower = command.replace("\\\n", "").to_lowercase();
+                let lower = command.replace("\\\n", "").replace(['\\', '\'', '"'], "").to_lowercase();
                 TERMINALS.iter().any(|t| lower.contains(t))
             })
 }

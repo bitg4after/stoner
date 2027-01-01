@@ -138,24 +138,14 @@ _TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|
                          r"|\bscreen\b[^\n;|&]*\s-X\s+(?:stuff|paste)\b|\borca\b[^\n;|&]*\bterminal\s+send\b", re.I)
 
 
-def _types_into_terminal(command) -> str | None:
-    """실제로 실행되는 글자에 터미널에 키를 넣는 명령이 있으면 그 부분 (메시지 본문·검색어 속 낱말은 아님)."""
-    if not isinstance(command, str):
-        return None
-    command = command.replace("\\\n", "")  # 셸처럼 줄 끝의 \ 를 이어 붙임: `cmux \` 다음 줄의 send-key 도 한 명령
-    if not _TERM_INPUT.search(command):
-        return None
-    ran = shellscan.executed(command)
-    return next((m.group(0).strip()[:120] for text in (ran.command_text, *ran.exec_texts) if (m := _TERM_INPUT.search(text))), None)
-
-
 def typing_refusal(conn, payload: dict) -> str | None:
     """Top 버튼 승인(run_top_approve=button)이 켜진 동안 다른 탭에 키를 넣는 명령이면 거부하는 hook 출력 JSON.
     어느 세션에 걸지는 부른 쪽이 정함: Claude 는 권한 생략 세션과 dispatcher(check), Codex 는 모든 세션(hook.handle)."""
+    from stoner import guard_typing
     tool_input = payload.get("tool_input")
     if payload.get("tool_name") not in ("Bash", "Monitor") or not isinstance(tool_input, dict) or \
             store.get_setting(conn, "run_top_approve", "").strip().lower() != "button" or \
-            not (what := _types_into_terminal(tool_input.get("command"))):
+            not (what := guard_typing.find(tool_input.get("command"))):
         return None
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY, "permissionDecisionReason": t(
         "차단: 다른 탭에 키 넣기 — Top 버튼 승인이 켜져 있어 승인을 대신 누를 수 있음. 다른 세션에는 stoner send 를 쓸 것: {what}", what=what)}},

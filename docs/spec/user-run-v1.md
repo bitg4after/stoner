@@ -203,8 +203,8 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 - 비밀값 모양이나 개인 키 블록을 가려 보이는 파일은 Top 에서 승인할 수 없다. 가린 자리에 명령을 숨길 수 있다. 원문이 보이는 승인 대화에서 승인한다
 - 채널 승인과 같은 길(`userrun.begin`)이라 1회용·만료·한 번에 하나·실행 직전 sha256 확인이 그대로다
 - 소켓을 부른 프로세스를 운영체제에 물어, 그 조상에 에이전트가 있거나 계보를 끝까지 읽지 못하면 거부한다. 에이전트 세션의 환경 변수가 있는 Top 도 거부한다. 에이전트가 자기 셸에서 부르는 것은 이것으로 막힌다
-- `button` 을 켠 동안 권한 확인 생략 세션(Claude)과 dispatcher 세션(Claude, 권한 모드와 상관없이)이 `cmux send`·`cmux paste`·`cmux rpc`(메서드와 상관없이)·`herdr pane send-keys`·`tmux send-keys` 등으로 다른 탭에 키를 넣는 명령은 거부한다. Codex 세션도 stoner 의 `PreToolUse` hook 이 도는 한 권한 모드와 상관없이 거부한다. 그 밖의 Claude 세션은 Claude Code 의 권한 확인에 맡긴다
-- 막지 못하는 것: hook 을 신뢰하지 않은(실행하지 않는) **Codex 세션**과 Codex 가 이미 연 셸에 이어서 넣는 글자, 스크립트 파일 안의 명령, 새 탭에서 띄운 프로그램(`cmux new-split --command` 등은 에이전트의 자식이 아니라 호출한 쪽을 가릴 수 없다)이나 cmux 소켓을 직접 부르는 프로그램, 화면 조작 도구(`osascript` 의 keystroke, computer-use 같은 MCP), 브라우저 조작(`cmux browser click` 으로 웹 Top 누르기), 글자로 드러나지 않는 명령, 승인 알림 기록까지 DB 에서 지우는 프로세스
+- `button` 을 켠 동안 권한 확인 생략 세션(Claude)과 dispatcher 세션(Claude, 권한 모드와 상관없이)이 `cmux send`·`cmux paste`·`cmux rpc`(메서드와 상관없이)·`herdr pane send-keys`·`tmux send-keys` 등으로 다른 탭에 키를 넣는 명령은 거부한다. Codex 세션도 stoner 의 `PreToolUse` hook 이 도는 한 권한 모드와 상관없이 거부한다. 명령 이름 자리만 본다(`guard_typing.py`): 앞말(`env`·`sudo`·`nohup`)·`$(…)`·`sh -c` 글 안은 보고, 가지·파일 이름이나 검색어·파일로 쓰는 heredoc 속 글자는 보지 않는다. 해석하지 못하는 명령은 거부한다. 그 밖의 Claude 세션은 Claude Code 의 권한 확인에 맡긴다
+- 막지 못하는 것: hook 을 신뢰하지 않은(실행하지 않는) **Codex 세션**과 Codex 가 이미 연 셸에 이어서 넣는 글자, 스크립트 파일·인터프리터 코드(`python -c`) 안의 명령, 새 탭에서 띄운 프로그램(`cmux new-split --command` 등은 에이전트의 자식이 아니라 호출한 쪽을 가릴 수 없다)이나 cmux 소켓을 직접 부르는 프로그램, 화면 조작 도구(`osascript` 의 keystroke, computer-use 같은 MCP), 브라우저 조작(`cmux browser click` 으로 웹 Top 누르기), 글자로 드러나지 않는 명령, 승인 알림 기록까지 DB 에서 지우는 프로세스
 
 기록: `approved_by` 는 `top:button`·`top:auth` (채널은 `telegram:<user_id>`), `event_log` 에 `via=top:tui|top:web`. `top:button` 은 "사용자가 승인" 으로 적지 않고 이벤트 화면에서도 사용자로 분류하지 않는다.
 

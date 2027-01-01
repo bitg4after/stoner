@@ -98,9 +98,10 @@ def test_risky_or_unparsed_commands_match_python(command, native_dir, box):  # n
 @pytest.mark.parametrize("command, typing", [
     ("cmux send-key --surface surface:3 a", True), ("tmux send-keys -t top a a", True), ("arch cmux send aa", True),
     ("herdr pane send-keys p1 a", True), ("cmux paste --surface surface:3 a", True), ("cmux rpc surface.send_key '{}'", True), ("tmux pasteb -t top", True), ("cmux \\\n send-key a", True), ("cm\\\nux send-key a", True), ("ls && cmux send-key a", True), ("cmux read-screen --surface surface:3", False),
+    ("c\"mu\"x send-key a", True), ("sh -c 'cmux send a'", True), ("git push origin fix/cmux-send-key", False), ("cat <<'E'\ncmux send a\nE", False),
 ])
 def test_typing_into_tabs_is_refused_only_while_top_approves_with_a_button(command, typing, native_dir, box):  # noqa: F811
-    """Rust 가 혼자 통과시키면 Python 의 거부(guard._types_into_terminal)가 걸리지 않음."""
+    """Rust 가 혼자 통과시키면 Python 의 거부(guard_typing.find)가 걸리지 않음."""
     import sqlite3
     tmp, work, env = _env(box)
     payload, hook = _payload(command, work), [str(native_dir / "stoner-hook")]
@@ -120,7 +121,7 @@ def test_typing_into_tabs_is_refused_only_while_top_approves_with_a_button(comma
     assert _decision(run_hook(hook, env, payload)) == ("deny" if typing else None)
 
 
-@pytest.mark.parametrize("command, typing", [("cmux send-key a", True), ("cmux \\\n paste a", True), ("cmux read-screen", False), ("ls", False)])
+@pytest.mark.parametrize("command, typing", [("cmux send-key a", True), ("cmux \\\n paste a", True), ("c\\mux send a", True), ("cat docs/cmux-send.md", False), ("cmux read-screen", False), ("ls", False)])
 def test_codex_typing_is_refused_through_the_rust_hook(command, typing, native_dir, box):  # noqa: F811
     import json
     import sqlite3
