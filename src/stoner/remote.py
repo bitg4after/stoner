@@ -97,6 +97,12 @@ _EN = {
         "(it cannot be answered through stoner; see /pending)",
     "⏳ {name}: Codex 승인 대기":
         "⏳ {name}: waiting for Codex approval",
+    " (탭: {place})": " (tab: {place})",
+    "⚠️ {name}: Codex 승인 대기 — 열린 탭 없음. 끝나지 않은 일({ids})은 dispatcher 가 다른 세션에 다시 배정해야 함":
+        "⚠️ {name}: waiting for Codex approval — no open tab. The dispatcher has to reassign its unfinished work ({ids})",
+    "🔁 {name}: 위험 작업({kind}) — 승인 전용 대화로 새 코드를 보냄 (그 대화에 다른 사람이 있으면 보내지 않음)":
+        "🔁 {name}: risky action ({kind}) — sending a new code to the approval conversation (not if anyone else is in it)",
+    "새 승인 코드를 승인 전용 대화로 보냄": "A new approval code went to the approval conversation",
     "⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요":
         "⚠️ Risky action ({kind}) — denied while away. Ask again when you are back",
     "자리 비움 중이라 위험 작업({kind})은 원격으로 허용하지 않음. 사용자가 돌아온 뒤 다시 요청할 것":
@@ -1456,7 +1462,10 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
                          "AND summary = ? AND wait_key IS ? AND external_id IS NOT NULL AND sent_channel = ? "
                          "ORDER BY created_at DESC, rowid DESC LIMIT 1",
                          (row["session_id"], row["kind"], row["origin_at"], row["summary"], row.get("wait_key"), ch.name)):
-            _edit(ch, old, t("새 확인 버튼을 보냄"), log)
+            if not row["danger"]:
+                _edit(ch, old, t("새 확인 버튼을 보냄"), log)
+            elif runask.offered(row["token"]):
+                _edit(ch, old, t("새 승인 코드를 승인 전용 대화로 보냄"), log)
     if actionable:
         from stoner import hiddenask
         hiddenask.posted(row, ch.name)
@@ -2413,6 +2422,15 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
     if ledger:
         lines += [approval.line(i, _name(conn, i["requested_by"]) if i.get("requested_by") else None)
                   for i in approval.open_items(conn, approval.REMOTE, approval.LEDGER)]
+    from stoner import codextab, tasks
+    looks, channel = codextab.Looks(), (author or "").partition(":")[0]
+
+    def at(place: str) -> str:
+        return t(" (탭: {place})", place=_one_line(place, 80)) if place else ""
+
+    def tab(row: dict) -> str:
+        return at(looks.place(_surface(conn, row["session_id"], row)))
+
     is_away = away(conn)
     for sid, since in conn.execute(
             "SELECT w.session_id, w.since FROM session_wait w JOIN agent_session s USING (session_id) "
@@ -2423,16 +2441,23 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
             "SELECT 1 FROM remote_ask WHERE session_id = ? AND mode = 'away' AND created_at >= ? "
             "AND state IN ('queued', 'forwarded', 'sent') AND danger IS NULL", (sid, since),
         ).fetchone()
-        status = "⏳ {name}: Codex 승인 대기" if waiting_on_channel else "⏳ {name}: Codex 승인 대기 — 컴퓨터에서 확인"
-        lines.append(t(status, name=_name(conn, sid)))
         seen.add(sid)
+        if waiting_on_channel:
+            lines.append(t("⏳ {name}: Codex 승인 대기", name=_name(conn, sid)))
+            continue
+        found = codextab.look(conn, sid, looks)
+        if found.state != codextab.GONE:
+            lines.append(t("⏳ {name}: Codex 승인 대기 — 컴퓨터에서 확인", name=_name(conn, sid)) + at(found.place))
+        elif left := tasks.unfinished(conn, sid, now):  # 답할 탭이 없음: 일이 남았을 때만 알림
+            lines.append(t("⚠️ {name}: Codex 승인 대기 — 열린 탭 없음. 끝나지 않은 일({ids})은 dispatcher 가 다른 세션에 다시 배정해야 함",
+                           name=_name(conn, sid), ids=" ".join(f"#{x}" for x in left[:5])))
     for row in rows:
         if _normal_choice(row) and author is not None:
             if row["choice_author"] and not _choice_owner(row, thread_ref, author):
                 continue
             if not row["choice_author"] and (origin := _choice_origin(conn, row, row["ask_msg"])):
-                channel, chat, user = origin
-                if (thread_ref, author) != (chat, f"{channel}:{user}"):
+                asked_in, chat, user = origin
+                if (thread_ref, author) != (chat, f"{asked_in}:{user}"):
                     continue
             elif not row["choice_author"] and author.startswith("telegram:"):
                 from stoner import ingress
@@ -2451,12 +2476,28 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
         name = _name(conn, row["session_id"])
         if not _behind_another(conn, row) and not row.get("agent_id"):  # 함께 부른 도구가 있으면 앞 창이 따로 떠 있을 수 있음 → 다음 행도 봄
             seen.add(row["session_id"])
-        row = _waived(row, (author or "").partition(":")[0], now)  # 원격 승인 세션 중이면 위험 작업도 새 버튼을 받음
+        row = _waived(row, channel, now)  # 원격 승인 세션 중이면 위험 작업도 새 버튼을 받음
         if row["danger"]:
             kind = t(row["danger"]) if row["danger"] != "?" else t("내용 모름")
-            lines.append(t("⚠️ {name}: 위험 작업({kind}) — 승인 전용 대화의 /run 코드로 답함", name=name, kind=kind)
-                         if runask.offered(row["token"]) else
-                         t("⚠️ {name}: 위험 작업({kind}) — 원격으로 답할 수 없음. 컴퓨터에서만", name=name, kind=kind))
+            if runask.offered(row["token"]):
+                lines.append(t("⚠️ {name}: 위험 작업({kind}) — 승인 전용 대화의 /run 코드로 답함", name=name, kind=kind))
+                continue
+            if channel and runask.renewable(conn, channel, row):
+                try:
+                    if row["state"] != "queued":  # queued: 이미 보낼 차례임
+                        # 코드가 만료됨 → 같은 창이 떠 있을 때만 새로. 위험 분류는 새 행에 그대로 남아 일반 버튼이 되지 않음
+                        runask.renew(row["token"], reissue(conn, {**row, "danger": None, "waived": row["danger"]}, now))
+                    seen.add(row["session_id"])
+                    lines.append(t("🔁 {name}: 위험 작업({kind}) — 승인 전용 대화로 새 코드를 보냄 (그 대화에 다른 사람이 있으면 보내지 않음)",
+                                   name=name, kind=kind))
+                    continue
+                except Closed:
+                    screen = _session_screen(conn, row["session_id"], screens) or ""
+                    if screen.strip() and not dialog_shown(screen):
+                        continue  # 화면을 읽었고 확인 창이 없음
+                except ValueError:
+                    pass
+            lines.append(t("⚠️ {name}: 위험 작업({kind}) — 원격으로 답할 수 없음. 컴퓨터에서만", name=name, kind=kind) + tab(row))
             continue
         what = shown({**row, "command": None, "full_summary": None, "truncated": 0}).strip().splitlines()[0][:60] if row["summary"] else ""  # 목록 한 줄. 버튼 글에는 명령이 보임
         what = f"{row['tool_name']} · {what}" if row["kind"] == "permission" and row["tool_name"] else what
@@ -2470,10 +2511,10 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
             surface = _surface(conn, row["session_id"], row) if row.get("waived") else None
             if surface and dialog_shown(_screen(surface)):  # 창은 떠 있는데 이 요청의 것인지 화면으로 확인하지 못함 (길어서 위쪽이 잘림 등)
                 lines.append(t("⚠️ {name}: 위험 작업({kind}) — 화면의 창이 이 요청인지 확인하지 못함. 컴퓨터에서 확인해 주세요",
-                               name=name, kind=t(row["waived"])))
+                               name=name, kind=t(row["waived"])) + tab(row))
             continue
         except ValueError as e:
-            lines.append(t("⚠️ {name}: {why}", name=name, why=str(e).partition(": ")[2] or e))
+            lines.append(t("⚠️ {name}: {why}", name=name, why=str(e).partition(": ")[2] or e) + tab(row))
             continue
         seen.add(row["session_id"])
         lines.append(t("🔁 {name}: 새 버튼 보냄 — {what}", name=name, what=what))

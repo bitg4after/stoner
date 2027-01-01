@@ -1027,7 +1027,9 @@ def cmd_send(args: argparse.Namespace) -> None:
     for old, new in zip(dict.fromkeys(args.ask or []), attached):
         if old != new:
             print(remote.t("{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함", old=old, new=new), file=sys.stderr)
-    for line in [*ask_notes, *([r.notice] if r.notice else [])]:
+    from stoner import codextab
+    closed = codextab.send_notice(conn, kind, r.to_type, r.to_value)
+    for line in [*ask_notes, *([closed] if closed else []), *([r.notice] if r.notice else [])]:
         print(line, file=sys.stderr)
     if r.to_type != "top":
         _push(conn)

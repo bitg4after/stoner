@@ -121,6 +121,7 @@ class Ask:
 
 
 _asks: dict[str, Ask] = {}       # token → Ask (이 listen 프로세스 메모리에만)
+_expired: set[str] = set()       # 시간이 지나 만료된 token: /pending 이 새 코드를 낼 수 있는 것은 이것뿐 (renewable)
 _retired: list[tuple[Ask, str, str]] = []  # 채널 명령으로 닫은 것 (Ask, 코드 글, 이유): 다음 flush 에 글을 고침
 _state = {"booted": False, "crowd_ok_at": None, "crowd_at": None, "grace_until": 0.0, "grace_left": 0}
 
@@ -133,6 +134,7 @@ def _lock():
 def reset() -> None:
     with _lock():
         _asks.clear()
+        _expired.clear()
         _retired.clear()
         _state.update(booted=False, crowd_ok_at=None, crowd_at=None, grace_until=0.0, grace_left=0)
 
@@ -194,6 +196,24 @@ def eligible(row: dict) -> bool:
             and not row.get("mode") and not row.get("answered_at"))
 
 
+def renewable(conn, channel: str, row: dict) -> bool:
+    """시간이 지나 만료된 코드를 새로 낼 수 있는 요청인지 (/pending). 창이 아직 떠 있는지는 remote.reissue 가, 대화 인원은 offer 가 봄.
+    취소된 것(코드 여러 번 틀림·버튼 바뀜·꺼짐)과 왜 닫혔는지 모르는 것(listen 재시작)은 컴퓨터에서만 — 그래서 만료를 확인한 것만
+    메모리에 둠 (DB 는 작업 세션도 쓸 수 있음). dispatcher 가 올린 Codex 확인창(screen_hash)은 뺌: 그 탭 화면과 묶인 기록이라 dispatcher 가 다시 올려야 함."""
+    from stoner import userrun
+    with _lock():
+        expired = row["token"] in _expired
+    return expired and eligible(row) and not row.get("screen_hash") and userrun.load(conn, channel)[0] is not None
+
+
+def renew(old: str, new: str) -> None:
+    """만료된 요청을 새 token 으로 다시 냄 (remote.reissue). 다음 flush 의 offer 가 코드를 올릴 때까지 새 token 이 자리를 이음."""
+    with _lock():
+        if old in _expired:
+            _expired.remove(old)
+            _expired.add(new)
+
+
 def _new_code() -> str:
     from stoner import userrun
     used = codes() | {p.code for p in userrun._pins.values()}
@@ -246,11 +266,14 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
         return False
     try:
         if userrun.crowd(ch, cfg.chat):  # 다른 사람이 있는 대화에는 내용을 올리지 않음
+            with _lock():
+                _expired.discard(row["token"])  # /pending 마다 같은 알림이 되풀이되지 않게
             return False
     except ChannelError as e:
         log(f"risky ask {row['token']}: {e}")
         return False
     with _lock():
+        _expired.discard(row["token"])
         _state.update(crowd_ok_at=now, crowd_at=now)
         ask = Ask(row["token"], _new_code(), cfg.channel, cfg.chat, row["created_at"] + remote.ttl(conn))
         _asks[ask.token] = ask  # 보내는 사이 다른 코드와 겹치지 않게 먼저 잡아 둠
@@ -332,6 +355,7 @@ def press(conn, m, cfg, token: str, nonce: str, act: str, now: float, tap, data:
             return tap(t("이미 처리됐거나 만료된 버튼"), m)
         if not userrun.markup_ok(m, ask.shown, data):  # 버튼이 몰래 바뀜 (봇 토큰 유출 의심) → 무효
             del _asks[token]
+            _expired.clear()
             why = userrun.t("버튼이 바뀜 — 봇 토큰 유출 의심, 요청 취소")
             _retired.append((ask, t("위험 확인 코드 무효: {why}", why=why), why))
             userrun._log(f"risky ask {token} 버튼 바뀜 감지: {m.channel}:{m.author_id} ({m.external_id})")
@@ -383,6 +407,8 @@ def answer(conn, channel: str, chat: str, ask: Ask, deny: bool, now: float, edit
         result = remote.t("이미 처리됐거나 만료됨")
     elif now >= ask.expires_at:
         result = remote.t("⌛ 만료")
+        with _lock():
+            _expired.add(ask.token)
     else:
         result, _ = remote._answer(conn, row, "n" if deny else "y", now)
     name = remote._name(conn, row["session_id"]) if row else ask.token[:8]
@@ -396,6 +422,7 @@ def cancel_all(why: str) -> int:
     with _lock():
         asks = list(_asks.values())
         _asks.clear()
+        _expired.clear()
         _retired.extend((a, t("위험 확인 코드 무효: {why}", why=why), why) for a in asks)
     return len(asks)
 
@@ -529,13 +556,13 @@ def flush(conn, ch, now: float, log=lambda *_: None) -> None:
     for ask in asks:
         rows = remote._rows(conn, "token = ?", (ask.token,))
         row = rows[0] if rows else None
-        why = None
+        why, late = None, False
         if cfg is None or cfg.chat != ask.thread_ref:
             why = t("원격 실행이 꺼짐")
         elif crowd is False:
             why = t("승인 대화 인원이 바뀜")
         elif now >= ask.expires_at:
-            why = t("만료")
+            why, late = t("만료"), True
         elif row is None or row["state"] not in ELIGIBLE_STATES or row.get("answered_at"):
             why = t("처리됨")
         elif remote._moved_on(conn, row) and not remote._subagent_open(conn, row):
@@ -544,6 +571,8 @@ def flush(conn, ch, now: float, log=lambda *_: None) -> None:
             with _lock():
                 if _asks.pop(ask.token, None) is None:
                     continue
+                if late:
+                    _expired.add(ask.token)
             _close(conn, ch, ask, t("위험 확인 코드 무효: {why}", why=why), why, log, now)
     with _lock():
         done, _retired[:] = list(_retired), []

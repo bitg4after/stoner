@@ -778,11 +778,28 @@ def _effective_task(conn, record) -> tuple[Task, float | None]:
     return task, done_by
 
 
-def has_open_for_session(conn: sqlite3.Connection, sid: str) -> bool:
-    """Check assigned requests with the same ACK and manual-state rules as the board."""
+def open_for_session(conn: sqlite3.Connection, sid: str) -> list[Task]:
+    """Assigned requests that are still open, with the same ACK and manual-state rules as the board."""
     marks = ",".join("?" * len(OPEN_STATES))
-    rows = conn.execute(_VIEW_SQL + f"WHERE t.owner = ? AND t.state IN ({marks})", (sid, *OPEN_STATES))
-    return any(_effective_task(conn, record)[0].state in OPEN_STATES for record in rows)
+    rows = conn.execute(_VIEW_SQL + f"WHERE t.owner = ? AND t.state IN ({marks})", (sid, *OPEN_STATES)).fetchall()
+    return [task for task, _ in (_effective_task(conn, record) for record in rows) if task.state in OPEN_STATES]
+
+
+def has_open_for_session(conn: sqlite3.Connection, sid: str) -> bool:
+    return bool(open_for_session(conn, sid))
+
+
+def unfinished(conn: sqlite3.Connection, sid: str, now: float) -> list[str]:
+    """What the session has not finished: open requests on the board, and open handoffs that the board never tracked.
+    A tracked handoff follows the board, because its message stays 'accepted' after the work is closed or reassigned there."""
+    ids = [task.handoff_id or str(task.id) for task in open_for_session(conn, sid)]
+    ids += [r[0] for r in conn.execute(
+        "SELECT id FROM message m WHERE to_type = 'session' AND to_value = ? AND kind = 'handoff' "
+        "AND state IN ('submitted', 'accepted', 'working') AND (expires_at IS NULL OR expires_at > ?) "
+        "AND NOT EXISTS (SELECT 1 FROM task WHERE handoff_id = m.id) "
+        "AND NOT EXISTS (SELECT 1 FROM assignment WHERE handoff_id = m.id) "
+        "AND NOT EXISTS (SELECT 1 FROM task_followup WHERE message_id = m.id) ORDER BY created_at", (sid, now))]
+    return list(dict.fromkeys(ids))
 
 
 def _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, *, web):

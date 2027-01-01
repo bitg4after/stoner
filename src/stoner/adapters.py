@@ -51,6 +51,7 @@ _EN = {
         "[stoner auto-notice — the working session accepted the handoff and then ended its turn with no reply or completion] "
         "It may not have started the work. Tell it again to start, or hand the work to another session.",
     "Codex 깨우기 요청 → hook 수신 대기": "Codex wake requested → awaiting hook delivery",
+    "닫힌 Codex 탭 → 깨우지 않음": "closed Codex tab → not woken",
     "Codex 입력 보호 → hook 수신 대기": "Codex input protected → awaiting hook delivery",
     "herdr 밖 세션 → 대기": "session outside herdr → waiting",
     "작업 중 → 턴 끝에 codex queue 로 전달": "busy → delivered via codex queue at turn end",
@@ -562,8 +563,10 @@ def wake_herdr_codex(conn, sid: str, info: dict | None, now: float, ids=None) ->
 
     큐 접수는 본문 수신이 아니므로 delivery는 hook 또는 inbox가 직접 가져갈 때만 기록함.
     """
-    from stoner import watchdog
+    from stoner import codextab, watchdog
     if not info or not info.get("pane_id") or info.get("agent_status") not in ("idle", "done"):
+        return "wait"
+    if codextab.closed(conn, sid):  # 데몬이 이은 대화는 herdr 가 엉뚱한 pane 의 쉬는 세션으로 보임
         return "wait"
     if not watchdog.terminal_on(conn) or watchdog.codex_approval_wait(conn, sid):
         return "wait"
@@ -811,7 +814,7 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
 def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, holder,
                  agents_of) -> list[tuple[str, str]]:
     """push 의 세션별 경로 실행 (codex queue → cmux → herdr)."""
-    from stoner import engine_contract, health, watchdog
+    from stoner import codextab, engine_contract, health, watchdog
 
     targets = []
     results = []
@@ -824,6 +827,9 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, hol
         if not pending:
             continue
         agents_of[sid] = agent
+        if agent == "codex" and codextab.closed(conn, sid):
+            results.append((sid, t("닫힌 Codex 탭 → 깨우지 않음")))
+            continue
         in_herdr = store.session_in_herdr(conn, sid)
         if agent == "codex" and not in_herdr:
             in_herdr = sid in herdr_list()
