@@ -150,6 +150,7 @@ GONE_KIND = "herdr-gone"  # ref=세션: herdr 안 세션이 없어진 것을 처
 RESTORE_SEC = 60.0        # herdr 서버가 다시 켜져 대화를 되살리기를 기다리는 시간 (launchd 재시작 최대 30초 + 세션 시작)
 GONE_AGAIN_SEC = 600.0    # 기다리던 중 회차가 이만큼 끊겼으면(listen 정지·긴 절전) 처음부터 다시 셈
 LAUNCH_GRACE = 600.0   # 기동 기록(spawned_work)도 없는 pending intent 를 failed 로 보기까지
+NEVER_BEGAN_SEC = 180.0  # 띄운 Claude 가 이만큼 지나도 등록도 프로세스도 없으면 시작하지 못한 것
 RETRY_SEC = 300.0      # 띄우기 실패 뒤 다시 재배정하기까지
 MAX_ATTEMPTS = 3       # 같은 배정에서 시도할 수 있는 기동 횟수
 MAX_LAUNCHES = 1       # 한 회차에 띄우는 새 세션 수
@@ -292,8 +293,12 @@ def confirmed_ended(conn, sid: str, now: float) -> bool:
     row = conn.execute("SELECT agent, pid, ended_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     if not row:
         # SessionStart 전에는 기동 기록과 기동 기한이 있는 경우에만 실패를 확정할 수 있다.
-        work = conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
-        return bool(work) and not assignment._launching(conn, sid, now)
+        work = conn.execute("SELECT spawned_at, engine FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
+        if not work or not assignment._launching(conn, sid, now):
+            return bool(work)
+        # 기동 창(1시간) 안이라도 Claude 는 프로세스가 없으면 시작하다 끝난 것 (unstarted 가 알리는 것과 같은 판정)
+        from stoner import unstarted
+        return work[1] == "claude" and now - work[0] >= NEVER_BEGAN_SEC and (pids := unstarted._pids()) is not None and sid not in pids
     return _default_alive(conn, None, {sid: _SessionState(*row)})(sid) is False
 
 
