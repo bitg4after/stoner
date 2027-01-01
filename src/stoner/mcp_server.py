@@ -268,6 +268,9 @@ def call(name: str, args: dict) -> str:
                         warning = "\n" + engine_capabilities.warning_line(plan)
                         engine_capabilities.warn_dispatcher(conn, plan, sender)
                 pushed = [] if local_reply else adapters.push(conn, now)
+            from stoner import codextab
+            if closed := codextab.send_notice(conn, kind, r.to_type, r.to_value):
+                ask_notes.append(closed)
             return (t("mcp.sent", id=msg_id) + "".join(f"\n  {s[:8]}: {res}" for s, res in pushed)
                     + "".join(f"\n{x}" for x in ask_notes) + (f"\n{r.notice}" if r.notice else "") + warning + _tag_new_notice(conn, args.get("tag_new")))
         if name == "report":
