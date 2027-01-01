@@ -45,7 +45,7 @@ const labels = {
       replyMissing: "원래 질문을 찾을 수 없습니다. 대화 열기에서 확인하세요.",
       action: "답할 질문은 없음 — 위 일을 하고 나면 메시지로 알려 주세요", actionMissing: "답할 질문도, 적어 둔 할 일도 없음 — 맡은 세션에 메시지로 무엇이 필요한지 물어보세요",
       run: "실행 승인 대화에서 같은 번호의 글을 찾아 승인하거나 거부하세요. 웹에서는 승인할 수 없습니다.",
-      runHere: "승인은 실행 승인 대화에서 같은 번호의 글로 합니다. 여기서는 내용을 보고 거부할 수 있습니다."},
+      runHere: "내용을 열어 보고 거부할 수 있습니다. 승인은 실행 승인 대화에서 같은 번호의 글로 합니다. Top 승인을 켰으면 내용 아래에 승인 버튼이 나옵니다."},
     runApprove: "실행 승인", runApproveSure: "한 번 더 눌러 실행", runApproveHint: {
       button: "누르면 위 파일이 바로 실행됩니다. 승인되면 실행 승인 대화에도 알립니다.",
       auth: "누르면 이 stoner 가 도는 Mac 화면에 인증 창이 뜹니다. 번호와 sha256 이 같은지 보고 지문이나 암호로 확인하세요."},
@@ -157,7 +157,7 @@ const labels = {
       replyMissing: "The original question is unavailable. Open the chat to check.",
       action: "No question to answer — do the above, then tell the session with a message", actionMissing: "No question and no recorded action — message the session to ask what it needs",
       run: "Find the post with this number in the run approval conversation and approve or deny it there. The web cannot approve it.",
-      runHere: "Approve it in the run approval conversation, in the post with this number. Here you can read it and deny it."},
+      runHere: "Open the content to read it. You can deny it here. Approve it in the run approval conversation, in the post with this number. If approval in Top is on, a button to approve appears below the content."},
     runApprove: "Approve run", runApproveSure: "Press again to run", runApproveHint: {
       button: "The file above runs at once. The run approval conversation is told as well.",
       auth: "An authentication window opens on the Mac that runs this stoner. Check that the number and sha256 match, then confirm with Touch ID or the password."},

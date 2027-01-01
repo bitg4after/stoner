@@ -679,6 +679,7 @@ fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: v
 #conversation :is(button, select):disabled { opacity: .52; cursor: default; }
 #conversation .task-ask { grid-template-columns: minmax(0, 1fr); margin: 0; overflow-wrap: anywhere; }
 #conversation .task-ask code { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--sunken); padding: .6rem; }
+#conversation .run-request pre code { padding: 0; }  /* the box around it has the padding */
 #conversation .task-ask summary { cursor: pointer; color: var(--accent-ink); }
 #conversation .task-ask details p { margin-block: .45rem; }
 #conversation .task-ask .task-ask-allow:not(.approval-once) { font-weight: 650; color: var(--accent-ink); border-color: var(--accent); }
