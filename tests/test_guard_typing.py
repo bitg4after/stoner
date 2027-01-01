@@ -81,3 +81,29 @@ def test_repeated_assignments_stay_fast():
     guard_typing.find(f"X=cmux; {grow}; eval \"$Y\"")
     assert guard_typing.find(f"X=cmux; {grow}; $X send a")
     assert time.monotonic() - begin < 2
+
+
+def _mutual(n):
+    return "; ".join(f'{x}="${y} z{i}"' for i in range(n) for x in "ABCDE" for y in "ABCDE" if x != y)
+
+
+@pytest.mark.parametrize("command", [
+    f"A=cmux; {_mutual(6)}; $A tree", f"A=cmux; {_mutual(6)}; cmux $A $B $C", "A=(cmux); " + 'A+=("${A[@]}"); ' * 40 + '"${A[@]}" tree',
+])
+def test_expansion_stops_at_a_limit(command):
+    """서로를 값으로 갖는 변수들: 상한을 넘으면 해석하지 못한 것이므로 거부."""
+    import time
+    begin = time.monotonic()
+    assert guard_typing.find(command)
+    assert guard_typing.find(command + "; cmux send a")
+    assert time.monotonic() - begin < 2
+
+
+def test_over_the_limit_is_refused(monkeypatch):
+    """변수로만 쓴 키 넣기는 글자로는 안 보임 → 상한을 넘기면 통과하던 것."""
+    assert guard_typing.find("X=cmux; $X tree") is None
+    monkeypatch.setattr(guard_typing, "MAX_EXPANSIONS", 0)
+    assert guard_typing.find("X=tree; cmux $X; git push origin fix/cmux-send-key")
+    assert guard_typing.find("X=cmux; V=send; $X $V a")
+    assert "cmux" in guard_typing.find("X=cmux; $X tree")
+    assert guard_typing.find("git push origin fix/cmux-send-key") is None  # nothing to expand
