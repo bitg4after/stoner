@@ -98,20 +98,23 @@ def _drop(path: Path | None) -> bool:
 
 
 def retry(conn: sqlite3.Connection, sid: str, why: str, now: float) -> str | None:
-    """안 뜬 작업 세션을 다른 도구로 한 번 다시 띄움 (DB 를 잠근 채 부르지 말 것). 다시 띄웠거나 그새 시작했거나 필요 없어졌으면 None,
+    """안 뜬 작업 세션을 다른 도구로 한 번 다시 띄움 (DB 를 잠근 채 부르지 말 것). 다시 띄웠거나 (다른 프로세스가 먼저 띄운 것도) 그새 시작했거나 필요 없어졌으면 None,
     못 띄웠으면 까닭 (그때 실행 파일은 치워져 있음)."""
     from stoner import ingress, lanes, lease_failover, unstarted
     row = conn.execute("SELECT launcher, COALESCE(title, ''), engine, cwd, handoff_id FROM spawned_work WHERE session_id = ? "
                        "AND closed_at IS NULL", (sid,)).fetchone()
     tool = ingress.FALLBACK.get(row[0] or "") if row else None
-    if (off := _unusable(tool)) is not None or reason(conn, sid):
-        _drop(state(sid)[1])
-        return f"{why} · {off}" if off else why
-    _, title, engine, cwd, mid = row
+    off = _unusable(tool)
     target = retry_path(sid)
     with conn:
         assignment.begin(conn)  # 도구에 묻는 동안 세션이 등록됐거나 일이 바뀌었을 수 있음
-        if reason(conn, sid) or not _wanted(conn, sid, mid, now):
+        if reason(conn, sid):
+            return None  # 이미 다시 띄움: 남은 실행 파일은 그 탭의 것 → 지우면 아무것도 안 뜸
+        if off is not None:
+            _drop(state(sid)[1])
+            return f"{why} · {off}" if off else why
+        _, title, engine, cwd, mid = row
+        if not _wanted(conn, sid, mid, now):
             return None
         kind, path = state(sid)
         if kind not in ("waiting", "ended"):

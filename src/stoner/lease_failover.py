@@ -437,6 +437,8 @@ def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
 def _launch_error(conn, launch_id: str, now: float) -> str | None:
     """탭을 만들지 못했고 다른 도구로도 다시 띄우지 못했으면 그 까닭."""
     from stoner import ingress, launchcheck
+    if launchcheck.reason(conn, launch_id):  # 이미 다시 띄운 것: 그 도구도 실패했으면 끝
+        return ingress.launch_error(launch_id)
     error = ingress.launch_error(launch_id, keep=True)
     return error and launchcheck.retry(conn, launch_id, error, now)
 

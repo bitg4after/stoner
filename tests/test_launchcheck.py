@@ -239,3 +239,37 @@ def test_replacement_that_does_not_begin_frees_the_attempt(box):
     launchcheck.check(conn, now + 41 + launchcheck.GIVE_UP_SEC)
     assert conn.execute("SELECT launch_id, attempts FROM assignment_launch_attempt").fetchone() == (None, 1)
     assert any(f"#{task}" in b and "시작하지 않음" in b for b in events(conn)) and launchcheck.state(new)[0] == "unknown"
+
+
+@pytest.mark.parametrize("caller", ["listener", "sender"])
+@pytest.mark.parametrize("cmux_gone", [False, True])
+def test_slower_check_leaves_the_relaunched_script_alone(box, monkeypatch, caller, cmux_gone):
+    """도구에 묻는 사이에 다른 프로세스가 cmux 로 다시 띄웠고 그 탭의 셸은 아직 실행 전: 그 실행 파일을 지워서 아무것도 안 떴음."""
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_SILENT)
+    now = time.time()
+    _, sid, _ = hand(conn, now)
+    other, real = store.connect(), launchcheck._unusable
+
+    def slow(name):
+        monkeypatch.setattr(launchcheck, "_unusable", real)
+        assert launchcheck.retry(other, sid, "first", now + 40) is None
+        return "cmux gone" if cmux_gone else real(name)
+    monkeypatch.setattr(launchcheck, "_unusable", slow)
+    if caller == "listener":
+        assert launchcheck.check(conn, now + 40) == []
+    else:
+        assert launchcheck.retry(conn, sid, "second", now + 40) is None
+    other.close()
+    assert launchcheck.reason(conn, sid) == "first"
+    assert subprocess.run(["sh", str(launchcheck.retry_path(sid))], capture_output=True).returncode == 0 and starts(ran) == 1
+
+
+def test_reassignment_reports_when_the_second_tool_fails_too(box, monkeypatch):
+    """다시 띄운 기록이 있어도 그 도구의 실패는 바로 알려야 다음 시도를 잡음."""
+    conn, *_ = box
+    with conn:
+        launchcheck.record(conn, "launch", "herdr off", time.time())
+    monkeypatch.setattr(ingress, "launch_error", lambda sid, wait=0.0, keep=False: None if keep else "cmux off")
+    assert lease_failover._launch_error(conn, "launch", time.time()) == "cmux off"
