@@ -816,6 +816,10 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
         return Err(Fail::Delegate);
     };
     if payload.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse") {
+        // 넓게 프로세스 끄기(pkill·killall·kill -1·pgrep → kill)는 Claude·Codex 모두 Python(guard_broadkill)이 거부
+        if broad_kill_candidate(&payload) {
+            return Err(Fail::Delegate);
+        }
         if agent == "codex" {
             return codex_pre_tool_use(&payload, stoner_native::now());
         }
@@ -1539,10 +1543,6 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     {
         return Err(Fail::Delegate);
     }
-    // 이름으로 프로세스 끄기(pkill·killall)는 모든 세션에서 Python(guard_broadkill)이 거부
-    if broad_kill_candidate(payload) {
-        return Err(Fail::Delegate);
-    }
     // 권한 생략(bypassPermissions) 세션은 확인 창이 없어서 guard_bypass 가 판정: 작업 폴더 밖 쓰기·에이전트 설정·
     // 기본 브랜치 push·merge 거부 (worker_permission_bypass_dirs). Bash 는 늘 Python 이, 다른 도구는 아래
     // bypass_allows 가 Python 도 통과시킬 것이 확실할 때만 여기서 끝냄 (나머지 판정은 평소 경로와 같음)
@@ -2258,16 +2258,17 @@ fn lazy_assign(word: &str) -> bool {
     })
 }
 
-/// guard_broadkill.mentions 와 같음: 따옴표·역슬래시를 지운 명령 글자에 pkill·killall 이 있는지 (실행되는 자리인지는 Python 이 봄)
+/// guard_broadkill.mentions 와 같음: 따옴표·역슬래시를 지운 명령 글자로 넓게 고름 (실행되는 자리·대상인지는 Python 이 봄)
 fn broad_kill_candidate(payload: &Map<String, Value>) -> bool {
-    payload.get("tool_name").and_then(Value::as_str) == Some("Bash")
+    matches!(payload.get("tool_name").and_then(Value::as_str), Some("Bash" | "Monitor"))
         && payload
             .get("tool_input")
             .and_then(|v| v.get("command"))
             .and_then(Value::as_str)
             .is_some_and(|cmd| {
                 let plain = cmd.replace(['\\', '\'', '"'], "");
-                plain.contains("pkill") || plain.contains("killall")
+                let has = |word: &str| plain.contains(word);
+                has("pkill") || has("killall") || (has("kill") && (has("pgrep") || has("-1") || has("-0")))
             })
 }
 

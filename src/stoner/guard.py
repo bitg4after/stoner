@@ -1728,12 +1728,10 @@ def check(payload: dict) -> str | None:
     if not session_id:
         return None
     tool, tool_input, cwd = payload.get("tool_name") or "", payload.get("tool_input") or {}, payload.get("cwd")
-    # 이름으로 프로세스 끄기(pkill·killall)는 모든 세션에서 거부. DB 가 잠겨도 빠지지 않게 DB 보다 먼저
-    if tool == "Bash" and isinstance(tool_input, dict):
-        from stoner import guard_broadkill
-        if guard_broadkill.mentions(tool_input.get("command")) and (why := guard_broadkill.reason(tool_input["command"])):
-            return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
-                                                      "permissionDecisionReason": why}}, ensure_ascii=False)
+    # 넓게 프로세스 끄기(pkill·killall·kill -1 …)는 모든 세션에서 거부. DB 가 잠겨도 빠지지 않게 DB 보다 먼저
+    from stoner import guard_broadkill
+    if denied := guard_broadkill.denial(payload):
+        return denied
     conn = store.connect()
     try:
         sid = store.resolve_session(conn, session_id)
