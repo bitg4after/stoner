@@ -138,7 +138,10 @@ _TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|
 
 def _types_into_terminal(command) -> str | None:
     """실제로 실행되는 글자에 터미널에 키를 넣는 명령이 있으면 그 부분 (메시지 본문·검색어 속 낱말은 아님)."""
-    if not isinstance(command, str) or not _TERM_INPUT.search(command):
+    if not isinstance(command, str):
+        return None
+    command = command.replace("\\\n", "")  # 셸처럼 줄 끝의 \ 를 이어 붙임: `cmux \` 다음 줄의 send-key 도 한 명령
+    if not _TERM_INPUT.search(command):
         return None
     ran = shellscan.executed(command)
     return next((m.group(0).strip()[:120] for text in (ran.command_text, *ran.exec_texts) if (m := _TERM_INPUT.search(text))), None)

@@ -1556,7 +1556,7 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     if let (Some("Bash" | "Monitor"), Some(Value::String(command))) =
         (tool, payload.get("tool_input").and_then(|t| t.get("command")))
     {
-        let lower = command.to_lowercase();
+        let lower = command.replace("\\\n", "").to_lowercase();
         if TERMINALS.iter().any(|t| lower.contains(t)) {
             let conn = db::open()?;
             let button = db::get_setting(&conn, "run_top_approve")?.is_some_and(|v| v.trim().eq_ignore_ascii_case("button"));
