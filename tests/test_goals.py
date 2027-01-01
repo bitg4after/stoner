@@ -164,9 +164,9 @@ def test_status_settles_work_tags_once(conn, monkeypatch):
     settle = tags.settle
     calls = []
 
-    def record_settlement(connection):
+    def record_settlement(connection, *args):
         calls.append(connection)
-        settle(connection)
+        settle(connection, *args)
 
     monkeypatch.setattr(tags, "settle", record_settlement)
     report.status(conn, time.time(), "/w")

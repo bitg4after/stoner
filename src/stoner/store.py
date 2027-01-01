@@ -91,8 +91,6 @@ CREATE INDEX IF NOT EXISTS idx_message_reply_to ON message(reply_to) WHERE reply
 CREATE INDEX IF NOT EXISTS idx_message_addr ON message(to_type || ':' || to_value, created_at);
 -- user 주소 발송(flush_peer). to_type = 'user' 질의만 씀
 CREATE INDEX IF NOT EXISTS idx_message_user ON message(created_at) WHERE to_type = 'user';
--- 미전달 메시지 세기 (top 배너). 만료된 것이 대부분이라 없으면 매번 message 전체를 훑음
-CREATE INDEX IF NOT EXISTS idx_message_expires ON message(expires_at);
 CREATE TABLE IF NOT EXISTS delivery (
     message_id      TEXT NOT NULL,
     session_id      TEXT NOT NULL,
