@@ -240,8 +240,9 @@ herdr 탭은 모두 herdr 서버 하나의 자식이라, 서버가 죽으면 모
 - `herdr server stop`은 끄기가 아니라 다시 켜기가 됩니다. 끄려면 `stoner install-herdr --uninstall`을 씁니다. launchd가 띄운 서버가 도는 중이면 모든 탭이 함께 닫히므로 `--force`가 필요합니다
 - `stoner update`와 `stoner uninstall`은 도는 서버를 끄지 않습니다
 - 다시 켜지면 herdr가 workspace·탭·폴더를 되살리고, 알고 있는 대화를 다시 엽니다
-- stoner가 띄운 작업 세션과 디스패처는 `stoner resume-tab`으로 각자 제 탭에서, 처음 띄운 모델과 추론 강도로 돌아옵니다. 권한 확인 생략은 처음에 생략으로 띄웠고 그 폴더가 지금도 `worker_permission_bypass_dirs`에 승인돼 있을 때만 유지합니다. 기록을 읽지 못하면 기본 옵션으로, 권한을 확인하며 돌아옵니다
-- stoner가 닫은 세션, 다른 세션이 일을 이어받은 세션, 그새 역할을 넘긴 디스패처는 되살리지 않습니다
+- stoner가 띄운 작업 세션과 디스패처는 `stoner resume-tab`으로 각자 제 탭에서, 처음 띄운 모델과 추론 강도로 돌아옵니다. 권한 확인 생략은 처음에 생략으로 띄웠고 그 폴더가 지금도 `worker_permission_bypass_dirs`에 승인돼 있을 때만 유지합니다. 기록을 읽지 못하면 기본 옵션으로, 권한을 확인하며 돌아옵니다. Codex는 승인 정책을 대화에 저장하므로 확인하는 정책을 명시해서 엽니다
+- stoner가 닫은 세션, 맡은 일이 모두 끝난 세션, 다른 세션이 일을 이어받은 세션, 그새 역할을 넘긴 디스패처는 되살리지 않습니다
+- 한 대화를 두 번 열지 않습니다. 다른 탭이나 옛 프로세스(10초 기다린 뒤), stoner가 띄우지 않은 Codex 데몬이 아직 열고 있으면 되살리지 않고 디스패처에 이어서 쓰는 법을 알립니다. 권한 확인 없이 돌던 Codex 대화를 데몬이 아직 쥐고 있는데 폴더 승인이 없어진 때도 같습니다. 열려 있는 대화는 새 정책을 무시할 수 있기 때문입니다
 - 그 밖의 대화는 herdr가 직접 `claude --resume`·`codex resume`으로 엽니다. herdr 연동이 설치돼 있어야 합니다 (`herdr integration install claude`, `herdr integration install codex`)
 - 등록해 두면 herdr 탭에서 사라진 작업 세션과 디스패처는 60초 동안 되살아나기를 기다린 뒤 재배정하거나 새로 띄웁니다
 

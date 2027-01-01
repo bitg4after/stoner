@@ -1560,6 +1560,7 @@ WORKER_PERMISSION_MODES = ("auto", "explicit")
 CLAUDE_BYPASS_ARGS = ("--permission-mode", "bypassPermissions")
 # sandbox 는 유지: 작업 폴더 밖 쓰기·네트워크 제한은 그대로이고 확인창만 없음
 CODEX_BYPASS_ARGS = ("--ask-for-approval", "never", "--sandbox", "workspace-write")
+CODEX_ASK_ARGS = ("--ask-for-approval", "on-request", "--sandbox", "workspace-write")
 
 
 # root 밖이지만 새 작업 세션을 띄워도 되는 폴더 (하위 포함). 기본 빈 목록. 권한 생략 목록과 같은 터미널 숫자 승인 —
@@ -1671,8 +1672,8 @@ class LaunchProfile:
         return self.model
 
     def argv(self, session_id: str, prompt: str, name: str | None, absolute: bool = False,
-             worker: bool = False, resume: bool = False) -> list[str]:
-        """resume: 새로 띄우는 대신 그 세션을 같은 옵션으로 이어 엶 (안내문 없이)."""
+             worker: bool = False, resume: bool = False, ask: bool = False) -> list[str]:
+        """resume: 새로 띄우는 대신 그 세션을 같은 옵션으로 이어 엶 (안내문 없이). ask: Codex 에 확인하는 승인 정책을 명시함."""
         binary = (shutil.which(self.engine) if absolute else None) or self.engine
         model = self.model if worker else self.model or DEFAULT_MODELS[self.engine]
         args = [binary]
@@ -1688,10 +1689,12 @@ class LaunchProfile:
             if self.bypass:
                 args += CLAUDE_BYPASS_ARGS
         else:
-            args = [binary, "resume", *args[1:]] if resume else ["env", f"{LAUNCH_ID_ENV}={session_id}", *args]
+            args = ["env", f"{LAUNCH_ID_ENV}={session_id}", binary, *(["resume"] if resume else []), *args[1:]]
             args += ["-c", f"model_reasoning_effort={json.dumps(self.effort or LAUNCH_EFFORT)}"]
             if self.bypass:
                 args += CODEX_BYPASS_ARGS
+            elif ask:
+                args += CODEX_ASK_ARGS
             if resume:
                 args.append(session_id)
         return args if resume else [*args, prompt]

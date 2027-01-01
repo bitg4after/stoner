@@ -103,6 +103,10 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 실행 파일은 자기가 도는 herdr 탭을 끝에 적는다. 세션이 등록되면 listen 이 그 탭에 `stoner resume-tab <세션 ID>` 를 재개 명령으로 맡기고(`herdr pane report-agent-session`) 실행 파일을 지운다. herdr 가 아직 에이전트를 못 알아보면 10분까지 다시 해 본다.
 
 - herdr 에는 세션 ID 만 맡기고 옵션은 재개할 때 정한다. 권한 확인 생략은 `spawned_work.options` 에 생략으로 남았고 지금도 그 폴더가 승인돼 있고 보호 표시가 없을 때만 붙인다. 기록이 깨졌거나 없으면 기본 옵션과 권한 확인으로 연다
+- Codex 는 대화에 저장된 승인 정책을 재개 때 이어받는다(0.180.0 소스 `persisted_resume_settings.rs`). 생략하지 않을 때는 `--ask-for-approval on-request --sandbox workspace-write` 를 명시한다. 데몬이 쥔 대화는 턴이 돌거나 다른 화면이 붙어 있으면 명시한 값을 무시하므로(`thread_processor.rs`) 되살리지 않고 알린다
+- 되살리는 프로세스는 `watchdog` 표(`herdr-resume`)에 pid 와 시작 시각을 적어 차례를 갖는다. `exec` 라 에이전트와 같은 프로세스여서, 살아 있는 동안 다른 탭은 같은 세션을 열지 못한다
+- 옛 프로세스가 끝나는 중이면 10초까지 기다린다. pid 는 시작 시각까지 같아야 같은 프로세스로 본다
+- 맡은 일이 모두 끝난 세션, 다른 화면이나 stoner 가 띄우지 않은 Codex 데몬이 연 대화는 되살리지 않는다. 누군가 정해야 하는 경우는 dispatcher 에 알린다
 - 에이전트의 셸에서 부르면 거절한다
 - 승인된 폴더 안에서 DB 를 직접 고치면 생략으로 되살릴 수 있다. 폴더 승인 기록도 같은 DB 라 새 작업 세션을 띄울 때와 같은 한계다
 

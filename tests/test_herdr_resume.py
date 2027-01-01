@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import agents, guard_exception, herdr_resume, ingress, launchcheck, store, tabs
+from stoner import agents, guard_exception, herdr_resume, ingress, launchcheck, mailbox, proc, store, tabs
 
 SID = "aaaaaaaa-1111-4111-8111-111111111111"
 NEW = "bbbbbbbb-1111-4111-8111-111111111111"
@@ -20,6 +20,23 @@ def conn(monkeypatch, tmp_path):
     c = store.connect()
     yield c
     c.close()
+
+
+@pytest.fixture(autouse=True)
+def codex(monkeypatch):
+    """Codex 프로세스 목록. 처음에는 아무도 대화를 쥐고 있지 않음."""
+    class Codex:
+        live, command, ours, others = {}, "", True, []
+
+        def hold(self, command, ours):
+            self.live, self.command, self.ours = None if command is None else {SID: 77}, command or "", ours
+    state = Codex()
+    state.others = []
+    monkeypatch.setattr(agents, "_codex_live", lambda: state.live)
+    monkeypatch.setattr(herdr_resume, "_command", lambda pid: state.command)
+    monkeypatch.setattr(herdr_resume, "_by_stoner", lambda pid: state.ours)
+    monkeypatch.setattr(herdr_resume, "_commands", lambda: [(n, c) for n, c in enumerate(state.others, 900)])
+    return state
 
 
 @pytest.fixture
@@ -61,7 +78,7 @@ def test_codex_returns_with_its_options(conn, folder):
     worker(conn, folder, "codex", model="gpt-6.3-astra", effort="low", bypass=True)
     approve(conn, folder)
     args = argv(conn)
-    assert args[0].endswith("/codex") and args[1:] == [
+    assert args[:2] == ["env", f"STONER_LAUNCH_ID={SID}"] and args[2].endswith("/codex") and args[3:] == [
         "resume", "--model", "gpt-6.3-astra", "-c", 'model_reasoning_effort="low"', *ingress.CODEX_BYPASS_ARGS, SID]
 
 
@@ -79,6 +96,114 @@ def test_permission_prompts_are_skipped_only_if_launched_so_and_still_approved(c
         elif case == "guarded":
             conn.execute("INSERT INTO session_guard VALUES (?, 'x', 1)", (SID,))
     assert "bypassPermissions" not in argv(conn)
+
+
+ASK = ["--ask-for-approval", "on-request", "--sandbox", "workspace-write"]
+
+
+@pytest.mark.parametrize("case", ["approval withdrawn", "unreadable record", "guarded", "launched without"])
+def test_codex_is_told_to_ask_because_it_restores_the_saved_policy(conn, folder, case):
+    """Codex 는 대화에 저장된 승인 정책(never)을 재개 때 이어받음: 생략 옵션을 빼기만 하면 확인 없이 돎."""
+    worker(conn, folder, "codex", bypass=case != "launched without")
+    approve(conn, folder)
+    with conn:
+        if case == "approval withdrawn":
+            store.set_setting(conn, ingress.WORKER_BYPASS, "")
+        elif case == "unreadable record":
+            conn.execute("UPDATE spawned_work SET options = '{'")
+        elif case == "guarded":
+            conn.execute("INSERT INTO session_guard VALUES (?, 'x', 1)", (SID,))
+    args = argv(conn)
+    assert "never" not in args and (args[-5:-1] == ASK) == (case != "launched without")
+
+
+@pytest.mark.parametrize("held", ["daemon", "unknown"])
+def test_codex_held_by_a_daemon_is_not_resumed_once_prompts_must_return(conn, folder, codex, held):
+    """데몬이 쥔 대화는 명시한 승인 정책을 무시할 수 있음 (다른 화면이 붙어 있거나 턴이 도는 중)."""
+    worker(conn, folder, "codex", bypass=True)
+    codex.hold(None if held == "unknown" else "codex app-server --listen unix://", ours=True)
+    with pytest.raises(herdr_resume.NotResumed):
+        argv(conn)
+    approve(conn, folder)
+    if held == "daemon":
+        assert "never" in argv(conn)   # 여전히 승인된 폴더: 데몬이 쥔 그대로 이어도 같은 권한
+
+
+def test_codex_held_by_a_daemon_someone_else_started_is_not_resumed(conn, folder, codex):
+    worker(conn, folder, "codex")
+    codex.hold("codex app-server --listen unix://", ours=False)
+    with pytest.raises(herdr_resume.NotResumed):
+        argv(conn)
+    codex.hold("codex app-server --listen unix://", ours=True)
+    assert argv(conn)[-1] == SID
+
+
+@pytest.mark.parametrize("command, daemon", [
+    ("/opt/homebrew/bin/codex app-server --listen unix://", True), ("codex -c a=b app-server", True),
+    ("codex resume --model x", False), ("/bin/codex -c a=b fix the codex app-server please", False), ("", False)])
+def test_daemon_is_told_from_a_tab_by_its_command(conn, folder, codex, monkeypatch, command, daemon):
+    monkeypatch.setattr(herdr_resume, "WAIT_SEC", 0)
+    worker(conn, folder, "codex")
+    codex.hold(command, ours=True)
+    if daemon:
+        assert argv(conn)[-1] == SID
+    else:
+        with pytest.raises(herdr_resume.NotResumed):
+            argv(conn)
+
+
+def test_codex_open_in_another_tab_is_not_resumed_twice(conn, folder, codex, monkeypatch):
+    """herdr 가 사람이 연 탭에 워커 대화를 `codex resume <ID>` 로 먼저 엶."""
+    monkeypatch.setattr(herdr_resume, "WAIT_SEC", 0)
+    worker(conn, folder, "codex")
+    codex.hold("codex app-server --listen unix://", ours=True)
+    codex.others.append(f"node /opt/homebrew/bin/codex resume {SID}")
+    with pytest.raises(herdr_resume.NotResumed):
+        argv(conn)
+    codex.others[:] = [f"node /opt/homebrew/bin/codex resume {NEW}", f"python stoner resume-tab {SID}"]
+    assert argv(conn)[-1] == SID
+
+
+def test_claude_still_ending_is_waited_for(conn, folder):
+    """서버가 곧바로 다시 켜지면 옛 프로세스가 아직 끝나는 중이라 거절하고 끝났음."""
+    worker(conn, folder)
+    old = subprocess.Popen(["sleep", "1"])
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = ?, pid_start_id = ?", (old.pid, proc.start_id(old.pid)))
+    assert "--resume" in argv(conn)
+    old.wait()
+
+
+def test_reused_pid_does_not_block_a_resume(conn, folder, monkeypatch):
+    monkeypatch.setattr(herdr_resume, "WAIT_SEC", 0)
+    worker(conn, folder)
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = ?, pid_start_id = ?", (os.getpid(), proc.start_id(os.getpid())))
+    with pytest.raises(herdr_resume.NotResumed):
+        argv(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET pid_start_id = 'before the reboot'")
+    assert "--resume" in argv(conn)
+
+
+@pytest.mark.parametrize("state", ["completed", "declined", "failed", "submitted", "accepted"])
+@pytest.mark.parametrize("assigned", [True, False])
+def test_worker_with_only_finished_work_stays_closed(conn, folder, state, assigned):
+    worker(conn, folder)
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=SID, body="일", now=time.time())
+        conn.execute("UPDATE message SET state = ? WHERE id = ?", (state, mid))
+        conn.execute("UPDATE spawned_work SET handoff_id = ?", (mid,))
+        conn.execute("DELETE FROM assignment")
+        if assigned:
+            conn.execute("INSERT INTO assignment (task_id, epoch, session_id, handoff_id, assigned_at, ended_at) VALUES (1, 1, ?, ?, 1, ?)",
+                         (SID, mid, 2 if state in tabs.FINISHED_STATES else None))
+    if state in tabs.FINISHED_STATES:
+        with pytest.raises(ValueError, match="끝난"):
+            argv(conn)
+        with conn:
+            conn.execute("INSERT INTO assignment (task_id, epoch, session_id, assigned_at) VALUES (2, 1, ?, 3)", (SID,))
+    assert "--resume" in argv(conn)
 
 
 @pytest.mark.parametrize("raw", [None, "", "{", "[]", "3", '{"engine":"codex","model":null,"effort":null,"bypass":true}',
@@ -104,6 +229,7 @@ def test_bypass_must_be_exactly_true(conn, folder):
 
 @pytest.mark.parametrize("case", ["unknown", "closed", "taken over", "alive", "listed", "unreadable list", "no folder"])
 def test_not_resumed_when_it_should_not_run(conn, folder, monkeypatch, case):
+    monkeypatch.setattr(herdr_resume, "WAIT_SEC", 0)
     if case != "unknown":
         worker(conn, folder)
     with conn:
@@ -177,6 +303,43 @@ def test_run_changes_folder_and_leaves_its_tab_for_the_listener(conn, folder, mo
     assert ran[0][0] == "env" and os.path.realpath(ran[0][2]) == os.path.realpath(folder)
     left = ingress.launcher_path(SID).with_name(f"{SID}.sh.{os.getpid()}")
     assert herdr_resume.pane_of(left) == "w1:p4"
+
+
+def test_two_tabs_cannot_open_the_same_conversation(conn, folder, monkeypatch):
+    worker(conn, folder)
+    monkeypatch.setattr(guard_exception, "blocker", lambda: None)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p4")
+    ran, here = [], os.getcwd()
+    monkeypatch.setattr(herdr_resume.os, "execvp", lambda exe, args: ran.append(args))
+    first = subprocess.Popen(["sleep", "30"])
+    try:
+        herdr_resume.claim(conn, SID, first.pid)
+        with pytest.raises(ValueError, match="다른 탭"):
+            herdr_resume.run(store.connect(), SID)
+        assert ran == []
+        first.kill()
+        first.wait()                               # 그 탭이 끝났으면 다시 열 수 있음
+        herdr_resume.run(store.connect(), SID)
+        assert len(ran) == 1
+    finally:
+        first.kill()
+        first.wait()
+        os.chdir(here)
+
+
+def test_refusal_that_needs_a_decision_reaches_the_dispatcher(conn, folder, codex, monkeypatch):
+    dispatcher(conn, folder, NEW)
+    worker(conn, folder, "codex")
+    codex.hold("codex app-server", ours=False)
+    monkeypatch.setattr(guard_exception, "blocker", lambda: None)
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p4")
+    monkeypatch.setattr(herdr_resume.os, "execvp", lambda *a: pytest.fail("ran"))
+    with pytest.raises(herdr_resume.NotResumed):
+        herdr_resume.run(store.connect(), SID)
+    body, = conn.execute("SELECT body FROM message WHERE to_value = ? AND sender = 'stoner'", (NEW,)).fetchone()
+    assert SID[:8] in body and "codex resume" in body
 
 
 # ---------- 재개 명령 맡기기 (launchcheck 회차) ----------
