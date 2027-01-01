@@ -126,9 +126,13 @@ _PLAIN = r"[^\s|;&<>()`$'\"]+"
 _DECODE_TAIL = re.compile(rf"(?:\s+{_PLAIN})*(?:\s*\|\s*(?:jq|head|tail|wc|cat|less|more|grep|xxd|od|hexdump|shasum|sha256sum|md5sum"
                           rf"|md5|file|sort|uniq|tr|cut|tee)\b(?:\s+{_PLAIN})*)*(?:\s*\d?>>?\s*{_PLAIN})?\s*", re.I)
 # 터미널 pane·탭에 글·키를 넣는 명령. 표시가 붙은 세션이 자기 pane 에 프롬프트를 넣으면 사용자 입력으로 보여 relay 표시가 풀리고
-# (on_prompt), 다른 세션 pane 에 넣으면 표시 없이 일을 시킴 → 확인
+# (on_prompt), 다른 세션 pane 에 넣으면 표시 없이 일을 시킴 → 확인.
+# cmux rpc 는 메서드 이름이 늘어날 수 있어 모두 (surface.send_text·terminal.input 등). tmux 는 명령 앞부분만 적어도 됨 (pasteb·send-k).
+# 이름·알림 글만 받는 cmux 명령은 그 글 속 낱말(rename-tab 'send report')로 잡지 않음
 _TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|pane\s+(?:send-(?:text|keys?)|run))\b"
-                         r"|\bcmux\b[^\n;|&]*\b(?:send(?:-key|-text)?|paste(?:-buffer)?)\b|\btmux\b[^\n;|&]*\b(?:send-keys|send|paste-buffer)\b"
+                         r"|\bcmux\b(?!\s+(?:rename-(?:tab|workspace|window)|notify|log)\s)[^\n;|&]*\b(?:send(?:-key|-text)?|paste(?:-buffer)?|rpc)\b"
+                         r"|\btmux\b[^\n;|&]*\b(?:send(?:-k[a-z]*)?|pa(?:s(?:te?)?)?(?:-?b[a-z]*)?)\b"
+                         r"|\btmux\b[^\n;|&]*\bpi(?:pe?)?(?:-?p[a-z]*)?\b[^\n;|&]*\s-[a-z]*(?-i:I)"
                          r"|\bscreen\b[^\n;|&]*\s-X\s+(?:stuff|paste)\b|\borca\b[^\n;|&]*\bterminal\s+send\b", re.I)
 
 

@@ -426,10 +426,16 @@ def test_bypass_session_cannot_type_into_tabs_while_the_button_is_on(on):
         out = guard.check({"session_id": "agent-1", "cwd": str(on.tmp), "tool_name": "Bash", "tool_input": {"command": command}, "permission_mode": mode})
         return bool(out) and "다른 탭에 키 넣기" in out
     typing = ("cmux send-key --surface surface:3 a", "cmux send --surface surface:3 aa", "tmux send-keys -t top a a", "bash -c 'cmux send-key a'",
-              "herdr pane send-keys p1 a", "cmux paste --surface surface:3 a", "cmux paste-buffer --surface surface:3", "cmux send-panel --panel p a")
+              "herdr pane send-keys p1 a", "cmux paste --surface surface:3 a", "cmux paste-buffer --surface surface:3", "cmux send-panel --panel p a",
+              *(f"cmux rpc {m} '{{}}'" for m in ("surface.send_text", "surface.send_key", "terminal.input", "mobile.terminal.input", "any.new_method")),
+              "cmux --json rpc surface.send_key '{}'", "cmux rename-tab \"$(cmux rpc terminal.input '{}')\"", "cmux rename-tab x; cmux send a",
+              "tmux pasteb -t top", "tmux paste-b -t top", "tmux pa -t top", "tmux send-k -t top a", "tmux pipe-pane -I -t top 'echo a'", "tmux pipep -OI 'echo a'")
     assert not any(map(check, typing))  # the setting is auth
     turn(on, "button")
     assert all(map(check, typing))
+    for harmless in ("cmux rename-tab 'send report'", "cmux notify --title 'paste rpc'", "tmux new-window -c /tmp/path", "tmux pipe-pane -o 'cat > /tmp/i'",
+                     "tmux list-panes", "tmux capture-pane -p"):
+        assert not check(harmless), harmless
     assert not check("cmux read-screen --surface surface:3") and not check("echo 'cmux send-key a'") and not check("ls")
     assert not check(typing[0], "default")
     with on.conn:  # the dispatcher is refused in every permission mode

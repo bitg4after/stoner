@@ -97,7 +97,7 @@ def test_risky_or_unparsed_commands_match_python(command, native_dir, box):  # n
 
 @pytest.mark.parametrize("command, typing", [
     ("cmux send-key --surface surface:3 a", True), ("tmux send-keys -t top a a", True), ("arch cmux send aa", True),
-    ("herdr pane send-keys p1 a", True), ("cmux paste --surface surface:3 a", True), ("ls && cmux send-key a", True), ("cmux read-screen --surface surface:3", False),
+    ("herdr pane send-keys p1 a", True), ("cmux paste --surface surface:3 a", True), ("cmux rpc surface.send_key '{}'", True), ("tmux pasteb -t top", True), ("ls && cmux send-key a", True), ("cmux read-screen --surface surface:3", False),
 ])
 def test_typing_into_tabs_is_refused_only_while_top_approves_with_a_button(command, typing, native_dir, box):  # noqa: F811
     """Rust 가 혼자 통과시키면 Python 의 거부(guard._types_into_terminal)가 걸리지 않음."""
