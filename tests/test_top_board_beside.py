@@ -9,7 +9,7 @@ import pytest
 
 from stoner import goals, mailbox, store, tags, tasks, top_history, top_web_data
 from tests.test_top_board_answers import QUIET, _ask, _button, _transcript
-from tests.test_top_board_move import WAIT, _asked, _drag, _state, board  # noqa: F401  (fixture)
+from tests.test_top_board_move import WAIT, _asked, _drag, _menu, _state, board  # noqa: F401  (fixture)
 from tests.test_top_board_page import _card, _open, _refresh
 from tests.test_top_web import _claude_session, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
 
@@ -251,7 +251,7 @@ def test_what_only_the_user_can_do_is_finished_where_it_stands(board):
     _button(pane, "Finish the task").click()
     expect(page.locator(f"#board [data-column=done] [data-card='task:{ids['post']}'], #board [data-key='rail:done']").first).to_be_visible()
     page.keyboard.press("Escape")
-    _drag(page, f"task:{ids['sign']}", "done")
+    _menu(page, f"task:{ids['sign']}", "Finished")
     page.wait_for_timeout(WAIT + 600)
     assert (_state(conn, ids["post"]), _state(conn, ids["sign"])) == ("done", "done")
 
