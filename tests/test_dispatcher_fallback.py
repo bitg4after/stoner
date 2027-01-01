@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from stoner import failover, ingress, install, launchcheck, lease_failover, store
+from stoner import failover, herdr_resume, ingress, install, launchcheck, lease_failover, store
 from tests.test_launch_probe import OFF, disp, real_spawn, tool  # noqa: F401
 from tests.test_launchcheck import CMUX_RUNS, SILENT
 
@@ -181,3 +181,18 @@ def test_dispatcher_that_ran_for_a_while_is_not_started_again_with_the_same_sess
     sid = manage(time.time())
     assert manage(ended(sid, ago)) == sid and starts() == int(again)
     assert bool(launchcheck.reason(conn, sid)) is again
+
+
+def test_dispatcher_moved_to_cmux_forgets_its_herdr_tab(box):
+    conn, tool, manage, said, starts = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_RUNS)
+    sid = manage(time.time())
+    now = ended(sid, 5)
+    first, = ingress.launcher_path(sid).parent.glob(f"{sid}.sh.*")
+    with first.open("a") as f:
+        f.write("\n# pane w1:p4\n")
+    assert herdr_resume.pane_of(first) == "w1:p4"
+    assert manage(now) == sid and starts() == 1
+    left = list(first.parent.glob(f"{sid}.*"))
+    assert left and [herdr_resume.pane_of(p) for p in left] == [None] * len(left)

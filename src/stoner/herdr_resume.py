@@ -59,7 +59,7 @@ class NotResumed(ValueError):
 class StillOpen(NotResumed):
     """대화가 다른 곳에 열려 있거나 그럴 수 있음 → 여는 명령을 알리면 같은 대화가 둘이 되므로 까닭만 알림."""
 
-_PANE = re.compile(r"(?m)^# pane (\S+)$")
+_PANE = re.compile(r"(?:\A|\n)# pane (\S+)\n\Z")  # 늘 맨 끝에 덧붙음 (할 일 본문에 든 같은 모양의 줄은 아님)
 
 
 def options(profile) -> str:
@@ -70,10 +70,17 @@ def options(profile) -> str:
 def pane_of(script: Path) -> str | None:
     """시작된 실행 파일(ingress.write_launcher)에 적힌 herdr pane. herdr 밖이면 None."""
     try:
-        found = _PANE.findall(script.read_text(errors="replace"))
+        found = _PANE.search(script.read_text(errors="replace"))
     except OSError:
         return None
-    return found[-1] if found else None
+    return found and found[1]
+
+
+def forget_pane(script: Path) -> None:
+    """다른 도구로 옮겨 다시 쓸 실행 파일에서 첫 탭의 번호를 지움. 남으면 그 탭에 재개 명령을 맡겨, 그새 뜬 다른 에이전트와 엮일 수 있음."""
+    text = script.read_text()
+    if (clean := _PANE.sub("", text)) != text:
+        script.write_text(clean)
 
 
 def mark(conn: sqlite3.Connection, sid: str, pane: str) -> bool:

@@ -111,7 +111,7 @@ def _drop(path: Path | None) -> bool:
 def retry(conn: sqlite3.Connection, sid: str, why: str, now: float) -> str | None:
     """안 뜬 작업 세션을 다른 도구로 한 번 다시 띄움 (DB 를 잠근 채 부르지 말 것). 다시 띄웠거나 (다른 프로세스가 먼저 띄운 것도) 그새 시작했거나 필요 없어졌으면 None,
     못 띄웠으면 까닭 (그때 실행 파일은 치워져 있음)."""
-    from stoner import ingress, lanes, lease_failover, unstarted
+    from stoner import herdr_resume, ingress, lanes, lease_failover, unstarted
     row = conn.execute("SELECT launcher, COALESCE(title, ''), engine, cwd, handoff_id FROM spawned_work WHERE session_id = ? "
                        "AND closed_at IS NULL", (sid,)).fetchone()
     tool = ingress.FALLBACK.get(row[0] or "") if row else None
@@ -134,6 +134,7 @@ def retry(conn: sqlite3.Connection, sid: str, why: str, now: float) -> str | Non
             path.rename(target)  # 여기서 이긴 쪽만 시작함
         except FileNotFoundError:
             return None
+        herdr_resume.forget_pane(target)
         if tool == "cmux":  # 탭 이름 (Codex 는 신뢰 창을 찾는 표시까지, ingress.spawn 과 같게)
             name = f"{title or 'stoner-work'} {unstarted.codex_tag(sid)}" if engine == "codex" else title
             ingress.name_cmux_tab(target, name)
@@ -163,7 +164,7 @@ def withdraw(sid: str) -> None:
 def relaunch_dispatcher(conn: sqlite3.Connection, role, template: str, now: float) -> tuple[bool, str | None]:
     """띄운 디스패처가 아직 등록되지 않았을 때: (다른 도구로 다시 띄웠음, 첫 도구에서 안 된 까닭). 첫 탭이 시작하지 않았거나 시작하자마자 끝난 것이 확실할 때만,
     같은 세션 ID 로 한 번 → 역할도 프로세스도 하나뿐임. 확실하지 않으면 그대로 두고 기다림 (ingress.SPAWN_GRACE 뒤 다시 띄움)."""
-    from stoner import ingress
+    from stoner import herdr_resume, ingress
     sid = role.session_id
     tool = next((ingress.FALLBACK.get(k) for k, v in ingress.DISPATCHER_TEMPLATES.items() if v == template), None)
     if not tool or reason(conn, sid) or store.session_exists(conn, sid):
@@ -192,6 +193,7 @@ def relaunch_dispatcher(conn: sqlite3.Connection, role, template: str, now: floa
             path.rename(target)
         except FileNotFoundError:  # 그새 첫 탭이 시작함
             return False, None
+        herdr_resume.forget_pane(target)
         if engine == "codex":
             ingress.name_cmux_tab(target, ingress._codex_dispatcher_workspace(sid))
         record(conn, sid, err, now)

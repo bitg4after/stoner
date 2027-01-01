@@ -611,3 +611,29 @@ def test_worker_moved_to_cmux_is_not_resumed_in_its_old_herdr_tab(conn, folder, 
         store.insert_session(conn, SID, "claude", "1", ["cmux"], str(folder), os.getppid(), now)
     with pytest.raises(herdr_resume.StillOpen):
         argv(conn)
+
+
+def test_worker_moved_to_cmux_is_not_registered_with_its_old_herdr_tab(conn, folder, herdr, monkeypatch):
+    """첫 탭의 번호가 남으면 그 탭에 그새 뜬 다른 에이전트와 엮임."""
+    now = launched(conn, folder, registered=False)
+    monkeypatch.setattr(launchcheck, "_unusable", lambda tool: None)
+    monkeypatch.setattr(ingress, "spawn", lambda *a, **k: None)
+    launchcheck.check(conn, now)
+    target = launchcheck.retry_path(SID)
+    assert "exec x" in target.read_text()
+    moved = target.rename(target.with_name(f"{target.name}.{os.getpid()}"))   # cmux 에서 시작해 등록됨
+    with conn:
+        store.insert_session(conn, SID, "claude", "1", ["cmux"], str(folder), os.getpid(), now)
+    launchcheck.check(conn, now + 5)
+    assert herdr["calls"] == [] and not moved.exists()
+
+
+@pytest.mark.parametrize("pane", ["w1:p4", None])
+def test_a_line_in_the_prompt_is_not_taken_for_the_tab(pane):
+    path = ingress.launcher_path(SID)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = "#!/bin/sh\nexec claude '일\n# pane w9:p9\n끝'\n"
+    path.write_text(body + (f"\n# pane {pane}\n" if pane else ""))
+    assert herdr_resume.pane_of(path) == pane
+    herdr_resume.forget_pane(path)
+    assert path.read_text().rstrip("\n") == body.rstrip("\n") and herdr_resume.pane_of(path) is None
