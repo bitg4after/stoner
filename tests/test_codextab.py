@@ -1,9 +1,12 @@
 """닫힌 Codex 탭: /pending 의 답할 수 없는 줄, 보이지 않게 깨우기 (codextab.py)."""
+import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 
-from stoner import adapters, agents, codextab, hook, mailbox, remote, store, waittab, watchdog
+from stoner import (adapters, agents, codextab, hook, mailbox, remote, store, tasks, top_board, top_message, top_web_data, top_web_write,
+                    waittab, watchdog)
 
 SID = "01a2ca67-131f-7250-bd3c-af397b476d4b"
 OTHER = "01a232f2-ac6c-7fd2-bdc3-80b9c1671110"
@@ -175,6 +178,28 @@ def test_handoff_still_wakes_when_the_tab_is_not_known_to_be_closed(world, chang
     assert len(world["queued"]) == 1
 
 
+@pytest.mark.parametrize("state", ["closed", "reopened", "never closed"])
+def test_top_input_needs_a_tab_that_stoner_did_not_close(world, monkeypatch, state):
+    """Top 에서 입력해도 codex queue --resume 으로 이어지므로, 닫힌 탭이면 보이지 않게 돎."""
+    conn, now = world["conn"], world["now"]
+    monkeypatch.setattr(adapters, "codex_cli", lambda: CODEX)
+    if state == "reopened":
+        world["ps"].append((777, 1, "ttys010", f"{CODEX} resume {SID}"))
+    with conn:
+        if state == "never closed":
+            conn.execute("UPDATE spawned_work SET closed_at = NULL")
+        tid = conn.execute("INSERT INTO task (title, owner, state, created_at, updated_at) VALUES ('x', ?, 'working', 1, 1)", (SID,)).lastrowid
+    bound = top_message.binding(conn, tasks.get(conn, tid))
+    payload = {"binding": {"task": tid, "epoch": bound["epoch"]}, "replyTo": None, "body": "계속"}
+    if state == "closed":
+        with pytest.raises(top_web_write.Rejected):
+            top_web_write._input(conn, SID, payload, now, "request")
+        assert world["queued"] == []
+    else:
+        assert top_web_write._input(conn, SID, payload, now, "request")["input"] == "ok"
+        assert [(sid, body) for sid, body, _ in world["queued"]] == [(SID, "계속")]
+
+
 def test_sender_is_told_that_the_tab_is_closed(world):
     assert "--to new" in codextab.send_notice(world["conn"], "handoff", "session", SID)
     assert codextab.send_notice(world["conn"], "handoff", "session", "disp") is None
@@ -206,3 +231,141 @@ def test_nudge_does_not_wake_a_closed_tab_unseen(world, monkeypatch):
     monkeypatch.setattr(adapters, "herdr_agents", lambda: {SID: {"pane_id": "w31:p2", "agent_status": "idle"}})
     assert lease_failover._default_wake(world["conn"])(SID) is False
     assert world["queued"] == []
+
+
+def work(w, state="working", owner=SID):
+    with w["conn"] as conn:
+        return tasks.add(conn, "리뷰", w["now"] - 200, owner=owner, state=state)
+
+
+def type_in(w, tid, body="이어서 확인해 줘"):
+    task = tasks.get(w["conn"], tid)
+    return top_web_write.save(f"/api/sessions/{SID}/input", {"binding": top_message.binding(w["conn"], task), "replyTo": task.handoff_id, "body": body},
+                              request_id="a0011111-2222-4333-9555-000000000004")
+
+
+def test_direct_input_does_not_resume_a_closed_tab(world, monkeypatch):
+    monkeypatch.setattr(adapters, "codex_cli", lambda: CODEX)
+    tid = work(world)
+    assert not top_web_data.can_input(world["conn"], SID, world["now"])
+    with pytest.raises(top_web_write.Rejected) as refused:
+        type_in(world, tid)
+    assert refused.value.code == "targetChanged" and not world["queued"]
+
+
+def test_direct_input_reaches_a_tab_that_is_open_again(world, monkeypatch):
+    monkeypatch.setattr(adapters, "codex_cli", lambda: CODEX)
+    tid = work(world)
+    world["ps"].append((TUI, 1, "ttys009", f"{CODEX} resume {SID}"))
+    assert type_in(world, tid)["input"] == "ok" and len(world["queued"]) == 1
+
+
+def test_direct_input_looks_for_the_tab_before_it_takes_the_write_lock(world, monkeypatch):
+    monkeypatch.setattr(adapters, "codex_cli", lambda: CODEX)
+    tid, free = work(world), []
+
+    def tree_read(exe):
+        with closing(sqlite3.connect(store.db_path(), timeout=0)) as other:
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                free.append(True)
+            except sqlite3.OperationalError:
+                free.append(False)
+        return world["tree"]
+
+    monkeypatch.setattr(waittab, "_tree", tree_read)
+    with pytest.raises(top_web_write.Rejected):
+        type_in(world, tid)
+    assert free and all(free)
+
+
+def shown_waits(w):
+    rows = top_web_data._responses(w["conn"], w["now"], None)[1]
+    board = top_board.snapshot(w["conn"], w["now"], rows)
+    return len(rows), [card["id"] for card in board["cards"] if card["column"] == "mine"]
+
+
+def test_web_leaves_out_the_ghost_wait_that_pending_leaves_out(world):
+    handoff(world, "completed")
+    assert wait(world) == "열린 확인 창 없음"
+    assert shown_waits(world) == (0, [])
+
+
+def test_web_keeps_the_wait_of_a_closed_tab_with_unfinished_work(world):
+    handoff(world, "accepted")
+    assert "열린 탭 없음" in wait(world)
+    assert shown_waits(world)[0] == 1
+
+
+def test_web_keeps_the_wait_of_a_tab_that_may_be_open(world):
+    handoff(world, "completed")
+    with world["conn"] as conn:
+        conn.execute("UPDATE spawned_work SET closed_at = NULL")
+    wait(world)
+    assert shown_waits(world)[0] == 1
+
+
+def beside(w, body="뭐해", **more):
+    """보드의 대화 칸에서, 세션이 묻고 있는 동안 질문과 별개로 보낸 말 ('지금 묻고 있는 것의 답이 아님')."""
+    return top_web_write.save("/api/messages", {"to": SID, "subject": "", "body": body, "mode": "send", "aside": True, "sure": True, **more},
+                              request_id="a0011111-2222-4333-9555-000000000005")
+
+
+def resting(w):
+    """탭을 stoner 가 닫지 않아 codextab.closed 로는 막히지 않는, 쉬는 Codex."""
+    hook.handle("codex", {"session_id": SID, "hook_event_name": "Stop", "cwd": "/tmp"}, w["now"] - 50)
+    with w["conn"] as conn:
+        conn.execute("UPDATE spawned_work SET closed_at = NULL")
+    waittab.mark(w["conn"], SID, "permission", w["now"] - 40, move=False)
+
+
+def pushed(w):
+    with w["conn"] as conn:
+        adapters.push(conn, time.time(), {})
+    return w["queued"]
+
+
+def test_words_beside_an_old_question_do_not_wake_a_finished_worker(world):
+    with world["conn"] as conn:  # 일을 받아 끝냄
+        mailbox.mark_delivered(conn, [handoff(world, "completed")], SID, "hook-inject", world["now"] - 190)
+    resting(world)
+    sent = beside(world)
+    assert sent["resting"] is True
+    assert [m.id for m in mailbox.pending_for(world["conn"], SID, time.time())] == [sent["id"]]
+    assert world["conn"].execute("SELECT subject, body, priority FROM message WHERE id = ?", (sent["id"],)).fetchone() == \
+        ("지금 묻고 있는 것의 답이 아님", "뭐해", "normal")
+    assert not pushed(world)
+    assert beside(world) == sent  # 응답을 잃고 다시 보내도 같은 답
+
+
+@pytest.mark.parametrize("case", ["unfinished", "not-a-worker", "dispatcher"])
+def test_words_beside_a_question_still_wake_the_others(world, case):
+    handoff(world, "accepted" if case == "unfinished" else "completed")
+    resting(world)
+    with world["conn"] as conn:
+        if case == "not-a-worker":
+            conn.execute("DELETE FROM spawned_work")
+        elif case == "dispatcher":
+            conn.execute("INSERT INTO session_role(role, session_id, assigned_at) VALUES ('dispatcher', ?, 1)", (SID,))
+    sent = beside(world)
+    assert "resting" not in sent
+    assert world["conn"].execute("SELECT priority FROM message WHERE id = ?", (sent["id"],)).fetchone() == ("wake",)
+
+
+def test_words_beside_a_question_reach_an_unfinished_worker(world):
+    """위 시험의 대조군: 같은 조건에서 일이 남아 있으면 깨움."""
+    with world["conn"] as conn:
+        mailbox.mark_delivered(conn, [handoff(world, "accepted")], SID, "hook-inject", world["now"] - 190)
+    resting(world)
+    beside(world)
+    assert len(pushed(world)) == 1
+
+
+def test_a_plain_message_still_wakes_a_finished_worker(world):
+    """묻고 있지 않은 세션에 보낸 말은 그 세션에 시키는 일임."""
+    handoff(world, "completed")
+    resting(world)
+    waittab.clear(world["conn"], SID, world["now"] - 30)
+    sent = beside(world, "이어서 README 도 봐 줘")
+    assert "resting" not in sent
+    assert world["conn"].execute("SELECT priority FROM message WHERE id = ?", (sent["id"],)).fetchone() == ("wake",)

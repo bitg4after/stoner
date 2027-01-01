@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import time
 from contextlib import closing
+from pathlib import Path
 from threading import Event, Thread
 
 import pytest
@@ -33,6 +34,61 @@ def calls(monkeypatch):
 @pytest.fixture
 def conn(calls):
     return store.connect()
+
+
+@pytest.mark.parametrize("change", ["completed", "failed", "unrelated", "parallel", "earlier", "other-thread", "guarded", "pending",
+                                    "renewed", "protected-during-read", "long-run"])
+def test_codex_wait_only_ends_with_matching_command_receipts(conn, change, monkeypatch):
+    from stoner import tasks, top_history, waittab
+
+    sid = "01955555-2222-7777-9888-123456789000"
+    now = time.time()
+    with conn:
+        store.insert_session(conn, sid, "codex", None, [], "/work", None, now - 600)
+        conn.execute("UPDATE agent_session SET last_prompt_at=?, last_seen_at=? WHERE session_id=?", (now - 300, now, sid))
+        tasks.add(conn, "Verify release", now - 200, owner=sid)
+        if change == "guarded":
+            conn.execute("INSERT INTO session_guard(session_id,peer,since) VALUES(?, 'test',?)", (sid, now))
+    for index, command in enumerate(("build", "check")):
+        key, at = f"in:{index}", now - 100 + index
+        waittab.mark(conn, sid, "permission", at, move=False, tool_use_id=key)
+        with conn:
+            conn.execute("INSERT INTO codex_pending_command VALUES(?,?,?,?)", (sid, key, command, at))
+    path = Path.home() / f".codex/sessions/2026/12/30/rollout-demo-{sid}.jsonl"
+    path.parent.mkdir(parents=True)
+    with path.open("w") as output:
+        print(json.dumps({"type": "session_meta", "payload": {"id": sid}}), file=output)
+        for command in ("build", "check"):
+            if change == "long-run" and command == "check":
+                monkeypatch.setattr(top_history, "MAX_BYTES", 256)
+                print(json.dumps({"type": "response_item", "output": "..." * 1024}), file=output)
+            if command == "build" and change == "parallel":
+                continue
+            item = {"type": "CommandExecution", "command": ["/bin/zsh", "-lc", "another" if change == "unrelated" else command],
+                    "status": change if change in ("failed", "pending") else "completed"}
+            record = {"type": "item_completed", "thread_id": "other" if change == "other-thread" else sid, "item": item,
+                      "started_at_ms": int((now - (120 if change == "earlier" else 90)) * 1000), "completed_at_ms": int((now - 10) * 1000)}
+            print(json.dumps({"type": "event_msg", "payload": record}), file=output)
+    assert json.loads(tasks.as_json(conn, now))["counts"]["waiting-user"] == 1
+    if change in ("renewed", "protected-during-read"):
+        read = top_history.commands_finished
+
+        def concurrent(*args):
+            assert read(*args)
+            with conn:
+                if change == "renewed":
+                    conn.execute("UPDATE codex_pending_command SET created_at=? WHERE session_id=? AND tool_key='in:1'", (now, sid))
+                else:
+                    conn.execute("INSERT INTO session_guard(session_id,peer,since) VALUES(?, 'test',?)", (sid, now))
+            return True
+
+        monkeypatch.setattr(top_history, "commands_finished", concurrent)
+    watchdog.check(conn, now, live={})
+    ended = change in ("completed", "failed", "long-run")
+    assert waittab.waiting(conn, sid) is not ended
+    counts = json.loads(tasks.as_json(conn, now))["counts"]
+    assert (counts["waiting-user"], counts["working"]) == (int(not ended), int(ended))
+    assert not conn.execute("SELECT 1 FROM remote_ask WHERE answered_at IS NOT NULL").fetchone()
 
 
 def session(conn, sid, now=10.0, alive=True, surface=None, title=None):

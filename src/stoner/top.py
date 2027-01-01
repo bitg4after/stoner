@@ -783,8 +783,9 @@ def _peer_settings(conn, headers) -> Section:
     return Section(t("설정 › 사람 간 메시지"), items, tab=t("설정"), headers=headers)
 
 
-TASK_FILTERS = (None, *tasks.VIEW_STATES, "done")  # f 로 도는 순서 (None = 전체)
-TASK_ROLE = {"waiting-user": "warn", tasks.OWNER_ENDED: "warn", tasks.IDLE: "warn", "working": "ok", "review": "badge", "waiting-session": "muted", "done": "muted"}
+TASK_FILTERS = (None, *tasks.VIEW_STATES, "backlog", "done")  # f 로 도는 순서 (None = 전체)
+TASK_ROLE = {"waiting-user": "warn", tasks.OWNER_ENDED: "warn", tasks.IDLE: "warn", "working": "ok", "review": "badge",
+             "waiting-session": "muted", "backlog": "muted", "done": "muted"}
 
 
 def waiting_for(conn, sid: str, now: float) -> str:
@@ -868,15 +869,18 @@ def wait_detail(conn, sid: str, label: str, reason: str, now: float, cols: int) 
 
 def task_tags(conn, now: float) -> list[str]:
     """할 일 탭 t 로 도는 태그: 지금 보드 줄에 붙은 태그"""
-    open_rows, done_rows = tasks.board(conn, now)
+    open_rows, done_rows = tasks.board(conn, now, recent=None)
     return sorted({n for r in open_rows + done_rows for n in r.tags})
 
 
 def task_section(conn, now: float, state_filter: str | None = None, tag_filter: str | None = None) -> Section:
     """요청 할 일표 (tasks.board). 상태별로 묶고, 묶음 첫 줄에만 상태 이름을 보여 줌 (모든 줄이 선택 가능하게)."""
-    open_rows, done_rows = tasks.board(conn, now, tag_filter)
+    open_rows, done_rows, states, totals = tasks.workspace(conn, now, tag_filter)
     _, leads = goals.role_summary(conn)
-    groups = [(s, [r for r in open_rows if r.shown_state == s]) for s in tasks.VIEW_STATES] + [("done", done_rows)]
+    if state_filter in (tasks.OWNER_ENDED, "waiting-session"):  # more specific than a board column
+        groups = [(state_filter, [r for r in open_rows if r.shown_state == state_filter])]
+    else:
+        groups = [(s, [r for r in open_rows if states[r.task.id] == s]) for s in tasks.BOARD_STATES] + [("done", done_rows)]
     items = []
     for state, rows in groups:
         if state_filter and state != state_filter:
@@ -888,6 +892,8 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                 flag = wait_label(r, now)
             elif r.owner_ended:
                 flag = tasks.t("⚠ 세션 끝남")
+            elif r.shown_state == "waiting-session":
+                flag = tasks.t(tasks.LABELS[r.shown_state])
             elif said := tasks.answer_label(r, now):
                 flag = said
             else:
@@ -933,13 +939,11 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
             label = labels[row["category"]] if ko else row["category"]
             items.append(Item(f"{label} · {row['url']}", sub=row["summary"]))
     shown = tasks.t("최근 완료") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
-    waiting = sum(r.shown_state == "waiting-user" for r in open_rows)
     return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else "")
                    + (f" · #{tag_filter}" if tag_filter else ""),
                    items, tab=t("할 일 {n}", n=len(open_rows)),
                    headers=[t("상태"), t("번호"), t("제목"), t("맡은 세션"), t("마지막"), t("표시")],
-                   meta={"board": True, "sub_col": 2, "open": len(open_rows), "waiting": waiting,
-                         "idle": sum(r.shown_state == tasks.IDLE for r in open_rows)})
+                   meta={"board": True, "sub_col": 2, "open": totals["open"], "waiting": totals["waiting-user"], "idle": totals[tasks.IDLE]})
 
 
 def _group_sessions(groups, rows):
@@ -2000,7 +2004,7 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     if not row:
         return t("할 일 #{ref}", ref=ref), [t("기록 없음")]
     task = row.task
-    state = row.shown_state
+    state = tasks.workspace(conn, now)[2].get(task.id, row.shown_state) if task.state in tasks.OPEN_STATES else row.shown_state
     owner_title = row.owner_title
     if row.wait_reason == lanes.REPLY_REASON and not _asked_about(conn, task):  # 같은 세션의 다른 할 일에 대한 질문
         waits = ["", heading(wait_label(row, now))]

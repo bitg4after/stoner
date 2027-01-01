@@ -175,6 +175,11 @@ def test_adapters_texts_english(conn):
     results = adapters.push(conn, 3.0, herdr={})
     assert results == [("x1", "session outside herdr → waiting")]
     results = adapters.push(conn, 3.0, herdr={"x1": {"agent_status": "working"}})
+    assert results == [("x1", "Codex input protected → awaiting hook delivery")]
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='gemini' WHERE session_id='x1'")
+        mailbox.send(conn, kind="handoff", sender="s1", to_type="session", to_value="x1", body="b", now=3.0)
+    results = adapters.push(conn, 4.0, herdr={"x1": {"agent_status": "working", "pane_id": "w1:p1"}})
     assert results == [("x1", "working state → waiting")]
 
 

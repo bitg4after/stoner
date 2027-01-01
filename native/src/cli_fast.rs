@@ -326,6 +326,7 @@ pub fn status_board(conn: &Connection, now: f64, en: bool) -> Result<String> {
             || handoff.is_some()
             || source.is_some()
             || state == "waiting-user"
+            || state == "waiting-session"
             || (now - updated >= stale
                 && matches!(state.as_str(), "working" | "review" | "waiting-session"))
             || exists(
@@ -358,7 +359,8 @@ pub fn status_board(conn: &Connection, now: f64, en: bool) -> Result<String> {
                         if en { "reply:" } else { "회신:" }
                     ));
                 }
-                open.push((state, line));
+                // All rows with an owner go through the shared Python board.
+                open.push(line);
             }
             "done" | "failed" | "declined" => {
                 let mark = match state.as_str() {
@@ -366,12 +368,13 @@ pub fn status_board(conn: &Connection, now: f64, en: bool) -> Result<String> {
                     "failed" => "✗",
                     _ => "–",
                 };
-                if done.len() < 5 {
-                    done.push(format!(
-                        "  {mark} #{id} {title} · {}",
-                        text::ago(finished, now, en)
-                    ));
+                if done.len() >= 5 {
+                    return delegate("recent tasks outside the short list");
                 }
+                done.push(format!(
+                    "  {mark} #{id} {title} · {}",
+                    text::ago(finished, now, en)
+                ));
             }
             _ => return delegate("task board unknown state"),
         }
@@ -388,26 +391,11 @@ pub fn status_board(conn: &Connection, now: f64, en: bool) -> Result<String> {
     let mut lines = vec![if en {
         format!("{n} requests open · {d} recently finished")
     } else {
-        format!("요청 할 일 {n}건 진행 중 · 최근 완료 {d}건")
+        format!("요청 할 일 {n}건 미완료 · 최근 완료 {d}건")
     }];
-    for (state, ko, english) in [
-        ("working", "진행 중", "running"),
-        ("review", "리뷰", "review"),
-        ("waiting-session", "다른 세션 대기", "waiting for session"),
-    ] {
-        let group = open
-            .iter()
-            .filter(|(key, _)| key == state)
-            .map(|(_, line)| line)
-            .collect::<Vec<_>>();
-        if !group.is_empty() {
-            lines.push(format!(
-                "[{}] {}",
-                if en { english } else { ko },
-                group.len()
-            ));
-            lines.extend(group.into_iter().cloned());
-        }
+    if n > 0 {
+        lines.push(format!("[{}] {n}", if en { "backlog" } else { "백로그" }));
+        lines.extend(open);
     }
     if !done.is_empty() {
         lines.push(if en {
