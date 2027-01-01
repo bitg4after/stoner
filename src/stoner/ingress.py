@@ -206,6 +206,7 @@ _EN = {
         "with the rules above, the rules above win. The default sections \"Who the user is\", \"Never without approval\" "
         "and \"Security and stability\" cannot be weakened by that file (it can only make them stricter).",
     "dispatcher 띄움 경고: {warn}": "dispatcher spawn warning: {warn}",
+    "↪️ {tool} 로 대신 띄움: {why}": "↪️ started in {tool} instead: {why}",
     "{tool} 실행 파일을 찾을 수 없음 → 설치하거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기":
         "{tool} executable was not found → install it, or switch with `stoner config set dispatcher_command preset:<tool>`",
     "{tool} 가 꺼져 있거나 답하지 않음 ({said}) → {tool} 를 켜거나 `stoner config set dispatcher_command preset:<도구>` 로 바꾸기":
@@ -1777,6 +1778,11 @@ def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
     return profile.report(sid)
 
 
+def _cmux_tab_line(title: str) -> str:
+    return (f'[ -n "${{CMUX_SURFACE_ID:-}}" ] && cmux rename-tab --surface "$CMUX_SURFACE_ID" -- {shlex.quote(title)} '
+            ">/dev/null 2>&1\n")
+
+
 def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
                    cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH, worker: bool = False,
                    tab_title: str | None = None) -> Path:
@@ -1786,16 +1792,25 @@ def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: s
     path = launcher_path(session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     title = tab_title or (name if cmux_tab else None)
-    tab = (f'[ -n "${{CMUX_SURFACE_ID:-}}" ] && cmux rename-tab --surface "$CMUX_SURFACE_ID" -- {shlex.quote(title)} '
-           ">/dev/null 2>&1\n") if title else ""
+    tab = _cmux_tab_line(title) if title else ""
     agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True, worker=worker))
-    path.write_text(f'#!/bin/sh\nrm -f -- "$0"\ncd {shlex.quote(cwd)} || exit 1\n{tab}exec {agent}\n')
+    # 첫 줄이 실행 차례를 차지함: 파일을 옮기거나 지우는 데 성공한 쪽 하나만 시작함 (stoner 가 먼저 치웠으면 늦은 탭은 그냥 끝남).
+    # 작업 세션은 이름에 pid 를 남김 — 바로 뒤의 exec 로 에이전트가 같은 pid 를 쓰므로 launchcheck 가 살아 있는지 볼 수 있음
+    claim = 'mv -- "$0" "$0.$$"' if worker else 'rm -- "$0"'
+    path.write_text(f'#!/bin/sh\n{claim} 2>/dev/null || exit 1\ncd {shlex.quote(cwd)} || exit 1\n{tab}exec {agent}\n')
     path.chmod(0o700)
     return path
 
 
+def name_cmux_tab(script: Path, title: str) -> None:
+    """이미 만든 작업 세션 실행 파일이 cmux 에서 돌 때 자기 탭 이름을 붙이게 함 (write_launcher 의 cmux_tab 과 같은 줄)."""
+    if title:
+        shebang, claim, rest = script.read_text().split("\n", 2)
+        script.write_text(f"{shebang}\n{claim}\n{_cmux_tab_line(title)}{rest}")
+
+
 def spawn_command(template: str, session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
-                  profile: LaunchProfile = DEFAULT_LAUNCH, workspace: str = "stoner-running") -> str:
+                  profile: LaunchProfile = DEFAULT_LAUNCH, workspace: str = "stoner-running", script: Path | None = None) -> str:
     """Quote template bindings and use one launch profile for inline and script-based launchers."""
     prompt = dispatcher_prompt() if prompt is None else prompt
     title = name or "stoner-work"
@@ -1810,7 +1825,7 @@ def spawn_command(template: str, session_id: str, cwd: str, prompt: str | None =
     if inline:
         template = template.replace(inline, "{agent_argv}")
     values = {"{session_id}": session_id, "{prompt}": prompt, "{cwd}": cwd, "{claude}": agent,
-              "{script}": str(launcher_path(session_id)), "{name}": title, "{workspace}": workspace}
+              "{script}": str(script or launcher_path(session_id)), "{name}": title, "{workspace}": workspace}
     return re.sub(r"\{session_id\}|\{prompt\}|\{cwd\}|\{claude\}|\{script\}|\{name\}|\{agent_argv\}|\{workspace\}",
                   lambda match: agent if match[0] == "{agent_argv}" else shlex.quote(values[match[0]]), template)
 
@@ -1855,6 +1870,30 @@ def require_launcher(template: str) -> None:
                         "preset:<도구>` 로 바꾸기", tool=tool, said=str(said)[:200]))
 
 
+FALLBACK = {"herdr": "cmux"}  # 작업 세션이 이 도구에서 안 뜨면 한 번만 대신 띄울 도구
+
+
+def work_tool(template: str) -> str | None:
+    """작업 세션 틀 → 도구 이름."""
+    return next((k for k, v in WORK_TEMPLATES.items() if v == template), None)
+
+
+def worker_launcher(template: str) -> tuple[str, str]:
+    """(작업 세션을 띄울 틀, 대신 고른 까닭). 정한 도구가 꺼져 있으면 FALLBACK 의 도구로. 둘 다 안 되면 OSError."""
+    try:
+        require_launcher(template)
+        return template, ""
+    except OSError as e:
+        backup = FALLBACK.get(work_tool(template) or "")
+        if not backup or not shutil.which(backup, path=_launch_env().get("PATH")):
+            raise
+        try:
+            require_launcher(WORK_TEMPLATES[backup])
+        except OSError as also:
+            raise OSError(f"{e} · {also}") from e
+        return WORK_TEMPLATES[backup], str(e)
+
+
 LAUNCH_WAIT_SEC = 3.0  # 작업 세션을 띄운 쪽이 띄우는 명령의 끝을 기다리는 시간 (보통 1초 안에 끝남)
 _LAUNCHES: dict[str, tuple[subprocess.Popen, Path | None, int]] = {}  # 세션 ID → (띄우는 명령, 탭에서 실행할 파일, 로그의 시작 위치)
 
@@ -1875,9 +1914,10 @@ def _launch_said(start: int) -> str:
     return lines[-1][:200] if lines else ""
 
 
-def launch_error(session_id: str, wait: float = 0.0) -> str | None:
+def launch_error(session_id: str, wait: float = 0.0, keep: bool = False) -> str | None:
     """이 프로세스가 띄운 세션의 탭을 만들지 못한 것이 확실하면 그 까닭. 잘 됐거나 아직 모르면 None (DB 를 잠근 채 부르지 말 것).
-    확실함: 띄우는 명령이 오류로 끝났고 탭에서 실행할 파일이 그대로 남음 (실행되면 스스로 지워짐). 그 파일을 먼저 지워 늦게 시작하지 못하게 함."""
+    확실함: 띄우는 명령이 오류로 끝났고 탭에서 실행할 파일이 그대로 남음 (실행되면 스스로 지워짐). 그 파일을 먼저 지워 늦게 시작하지 못하게 함.
+    keep: 지우는 대신 launchcheck 가 다시 쓸 이름으로 옮김 (옛 이름으로는 마찬가지로 시작하지 못함)."""
     if not (launch := _LAUNCHES.get(session_id)):
         return None
     process, script, start = launch
@@ -1892,20 +1932,23 @@ def launch_error(session_id: str, wait: float = 0.0) -> str | None:
         return None
     if script:
         try:
-            script.unlink()
+            if keep:
+                from stoner import launchcheck
+                script.rename(launchcheck.retry_path(session_id))
+            else:
+                script.unlink()
         except OSError:
             return None
     return _launch_said(start) or f"exit {code}"
 
 
 def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
-          profile: LaunchProfile = DEFAULT_LAUNCH, workspace: str = "stoner-running") -> None:
-    """Start the terminal launcher using a Stoner-controlled command line."""
+          profile: LaunchProfile = DEFAULT_LAUNCH, workspace: str = "stoner-running", script: Path | None = None) -> None:
+    """Start the terminal launcher using a Stoner-controlled command line. script: run this existing launcher file again."""
     if template not in (*DISPATCHER_TEMPLATES.values(), *WORK_TEMPLATES.values()):
         raise OSError(t("관리 세션은 기본 실행 틀이 필요함 (dispatcher_command = preset:<도구>)"))
     prompt = dispatcher_prompt() if prompt is None else prompt
     env = _launch_env()
-    script = None
     # Keep the stock cmux string compatible with existing settings. The terminal receives a
     # short script path because cmux passes --command through the shell's input line limit.
     rendered_template = template
@@ -1920,18 +1963,18 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
     elif template == WORK_TEMPLATES["cmux"] and profile.engine == "codex":
         from stoner import unstarted
         tab_title = f"{name or 'stoner-work'} {unstarted.codex_tag(session_id)}"
-    if "{script}" in rendered_template:
+    if "{script}" in rendered_template and script is None:
         script = write_launcher(session_id, cwd, prompt, name, cmux_tab=template == WORK_TEMPLATES["cmux"],
                                 profile=profile, worker=template in WORK_TEMPLATES.values(), tab_title=tab_title)
     from stoner.proc import command_args
-    command = spawn_command(rendered_template, session_id, cwd, prompt, name, profile, workspace)
+    command = spawn_command(rendered_template, session_id, cwd, prompt, name, profile, workspace, script)
     args, shell = command_args(rendered_template, command)
     log = store.db_path().parent / "dispatcher.log"
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("ab") as out:
             shown = spawn_command(rendered_template, session_id, cwd, prompt=f"<안내문 {len(prompt)}자>", name=name, profile=profile,
-                                  workspace=workspace)
+                                  workspace=workspace, script=script)
             label = profile.report(session_id, worker=template in WORK_TEMPLATES.values())
             out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {'sh -c' if shell else 'exec'}: {shown} · {label}\n".encode())
             out.flush()
@@ -2123,12 +2166,13 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     if not path.is_dir() or not (inside or str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=" · ".join(map(str, roots)), cwd=path),
                           path, profile)
+    from stoner import launchcheck
     sid = str(uuid.uuid4())
     # 두 소유권 옵션의 프로세스 계보는 첫 쓰기(Codex 예약) 전에 읽음 (mailbox.check_reassign)
     if lineage is None and (reassign or supersedes):
         lineage = mailbox._ancestors(os.getpid())
     try:
-        require_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
+        template, instead = worker_launcher(template)  # 쓰기를 시작하기 전에 (기다리는 동안 DB 를 잠그지 않음)
         with conn:
             if bypass and not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
@@ -2158,11 +2202,22 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             # 그때까지 이어받는 세션이 없으면 기동 실패 (예약 행이 지워진 뒤에도 같은 판정, assignment._launching)
             tabs.record_work(conn, sid, now, name,
                              launch_expires_at=now + store.CODEX_LAUNCH_TTL if engine == "codex" else None,
-                             engine=engine, cwd=str(path), handoff_id=msg_id)
+                             engine=engine, cwd=str(path), handoff_id=msg_id, launcher=work_tool(template))
+            if instead:
+                launchcheck.record(conn, sid, instead, now)
     except OSError as e:
         raise ValueError(t("새 작업 세션 띄우기 실패: {err}", err=e)) from e
     report = profile.report(sid, worker=True)
-    if err := launch_error(sid, LAUNCH_WAIT_SEC):
+    err = launch_error(sid, LAUNCH_WAIT_SEC, keep=not instead)
+    if err and not instead:
+        err = launchcheck.retry(conn, sid, err, now)
+        if instead := launchcheck.reason(conn, sid):  # 다른 도구로 한 번 다시 띄웠음 → 그 결과를 봄
+            err = launch_error(sid, LAUNCH_WAIT_SEC)
+    if err and instead and not err.startswith(instead):
+        err = f"{instead} · {err}"
+    if instead:
+        report += "\n" + t("↪️ {tool} 로 대신 띄움: {why}", tool=FALLBACK["herdr"], why=instead)
+    if err:
         task = conn.execute("SELECT id FROM task WHERE handoff_id = ? ORDER BY id DESC LIMIT 1", (msg_id,)).fetchone()
         again = t("까닭을 고친 뒤 다시 넘기기")
         if task and inside:
@@ -2515,7 +2570,8 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
         exclude.update(row[0] for row in conn.execute("SELECT session_id FROM agent_session WHERE agent = 'claude'"))
     alerts = watchdog.check(conn, now, live, frozenset(exclude), log)
     try:  # Codex 신뢰 창이면 재배정 판정 전에 기존 탭의 기동 예약을 연장
-        from stoner import unstarted
+        from stoner import launchcheck, unstarted
+        alerts += launchcheck.check(conn, now, log)  # 안 뜬 작업 세션을 다른 도구로 한 번 다시 띄움 (안내보다 먼저)
         alerts += unstarted.check(conn, now)
     except Exception:  # 실패해도 감시 회차는 계속
         from stoner import incident

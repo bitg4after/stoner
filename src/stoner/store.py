@@ -900,6 +900,8 @@ MIGRATIONS = [("message", "batch_until", "REAL"), ("watchdog", "attempt_at", "RE
               ("memo", "for_user", "INTEGER NOT NULL DEFAULT 0"),
               # 텔레그램 보기 답을 그 Claude 턴을 연 handoff 에만 묶음 (remote._choice_origin)
               ("agent_session", "choice_turn_request", "TEXT"), ("spawned_work", "handoff_id", "TEXT"),
+              # 작업 세션을 띄운 도구 (launchcheck: 안 떴으면 cmux 로 한 번 다시). 비면 확인하지 않음
+              ("spawned_work", "launcher", "TEXT"),
               ("agent_session", "claude_stop_pending", "INTEGER NOT NULL DEFAULT 0"),
               # 처음 실제 작업(파일 수정·커밋 등)을 본 시각 (hook.did_work) → 직접 연 세션의 할 일 줄 (tasks.add_direct)
               ("agent_session", "work_at", "REAL")]

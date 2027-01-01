@@ -1,0 +1,241 @@
+"""띄운 작업 세션이 시작하지 않으면 cmux 로 한 번만 다시 띄움 (launchcheck). 가짜 herdr·cmux·claude 만 씀."""
+import subprocess
+import time
+
+import pytest
+
+from stoner import assignment, ingress, launchcheck, lease_failover, store, unstarted
+from tests.test_launch_probe import OFF, disp, real_spawn, tool  # noqa: F401
+
+HERDR = """case "$1 $2" in "workspace list") echo '{"result":{"workspaces":[]}}';;
+"pane run") %s;; *) echo '{"result":{"tab":{"tab_id":"t"},"root_pane":{"pane_id":"p"}}}';; esac"""
+SILENT = HERDR % "exit 0"             # 명령은 성공했는데 셸이 실행 파일을 돌리지 않음
+RUNS = HERDR % 'shift 3; sh -c "$1"'
+CMUX = """case "$1" in ping) echo PONG;; --json) echo '{}';; new-workspace) while [ $# -gt 1 ]; do shift; done; %s;; esac"""
+CMUX_RUNS = CMUX.replace("while [ $# -gt 1 ]; do shift; done; %s", 'eval "sh \\"\\${$#}\\""')
+CMUX_SILENT = CMUX % ":"
+
+
+@pytest.fixture
+def box(tool, real_spawn, tmp_path):  # noqa: F811
+    """(conn, tool, 에이전트가 시작된 기록 파일)."""
+    ran = tmp_path / "ran"
+    tool("claude", f'echo "$@" >> {ran}')
+    return real_spawn, tool, ran
+
+
+def hand(conn, now):
+    mid, report = ingress.handoff_new(conn, "disp", "", "일", now, sender_verified=True)
+    sid, = conn.execute("SELECT to_value FROM message WHERE id = ?", (mid,)).fetchone()
+    return mid, sid, report
+
+
+def settle(sid):
+    if launch := ingress._LAUNCHES.get(sid):
+        launch[0].wait(10)
+
+
+def starts(ran):
+    return ran.read_text().count("--session-id") if ran.exists() else 0
+
+
+def events(conn):
+    return [b for (b,) in conn.execute("SELECT body FROM message WHERE kind = 'event' AND sender = 'stoner' ORDER BY created_at")]
+
+
+def test_worker_that_never_began_is_started_once_in_cmux(box):
+    """herdr 명령이 성공으로 끝나서 맡긴 것으로 기록됐는데, 탭에서는 아무것도 돌지 않았음."""
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_RUNS)
+    now = time.time()
+    mid, sid, report = hand(conn, now)
+    assert "기동 요청" in report and starts(ran) == 0
+    assert launchcheck.check(conn, now + 10) == [] and starts(ran) == 0  # 아직 기다림
+    assert launchcheck.check(conn, now + 40) == []
+    settle(sid)
+    assert starts(ran) == 1 and f"--session-id {sid}" in ran.read_text()  # 같은 세션 → handoff·배정이 그대로 이어짐
+    assert conn.execute("SELECT launcher FROM spawned_work WHERE session_id = ?", (sid,)).fetchone() == ("cmux",)
+    assert "30초" not in events(conn)[0] and "40초" in events(conn)[0] and "cmux" in events(conn)[0]
+    assert conn.execute("SELECT count(*) FROM assignment WHERE ended_at IS NULL").fetchone() == (1,)
+    first = ingress.launcher_path(sid)
+    assert subprocess.run(["sh", str(first)], capture_output=True).returncode and starts(ran) == 1  # 늦게 뜬 herdr 탭
+
+
+def test_late_first_tab_wins_and_nothing_is_started_twice(box, monkeypatch):
+    """도구에 묻는 사이에 herdr 탭이 시작함: 이름 바꾸기에 져서 cmux 로 띄우지 않음."""
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_RUNS)
+    now = time.time()
+    _, sid, _ = hand(conn, now)
+    path = ingress.launcher_path(sid)
+    monkeypatch.setattr(launchcheck, "state", lambda s: ("waiting", path))
+    subprocess.run(["sh", str(path)], check=True)
+    assert launchcheck.check(conn, now + 40) == []
+    assert starts(ran) == 1 and launchcheck.reason(conn, sid) == "" and events(conn) == []
+
+
+def test_two_tabs_on_one_script_start_one_agent(box):
+    """실행 파일 하나를 여러 셸이 동시에 돌려도 하나만 시작함."""
+    conn, tool, ran = box
+    for n in range(20):
+        path = ingress.write_launcher(f"race{n}", "/tmp", "일", worker=True)
+        shells = [subprocess.Popen(["sh", str(path)]) for _ in range(4)]
+        assert [p.wait(10) for p in shells].count(0) == 1
+        assert starts(ran) == n + 1
+
+
+def test_running_agent_without_a_record_is_left_alone(box):
+    """시작 창에 멈춘 세션: 프로세스가 있으므로 다시 띄우지 않음 (unstarted 가 화면과 함께 알림)."""
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_RUNS)
+    now = time.time()
+    _, sid, _ = hand(conn, now)
+    path = ingress.launcher_path(sid)
+    agent = subprocess.Popen(["sleep", "30"])
+    begun = path.rename(path.with_name(f"{path.name}.{agent.pid}"))
+    try:
+        assert launchcheck.state(sid) == ("running", begun)
+        assert launchcheck.check(conn, now + 40) == [] and launchcheck.reason(conn, sid) == ""
+    finally:
+        agent.kill()
+        agent.wait()
+    assert launchcheck.check(conn, now + 50) == []  # 그 뒤 herdr 서버가 죽어 함께 끝남
+    settle(sid)
+    assert starts(ran) == 1 and "시작하다 끝남" in launchcheck.reason(conn, sid)
+
+
+def test_both_tools_failing_wakes_the_dispatcher_once(box):
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_SILENT)
+    now = time.time()
+    mid, sid, _ = hand(conn, now)
+    assert launchcheck.check(conn, now + 40) == []
+    settle(sid)
+    assert launchcheck.check(conn, now + 80) == []   # cmux 탭이 뜨기를 기다림
+    alert, = launchcheck.check(conn, now + 40 + launchcheck.GIVE_UP_SEC)
+    assert "herdr" in alert.text and "cmux" in alert.text and alert.message_id == mid
+    body, priority = conn.execute("SELECT body, priority FROM message WHERE body LIKE '%시작하지 않음%supersedes%'").fetchone()
+    assert priority == "wake" and f"#{mid}" in body
+    later = now + 60 + 2 * launchcheck.GIVE_UP_SEC
+    assert launchcheck.check(conn, later) == [] and unstarted.find(conn, later, untold=True) == []  # 한 번만
+    assert launchcheck.state(sid) == ("unknown", None) and starts(ran) == 0                          # 늦게 시작하지도 못함
+
+
+def test_cmux_off_keeps_waiting_for_the_first_tab_then_gives_up(box):
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", "echo 'Error: Socket not found' >&2; exit 1")
+    now = time.time()
+    _, sid, _ = hand(conn, now)
+    assert launchcheck.check(conn, now + 40) == [] and launchcheck.state(sid)[0] == "waiting"
+    alert, = launchcheck.check(conn, now + launchcheck.GIVE_UP_SEC + 1)
+    assert "Socket not found" in alert.text and launchcheck.state(sid)[0] == "unknown"
+
+
+def test_finished_or_registered_work_is_not_started_again(box):
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_RUNS)
+    now = time.time()
+    mid, _, _ = hand(conn, now)
+    with conn:
+        conn.execute("UPDATE message SET state = 'declined' WHERE id = ?", (mid,))
+    _, sid, _ = hand(conn, now)
+    with conn:
+        store.insert_session(conn, sid, "claude", None, "", "/tmp", 1, now)
+    assert launchcheck.check(conn, now + 40) == [] and starts(ran) == 0 and events(conn) == []
+
+
+def test_zero_turns_the_check_off(box):
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_RUNS)
+    with conn:
+        store.set_setting(conn, launchcheck.SETTING, "0")
+    now = time.time()
+    hand(conn, now)
+    assert launchcheck.check(conn, now + 40) == [] and starts(ran) == 0
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_handoff_moves_to_cmux_at_once_when_herdr_says_no(box, half):
+    """herdr 가 꺼져 있거나(띄우기 전) 탭을 못 만들면(띄운 직후) 기다리지 않고 cmux 로."""
+    conn, tool, ran = box
+    tool("herdr", f"""[ "$1 $2" = "workspace list" ] && {{ echo '{{"result":{{"workspaces":[]}}}}'; exit 0; }}\n({OFF}) >&2; exit 1""" if half else OFF)
+    tool("cmux", CMUX_RUNS)
+    mid, sid, report = hand(conn, time.time())
+    settle(sid)
+    assert not isinstance(report, ingress.NoTab) and "cmux 로 대신 띄움: " in report and "no herdr server" in report
+    assert starts(ran) == 1 and "no herdr server" in launchcheck.reason(conn, sid)
+
+
+def test_handoff_says_so_when_both_tools_are_off(box):
+    conn, tool, ran = box
+    tool("herdr", OFF)
+    tool("cmux", "echo 'Error: Socket not found' >&2; exit 1")
+    with pytest.raises(ValueError, match="no herdr server.*Socket not found"):
+        hand(conn, time.time())
+    assert conn.execute("SELECT count(*) FROM message").fetchone() == (0,)
+    tool("cmux", """case "$1" in ping) exit 0;; --json) echo '{}';; *) echo 'Error: no window' >&2; exit 1;; esac""")
+    _, sid, report = hand(conn, time.time())
+    assert isinstance(report, ingress.NoTab) and "no herdr server" in report.splitlines()[0] and "no window" in report.splitlines()[0]
+    assert launchcheck.state(sid) == ("unknown", None)
+
+
+def test_codex_keeps_its_reservation_and_tab_mark(box, monkeypatch):
+    conn, tool, ran = box
+    tool("codex", f'echo "$STONER_LAUNCH_ID" >> {ran}')
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_SILENT)
+    now = time.time()
+    mid, _ = ingress.handoff_new(conn, "disp", "", "일", now, sender_verified=True, engine="codex")
+    sid, = conn.execute("SELECT to_value FROM message WHERE id = ?", (mid,)).fetchone()
+    assert launchcheck.check(conn, now + 40) == []
+    settle(sid)
+    assert f"{unstarted.codex_tag(sid)}" in launchcheck.retry_path(sid).read_text()
+    until, = conn.execute("SELECT expires_at FROM codex_launch WHERE launch_id = ?", (sid,)).fetchone()
+    assert until == pytest.approx(now + 40 + store.CODEX_LAUNCH_TTL)
+    monkeypatch.delenv("CMUX_SURFACE_ID", raising=False)
+    subprocess.run(["sh", str(launchcheck.retry_path(sid))], check=True)
+    assert ran.read_text().split() == [sid]
+
+
+def test_left_over_scripts_are_removed(box):
+    conn, tool, ran = box
+    with conn:
+        store.insert_session(conn, "known", "claude", None, "", "/tmp", 1, time.time())
+    for sid in ("known", "other"):
+        subprocess.run(["sh", str(ingress.write_launcher(sid, "/tmp", "일", worker=True))], check=True)
+    folder = ingress.launcher_path("x").parent
+    launchcheck.check(conn, time.time())
+    assert [p.name.split(".")[0] for p in folder.iterdir()] == ["other"]
+    launchcheck.check(conn, time.time() + launchcheck.KEEP_SEC + 60)
+    assert list(folder.iterdir()) == []
+
+
+def test_replacement_that_does_not_begin_frees_the_attempt(box):
+    """재배정으로 띄운 세션: cmux 로 다시 띄우고, 그래도 안 뜨면 시도를 끝내 다음 시도를 잡고 dispatcher 에 말함."""
+    conn, tool, ran = box
+    tool("herdr", SILENT)
+    tool("cmux", CMUX_SILENT)
+    now = time.time()
+    mid, owner, _ = hand(conn, now)
+    with conn:
+        store.insert_session(conn, owner, "claude", None, "", "/tmp", 1, now)
+    task, epoch = conn.execute("SELECT task_id, epoch FROM assignment WHERE handoff_id = ?", (mid,)).fetchone()
+    seen, lease = conn.execute("SELECT s.last_seen_at, a.lease_until_active_tick FROM agent_session s JOIN assignment a USING (session_id) "
+                               "WHERE s.session_id = ?", (owner,)).fetchone()
+    assert lease_failover.replace(conn, task, epoch, now, launch=None, reason="x", expect=(owner, seen, lease)) == "launch-pending"
+    new, = conn.execute("SELECT launch_id FROM assignment_launch_attempt").fetchone()
+    assert assignment.latest(conn, task)[1] == owner
+    settle(new)
+    launchcheck.check(conn, now + 40)
+    assert launchcheck.reason(conn, new) and launchcheck.state(new)[0] == "waiting"
+    assert conn.execute("SELECT retry_at FROM assignment_launch_attempt").fetchone()[0] == pytest.approx(now + 40 + lease_failover.LAUNCH_GRACE)
+    launchcheck.check(conn, now + 41 + launchcheck.GIVE_UP_SEC)
+    assert conn.execute("SELECT launch_id, attempts FROM assignment_launch_attempt").fetchone() == (None, 1)
+    assert any(f"#{task}" in b and "시작하지 않음" in b for b in events(conn)) and launchcheck.state(new)[0] == "unknown"
