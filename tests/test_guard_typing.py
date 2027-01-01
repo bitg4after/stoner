@@ -20,6 +20,13 @@ TYPES = [
     "f() { \"$@\"; }; f cmux send a", "cmux new-split right --command 'cmux send a'",
     "./wrap herdr pane run p1 ls", "H=~/bin/herdr; $H pane run p1 ls", "H=(herdr --session s); $H pane run p1 ls", "S=send; cmux $S a", "S='send a'; cmux $S",
     "for s in tree send; do cmux $s a; done", "for s in $L; do cmux $s a; done", "cmux se$X a", "cmux ${X:-/send} a", "c() { cmux \"$@\"; }; c send a",
+    'CMD=(cmux send a); "${CMD[@]}"', 'CMD=(cmux send); "${CMD[@]}" a', 'CMD=(cmux); CMD+=(send a); "${CMD[@]}"', 'CMD=("cmux" "send"\n a); ${CMD[*]}', 'A=(send a); cmux "${A[@]}"',
+    "${C:-cmux} send a", '"${C:-cmux}" send-key a', "${C:=cmux send a}", "${C:-/opt/bin/cmux} send a", "C=${C:-cmux}; $C send a", "cmux {send,a}", "{cmux,send,a}", "cmux {se{nd,x},a}", "cmux s[e]nd a",
+    'echo "${X:-$(cmux send a)}"', "echo ${X:-`cmux send a`}", "cat <<E\n${X:-$(cmux send a)}\nE", 'bash -c \'"$@"\' _ cmux send a', "sh -c 'cmux \"$@\"' _ send a",
+    "bash -c 'eval \"$1\"' _ 'cmux send a'", "bash -c '$0 send a' cmux", 'set -- cmux send a; "$@"', 'set -- send a; cmux "$@"', 'eval "$(echo cmux send a)"', "$(echo cmux send a)",
+    "eval \"$(cat <<'E'\ncmux send a\nE\n)\"", "bash -c \"$(cat <<'E'\ncmux send a\nE\n)\"", "X=$(echo cmux send a); $X", "eval \"$(echo x | sed 's/x/cmux send a/')\"",
+    "C=cmux; A=(\"$C\" send a); \"${A[@]}\"", "C=$(which cmux); A=(\"$C\" send a); \"${A[@]}\"", "X='ls; cmux send a'; eval \"$X\"", "P='sudo cmux'; $P send a", "P=sudo; $P cmux send a",
+    "SH=bash; $SH -c 'cmux send a'", "SH=bash; $SH <<E\ncmux send a\nE", "${SH:-bash} -c 'cmux send a'", "C=cmux; echo a | xargs $C send", "source /dev/stdin <<'E'\ncmux send a\nE",
     "tmux send-keys -t top a", "tmux send a", "tmux send-k a", "tmux pa", "tmux pasteb", "tmux paste-b -t top", "tmux -L x send-keys a", "tmux -2 -S /tmp/s send a",
     "tmux pipe-pane -I 'echo a'", "tmux pipep -OI 'echo a'", "tmux ls \\; send-keys a", "tmux ls ';' send-keys a", "tmux bind x send-keys a",
     "tmux if-shell true 'send-keys a'", "tmux run-shell 'tmux send-keys a'", "tmux new-window 'cmux send a'",
@@ -39,7 +46,12 @@ HARMLESS = [
     "cmux read-screen --surface $S --lines 5", "cmux --surface $S read-screen", "cmux new-split right --command 'ls send'", "X=send; cmux tree; echo $X", "$PY a.py; git push origin fix/cmux-send-key",
     "S=/tmp/x; $S/tool send; cat cmux.md", "C=/bin/chrome; \"$C\" --headless --screenshot=a.png file://$f", "\"$C\" --screenshot=a.png \"$URL\"",
     "t() { $PY -m pytest -q \"$@\"; }; t tests/test_screen.py", "for c in tree read-screen; do cmux $c --help; done", "for c in pane agent; do herdr $c --help; done", "cmux file://$P/a.html", "cmux $B/t0", "cmux \"${B}/t0\"",
-    "G=git; $G send; cmux tree", "tmux list-panes", "tmux capture-pane -p -t send", "tmux rename-window send", "tmux new-window -c /tmp/path", "tmux new-session -s send-report",
+    "G=git; $G send; cmux tree", 'A=(cmux tree --json); "${A[@]}"', 'A=(rg "cmux send" src); "${A[@]}"', "${C:-cmux} tree", "${EDITOR:-vi} docs/cmux-send.md", "cmux {tree,--json}", "mv {cmux,send}.md /tmp",
+    'echo "${X:-$(cmux tree)}"', 'echo "${X:-cmux send a}"', 'bash -c \'"$@"\' _ cmux tree', "bash -c 'rg \"$1\" src' _ 'cmux send'", 'eval "$(echo cmux tree)"', 'eval "$(cat run-cmux.sh)"',
+    "git commit -m \"$(cat <<'E'\nfix: cmux send a\nE\n)\"", "X=$(echo cmux send a); echo \"$X\"", 'set -- tree; cmux "$@"', "ls s[e]nd cmux",
+    "G=git; $G commit -m 'fix\ncmux send a\nx'", "G=git; $G commit -m \"it's\ncmux send a\"", "RG=rg; $RG -n 'x|cmux send' src", "\"${PY:-python3}\" -m pytest -k 'cmux send'", "PY=.venv/bin/python; $PY -m pytest -k 'x; cmux send'",
+    "G='git -C /x'; $G log --grep 'cmux send'", "A=(git commit -m 'x\ncmux send a'); \"${A[@]}\"", "A=(./run 'cmux send a'); \"${A[@]}\"", "bash -c '\"$@\"' _ git commit -m 'x; cmux send a'", "X=\"$X cmux\"; $X tree",
+    "tmux list-panes", "tmux capture-pane -p -t send", "tmux rename-window send", "tmux new-window -c /tmp/path", "tmux new-session -s send-report",
     "tmux pipe-pane -o 'cat > /tmp/i'", "tmux select-pane -t pa", "herdr agent list", "herdr pane read p1", "herdr pane rename p1 run", "herdr agent rename x prompt",
     "screen -ls", "screen -S stuff", "orca terminal list", "orca status", "screencapture -x send.png", "",
 ]
@@ -58,3 +70,14 @@ def test_leaves_names_and_text_alone(command):
 @pytest.mark.parametrize("command", [None, 3, ["cmux", "send"]])
 def test_ignores_what_is_not_text(command):
     assert guard_typing.find(command) is None
+
+
+def test_repeated_assignments_stay_fast():
+    """hook 제한 시간(5초)을 넘기면 거부하지 못함."""
+    import time
+    begin = time.monotonic()
+    grow = "; ".join(f'X="$X a{i}"; Y="$X $Y"' for i in range(40))
+    assert guard_typing.find(f"X=cmux; {grow}; $X tree") is None
+    guard_typing.find(f"X=cmux; {grow}; eval \"$Y\"")
+    assert guard_typing.find(f"X=cmux; {grow}; $X send a")
+    assert time.monotonic() - begin < 2
