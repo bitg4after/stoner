@@ -283,3 +283,28 @@ def test_sessions_seen_at_the_same_time_keep_one_order(conn, monkeypatch):
     conn.commit()
     section = top.session_work_sections(conn, now, "/w", None, 40)[0]
     assert [item.ref for item in section.items if item.kind == "session"] == ["live0", "live1", "live2"]
+
+
+def test_replies_of_finished_tasks_are_looked_up_only_where_they_show(conn, monkeypatch):
+    now = time.time()
+    working(conn, now)
+    history(conn, 0, 8, now)
+    with conn:
+        conn.execute("UPDATE task SET done_at = ?, updated_at = ? WHERE id >= 1000", (now - 60, now - 60))
+        conn.executemany("INSERT INTO message (id, kind, sender, to_type, to_value, body, reply_to, state, created_at) "
+                         "VALUES (?, 'reply', ?, 'session', 'user', ?, ?, 'open', ?)", [(f"r{i}", f"old{i}", f"result {i}", f"h{i}", now - 90) for i in range(8)])
+    looked, find = [], tasks._reply
+    monkeypatch.setattr(tasks, "_reply", lambda c, task: (looked.append(task.id), find(c, task))[1])
+
+    def finished(run):
+        looked.clear()
+        return run(), sum(task_id >= 1000 for task_id in looked)
+
+    text, count = finished(lambda: tasks.render(conn, now))
+    assert "#1007" in text and count == 0
+    assert finished(lambda: top.task_tags(conn, now)) == (["old"], 0)
+    assert finished(lambda: top.task_section(conn, now, "working"))[1] == 0
+    section, count = finished(lambda: top.task_section(conn, now))
+    assert count == 8 and {f"result {i}" for i in range(8)} <= {(item.sub or "").rpartition(": ")[2] for item in section.items}
+    data = json.loads(tasks.as_json(conn, now))
+    assert sorted(task["note"] for task in data["recent_done"]) == [f"result {i}" for i in range(8)]

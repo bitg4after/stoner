@@ -869,13 +869,13 @@ def wait_detail(conn, sid: str, label: str, reason: str, now: float, cols: int) 
 
 def task_tags(conn, now: float) -> list[str]:
     """할 일 탭 t 로 도는 태그: 지금 보드 줄에 붙은 태그"""
-    open_rows, done_rows = tasks.board(conn, now, recent=None)
+    open_rows, done_rows = tasks.board(conn, now, include_reply=False, recent=None)
     return sorted({n for r in open_rows + done_rows for n in r.tags})
 
 
 def task_section(conn, now: float, state_filter: str | None = None, tag_filter: str | None = None) -> Section:
     """요청 할 일표 (tasks.board). 상태별로 묶고, 묶음 첫 줄에만 상태 이름을 보여 줌 (모든 줄이 선택 가능하게)."""
-    open_rows, done_rows, states, totals = tasks.workspace(conn, now, tag_filter)
+    open_rows, done_rows, states, totals = tasks.workspace(conn, now, tag_filter, done_replies=state_filter in (None, "done"))
     _, leads = goals.role_summary(conn)
     if state_filter in (tasks.OWNER_ENDED, "waiting-session"):  # more specific than a board column
         groups = [(state_filter, [r for r in open_rows if r.shown_state == state_filter])]
@@ -2011,7 +2011,7 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     if not row:
         return t("할 일 #{ref}", ref=ref), [t("기록 없음")]
     task = row.task
-    state = tasks.workspace(conn, now)[2].get(task.id, row.shown_state) if task.state in tasks.OPEN_STATES else row.shown_state
+    state = tasks.workspace(conn, now, include_reply=False)[2].get(task.id, row.shown_state) if task.state in tasks.OPEN_STATES else row.shown_state
     owner_title = row.owner_title
     if row.wait_reason == lanes.REPLY_REASON and not _asked_about(conn, task):  # 같은 세션의 다른 할 일에 대한 질문
         waits = ["", heading(wait_label(row, now))]
