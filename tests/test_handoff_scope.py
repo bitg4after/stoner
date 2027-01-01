@@ -122,3 +122,35 @@ def test_scope_with_launch_outside_root_is_refused_before_a_card(conn, monkeypat
     with pytest.raises(SystemExit) as e:
         cli.main()
     assert "scope" in str(e.value) and cards == []
+
+
+def test_reassigned_scope_line_same_in_native_hook(native_dir, tmp_path):
+    """stoner 가 새 세션으로 옮긴 handoff 의 배정 표시·ref·승인 범위 줄: Rust hook 이 Python 과 같은 글을 넣음."""
+    import json
+    import subprocess
+    import time
+
+    from stoner import assignment
+    from tests.test_native_compare import base_env, seed_db
+    (tmp_path / "home").mkdir()
+    now = time.time()
+
+    def fill(db):
+        store.set_setting(db, "lang", "ko")
+        store.set_setting(db, "report_nudge_next_at", str(int(now) + 3600))
+        for sid in ("old", "worker"):
+            store.insert_session(db, sid, "codex", None, [], str(tmp_path), None, now - 5)
+        db.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp', ?)", (now,))
+        db.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES ('p1', 'disp', 'push it', ?)", (now - 60,))
+        hid = mailbox.send(db, kind="handoff", sender="disp", to_type="session", to_value="old", body="fix it", now=now - 3,
+                           sender_verified=True, refs=["#p1"], scope=("push",))
+        tid, = db.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()
+        assignment._reassign(db, tid, 1, "worker", now - 1)
+    seed_db(tmp_path / "db.sqlite", fill)
+    event = json.dumps({"session_id": "worker", "hook_event_name": "PostToolUse", "cwd": str(tmp_path)})
+    out = subprocess.run([str(native_dir / "stoner-hook"), "codex"], input=event, capture_output=True, text=True, cwd=tmp_path, check=True,
+                         timeout=30, env=base_env(tmp_path, STONER_PYTHON="/missing-python", STONER_NO_REPORT_NUDGE="1")).stdout
+    lines = json.loads(out)["hookSpecificOutput"]["additionalContext"].splitlines()
+    scope = shared.STRINGS["mailbox.scope_line"]["ko"].format(scope=shared.STRINGS["mailbox.scope_push"]["ko"])
+    assert "    refs: #p1" in lines and [x for x in lines if x.startswith("    승인 범위:")] == [scope]
+    assert shared.STRINGS["mailbox.dispatcher_assignment"]["ko"] in next(x for x in lines if x.startswith("- #"))

@@ -2168,3 +2168,56 @@ def test_staged_trust_never_extends_a_replaced_epoch(conn, monkeypatch):
                         "Trust this folder?\n/tmp\n› 1. Trust and continue\n  2. Open restricted")
     assert not unstarted.check(conn, expiry + 2)
     assert conn.execute("SELECT retry_at FROM assignment_launch_attempt").fetchone() == (expiry,)
+
+
+# ---------------------------------------------------------------- approval scope and the user's original on a reassigned handoff
+
+def _scoped(conn, scope, verified=True):
+    """(task, original request, original handoff) handed over with an approval scope."""
+    with conn:
+        src = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value=DISP,
+                           body="push it", now=NOW - 600, external_ok=True)
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, "
+                     "received_at) VALUES ('telegram', 'T1:9', 'T1', 'U1', 'push it', 'routed', ?, ?)", (src, NOW - 600))
+        hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="do it", now=NOW - 500,
+                           refs=[f"#{src}"], sender_verified=verified, scope=scope)
+    return conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()[0], src, hid
+
+
+def _shown(conn, mid):
+    m = mailbox._row(conn.execute(f"SELECT {mailbox.COLUMNS}, tags FROM message WHERE id = ?", (mid,)).fetchone())
+    return m, mailbox.scope_line(conn, m)
+
+
+@pytest.mark.parametrize("scope", [(), ("push",), ("push", "pr")])
+def test_reassigned_handoff_keeps_exactly_the_original_scope_and_refs(conn, scope):
+    tid, src, hid = _scoped(conn, scope)
+    want = _shown(conn, hid)[1]
+    assert bool(want) is bool(scope)
+    for epoch, sid in ((1, "n" * 36), (2, "o" * 36)):  # a second replacement too
+        _, new = assignment.reassign(conn, tid, epoch, sid, NOW)
+        m, line = _shown(conn, new)
+        assert m.refs == [f"#{src}"] and line == want
+        assert (want in mailbox.render([m], conn).splitlines()) if want else True
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone() == (1,)
+
+
+def test_scope_of_another_handoff_is_not_carried(conn):
+    """Only the handoff behind the replaced epoch counts: not a later task of the same session, nor an unverified sender."""
+    tid, _, _ = _scoped(conn, ())
+    with conn:
+        conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES ('p1', ?, 'push it', ?)", (DISP, NOW - 60))
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="another", now=NOW - 50,
+                     refs=["#p1"], sender_verified=True, scope=("push", "pr"))
+    _, new = assignment.reassign(conn, tid, 1, "n" * 36, NOW)
+    assert _shown(conn, new)[1] is None
+
+
+def test_unverified_handoff_gives_no_scope_to_its_replacement(conn):
+    tid, _, hid = _scoped(conn, (), verified=False)
+    with conn:
+        conn.execute("INSERT INTO handoff_scope (message_id, scope) VALUES (?, 'push,pr')", (hid,))
+    _, new = assignment.reassign(conn, tid, 1, "n" * 36, NOW)
+    m, line = _shown(conn, new)
+    assert line is None and m.refs == []
+    assert conn.execute("SELECT COUNT(*) FROM handoff_scope WHERE message_id = ?", (new,)).fetchone() == (0,)
