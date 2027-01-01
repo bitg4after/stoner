@@ -365,6 +365,13 @@ def away(conn) -> bool:
     return store.get_setting(conn, AWAY, "").strip().lower() in ("on", "1", "true", "yes")
 
 
+def waits_on_channel(conn, sid: str, since: float) -> bool:
+    """이 권한 대기를 채널에서 답할 수 있는지 (자리 비움 중 보낸 확인)."""
+    return away(conn) and conn.execute(
+        "SELECT 1 FROM remote_ask WHERE session_id = ? AND mode = 'away' AND created_at >= ? "
+        "AND state IN ('queued', 'forwarded', 'sent') AND danger IS NULL", (sid, since)).fetchone() is not None
+
+
 def enabled(conn) -> bool:
     return store.get_setting(conn, ENABLED, "on").strip().lower() not in ("off", "0", "false", "no")
 
@@ -2431,18 +2438,13 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
     def tab(row: dict) -> str:
         return at(looks.place(_surface(conn, row["session_id"], row)))
 
-    is_away = away(conn)
     for sid, since in conn.execute(
             "SELECT w.session_id, w.since FROM session_wait w JOIN agent_session s USING (session_id) "
             "WHERE w.cleared_at IS NULL AND w.reason = 'permission' AND s.agent = 'codex' "
             "AND s.ended_at IS NULL AND s.continued_in IS NULL AND w.since > ? ORDER BY w.since DESC",
             (now - PENDING_WINDOW,)):
-        waiting_on_channel = is_away and conn.execute(
-            "SELECT 1 FROM remote_ask WHERE session_id = ? AND mode = 'away' AND created_at >= ? "
-            "AND state IN ('queued', 'forwarded', 'sent') AND danger IS NULL", (sid, since),
-        ).fetchone()
         seen.add(sid)
-        if waiting_on_channel:
+        if waits_on_channel(conn, sid, since):
             lines.append(t("⏳ {name}: Codex 승인 대기", name=_name(conn, sid)))
             continue
         found = codextab.look(conn, sid, looks)

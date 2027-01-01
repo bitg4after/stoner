@@ -345,8 +345,8 @@ def test_requests_the_page_cannot_answer_and_chores_come_after_the_questions(dis
     assert [el.get_attribute("data-card") for el in review.all()] == ["session:older", "session:newer"]  # the longest wait first
     expect(page.locator('[data-column="done"] .none')).to_have_text("Nothing finished in the last day.")
     page.set_viewport_size({"width": 390, "height": 844})
-    expect(page.locator("#board .tabs .mine span")).to_have_text("2")
-    expect(page.locator("#board .tabs .mine small")).to_have_text("1 to do")
+    expect(page.locator("#board .tabs .mine span")).to_have_text("3")
+    expect(page.locator("#board .tabs .mine small")).to_have_text("Incl. 1 to do")
 
 
 @pytest.mark.parametrize("browser_api", [False], indirect=True)
@@ -384,6 +384,25 @@ def test_a_card_without_a_time_is_not_an_old_stop(dispatcher_page):
     page.evaluate("""() => { const data = {...states.board.data}; data.cards = [{id: 'codex:t', column: 'work', status: 'stopped', since: null,
         title: 'Temporary', goals: [], repo: '', session: null, agent: 'codex', managed: true}]; board.render(data); }""")
     expect(page.locator('[data-column="work"] .card')).to_have_count(1)
+
+
+@personal
+def test_shared_stopped_tasks_have_the_same_count_on_phone_and_desktop(dispatcher_page, seeded):
+    page, expect = dispatcher_page
+    now = time.time()
+    with seeded[0] as conn:
+        _turn(conn, "web-sid", now - 600, now - 300)
+        tasks.add(conn, "Another stopped task", now - 500, owner="web-sid")
+    _open(page, 390, 844)
+    tab = page.locator("#board .tabs .work")
+    expect(tab.locator("small")).to_have_text("2 stopped")
+    tab.click()
+    work = page.locator('[data-column="work"]')
+    for width in (390, 1440):
+        page.set_viewport_size({"width": width, "height": 844})
+        expect(work.locator(".name small")).to_have_text("2 stopped")
+        expect(work.locator(".group")).to_have_text("Stopped 2")
+        expect(work.locator(".card")).to_have_count(1)
 
 
 @personal

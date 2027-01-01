@@ -1,6 +1,6 @@
 "use strict";
 
-// The board shows /api/board: one card per agent, in the column the ledger puts it in. It never decides where a
+// The board shows /api/board: work grouped by agent and status, in the column the ledger puts it in. It never decides where a
 // card belongs and never moves one by itself. Answers are sent by board-answer.js. Spec: docs/spec/agent-board.md
 const board = (() => {
   const {add, make, button} = boardParts, answers = boardAnswers, moves = boardMoves, find = boardFind;
@@ -33,6 +33,7 @@ const board = (() => {
   let open = null, shown = null, told = "", picked = null, answeredIn = false, coming = null, asking = 0;  // the chat next to the board; told: what became of the last answer, coming: the card that "next question" opens
   let talking = null, missed = false;  // the session whose conversation is shown
   let reading = null, record = null, more = false;  // reading: that session or "#task". record: the task without an agent to talk with. more: its facts are shown beside a chat
+  let selectedTask = null;
 
   // A command keeps its own scroll position, like a column.
   const code = (key, command) => make("code", {"data-scroll": "code:" + key, id: "board-code-" + key}, command);
@@ -72,7 +73,9 @@ const board = (() => {
   // who stands still, count then as well, though it has a number of its own beside it: "1/6" over two cards looks wrong.
   function counts(column) {
     if (!find.on()) {
-      const all = tally(column, cardsOf(column));
+      const counts = data.counts;
+      const all = column === "mine" ? tally(column, cardsOf(column)) + choresIn(column, cardsOf(column)) :
+        counts?.[column === "work" ? "working" : column] ?? tally(column, cardsOf(column));
       return [String(all), String(all), all];
     }
     const [n, all] = [[inView(column), false], [cardsOf(column), true]].map(([cards, whole]) => tally(column, cards, whole) + choresIn(column, cards) + haltedIn(column, cards));
@@ -137,12 +140,12 @@ const board = (() => {
 
   const rested = card => Boolean(said.get(card.id)?.sent) && !(isNow(card) && waiting(card).length);
   const still = card => card.status === "stopped" || card.status === "unread";  // a message starts nothing until it is read
-  const haltedIn = (column, cards) => column === "work" ? cards.filter(still).length : 0;
+  const haltedIn = (column, cards) => column !== "work" ? 0 : !find.on() && data.counts ? data.counts.idle : cards.filter(still).length;
   // What a card can be found by: the words on it, and by name what is only behind it. A command that may hold a secret counts as the card shows it.
   function saysOf(card) {
     const words = text(), rows = waiting(card).map(row => [...question(row, card.via), ...(row.decisions || [])].filter(Boolean));
     return [[name(card), ...card.goals.map(goal => "#" + goal), agents[card.agent] || card.agent, card.lead && words.lead, card.column !== "mine" && status(card)[1], card.note, card.says,
-      ...rows[0] || [], waiting(card)[0]?.says, card.chores?.[0].text, ...(card.prs || []).map(([pr]) => pr)].filter(Boolean),
+      ...rows[0] || [], waiting(card)[0]?.says, card.chores?.[0].text, card.preview, ...(card.prs || []).map(([pr]) => pr)].filter(Boolean),
     [card.task && ["task", "#" + card.task], ...(card.more || []).map(item => ["more", `#${item.task} ${item.title}`]), ...rows.slice(1).map(parts => ["next", parts.join(" ")]),
       ...(card.chores || []).slice(1).map(item => ["more", `${item.title} ${item.text}`]), card.repo && ["repo", card.repo]].filter(Boolean)];
   }
@@ -162,7 +165,7 @@ const board = (() => {
       const shown = parts.filter(Boolean);
       if (shown.length) el.append(make("div", {class: "foot"}, shown.map(part => part.nodeType ? part : make("span", {}, part))));
     };
-    const about = [card.goals.map(name => "#" + name).join(" "), [agents[card.agent] || card.agent, card.lead && words.lead].filter(Boolean).join(", "),
+    const about = [card.goals.map(name => "#" + name).join(" "), card.task && "#" + card.task, [agents[card.agent] || card.agent, card.lead && words.lead].filter(Boolean).join(", "),
       card.more && words.others(card.more.length)];
     if (card.column === "mine") {
       const last = said.get(card.id) || (!isNow(card) && flying.get(card.id)), more = isNow(card) ? waiting(card).length : 0;
@@ -202,8 +205,8 @@ const board = (() => {
       return add(el, title, make("div", {class: "foot", id}, make("span", {class: mark}, label, time && ", ", time), make("span", {}, agents[card.agent] || card.agent)));
     }
     if (card.column === "done") {
-      add(el, title, make("div", {class: "foot", id}, make("span", {class: card.status === "failed" && "failed"},
-        words.status[card.status] + ", ", clock(ago, card.since)), make("span", {}, agents[card.agent] || card.agent)), moves.line(card.id), moves.handle(card));
+      add(el, title, card.preview && make("p", {class: "now"}, card.preview), make("div", {class: "foot", id}, make("span", {class: card.status === "failed" && "failed"},
+        words.status[card.status] + ", ", clock(ago, card.since)), make("span", {}, "#" + card.task), make("span", {}, agents[card.agent] || card.agent)), moves.line(card.id), moves.handle(card));
       return el;
     }
     const [mark, label, time] = status(card);
@@ -211,7 +214,8 @@ const board = (() => {
       card.workers && words.workers(card.workers, card.halted)].filter(Boolean).join(", "));
     add(el, make("div", {class: "line", id}, make("span", {class: mark}, label), time), title,
       says && make("p", {class: "now"}, says), card.answered && !(card.answered === "refused" && card.sent) && make("p", {class: "now"}, words.result[card.answered]), card.status === "stopped" && card.sent && make("p", {class: "now"}, words.sent[card.sent.read]),
-      card.merged && make("p", {class: "now"}, words.merged(card.merged)), card.says && make("p", {class: "says"}, card.says));
+      card.merged && make("p", {class: "now"}, words.merged(card.merged)), card.says && make("p", {class: "says"}, card.says),
+      !says && card.preview && make("p", {class: "now"}, card.preview));
     if (card.status === "goal") about[0] = "";
     foot(...about, ...(card.prs || []).map(([name, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": `pr:${card.id}:${href}`}, name + " ↗")));
     add(el, moves.line(card.id), moves.handle(card));
@@ -229,12 +233,17 @@ const board = (() => {
   function grouped(column, cards) {
     const words = text().groups, is = (...names) => cards.filter(card => names.includes(card.status));
     if (column === "backlog") return [["", is("unassigned", "dispatcher"), LIMIT], [words.again, is("ended"), 5], [words.goals, is("goal"), 4]];
-    if (column === "review") return [["", [...cards].reverse(), LIMIT]];
+    if (column === "review") {
+      const ordered = [...cards].reverse(), active = card => card.task && !card.past;
+      return [["", ordered.filter(active), LIMIT], [words.openPRs, ordered.filter(card => !active(card)), 4]];
+    }
     if (column === "work") {
+      const agents = cards.filter(card => !card.task || card.past);
+      cards = cards.filter(card => card.task && !card.past);
       const old = card => card.status === "stopped" && card.since != null && Date.now() / 1000 - card.since > STALE;
       const stopped = cards.filter(card => still(card) && !old(card)).sort((a, b) => (a.since ?? 0) - (b.since ?? 0)), waits = is("waiting", "crew");
       return [[words.stopped, stopped, 6], [stopped.length || waits.length ? words.going : "", is("running", "starting"), LIMIT],
-        [words.waits, waits, 5], [words.stale, cards.filter(old), 0]];
+        [words.waits, waits, 5], [words.stale, cards.filter(old), 0], [words.agents, agents, 4]];
     }
     if (column === "mine") {
       const here = card => !writable || answers.kind(first(card)) !== "elsewhere";
@@ -246,6 +255,12 @@ const board = (() => {
 
   function body(column, cards) {
     const words = text(), el = make("div", {class: "body", "data-scroll": column});
+    const linked = column === "done" && !find.on() ? data.cards.filter(card => card.completed) : [];
+    if (linked.length) {
+      el.append(make("p", {class: "group"}, words.groups.completed + " " + linked.length),
+        make("ul", {}, linked.map(card => make("li", {}, button("completed:" + card.task,
+          "#" + card.task + " " + card.title, () => visit(card.id), {class: "link"})))));
+    }
     // How many questions are out of sight is said all the time that something is looked for: a line that comes and goes would move the buttons.
     if (column === "mine" && find.on()) {
       const all = cardsOf(column), asks = tally(column, all) - tally(column, cards), chores = choresIn(column, all) - choresIn(column, cards);
@@ -254,7 +269,8 @@ const board = (() => {
     groups(column, cards).forEach(([name, items, first], index) => {
       if (!items.length) return;
       const key = `fold:${column}:${index}`, all = unfolded.has(key), shown = all ? items : items.slice(0, first);
-      if (name) el.append(make("p", {class: "group", id: "board-" + key}, `${name} ${items.length}`));
+      const count = column === "work" && !find.on() ? items.reduce((n, card) => n + 1 + (card.more?.length || 0), 0) : items.length;
+      if (name) el.append(make("p", {class: "group", id: "board-" + key}, `${name} ${count}`));
       if (shown.length) el.append(make("ul", {"aria-labelledby": name ? "board-" + key : "board-name-" + column}, shown.map(drawn)));
       if (items.length > first) {
         el.append(button(key, all ? words.less : first ? words.more(items.length - first) : words.show(items.length), () => {
@@ -276,7 +292,7 @@ const board = (() => {
     } else if (column === "mine" && calm(cardsOf(column))) {
       const n = data.cards.filter(card => card.status === "running").length;
       el.append(make("p", {class: answered ? "clear" : "none"}, answered ? words.clear : words.empty.mine, n > 0 && make("span", {}, " " + words.busy(n))));
-    } else if (!find.on() && !cards.some(holds) && !(column !== "mine" && back(column))) el.append(make("p", {class: "none"}, words.empty[column]));
+    } else if (!find.on() && !linked.length && !cards.some(holds) && !(column !== "mine" && back(column))) el.append(make("p", {class: "none"}, words.empty[column]));
     return el;
   }
 
@@ -610,8 +626,13 @@ const board = (() => {
   const last = id => picked || gave.get(id);
   // What was written to the agent after that answer may have taken it back.
   const wroteAfter = id => last(id) && (data?.given || []).some(item => item.kind === "said" && item.card === id && item.at > last(id)[3]);
-  function show(id, answer = null) {  // answer: an earlier one from the history, which can be corrected too
-    if (open !== id || answer) {
+  function show(id, answer = null, task = null) {  // answer: an earlier one from the history, which can be corrected too
+    if (open !== id || answer || selectedTask !== task) {
+      if (open && (open !== id || selectedTask !== task)) {
+        reading = talking = null;
+        conversation.render();  // no input to the previous task while the next one loads
+      }
+      selectedTask = task;
       open = id;
       shown = carried = record = null;
       more = false;
@@ -637,7 +658,7 @@ const board = (() => {
     if (!open) return;
     const id = open;
     passed.clear();
-    open = shown = talking = picked = carried = reading = record = null;
+    open = shown = talking = picked = carried = reading = record = selectedTask = null;
     asking++;
     answers.forget();
     pane.hidden = true;
@@ -657,11 +678,12 @@ const board = (() => {
     for (const line of lines) note(line);
     if (lines.length) paintLog();
   }
-  // The same row as on the session page, without its question: what is typed here is a message, never an answer.
+  // The same agent or assignment as on the list. Decisions stay in their own controls.
   // Without an agent to talk with: the row of the task, and the chat of its work if that was kept, only to read.
   async function load() {
     const id = open, turn = ++asking, sid = shown && chats(shown) && !shown.dispatcher && shown.session || null;
-    const task = shown && !chats(shown) && shown.task || null, at = sid || (task ? "#" + task : null), sign = task && JSON.stringify(shown);
+    const task = shown && !chats(shown) && shown.task || null, scoped = sid && (shown.more || shown.shared) && shown.task;
+    const at = sid || (task ? "#" + task : null), sign = task && JSON.stringify(shown);
     if (reading !== at || !at) {
       talking = reading = null;
       conversation.render();  // what is typed next must not reach the agent of the card before
@@ -671,7 +693,7 @@ const board = (() => {
     if (!at || (task && record?.sign === sign)) return;
     let row;
     try {
-      const response = await fetch(sid ? `/api/linked/sessions/${encodeURIComponent(sid)}` : `/api/linked/tasks/${task}`, {headers: apiHeaders(true), cache: "no-store"});
+      const response = await fetch(scoped || task ? `/api/linked/tasks/${scoped || task}` : `/api/linked/sessions/${encodeURIComponent(sid)}`, {headers: apiHeaders(true), cache: "no-store"});
       if (response.status >= 500) throw response;  // busy, which says nothing about the session
       row = response.ok && await response.json();
     } catch {
@@ -688,7 +710,9 @@ const board = (() => {
       else conversation.render();
       return paintPane();
     }
-    if (row) conversation.render({...row, recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: name(shown), aside: waiting(shown).length > 0,
+    if (scoped && row?.message?.to !== sid) row = null;
+    if (row) conversation.render({...row, id: sid, session: row.session || {}, scope: scoped || (row.input ? row.binding?.task : undefined),
+      shared: Boolean(scoped), recipient: agents[shown.agent] || shown.agent, message: row.message && {...row.message, quote: undefined}, ask: undefined, pending: 0, apart: name(shown), aside: waiting(shown).length > 0,
       permission: waiting(shown).some(row => row.ask?.kind === "permission")});
     else conversation.render();
     talking = row ? sid : null;
@@ -726,11 +750,27 @@ const board = (() => {
   }
 
   let serial = 0;
+  function switcher() {
+    const others = data.cards.filter(card => card.id !== open && card.task && chats(card) && !card.past && !card.dispatcher);
+    if (!others.length || !chats(shown)) return null;
+    const words = text();
+    return make("select", {class: "chat-switch", "data-key": "switch-chat", "aria-label": words.switchChat,
+      onchange: event => visit(event.target.value)},
+    make("option", {value: "", disabled: true, selected: true}, words.switchChat),
+    others.map(card => make("option", {value: card.id}, (conversation.writing(card) ? words.draft : words.columns[card.column]) +
+      " · #" + card.task + " " + name(card))));
+  }
+
   function paintPane() {
     if (!open) return;
     const words = text(), now = data.cards.find(card => card.id === open);
     shown = now || shown || said.get(open)?.card;
     if (!shown) return hide();
+    const jobs = shown.more && [{task: shown.task, title: shown.title}, ...shown.more];
+    if (shown.task && (!jobs || !selectedTask || waiting(shown).length)) selectedTask = shown.task;
+    if (jobs && selectedTask && jobs.some(job => job.task === selectedTask)) {
+      shown = {...shown, ...jobs.find(job => job.task === selectedTask), more: jobs.filter(job => job.task !== selectedTask)};
+    }
     const at = document.activeElement, key = pane.contains(at) && (asks.contains(at) || !talk.contains(at)) && at.dataset.key;
     const caret = key && at.matches("textarea, input") && [at.selectionStart, at.selectionEnd];
     const [mark, label, time] = !now ? ["", words.gone] : now.column === "mine" ? ["", words.columns.mine, clock(during, now.since)] : status(now);
@@ -748,13 +788,17 @@ const board = (() => {
     // It takes a press like an answer does (protect): the second press of a double click on the card is not meant for it.
     const step = now && moves.next(now);
     const agent = !chats(shown) && shown.session && data.cards.find(card => card.id === "session:" + shown.session && chats(card));
+    const desk = record?.task === shown.task && record?.row?.message?.to && !record.row.canNote && record.row.binding && personal;
     const view = [make("div", {class: "top"}, make("h2", {id: "board-pane-title", tabindex: "-1"}, name(shown)),
       side.covers() && button("fresh", words.few(Math.max(unseen.size, 1)), reveal, {class: unseen.size ? "news" : "news idle"}),  // its place is kept: nothing moves when one comes
       button("close", "×", () => hide(), {class: "x", "aria-label": words.close})),
     make("div", {class: "line"}, make("span", {class: mark}, label), time),
+    jobs && !waiting(shown).length && make("div", {class: "task-switch"}, jobs.map(job =>
+      button("job:" + job.task, "#" + job.task + " " + job.title, () => show(open, null, job.task),
+        {"aria-pressed": String(job.task === shown.task)}))),
     shown.crew ? make("p", {class: "now"}, words.crew(shown.crew)) : shown.note && make("p", {class: "now"}, shown.note),
     make("div", {class: "foot"}, [...shown.goals.map(goal => make("span", {}, "#" + goal)), shown.agent && make("span", {}, agents[shown.agent] || shown.agent),
-      shown.repo && make("span", {}, shown.repo), ...(shown.prs || []).map(([pr, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "pane:" + href}, pr + " ↗")), task]),
+      shown.repo && make("span", {}, shown.repo), ...(shown.prs || []).map(([pr, href]) => make("a", {href, target: "_blank", rel: "noopener noreferrer", "data-key": "pane:" + href}, pr + " ↗")), task, switcher()]),
     (shown.chores || []).map(item => make("p", {class: "chore"}, item.text || words.ask.chore)),
     now?.merged && make("p", {class: "now"}, words.merged(now.merged)),
     now?.answered && !shown.sent && make("p", {class: "now"}, words.result[now.answered]),
@@ -762,6 +806,11 @@ const board = (() => {
     went && make("p", {class: "now"}, words.about.went(words.columns[went.column]), " ", button("went", words.about.follow, () => show(went.id), {class: "link"})),
     record?.past && (record.past.mixed || !record.past.task) && make("p", {class: "now"}, record.past.task ? words.about.mixed : words.about.whole),
     make("div", {class: "row"}, step && make("div", {class: "answer step"}, step), agent && button("agent", words.about.agent, () => show(agent.id)), now?.status === "stopped" && (now.answered === "refused" ? quick("other", words.other, words.otherText) : now.merged ? quick("finish", words.finish, words.finishText) : quick("nudge", words.nudge, words.nudgeText)),
+      desk && button("desk", words.askDesk, () => {
+        const row = record.row;
+        if (side.covers()) hide();
+        dispatcher.askAbout(row);
+      }),
       shown.chores?.length && quick("did", words.did, () => words.didText(shown.chores[0].title)),
       last(open) && quick("change", words.change, () => words.changeText(...last(open))), now && moves.handle(now, "pane:")),
     moves.line(open),

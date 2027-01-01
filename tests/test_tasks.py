@@ -234,7 +234,7 @@ def test_board_groups_waiting_stale_and_done(conn):
     assert [r.task.id for r in done_rows] == [d]
     text = tasks.render(conn, NOW)
     lines = text.splitlines()
-    assert lines[0] == "요청 할 일 3건 진행 중 · 최근 완료 1건"
+    assert lines[0] == "요청 할 일 3건 미완료 · 최근 완료 1건"
     assert lines[1] == "[내 답 필요] 1" and f"#{a} 권한 확인 기다림 ({WORK[:8]})" in lines[2] and "권한 확인 대기 3분" in lines[2]
     assert "⚠ 2시간째 소식 없음" in text and "다음: 테스트 돌리기" in text
     assert f"✓ #{d} 끝난 일" in text and "오래전" not in text
@@ -263,7 +263,7 @@ def test_ended_owner_is_grouped_apart_from_saved_state(conn):
     assert [(r.task.id, r.shown_state, r.owner_ended) for r in open_rows] == \
         [(b, "waiting-user", False), (a, tasks.OWNER_ENDED, True)]
     out = tasks.render(conn, NOW)
-    assert "[세션 끝남 · 확인 필요] 1" in out and "[내 답 필요] 1" in out
+    assert "[백로그] 1" in out and "세션 끝남 · 확인 필요" in out and "[내 답 필요] 1" in out
     section = top.task_section(conn, NOW, tasks.OWNER_ENDED)
     assert section.meta["waiting"] == 1 and len(section.items) == 1
 

@@ -202,16 +202,30 @@ def test_resting_codex_gets_codex_queue(db, monkeypatch):
     conn = store.connect()
     with conn:
         assert adapters.push(conn, time.time(), {}) == [("x1", "codex queue 로 전달")]
-    assert calls[0][:5] == ["/bin/codex", "queue", "--thread", "x1", "--message"]
-    assert calls[0][6:] == ["--resume", "-C", str(db)]
-    assert "stoner inbox --session x1" in calls[0][5] and "비밀 본문" not in calls[0][5]
-    assert "handoff 1건은 맡을지 정해 ack 상태 accepted 또는 declined" in calls[0][5]  # 읽고 수락·거절 없이 끝내지 않게
+    assert calls[0][:4] == ["/bin/codex", "queue", "--thread", "x1"] and calls[0][4].startswith("--message=")
+    assert calls[0][5:] == ["--resume", "-C", str(db)]
+    assert "stoner inbox --session x1" in calls[0][4] and "비밀 본문" not in calls[0][4]
+    assert "handoff 1건은 맡을지 정해 ack 상태 accepted 또는 declined" in calls[0][4]  # 읽고 수락·거절 없이 끝내지 않게
     assert conn.execute("SELECT adapter FROM delivery WHERE session_id = 'x1'").fetchone() == ("codex-queue",)
     assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = 'x1'").fetchone() == (None,)
     send(kind="handoff", sender="c1", to_type="session", to_value="x1")
     with conn:
         assert adapters.push(conn, time.time(), {}) == []  # 대기자를 내렸으니 다음 Stop 까지 안 보냄
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("text", ["- 첫째 확인\n- 둘째 확인", "--help 출력도 봐 줘", "보통 글"])
+def test_codex_queue_sends_text_that_starts_with_a_dash(tmp_path, monkeypatch, text):
+    """codex 0.180 은 `--message "- …"` 를 모르는 옵션으로 보고 끝냄 (exit 2). `--message=…` 는 받음."""
+    stub, log = tmp_path / "codex", tmp_path / "log"
+    stub.write_text('#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in\n'
+                    '--message) case "$2" in -*) exit 2;; esac; printf %s "$2" >> "$LOG"; shift;;\n'
+                    '--message=*) printf %s "${1#--message=}" >> "$LOG";;\nesac; shift; done\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("LOG", str(log))
+    monkeypatch.setattr(adapters, "codex_cli", lambda: str(stub))
+    assert adapters.codex_queue_outcome("x1", text) == "ok" and adapters.codex_queue("x1", text)
+    assert log.read_text() == text * 2
 
 
 def test_codex_waiter_dropped_on_prompt(db):
