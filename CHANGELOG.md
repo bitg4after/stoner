@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.35] - 2027-01-01
+
 ### Added
 
 - Continue an existing Codex or Herdr-managed Claude conversation from a task in Top. Switch chats on the board without losing drafts and read the results in the same pane.
