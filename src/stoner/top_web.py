@@ -473,6 +473,27 @@ class Handler(BaseHTTPRequestHandler):
             server.dashboard.cache.clear()
             self._json(200, result)
 
+    def _run_request(self, run_id: str) -> None:
+        """기다리는 실행 요청의 내용 (top_run.view). 답할 수 있는 브라우저에서만."""
+        server = self.server
+        if not self._has_token():
+            self._send(401)
+            return
+        if not server.dashboard.writable:
+            self._send(405)
+            return
+        if not self._connected():
+            self._json(403, {"error": "operatorRequired"})
+            return
+        from stoner import top_run
+        try:
+            with closing(store.connect_readonly(timeout=0.2)) as conn, i18n.using_language(top_web_data.language(conn)):
+                result = top_run.view(conn, run_id, time.time())
+        except (sqlite3.Error, OSError):
+            self._json(503, {"error": "unavailable"})
+        else:
+            self._json(200, result) if result else self._json(404, {"error": "missingRow"})
+
     def _tab_screen(self, sid: str) -> None:
         """그 세션 탭 화면 그대로 (tabscreen.view). 키를 넣을 수 있는 쓰기 모드에서만."""
         server = self.server
@@ -546,6 +567,9 @@ class Handler(BaseHTTPRequestHandler):
         screen = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/screen", url.path)
         if screen:
             self._tab_screen(screen[1])
+            return
+        if run := re.fullmatch(r"/api/runs/([0-9a-f]{6})", url.path):
+            self._run_request(run[1])
             return
         timeline = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/timeline", url.path)
         history = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/conversation", url.path)

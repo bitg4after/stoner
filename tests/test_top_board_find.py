@@ -6,7 +6,7 @@ import pytest
 
 from stoner import remote, tasks
 from tests.test_top_board_answers import _ask, _button, _close, delivered  # noqa: F401  (fixture)
-from tests.test_top_board_move import WAIT, _drag, _state, board  # noqa: F401  (fixture)
+from tests.test_top_board_move import WAIT, _drag, _menu, _state, board  # noqa: F401  (fixture)
 from tests.test_top_board_order import _names, _pick, _saved, _until, backlog  # noqa: F401  (fixture)
 from tests.test_top_board_page import _card, _open, _refresh
 from tests.test_top_web import _claude_session, _closed_prompt, _open_wait, browser_api, dispatcher_page, seeded  # noqa: F401  (fixtures)
@@ -291,7 +291,7 @@ def test_text_that_is_being_written_is_kept_while_its_card_is_hidden(dispatcher_
 def test_a_move_can_be_taken_back_while_cards_are_found(named):  # noqa: F811
     page, expect, conn, ids = named
     _find(page, "work")
-    _drag(page, "session:a", "done")
+    _menu(page, "session:a", "Finished")
     landed = _card(page, "session:a", "done")
     expect(landed).to_contain_text("Finishing the task.")
     _find(page, "bravo")
@@ -301,15 +301,17 @@ def test_a_move_can_be_taken_back_while_cards_are_found(named):  # noqa: F811
     page.wait_for_timeout(WAIT + 300)
     assert _state(conn, ids["a"]) == "working" and _shown(page) == ["session:b"]
     # What is in the hand is what is moved, whatever the board hears of meanwhile.
-    _find(page, "alpha")
-    _drag(page, "session:a", "done", drop=False)
+    _find(page, "new")
+    key = f"task:{ids['new']}"
+    _drag(page, key, "work", drop=False)
     with conn:
-        tasks.add(conn, "Work of an earlier card", time.time() + 5)
+        tasks.add(conn, "New work of an earlier card", time.time() + 5)
     _refresh(page)
     page.mouse.up()
-    expect(_card(page, "session:a", "done")).to_contain_text("Finishing the task.")
-    expect(page.locator(f"#board [data-column=done] [data-card='task:{ids['a']}']")).to_be_visible(timeout=WAIT + 5000)
-    assert _state(conn, ids["a"]) == "done" and _state(conn, ids["b"]) == _state(conn, ids["c"]) == "working"
+    page.locator(".board-move").get_by_role("button", name="Ask for an agent").click()
+    expect(_card(page, key, "backlog")).to_contain_text("The dispatcher was asked for an agent.", timeout=WAIT + 5000)
+    body, = [body for (body,) in conn.execute("SELECT body FROM message WHERE sender='user'")]
+    assert f"task #{ids['new']} " in body and _state(conn, ids["b"]) == _state(conn, ids["c"]) == "working"
 
 
 def test_the_order_is_changed_beside_the_cards_that_are_in_sight(backlog):  # noqa: F811
@@ -367,12 +369,12 @@ def test_keys_lead_to_the_field_to_the_cards_and_back(named):  # noqa: F811
     page.keyboard.press("Escape")  # also from a card, which keeps the focus
     expect(field).to_have_value("")
     expect(_card(page, "session:a").locator(".open")).to_be_focused()
-    _find(page, "alpha")
-    _drag(page, "session:a", "done", drop=False)
+    _find(page, "new")
+    _drag(page, f"task:{ids['new']}", "work", drop=False)
     expect(page.locator("#board .lifted")).to_be_visible()
     page.keyboard.press("Escape")  # it lets go of the card, and that is all
     page.mouse.up()
-    expect(field).to_have_value("alpha")
+    expect(field).to_have_value("new")
 
 
 def test_the_words_are_gone_after_a_reload_and_in_no_address(named):  # noqa: F811

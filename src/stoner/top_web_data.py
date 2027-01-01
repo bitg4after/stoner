@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import classify, digest, goals, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write, waittab
+from stoner import classify, digest, goals, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_run, top_web_write, waittab
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
@@ -709,6 +709,8 @@ def unanswerable(data):
     if isinstance(ask, dict) and ask.keys() & {"token", "keys", "screen"}:
         data["ask"] = {**{k: v for k, v in ask.items() if k not in ("token", "keys", "screen", "reissued", "listed")},
                        "summary": ask.get("listed", ask["summary"]), "note": "connect"}
+    elif isinstance(ask, dict) and "run" in ask:
+        data["ask"] = {k: v for k, v in ask.items() if k != "run"}
     return data
 
 
@@ -1000,11 +1002,11 @@ def _question_heading(ask):
 
 
 def _run_requests(conn, now):
-    """Approval cards that wait in the run conversation. The web can only point there: their file, summary and code stay
-    out, because the ledger's copy of them is unverified text."""
+    """Approval cards that wait in the run conversation. The web cannot approve them: their file, summary and code stay
+    out of the lists, because the ledger's copy of them is unverified text. A connected browser can open one and deny it (top_run)."""
     return conn.execute(
         "SELECT 'run', id, requester, COALESCE(announced_at, created_at), expires_at FROM user_run "
-        "WHERE state = 'announced' AND expires_at > ? UNION ALL "
+        "WHERE state = 'announced' AND approved_at IS NULL AND expires_at > ? UNION ALL "  # 승인하고 차례를 기다리는 것은 답할 일이 아님
         "SELECT 'operation', id, requester, created_at, expires_at FROM operation_request "
         "WHERE state = 'presented' AND expires_at > ? ORDER BY 4, 2", (now, now)).fetchall()
 
@@ -1032,7 +1034,10 @@ def _run_row(conn, now, request, writable):
             _session_target(conn, row, sid, owned)
         else:
             row["message"] = {"reason": "ownerEnded" if session else "noOwner"}
-    _attach_ask(row, {"kind": "run", "tool": "", "summary": t("승인 요청 #{id}", id=rid), "options": [], "note": "run", "until": expires}, writable)
+    ask = {"kind": "run", "tool": "", "summary": t("승인 요청 #{id}", id=rid), "options": [], "note": "run", "until": expires}
+    if writable and kind == "run" and (path := top_run.web_path(rid)):
+        ask["run"] = path  # its content is read on demand, by a connected browser only (top_web._run_request)
+    _attach_ask(row, ask, writable)
     return row
 
 

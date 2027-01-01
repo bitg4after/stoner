@@ -718,11 +718,12 @@ _VIEW_SQL = (
 )
 
 
-# 배정과 그 후속 지시에 맡은 세션이 보낸 회신. 사용자가 그 질문에 답한 글에 온 회신까지: 빼면 답한 뒤에도 옛 질문이 '마지막 회신' 이었음
+# 배정과 그 후속 지시에 맡은 세션이 보낸 회신. 사용자가 그 질문에 답한 글에 온 회신까지: 빼면 답한 뒤에도 옛 질문이 '마지막 회신' 이었음.
+# CROSS JOIN·+ 는 답장 색인(idx_message_reply_to)으로 찾게 함: 없으면 SQLite 가 할 일마다 message 전체를 두세 번 훑어 top 갱신이 3초였음
 _REPLIES = ("WITH root(id) AS (SELECT ?1 UNION SELECT f.message_id FROM task_followup f JOIN task t ON t.id = f.task_id WHERE t.handoff_id = ?1), "
-            "asked(id) AS (SELECT id FROM root UNION SELECT m.id FROM message m JOIN root ON m.reply_to = root.id WHERE m.kind = 'reply' AND m.sender = ?2), "
-            "told(id) AS (SELECT id FROM root UNION SELECT m.id FROM message m JOIN asked ON m.reply_to = asked.id WHERE m.sender = 'user' AND m.to_value = ?2) "
-            "SELECT {column} FROM message m JOIN told ON m.reply_to = told.id WHERE m.kind = 'reply' AND m.sender = ?2 "
+            "asked(id) AS (SELECT id FROM root UNION SELECT m.id FROM root CROSS JOIN message m ON m.reply_to = root.id WHERE +m.kind = 'reply' AND +m.sender = ?2), "
+            "told(id) AS (SELECT id FROM root UNION SELECT m.id FROM asked CROSS JOIN message m ON m.reply_to = asked.id WHERE +m.sender = 'user' AND m.to_value = ?2) "
+            "SELECT {column} FROM told CROSS JOIN message m ON m.reply_to = told.id WHERE +m.kind = 'reply' AND +m.sender = ?2 "
             "ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1")
 
 

@@ -9,11 +9,13 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - Continue an existing Codex or Herdr-managed Claude conversation from a task in Top. Switch chats on the board without losing drafts and read the results in the same pane.
+- `stoner top` lists scripts that wait for run approval (`stoner run request`) at the top of the Tasks tab. Enter shows the file content, sha256, expiry and who registered it, and pressing `x` twice denies it. A connected browser can do the same under **Needs you**. Approval still happens only in the run approval conversation.
 
 ### Changed
 
 - A Codex worker whose tab stoner closed is no longer woken by a new message. It used to run without a visible tab and stop at a permission prompt. The sender is told right away to hand off with `--to new` or reopen the tab with `codex resume`. Direct input in Top is not offered for such a worker either.
 - A message typed in Top beside a question that a finished Codex worker still shows is saved without waking the worker. The page says so.
+- On the board, dragging a card only puts the backlog in order or asks for an agent. Other columns do not take the card and say why, and the server refuses such a drop too. Finish a task, hand it out again or ask for a merge with **⋯** on the card or `M`.
 
 ### Fixed
 
@@ -21,6 +23,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - The watchdog clears stale Codex permission waits when the same thread records completion of all the pending commands.
 - `/pending` no longer lists a Codex approval that has no tab to answer it in as "respond in the Codex prompt". When the tab is confirmed to be gone, a finished session is left out, and a session with unfinished work shows "no open tab" with the handoffs to reassign. The board and **Needs you** leave out the same finished sessions.
 - Text that starts with `-`, such as a list, now reaches Codex. Codex read it as an unknown option.
+- `stoner top`, the task list and `stoner status` no longer read every message for each task to find its last reply. With 16,000 messages a refresh of `stoner top` took about 3 seconds of CPU and now takes about 0.1.
 - When the code for a risky action in the approval conversation has expired and the prompt is still open, `/pending` sends a new code. Lines that can only be answered at the computer name the tab.
 
 ## [0.2.34] - 2026-12-31

@@ -139,7 +139,7 @@ _EN = {
     "→ 계보 미리보기": "→ lineage preview", "Enter 상세": "Enter details", "↑↓ 계보 줄": "↑↓ lineage lines",
     "PgUp/PgDn 한 화면": "PgUp/PgDn one screen",
     "→/Enter 메시지 상세": "→/Enter message details", "← 목록으로": "← back to list",
-    "계보 · {who}": "Lineage · {who}", "t 계보": "t lineage", "Enter 메시지 상세": "Enter message details",
+    "계보 · {who}": "Lineage · {who}", "t 계보": "t lineage", "x 거부": "x deny", "Enter 메시지 상세": "Enter message details",
     "답": "reply", "근거": "ref", "채널": "chan", "결과": "result",
     "{channel} 원문": "{channel} original", "{channel} 원문 (전달됨)": "{channel} original (forwarded)",
     "사용자 터미널": "user terminal", "… {n}개 더": "… {n} more", "계보 없음": "no lineage",
@@ -1109,6 +1109,9 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
     ] + ([("🎁 " + update, "warn")] if (update := updates.notice(conn)) else []))
     board = task_section(conn, now, task_filter, task_tag)
+    if not task_tag and task_filter in (None, "waiting-user"):
+        from stoner import top_run
+        board.items[:0] = top_run.items(conn, now)
     summary.cells.insert(1, (t("할 일 진행 {open} · 내 답 필요 {wait} · 멈춤 {idle}", open=board.meta["open"],
                                wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),
                              "warn" if board.meta["waiting"] else ""))
@@ -1781,6 +1784,9 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
     if kind == "clean":  # C: 정리(AI) — stoner clean --ai 미리보기·고른 것 적용 (top_clean)
         from stoner import top_clean
         return top_clean.t("정리(AI)"), top_clean.tui_lines(now)
+    if kind == "run":
+        from stoner import top_run
+        return top_run.detail(conn, ref, now, cols)
     if kind == "tool":
         title = t("doctor 결과") if ref == "doctor" else t("AI 진단 결과")
         return title, [line for raw in (top_tools.RESULTS.get(ref) or t("결과 없음")).splitlines()
@@ -2435,6 +2441,7 @@ class App:
         self.orca: dict = {}  # 세션 ID → Orca 터미널 handle (세션 상세를 열 때 조회)
         self.detail_w = 0  # 상세 화면 본문 칸 폭 (그릴 때 정해짐, 메모 본문 접기에 씀)
         self.compose: dict | None = None  # 보내기 입력창 {sid, text, mode}
+        self.run_deny: tuple[str, float] | None = None  # 실행 요청 상세에서 x 를 한 번 누름 (요청 ID, 시각)
         self.draft_times, self.writing_since, self.told_closed = {}, 0.0, ("", 0.0)
         self.drafts = {}  # process-local, keyed by destination and assignment, never persisted
         self.kitty = False  # 터미널에 kitty 키보드 프로토콜을 켜 둔 상태인지
@@ -3220,6 +3227,10 @@ class App:
                 from stoner import top_clean
                 if top_clean.tui_key(self, key, line):
                     return True
+            if self.detail[2] == "run":
+                from stoner import top_run
+                if top_run.tui_key(self, key):
+                    return True
             if key in (curses.KEY_DOWN, ord("j")):
                 self.dcursor = min(last, self.dcursor + 1)
             elif key in (curses.KEY_UP, ord("k")):
@@ -3544,7 +3555,7 @@ class App:
                 "prod" if line and line.ref == PROD_PR else (line.kind if line else None)) or \
                 {"session": [t("g pane 이동"), t("c ID 복사")], "unit": [t("g 티켓 열기"), t("c URL 복사"), t("n 새 메모")],
                  "memo": [t("e 고치기"), t("x 끝냄·되돌림"), t("t 계보")], "message": [t("t 계보")],
-                 "event": [t("t 계보")]}.get(
+                 "event": [t("t 계보")], "run": [t("x 거부")]}.get(
                     self.detail[2], [])
             reply = [t("m 답장")] if self.detail[2] in ("task", "session", "message") else []
             return [t("Esc 뒤로"), *reply, t("↑↓ 이동"), t("PgUp/PgDn 구역 이동"), t("Home/End 처음/끝"), *extra, t("q 종료")]
