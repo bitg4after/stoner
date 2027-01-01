@@ -471,6 +471,8 @@ _EN = {
     "미리알림에서 지운 메모를 다음 회차에 다시 만듦": "create the reminder again on the next round for a memo deleted in Reminders",
     "launchd 로 사용자 메모 → 미리알림 연동 켜기 (기본 5분마다 + 메모를 바꿀 때 바로)":
         "turn on user memos → Reminders via launchd (every 5 minutes by default, plus right after a memo changes)",
+    "launchd 로 herdr 서버 상시 실행 등록 (죽으면 다시 켜짐)": "keep the herdr server running with launchd (restarts it if it dies)",
+    "도는 서버도 내리고 적용 (모든 herdr 탭이 꺼짐)": "apply even to a running server (ends all herdr tabs)",
     "--uninstall 과 함께: 연결된 미리알림 항목만 지움 (목록·직접 넣은 항목은 그대로)":
         "with --uninstall: delete only the linked reminders (the list and items you added stay)",
     "미리알림에 보낼 목록 이름 (기본 stoner)": "Reminders list to sync user memos to (default stoner)",
@@ -1879,6 +1881,10 @@ def _main() -> None:
     iw.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
     iw.add_argument("--dry-run", action="store_true")
     iw.add_argument("--uninstall", action="store_true")
+    ih = sub.add_parser("install-herdr", help=t("launchd 로 herdr 서버 상시 실행 등록 (죽으면 다시 켜짐)"))
+    ih.add_argument("--dry-run", action="store_true")
+    ih.add_argument("--uninstall", action="store_true")
+    ih.add_argument("--force", action="store_true", help=t("도는 서버도 내리고 적용 (모든 herdr 탭이 꺼짐)"))
     rem = sub.add_parser("reminders", help=t("사용자 메모 → macOS 미리알림 한 회차 (켜기: stoner install-reminders)"))
     rem.add_argument("reminders_cmd", choices=["sync"])
     rem.add_argument("--dry-run", action="store_true", help=t("할 일만 보여 줌 (메모·미리알림 안 바꿈)"))
@@ -2477,6 +2483,8 @@ def _main() -> None:
     elif args.command == "watchdog":
         from stoner import failover
         raise SystemExit(failover.run(args.channel, args.dry_run))
+    elif args.command == "install-herdr":
+        raise SystemExit(0 if install.install_herdr(args.dry_run, args.uninstall, args.force) else 1)
     elif args.command == "install-watchdog":
         install.install_watchdog(args.channel, args.dry_run, args.uninstall)
     elif args.command == "channel":

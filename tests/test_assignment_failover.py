@@ -316,6 +316,40 @@ def test_ended_session_is_a_definitive_failure_without_a_wake(conn):
     assert [r[:3] for r in epochs(conn, tid)] == [(1, WORK, True), (2, fake.launched[0], False)]
 
 
+@pytest.mark.parametrize("case", ["returns", "stays gone", "closed", "not kept", "cmux"])
+def test_herdr_session_gets_time_to_come_back_after_a_server_restart(conn, case):
+    """launchd 가 herdr 서버를 다시 켜면 herdr 가 대화를 되살림: 그 전에 재배정하면 두 세션이 같은 일을 두고 겹침."""
+    from stoner import install, tabs
+    tid, _ = assigned(conn)
+    enable(conn)
+    if case != "not kept":  # stoner install-herdr 로 등록함
+        install.herdr_plist_path().parent.mkdir(parents=True, exist_ok=True)
+        install.herdr_plist_path().write_text("")
+    with conn:
+        conn.execute("UPDATE agent_session SET env_stack = ? WHERE session_id = ?", ("cmux" if case == "cmux" else "cmux>herdr", WORK))
+        if case == "closed":
+            tabs.record_work(conn, WORK, NOW)
+            conn.execute("UPDATE spawned_work SET closed_at = ?", (NOW,))
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall)
+    fake.check(conn, clock.wall)
+    if case in ("closed", "not kept", "cmux"):
+        assert len(fake.launched) == 1
+        return
+    fake.check(conn, clock.wall + lease_failover.RESTORE_SEC - 1)
+    assert fake.launched == []
+    if case == "returns":
+        fake.alive_set = {DISP, WORK}
+        fake.check(conn, clock.wall + 90)
+        fake.alive_set = {DISP}  # 한참 뒤 다시 없어지면 새로 기다림
+        later = clock.wall + 90 + lease_failover.GONE_AGAIN_SEC
+        fake.check(conn, later)
+        assert fake.launched == [] and epochs(conn, tid)[-1][1] == WORK
+    else:
+        fake.check(conn, clock.wall + lease_failover.RESTORE_SEC)
+        assert len(fake.launched) == 1
+
+
 def test_dispatcher_intake_tasks_are_not_failed_over(conn):
     with conn:
         mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value=DISP,

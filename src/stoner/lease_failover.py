@@ -13,6 +13,7 @@ stoner listen 관리 회차(ingress.watch)마다 한 번. 작업 세션이 맡�
 - lease 만료, 살아 있음, 턴을 끝내고 쉬는 목표 담당의 '담당을 준 할 일' → 깨우지 않고 같은 epoch 에 새 lease (goals.resting_lead).
   담당은 다음 일을 기다리는 것이 일이라 조용한 것이 실패가 아님. 턴 도중에 멈춘 담당과 담당의 다른 할 일은 아래 규칙 그대로.
 - 확정 종료 → 바로 확정 실패: resume@exited 를 지원하는 어댑터가 없음 (engine_capabilities).
+  예외: herdr 서버를 launchd 에 등록해 두면(install-herdr) herdr 안 세션은 RESTORE_SEC 동안 되살아나기를 기다림 (_restoring).
 - lease 만료, 확정 종료 아님 → resume 먼저: 같은 세션에 깨우는 알림 하나 + 어댑터 깨우기 한 번.
   · 응답 대기는 깨우기가 닿은 것을 확인한 때부터, listener 활성 시간(assignment.active_clock)으로 셈 — 맥이 자던 시간은 안 셈.
     닿음 = 어댑터가 턴을 일으킴(cmux 입력·herdr prompt) 또는 그 알림이 세션에 전달됨(delivery). cmux 메시지 전송 성공은
@@ -142,6 +143,9 @@ CANDIDATE_KIND = "lease-candidate"  # dispatcher 에 후보로 알린 것
 LEGACY_KIND = "lease-legacy"        # 켜기(승인) 전에 이미 주인이 끝난 배정: 재배정·후보 아님, 할 일표에 '정리 필요' (#265)
 ALIVE_KIND = "lease-alive"          # 켜진 뒤 이 배정의 세션이 살아 있는 것을 처음 본 시각 (since). 켜기 뒤의 생존 근거
 APPROVED_AT = f"{SETTING}_approved_at"  # 켠(승인한) 시각 (store.approve_setting). 그 전에 끝난 배정만 '정리 필요'
+GONE_KIND = "herdr-gone"  # ref=세션: herdr 안 세션이 없어진 것을 처음 본 시각 (_restoring)
+RESTORE_SEC = 60.0        # herdr 서버가 다시 켜져 대화를 되살리기를 기다리는 시간 (launchd 재시작 최대 30초 + 세션 시작)
+GONE_AGAIN_SEC = 600.0    # 이보다 오래된 기록은 지난번 일 → 새로 셈
 LAUNCH_GRACE = 600.0   # 기동 기록(spawned_work)도 없는 pending intent 를 failed 로 보기까지
 RETRY_SEC = 300.0      # 띄우기 실패 뒤 다시 재배정하기까지
 MAX_ATTEMPTS = 3       # 같은 배정에서 시도할 수 있는 기동 횟수
@@ -771,6 +775,21 @@ def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) 
     return None, t("lease 만료 · 깨워도 응답 없음")
 
 
+def _restoring(conn, sid: str, now: float) -> bool:
+    """launchd 가 herdr 서버를 다시 켜면(stoner install-herdr) herdr 가 탭의 대화를 --resume 으로 되살림 → 그동안은 끝난 세션으로 보지 않음.
+    바로 재배정하면 새 세션과 되살아난 세션이 같은 일을 두고 겹침. stoner 가 닫은 탭은 되살아나지 않으므로 기다리지 않음."""
+    from stoner import install
+    if not install.herdr_plist_path().exists() or not store.session_in_herdr(conn, sid) or conn.execute(
+            "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NOT NULL", (sid,)).fetchone():
+        return False
+    seen = conn.execute("SELECT since FROM watchdog WHERE kind = ? AND ref = ?", (GONE_KIND, sid)).fetchone()
+    if not seen or now - seen[0] > GONE_AGAIN_SEC:
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts) VALUES (?, ?, ?, 0)", (GONE_KIND, sid, now))
+        return True
+    return now - seen[0] < RESTORE_SEC
+
+
 def _resume_answered(conn, now: float) -> None:
     """Only a delivered answer to this worker's reply on the current handoff ends a manual wait."""
     answered = (
@@ -882,6 +901,9 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
             if life is True and old:
                 seen.append(row)  # 켜진 뒤 살아 있음: 이제부터의 종료는 켜기 뒤의 실패
                 old = False
+            if life is False and not old and _restoring(conn, row.sid, now):
+                done.append((row.task_id, row.epoch, "herdr-restore"))
+                continue
             if on and not old:
                 fresh.append(row)
             if life is False and old:

@@ -232,6 +232,24 @@ report HTML 색은 기본으로 만들 때마다 팔레트 20개 중 하나를 �
 주간 report 권유: 월요일에 처음 시작하는 에이전트 세션에 `stoner report weekly --prev --open` 을 권하는 한 줄을 넣고, 에이전트가 사용자에게 전함. report 를 직접 만들지는 않음. 지난주 report 를 이미 만들었거나, `install-schedule --report weekly` 를 등록했거나, 다른 요일이면 안 보냄. 끄려면 `stoner config set report_nudge off`, 요일·시각은 `report_nudge_day`(`mon`~`sun`)·`report_nudge_at`(`HH:MM`, 그 시각 이후 첫 세션 시작 때 알림, 기본 `00:00`)로 바꿈.
 표시 언어는 기본 한국어이고, `stoner config set lang en`(또는 `STONER_LANG=en`)으로 영어로 바꿈.
 
+## herdr 서버 계속 켜 두기
+
+herdr 탭은 모두 herdr 서버 하나의 자식이라, 서버가 죽으면 모든 탭의 에이전트가 함께 끝납니다. herdr에는 스스로 다시 켜지는 기능이 없습니다. macOS에서 `stoner install-herdr`를 실행하면 `herdr server`를 launchd에 등록해 로그인할 때 켜고, 꺼질 때마다 다시 켭니다.
+
+- 이미 켜 둔 서버가 있으면 그대로 둡니다. 그 서버가 꺼지면 30초 안에 launchd가 이어받습니다
+- `herdr server stop`은 끄기가 아니라 다시 켜기가 됩니다. 끄려면 `stoner install-herdr --uninstall`을 씁니다. launchd가 띄운 서버가 도는 중이면 모든 탭이 함께 닫히므로 `--force`가 필요합니다
+- `stoner update`와 `stoner uninstall`은 도는 서버를 끄지 않습니다
+- 다시 켜지면 herdr가 workspace·탭·폴더를 되살리고, 알고 있는 대화는 `claude --resume`·`codex resume`으로 다시 엽니다. herdr 연동이 설치돼 있어야 합니다 (`herdr integration install claude`, `herdr integration install codex`)
+- 등록해 두면 herdr 탭에서 사라진 작업 세션은 60초 동안 되살아나기를 기다린 뒤 재배정합니다
+
+다시 켜져도 돌아오지 않는 것 (herdr 0.9.5에서 확인):
+
+- 5초쯤 안에 새로 연 탭. herdr가 상태를 조금 늦게 저장합니다
+- 진행 중이던 턴. 대화는 쉬는 상태로 열리고 다음 메시지를 받으면 이어집니다
+- 기동 옵션. herdr는 `claude --resume <ID>`만 실행하므로 작업 세션의 모델·추론 강도·권한 확인 생략이 빠집니다
+- 데몬 하나를 같이 쓰는 Codex 대화들. 모두 데몬을 처음 띄운 탭의 것으로 보고돼 마지막 대화 하나만 그 탭에서 돌아옵니다. 나머지는 `codex resume <ID>`로 다시 엽니다
+- 탭에서 돌던 셸·서버·테스트
+
 ## cmux 소켓 비밀번호 (키체인)
 
 cmux 기본값(`automation.socketControlMode: "cmuxOnly"`)은 cmux 안에서 띄운 프로세스의 소켓 연결만 받음. 백그라운드 `listen` 을 포함해 stoner 가 비밀번호로 cmux 에 닿게 하려면, 평문인 `cmux.json` 대신 macOS 키체인에 비밀번호를 둠.
