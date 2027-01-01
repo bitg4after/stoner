@@ -6,6 +6,17 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- While `run_top_approve` is `button`, a command that would expand variables more than 2,000 times is refused, because stoner cannot tell whether it types into another tab. Before, such a command could hold up the check.
+
+### Fixed
+
+- A handoff that stoner moves to a new session keeps the original handoff's `--ref` references and approval scope, exactly as the dispatcher gave them.
+- When a session has ended and one of its tasks was declined or superseded afterwards, its other open tasks no longer start a new session by themselves. The dispatcher is told that they are still open. The alert for a session that never began lists its other open tasks.
+- A goal handed to a new Claude session that exited while starting can be handed to another new session after 3 minutes instead of an hour.
+- The notice about the closed tab of a finished work session is no longer lost when the shared Codex daemon still holds the conversation, or when sending to the channel fails.
+
 ## [0.2.36] - 2027-01-01
 
 ### Added
