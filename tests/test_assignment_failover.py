@@ -2249,63 +2249,134 @@ def test_guarded_follow_up_keeps_its_guard_when_quoted(conn):
     assert conn.execute("SELECT peer FROM message_guard WHERE message_id = ?", (mid,)).fetchall() == [("U9",)]
 
 
-@pytest.mark.parametrize("how", ["event", "reply", "reply to its reply", "event to the first owner", "delivered by ticket", "user event"])
-def test_any_later_word_from_the_dispatcher_drops_the_scope_and_is_quoted(conn, how):
-    """The text is not interpreted: it may have narrowed the scope, and the new session can simply ask again."""
+HEARD = ["event", "reply", "reply to its reply", "event to the first owner", "delivered by ticket", "user event", "event with a ref",
+         "handoff as a reply", "plain handoff", "direct from a channel", "replaced dispatcher", "another worker", "unknown address",
+         "sent before, delivered after"]
+
+
+@pytest.mark.parametrize("how", HEARD)
+def test_anything_the_holder_received_later_drops_the_scope(conn, how):
+    """No list of the kinds that count: whatever reached the session may have narrowed the scope, and the new one can ask again."""
     tid, src, hid = _scoped(conn, ("push", "pr"))
-    epoch = 1
+    trust_dispatcher(conn)
+    epoch, other = 1, "b" * 36
+    kw = dict(kind="event", sender=DISP, to_type="session", to_value=WORK, body="Report only.\nNo PR.", now=NOW + 2)
     with conn:
-        kind, to, parent = "event", WORK, None
-        if how.startswith("reply"):
-            kind, parent = "reply", hid
-        if how == "reply to its reply":
-            parent = mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid, body="ready?", now=NOW + 1)
+        if how == "reply":
+            kw.update(kind="reply", reply_to=hid)
+        elif how == "reply to its reply":
+            kw.update(kind="reply", reply_to=mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid,
+                                                          body="ready?", now=NOW + 1))
+        elif how in ("delivered by ticket", "unknown address"):
+            kw.update(to_type="ticket", to_value="AB-1")
+        elif how == "user event":
+            kw["sender"] = "user"
+        elif how == "event with a ref":  # stored as a handoff (mailbox._dispatcher_wake)
+            kw["refs"] = [f"#{hid}"]
+        elif how == "handoff as a reply":
+            kw.update(kind="handoff", reply_to=hid, refs=[f"#{hid}"])
+        elif how == "plain handoff":
+            kw["kind"] = "handoff"
+        elif how == "direct from a channel":
+            kw.update(kind="handoff", sender="external:telegram", external_ok=True)
+        elif how == "replaced dispatcher":
+            store.insert_session(conn, other, "claude", None, [], "/tmp", None, NOW)
+            ingress.assign(conn, other, NOW)
+            kw["sender"] = other
+        elif how == "another worker":
+            kw["sender"] = other
+        elif how == "sent before, delivered after":
+            kw["now"] = NOW - 700
     if how == "event to the first owner":
         epoch, mid = assignment.reassign(conn, tid, 1, NEW, NOW + 1)
         assert _shown(conn, mid)[1]
     with conn:
-        said = mailbox.send(conn, kind=kind, sender="user" if how == "user event" else DISP,
-                            to_type="ticket" if how == "delivered by ticket" else "session",
-                            to_value="AB-1" if how == "delivered by ticket" else to, reply_to=parent, body="Report only.\nNo PR.", now=NOW + 2)
-        if how == "delivered by ticket":
-            assert not assignment._later_messages(conn, tid, hid)
+        said = mailbox.send(conn, **kw)
+        if how == "direct from a channel":
+            conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, received_at) "
+                         "VALUES ('telegram', 'T1:10', 'T1', 'U1', 'x', 'routed', ?, ?)", (said, NOW + 2))
+        elif how == "replaced dispatcher":
+            store.insert_session(conn, "c" * 36, "claude", None, [], "/tmp", None, NOW)
+            ingress.assign(conn, "c" * 36, NOW + 2)
+        elif how in ("delivered by ticket", "sent before, delivered after"):
             mailbox.mark_delivered(conn, [said], WORK, "hook-inject", NOW + 2)
+        elif how == "unknown address":  # the session record is gone: cannot tell whether the ticket was its own
+            conn.execute("DELETE FROM agent_session WHERE session_id = ?", (WORK,))
+    quoted = how not in ("plain handoff", "replaced dispatcher", "another worker")
     for sid in ("n" * 36, "o" * 36):
         epoch, mid = assignment.reassign(conn, tid, epoch, sid, NOW + 3)
         m, line = _shown(conn, mid)
         assert line is None and m.refs == [f"#{src}"]
-        assert f"(#{said}):\n> Report only.\n> No PR." in m.body
+        assert f"#{said}" in m.body and ("> Report only.\n> No PR." in m.body) is quoted  # others are only named
 
 
-@pytest.mark.parametrize("case", ["before the handoff", "worker's own reply", "stoner notice", "other session", "about another task"])
-def test_messages_that_are_no_later_word_on_the_task_keep_the_scope(conn, case):
+@pytest.mark.parametrize("case", ["before the handoff", "worker's own reply", "stoner notice", "other session", "other ticket"])
+def test_what_the_holder_did_not_receive_keeps_the_scope(conn, case):
     tid, _, hid = _scoped(conn, ("push",))
-    sender, to, at, kind, parent = DISP, WORK, NOW + 2, "event", None
+    kw = dict(kind="event", sender=DISP, to_type="session", to_value=WORK, body="unrelated words", now=NOW + 2)
+    kw.update({"before the handoff": {"now": NOW - 501}, "worker's own reply": {"sender": WORK, "to_value": DISP, "kind": "reply", "reply_to": hid},
+               "stoner notice": {"sender": "stoner"}, "other session": {"to_value": NEW},
+               "other ticket": {"to_type": "ticket", "to_value": "AB-1"}}[case])
     with conn:
-        if case == "before the handoff":
-            at = NOW - 501
-        elif case == "worker's own reply":
-            sender, to, kind, parent = WORK, DISP, "reply", hid
-        elif case == "stoner notice":
-            sender = "stoner"
-        elif case == "other session":
-            to = NEW
-        else:
-            kind, parent = "reply", mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="another",
-                                                 now=NOW + 1, sender_verified=True)
-        mailbox.send(conn, kind=kind, sender=sender, to_type="session", to_value=to, reply_to=parent, body="unrelated words", now=at)
+        mailbox.send(conn, **kw)
     _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
     m, line = _shown(conn, mid)
     assert line and ("unrelated words" in m.body) is (case == "worker's own reply")
 
 
-def test_many_later_messages_quote_the_newest_and_name_the_rest(conn):
+@pytest.mark.parametrize("how", ["channel answer", "web input", "old web input", "missing original"])
+def test_words_outside_the_mailbox_drop_the_scope_too(conn, how):
+    """Typed into the session by stoner for the user: an answer from the channel, or input from the web Top."""
+    tid, _, hid = _scoped(conn, ("push",))
+    with conn:
+        if how == "channel answer":
+            conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at, answered_at, answer) "
+                         "VALUES ('t1', ?, 'question', 'q', 'done', ?, ?, 'no PR')", (WORK, NOW, NOW + 1))
+        elif how == "missing original":
+            conn.execute("DELETE FROM message WHERE id = ?", (hid,))
+        else:
+            payload = {"digest": "d", "input": "ok", "agent": "claude"} | ({"to": WORK} if how == "web input" else {})
+            conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'top_input', 'r1', ?, 'web')",
+                         (NOW + 1, json.dumps(payload)))
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
+    assert _shown(conn, mid)[1] is None
+
+
+def test_web_input_to_another_session_keeps_the_scope(conn):
     tid, _, _ = _scoped(conn, ("push",))
     with conn:
-        ids = [mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body=f"word {n}.", now=NOW + n) for n in range(13)]
+        conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES (?, 'top_input', 'r1', ?, 'web')",
+                     (NOW + 1, json.dumps({"input": "ok", "to": NEW})))
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
+    assert _shown(conn, mid)[1]
+
+
+@pytest.mark.parametrize("follow_up", [False, True])
+def test_many_later_messages_quote_the_newest_and_name_the_rest(conn, follow_up):
+    tid, _, _ = _scoped(conn, ("push",))
+    trust_dispatcher(conn)
+    kw = {"kind": "handoff", "follow_up": tid, "sender_verified": True} if follow_up else {"kind": "event"}
+    with conn:
+        ids = [mailbox.send(conn, sender=DISP, to_type="session", to_value=WORK, body=f"word {n}.", now=NOW + n, **kw) for n in range(13)]
     _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 20)
     body = _shown(conn, mid)[0].body
     assert all(f"#{i}" in body for i in ids) and "> word 12." in body and "> word 3." in body and "> word 2." not in body
+
+
+def test_replacement_body_has_a_limit(conn):
+    """Quoting makes short lines longer: 24 long messages once made a 185,000 character handoff."""
+    tid, _, hid = _scoped(conn, ())
+    trust_dispatcher(conn)
+    with conn:
+        for n in range(12):
+            mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body="x" * 5000, now=NOW + 1)
+            mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, now=NOW + 1, follow_up=tid, body="\n" * 4000 + "y",
+                         sender_verified=True)
+            mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid, body="\n" * 3000 + "z?", now=NOW + 1)
+        last = mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body="the newest", now=NOW + 2)
+    _, mid = assignment.reassign(conn, tid, 1, "n" * 36, NOW + 3)
+    body = _shown(conn, mid)[0].body
+    assert len(body) < 40000 and f"(#{last}):\n> the newest" in body
 
 
 @pytest.mark.parametrize("agent", ["claude", "codex"])
